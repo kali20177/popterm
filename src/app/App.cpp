@@ -350,8 +350,9 @@ int App::Impl::run(std::string_view initialCommand) {
     // Start the shell before SDL: zsh + prompt frameworks take a few hundred
     // milliseconds, and that time overlaps SDL init instead of showing an empty
     // popup. The real grid size arrives with pty.resize() below; until then the
-    // child only sees a provisional 100x30 window.
-    {
+    // child only sees a provisional 100x30 window. app.prewarm = false defers
+    // the spawn to the first summon instead.
+    if (cfg_.prewarm) {
         std::unique_ptr<Tab> first = spawnTabProcess(100, 30);
         if (!first) return 1;
         tabs_.push_back(std::move(first));
@@ -430,7 +431,7 @@ int App::Impl::run(std::string_view initialCommand) {
     updateLogicalPresentation(contentW, contentH);
 
     err.clear();
-    if (!initTabEngine(*tabs_[0])) return fail();
+    if (!tabs_.empty() && !initTabEngine(*tabs_[0])) return fail();
     benchStage("engine");
 
     err.clear();
@@ -439,7 +440,7 @@ int App::Impl::run(std::string_view initialCommand) {
         return fail();
     }
     ioStarted_ = true;
-    io_.addSession(tabs_[0]->id, tabs_[0]->pty.fd());
+    if (!tabs_.empty()) io_.addSession(tabs_[0]->id, tabs_[0]->pty.fd());
 
     platform_ = createPlatform();
     if (!platform_) {

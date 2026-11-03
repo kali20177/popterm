@@ -5,7 +5,7 @@ A lightweight, hotkey-driven terminal for macOS and Debian-style Linux.
 - Design: [`../跨平台弹出式终端-设计方案.md`](../跨平台弹出式终端-设计方案.md)
 - Reverse-engineering notes that informed it: [`../Nutty-逆向分析.md`](../Nutty-逆向分析.md)
 
-## Status (M1 + M2 complete)
+## Status (M0–M2 complete; v1.2: tabs, i18n, themes)
 
 Working:
 
@@ -53,7 +53,7 @@ Working:
 - named themes with complete 16-colour ANSI palettes; Alacritty colour blocks
   paste directly into the config, and `--import-theme` converts Windows
   Terminal JSON / iTerm2 `.itermcolors`
-- TOML config with hot reload
+- TOML config, reloaded with `--reload` or the IPC command (no file watcher yet)
 
 Not yet implemented (next milestones): HarfBuzz shaping and grapheme clusters
 (ZWJ emoji/combining marks render as separate cells), configurable fallback
@@ -306,11 +306,11 @@ show-to-fully-visible latency.
 ## Layout
 
 ```
-src/core      value types, transition math, logging, hotkey parsing, theme presets
+src/core      value types, transition math, logging, hotkey parsing, theme presets/import, locale
 src/term      libvterm wrapper, PTY, I/O thread
 src/render    FreeType glyphs, atlas, SDL geometry batching
 src/app       app shell, window controller/animations, config, IPC
-src/ui        Dear ImGui settings panel (lazily initialised)
+src/ui        Dear ImGui settings panel (lazily initialised), tab strip layout
 src/platform  macOS (Carbon/AppKit) and Linux (X11/portal) shims
 ```
 
@@ -318,13 +318,13 @@ src/platform  macOS (Carbon/AppKit) and Linux (X11/portal) shims
 
 | metric | value |
 |---|---|
-| binary | ~1.26 MB (SDL3/FreeType dynamic; ImGui is statically linked) |
-| physical footprint | ~23 MB idle; ~27 MB with a full 8 MB scrollback and fallback fonts; ~31 MB while the settings panel is open |
+| binary | ~1.4 MB (SDL3/FreeType dynamic; ImGui is statically linked) |
+| physical footprint | ~23 MB idle before the settings panel is ever opened; ~27 MB with a full 8 MB scrollback and fallback fonts; ~56 MB after opening the settings panel once (the ImGui CJK atlas is retained, see notes) |
 | threads | 2 (main + I/O) |
 | cold start (`POPTERM_BENCH`, warm caches) | ~140–160 ms to first frame: SDL init ~85–105 ms, window+renderer ~22–32 ms, PTY+fonts+engine ~5–8 ms |
 | SDL floor (same machine, blank window, no terminal) | ~95–120 ms |
 | wake-up latency | ~12–23 ms to first frame; "fully visible" ~235–245 ms including the 200 ms animation |
-| settings first open (`--settings`) | ~30–60 ms extra for the ImGui context + font atlas, paid once |
+| settings first open (`--settings`) | ~55–60 ms extra for the ImGui context + font atlas (incl. CJK merge), paid once |
 
 Cold start is essentially the SDL3/Cocoa floor: there is only ~5–10 ms of
 terminal-specific work left to remove. A very first launch after a rebuild also
@@ -350,7 +350,8 @@ orders of magnitude:
 
 For a resident hotkey terminal the number that matters is wake-up latency
 (~12–23 ms to first frame), which is already in the same class as the fastest
-terminals. `prewarm = true` (the default) pays the cold-start cost at login.
+terminals. `prewarm = true` (the default) spawns the shell at startup and keeps
+it warm; `prewarm = false` defers that cost to the first summon.
 
 ## Notes / known limitations
 
@@ -373,17 +374,19 @@ terminals. `prewarm = true` (the default) pays the cold-start cost at login.
   the number of open tabs (`scrollback_bytes` is per tab).
 - The settings panel merges a CJK font (≈ simplified-common range) into the
   ImGui atlas so it can switch between English and Chinese at runtime. This
-  cost is paid only when the panel is first opened.
+  cost is paid when the panel is first opened and is **retained for the life
+  of the process** (~25 MB extra: the atlas is RGBA8888). Cold start and the
+  terminal grid never pay it.
 - `theme.palette` is not rewritten by `Config::diff`: presets are stored as
   `theme.name` and expanded on load, while `--import-theme` writes the palette
   explicitly. Selecting a preset in the settings panel also clears
   `theme.file` so an external scheme cannot override it after reload.
 - Whole-window opacity uses the compositor's per-window alpha; text fades with
   the background. Background-only transparency is not implemented.
-- The shell is spawned before SDL initialises, and a requested show waits for
-  its first output (capped at 1.2 s) so the popup never opens as an empty
-  rectangle while the prompt framework loads. Warm start: popup + prompt in
-  ~250 ms.
+- With `prewarm = true` (the default) the shell is spawned before SDL
+  initialises, and a requested show waits for its first output (capped at
+  1.2 s) so the popup never opens as an empty rectangle while the prompt
+  framework loads. Warm start: popup + prompt in ~250 ms.
 - A settled window is rendered 1:1: the SDL logical size is kept equal to the
   window size whenever the show/hide animation is not running. Any mismatch
   makes SDL rescale the frame, which resamples every glyph and looks soft.
