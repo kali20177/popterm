@@ -5,10 +5,14 @@
 #include <cstring>
 #include <string>
 #include <string_view>
+#include <utility>
+#include <vector>
 
 #include "app/App.h"
+#include "app/Config.h"
 #include "app/SingleInstance.h"
 #include "core/Log.h"
+#include "core/ThemeIO.h"
 
 namespace {
 
@@ -26,6 +30,8 @@ void printUsage() {
         "  --settings       open the settings panel\n"
         "  --reload         reload config in the running instance\n"
         "  --quit           quit the running instance\n"
+        "  --import-theme <file>  import an Alacritty / Windows Terminal /\n"
+        "                   iTerm2 theme into the config and reload\n"
         "  --version        print version\n"
         "  --help           this help\n"
         "\n"
@@ -34,10 +40,80 @@ void printUsage() {
         "  POPTERM_LOG      log level: 0=error 1=warn 2=info 3=debug\n");
 }
 
+uint32_t resolveRgb(const pt::Color& color, const pt::Theme& theme) {
+    switch (color.kind()) {
+        case pt::Color::kRgb:
+            return color.rgbValue();
+        case pt::Color::kDefaultFg:
+            return theme.defaultFg.rgbValue();
+        case pt::Color::kDefaultBg:
+            return theme.defaultBg.rgbValue();
+        case pt::Color::kPalette: {
+            const pt::Color& entry = theme.palette[color.index() & 0xFFu];
+            return entry.kind() == pt::Color::kPalette ? 0xFFFFFFu
+                                                       : resolveRgb(entry, theme);
+        }
+    }
+    return 0xFFFFFFu;
+}
+
+std::string hexColor(const pt::Color& color, const pt::Theme& theme) {
+    const uint32_t rgb = resolveRgb(color, theme);
+    char buffer[16];
+    std::snprintf(buffer, sizeof(buffer), "\"#%02x%02x%02x\"",
+                  static_cast<unsigned>((rgb >> 16) & 0xFF),
+                  static_cast<unsigned>((rgb >> 8) & 0xFF),
+                  static_cast<unsigned>(rgb & 0xFF));
+    return buffer;
+}
+
+// Writes a self-contained [theme] block (four base colours + 16-colour
+// palette) so the imported scheme no longer depends on the source file.
+int importTheme(const std::string& themePath) {
+    pt::ThemeScheme scheme;
+    std::string err;
+    if (!pt::loadThemeFile(themePath, &scheme, &err)) {
+        std::fprintf(stderr, "popterm: %s\n", err.c_str());
+        return 1;
+    }
+
+    std::string palette = "[";
+    for (int i = 0; i < 16; ++i) {
+        if (i != 0) palette += ", ";
+        palette += hexColor(scheme.theme.palette[i], scheme.theme);
+    }
+    palette += "]";
+
+    const std::string configPath = pt::Config::defaultPath();
+    const std::vector<std::pair<std::string, std::string>> updates = {
+        {"theme.name", "\"\""},
+        {"theme.file", "\"\""},
+        {"theme.background", hexColor(scheme.theme.defaultBg, scheme.theme)},
+        {"theme.foreground", hexColor(scheme.theme.defaultFg, scheme.theme)},
+        {"theme.cursor", hexColor(scheme.theme.cursor, scheme.theme)},
+        {"theme.selection", hexColor(scheme.theme.selection, scheme.theme)},
+        {"theme.palette", palette},
+    };
+    if (!pt::Config::patchFile(configPath, updates, &err)) {
+        std::fprintf(stderr, "popterm: cannot update %s: %s\n",
+                     configPath.c_str(), err.c_str());
+        return 1;
+    }
+
+    const std::string socket = pt::SingleInstance::defaultPath();
+    const bool reloaded = pt::SingleInstance::probe(socket) &&
+                          pt::SingleInstance::sendCommand(socket, "reload");
+    const std::string label = scheme.name.empty() ? themePath : scheme.name;
+    std::printf("popterm: imported '%s' into %s%s\n", label.c_str(),
+                configPath.c_str(), reloaded ? " (reloaded)" : "");
+    return 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     std::string command;
+    std::string importPath;
     bool initialShow = false;
     bool restart = false;
 
@@ -69,6 +145,8 @@ int main(int argc, char** argv) {
             return 0;
         } else if (a == "--config" && i + 1 < argc) {
             setenv("POPTERM_CONFIG", argv[++i], 1);
+        } else if (a == "--import-theme" && i + 1 < argc) {
+            importPath = argv[++i];
         } else if (a == "--log-level" && i + 1 < argc) {
             pt::logSetLevel(std::atoi(argv[++i]));
         } else {
@@ -82,6 +160,8 @@ int main(int argc, char** argv) {
     if (const char* level = std::getenv("POPTERM_LOG")) {
         pt::logSetLevel(std::atoi(level));
     }
+
+    if (!importPath.empty()) return importTheme(importPath);
 
     const std::string socketPath = pt::SingleInstance::defaultPath();
 

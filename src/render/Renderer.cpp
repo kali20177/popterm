@@ -3,6 +3,7 @@
 #include <SDL3/SDL.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <string>
 #include <unordered_map>
@@ -171,6 +172,82 @@ struct Renderer::Impl {
         addQuad(x0, y0, x1, y1, color, u, v, u, v);
     }
 
+    // Arbitrary convex quad (used for rotated gear teeth). All corners sample
+    // the single white texel.
+    void addPoly4(const float xs[4], const float ys[4], const SDL_FColor& c) {
+        const float u = (static_cast<float>(white.x) + 0.5f) /
+                        static_cast<float>(atlasSize);
+        const float v = (static_cast<float>(white.y) + 0.5f) /
+                        static_cast<float>(atlasSize);
+        const int base = static_cast<int>(vertices.size());
+        for (int i = 0; i < 4; ++i) {
+            vertices.push_back(SDL_Vertex{{xs[i], ys[i]}, c, {u, v}});
+        }
+        indices.push_back(base);
+        indices.push_back(base + 1);
+        indices.push_back(base + 2);
+        indices.push_back(base);
+        indices.push_back(base + 2);
+        indices.push_back(base + 3);
+        if (static_cast<int>(vertices.size()) >= kMaxQuads * 4) flush();
+    }
+
+    void addDisc(float cx, float cy, float radius, int segments,
+                 const SDL_FColor& color) {
+        if (radius <= 0.0f || segments < 3) return;
+        const float u = (static_cast<float>(white.x) + 0.5f) /
+                        static_cast<float>(atlasSize);
+        const float v = (static_cast<float>(white.y) + 0.5f) /
+                        static_cast<float>(atlasSize);
+        const int base = static_cast<int>(vertices.size());
+        vertices.push_back(SDL_Vertex{{cx, cy}, color, {u, v}});
+        for (int i = 0; i <= segments; ++i) {
+            const float a = 6.2831853f * static_cast<float>(i) /
+                            static_cast<float>(segments);
+            vertices.push_back(SDL_Vertex{
+                {cx + std::cos(a) * radius, cy + std::sin(a) * radius},
+                color,
+                {u, v}});
+        }
+        for (int i = 0; i < segments; ++i) {
+            indices.push_back(base);
+            indices.push_back(base + 1 + i);
+            indices.push_back(base + 2 + i);
+        }
+        if (static_cast<int>(vertices.size()) >= kMaxQuads * 4) flush();
+    }
+
+    void drawGear(const Rect& r, const SDL_FColor& color,
+                  const SDL_FColor& holeColor) {
+        const float cx = static_cast<float>(r.x) + static_cast<float>(r.w) * 0.5f;
+        const float cy = static_cast<float>(r.y) + static_cast<float>(r.h) * 0.5f;
+        const float outer = static_cast<float>(std::min(r.w, r.h)) * 0.5f - 1.0f;
+        const float root = outer * 0.62f;
+        const float hole = outer * 0.32f;
+        // Below ~8px radius eight teeth merge into a blob; six read better.
+        const int kTeeth = outer < 8.0f ? 6 : 8;
+
+        addDisc(cx, cy, root, 24, color);
+        for (int i = 0; i < kTeeth; ++i) {
+            const float a = 6.2831853f * static_cast<float>(i) /
+                            static_cast<float>(kTeeth);
+            const float halfRoot = 0.30f;
+            const float halfTip = 0.17f;
+            const float xs[4] = {
+                cx + std::cos(a - halfRoot) * root,
+                cx + std::cos(a - halfTip) * outer,
+                cx + std::cos(a + halfTip) * outer,
+                cx + std::cos(a + halfRoot) * root};
+            const float ys[4] = {
+                cy + std::sin(a - halfRoot) * root,
+                cy + std::sin(a - halfTip) * outer,
+                cy + std::sin(a + halfTip) * outer,
+                cy + std::sin(a + halfRoot) * root};
+            addPoly4(xs, ys, color);
+        }
+        addDisc(cx, cy, hole, 20, holeColor);
+    }
+
     bool getGlyph(uint32_t cp, uint32_t style, int spanPx, CachedGlyph* out) {
         // The sprite depends on the cell span: a fallback glyph that is too
         // wide for its cell is scaled to fit, so width-1 and width-2 uses of
@@ -250,6 +327,126 @@ struct Renderer::Impl {
         const float v1 =
             static_cast<float>(glyph.rect.y + glyph.rect.h) * invAtlas;
         addQuad(gx, gy, gx + gw, gy + gh, tint, u0, v0, u1, v1);
+    }
+
+    // The thin strip above the grid: tab backgrounds, labels, close crosses,
+    // "+" and the settings gear. Rects come from ui/TabBar layout, so drawing
+    // and hit-testing can never disagree.
+    void drawTabBar(const TabBarOverlay& bar, int windowW, int cellW, int cellH,
+                    float ascent) {
+        const SDL_FColor bg = toFColor(resolveRgb(theme.defaultBg, theme));
+        const SDL_FColor fg = toFColor(resolveRgb(theme.defaultFg, theme));
+        auto mix = [](const SDL_FColor& a, const SDL_FColor& b, float t) {
+            return SDL_FColor{a.r + (b.r - a.r) * t,
+                              a.g + (b.g - a.g) * t,
+                              a.b + (b.b - a.b) * t, 1.0f};
+        };
+        const SDL_FColor barBg = mix(bg, fg, 0.07f);
+        const SDL_FColor border = mix(bg, fg, 0.20f);
+        const SDL_FColor hoverBg = mix(bg, fg, 0.13f);
+        const SDL_FColor dimText = mix(bg, fg, 0.42f);
+        const SDL_FColor iconColor = mix(bg, fg, 0.72f);
+        SDL_FColor accent = toFColor(resolveRgb(theme.cursor, theme));
+        accent = mix(accent, fg, 0.20f);
+
+        const float fullW = static_cast<float>(windowW);
+        const float barH = static_cast<float>(bar.height);
+        addSolidQuad(0.0f, 0.0f, fullW, barH, barBg);
+        addSolidQuad(0.0f, barH - 1.0f, fullW, barH, border);
+
+        auto drawLabel = [&](const std::string& text, float left,
+                             float rightLimit, float baseline,
+                             const SDL_FColor& color) {
+            const int maxW = static_cast<int>(rightLimit - left);
+            if (maxW <= 0 || text.empty()) return;
+            const size_t fit = tabTextFit(text, cellW, maxW);
+            const bool cut = fit < text.size();
+            const size_t shown =
+                cut ? tabTextFit(text, cellW, std::max(0, maxW - cellW)) : fit;
+            const std::string prefix = text.substr(0, shown);
+            const char* p = prefix.data();
+            size_t remaining = prefix.size();
+            float px = left;
+            while (remaining > 0) {
+                const Uint32 cp = SDL_StepUTF8(&p, &remaining);
+                if (cp == 0) break;
+                const int w = codepointCellWidth(cp);
+                if (w <= 0) continue;
+                addGlyph(px, baseline, cp, 0, w * cellW, color);
+                px += static_cast<float>(w * cellW);
+            }
+            if (cut) addGlyph(px, baseline, 0x2026u, 0, cellW, color);
+        };
+
+        for (const TabBarItem& item : bar.items) {
+            if (item.rect.w <= 0 || item.rect.h <= 0) continue;
+            const float x0 = static_cast<float>(item.rect.x);
+            const float y0 = static_cast<float>(item.rect.y);
+            const float x1 = static_cast<float>(item.rect.x + item.rect.w);
+            const float y1 = static_cast<float>(item.rect.y + item.rect.h);
+
+            if (item.active) {
+                addSolidQuad(x0, y0, x1, y1, bg);
+                addSolidQuad(x0, y1 - 2.0f, x1, y1, accent);
+            } else if (item.hovered) {
+                addSolidQuad(x0, y0, x1, y1, hoverBg);
+            }
+
+            const float baseline =
+                y0 + (static_cast<float>(item.rect.h) -
+                      static_cast<float>(cellH)) *
+                         0.5f +
+                ascent;
+            const SDL_FColor textColor =
+                item.active ? fg
+                            : (item.hovered ? mix(bg, fg, 0.88f) : dimText);
+
+            constexpr float kTabPadX = 10.0f;
+            constexpr float kCloseReserve = 20.0f;
+            drawLabel(item.title, x0 + kTabPadX, x1 - kTabPadX - kCloseReserve,
+                      baseline, textColor);
+
+            if (item.showClose) {
+                const float cx0 = static_cast<float>(item.closeRect.x);
+                const float cy0 = static_cast<float>(item.closeRect.y);
+                const float cx1 = cx0 + static_cast<float>(item.closeRect.w);
+                const float cy1 = cy0 + static_cast<float>(item.closeRect.h);
+                if (item.closeHovered) {
+                    addSolidQuad(cx0, cy0, cx1, cy1, mix(bg, fg, 0.24f));
+                }
+                const SDL_FColor cross =
+                    item.closeHovered ? fg : mix(bg, fg, 0.60f);
+                const float ccx = (cx0 + cx1) * 0.5f;
+                const float left = ccx - static_cast<float>(cellW) * 0.5f;
+                drawLabel("\xC3\x97", left,
+                          left + static_cast<float>(cellW) * 2.0f, baseline,
+                          cross);
+            }
+        }
+
+        if (bar.plusRect.w > 0 && bar.plusRect.h > 0) {
+            const float x0 = static_cast<float>(bar.plusRect.x);
+            const float y0 = static_cast<float>(bar.plusRect.y);
+            const float x1 = x0 + static_cast<float>(bar.plusRect.w);
+            const float y1 = y0 + static_cast<float>(bar.plusRect.h);
+            if (bar.plusHovered) addSolidQuad(x0, y0, x1, y1, hoverBg);
+            const float cx = (x0 + x1) * 0.5f;
+            const float cy = (y0 + y1) * 0.5f;
+            const float arm = static_cast<float>(bar.plusRect.w) * 0.26f;
+            const SDL_FColor c = bar.plusHovered ? fg : iconColor;
+            addSolidQuad(cx - arm, cy - 1.0f, cx + arm, cy + 1.0f, c);
+            addSolidQuad(cx - 1.0f, cy - arm, cx + 1.0f, cy + arm, c);
+        }
+
+        if (bar.gearRect.w > 0 && bar.gearRect.h > 0) {
+            const float x0 = static_cast<float>(bar.gearRect.x);
+            const float y0 = static_cast<float>(bar.gearRect.y);
+            const float x1 = x0 + static_cast<float>(bar.gearRect.w);
+            const float y1 = y0 + static_cast<float>(bar.gearRect.h);
+            if (bar.gearHovered) addSolidQuad(x0, y0, x1, y1, hoverBg);
+            drawGear(bar.gearRect, bar.gearHovered ? fg : iconColor,
+                     bar.gearHovered ? hoverBg : barBg);
+        }
     }
 };
 
@@ -370,7 +567,7 @@ int Renderer::rowsForHeight(int px) const {
 void Renderer::draw(const ScreenView& screen, int windowW, int windowH,
                     int padding, bool focused, const SelRange* selection,
                     bool cursorVisible, const PreeditOverlay* preedit,
-                    const MenuOverlay* menu) {
+                    const MenuOverlay* menu, const TabBarOverlay* tabBar) {
     if (!impl_) return;
     Impl& d = *impl_;
     if (!d.renderer || !d.atlasTexture) return;
@@ -394,8 +591,13 @@ void Renderer::draw(const ScreenView& screen, int windowW, int windowH,
                          static_cast<float>(windowH)};
     SDL_RenderFillRect(d.renderer, &full);
 
+    const int barHeight =
+        tabBar ? std::clamp(tabBar->height, 0, windowH) : 0;
+    const int gridTop = padding + barHeight;
+    if (barHeight > 0) d.drawTabBar(*tabBar, windowW, cw, ch, ascent);
+
     for (int y = 0; y < rows; ++y) {
-        const float rowTop = static_cast<float>(padding + y * ch);
+        const float rowTop = static_cast<float>(gridTop + y * ch);
 
         // Background runs: one quad per run of equal, non-default bg.
         int runStart = -1;
@@ -485,7 +687,7 @@ void Renderer::draw(const ScreenView& screen, int windowW, int windowH,
     if (preedit && !preedit->text.empty()) {
         const int startX = std::clamp(preedit->x, 0, cols - 1);
         const int startY = std::clamp(preedit->y, 0, rows - 1);
-        const float rowTop = static_cast<float>(padding + startY * ch);
+        const float rowTop = static_cast<float>(gridTop + startY * ch);
         const float underlineY =
             rowTop + std::min(static_cast<float>(ch - 1), ascent + 2.0f);
         const SDL_FColor preeditColor =
@@ -522,7 +724,7 @@ void Renderer::draw(const ScreenView& screen, int windowW, int windowH,
         const Cell cell = screen.cell(cur.x, cur.y);
         const int wide = (cell.width() >= 2 && cur.x + 1 < cols) ? 2 : 1;
         const float x0 = static_cast<float>(padding + cur.x * cw);
-        const float y0 = static_cast<float>(padding + cur.y * ch);
+        const float y0 = static_cast<float>(gridTop + cur.y * ch);
         const float cursorRight =
             x0 + static_cast<float>(wide * cw);
         const float cursorBottom = y0 + static_cast<float>(ch);
@@ -573,20 +775,26 @@ void Renderer::draw(const ScreenView& screen, int windowW, int windowH,
         d.addSolidQuad(x0, y0, x0 + 1.0f, y1, border);
         d.addSolidQuad(x1 - 1.0f, y0, x1, y1, border);
 
-        auto drawLabel = [&](const char* label, float left, float top,
+        auto drawLabel = [&](const std::string& label, float left, float top,
                              const SDL_FColor& color) {
+            const char* p = label.data();
+            size_t remaining = label.size();
             float px = left;
-            for (const char* p = label; *p; ++p) {
-                const uint32_t cp = static_cast<unsigned char>(*p);
-                d.addGlyph(px, top + ascent, cp, 0, cw, color);
-                px += static_cast<float>(cw);
+            while (remaining > 0) {
+                const Uint32 cp = SDL_StepUTF8(&p, &remaining);
+                if (cp == 0) break;
+                const int w = codepointCellWidth(cp);
+                if (w <= 0) continue;
+                d.addGlyph(px, top + ascent, cp, 0, w * cw, color);
+                px += static_cast<float>(w * cw);
             }
         };
 
         const float itemLeft = x0 + 12.0f;
-        static const char* const kLabels[] = {"Copy", "Paste", "Settings"};
+        const std::string labels[] = {menu->copyLabel, menu->pasteLabel,
+                                      menu->settingsLabel};
         const int itemCount =
-            static_cast<int>(sizeof(kLabels) / sizeof(kLabels[0]));
+            static_cast<int>(sizeof(labels) / sizeof(labels[0]));
         for (int i = 0; i < itemCount; ++i) {
             const bool enabled = i == 0 ? menu->copyEnabled : true;
             const float iy = y0 + static_cast<float>(kMenuPadding) +
@@ -604,7 +812,7 @@ void Renderer::draw(const ScreenView& screen, int windowW, int windowH,
                 iy + (static_cast<float>(menu->itemHeight) -
                       static_cast<float>(ch)) *
                          0.5f;
-            drawLabel(kLabels[i], itemLeft, textTop, enabled ? fg : disabled);
+            drawLabel(labels[i], itemLeft, textTop, enabled ? fg : disabled);
         }
     }
 

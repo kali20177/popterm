@@ -113,11 +113,113 @@ void testPatchFile() {
     std::remove(path.c_str());
 }
 
+void testTabsConfig() {
+    const std::string path = "/tmp/popterm-config-tabs-test.toml";
+    std::remove(path.c_str());
+    {
+        std::ofstream out(path);
+        out << "[tabs]\n"
+            << "show = false\n"
+            << "height = 36\n"
+            << "\n"
+            << "[keys]\n"
+            << "new_tab = \"f13\"\n"
+            << "close_tab = \"\"\n"
+            << "next_tab = \"ctrl+tab\"\n";
+    }
+
+    std::string err;
+    const Config cfg = Config::load(path, &err);
+    CHECK(err.empty());
+    CHECK(!cfg.showTabBar);
+    CHECK(cfg.tabBarHeightPx == 36);
+    CHECK(cfg.keyNewTab == "f13");
+    CHECK(cfg.keyCloseTab.empty());
+    CHECK(cfg.keyNextTab == "ctrl+tab");
+    CHECK(cfg.keyPrevTab == "ctrl+shift+tab");  // untouched default
+
+    const Config base;
+    const auto diff = cfg.diff(base);
+    CHECK(valueOf(diff, "tabs.show") == "false");
+    CHECK(valueOf(diff, "tabs.height") == "36");
+    CHECK(valueOf(diff, "keys.new_tab") == "\"f13\"");
+    CHECK(valueOf(diff, "keys.close_tab") == "\"\"");
+
+    std::remove(path.c_str());
+}
+
+void testThemeConfig() {
+    const std::string path = "/tmp/popterm-config-theme-test.toml";
+    std::remove(path.c_str());
+    {
+        std::ofstream out(path);
+        // Deliberately put the Alacritty colour overrides before [theme] name:
+        // the preset must still be applied first, then the explicit values.
+        out << "[colors.normal]\n"
+            << "red = \"#ff0000\"\n"
+            << "\n"
+            << "[theme]\n"
+            << "name = \"nord\"\n"
+            << "background = \"#010203\"\n"
+            << "\n"
+            << "[app]\n"
+            << "language = \"zh\"\n";
+    }
+
+    std::string err;
+    const Config cfg = Config::load(path, &err);
+    CHECK(err.empty());
+    CHECK(cfg.language == "zh");
+    CHECK(cfg.themeName == "nord");
+    CHECK(cfg.theme.defaultBg == Color::rgb(0x01, 0x02, 0x03));
+    // Nord's default foreground survives while the pasted red overrides it.
+    CHECK(cfg.theme.defaultFg == Color::rgb(0xD8, 0xDE, 0xE9));
+    CHECK(cfg.theme.palette[1] == Color::rgb(0xFF, 0x00, 0x00));
+    CHECK(cfg.theme.palette[0] == Color::rgb(0x3B, 0x42, 0x52));
+
+    const Config base;
+    const auto diff = cfg.diff(base);
+    CHECK(valueOf(diff, "app.language") == "\"zh\"");
+    CHECK(valueOf(diff, "theme.name") == "\"nord\"");
+    CHECK(valueOf(diff, "theme.background") == "\"#010203\"");
+
+    std::remove(path.c_str());
+}
+
+void testThemeFileConfig() {
+    const std::string themePath = "/tmp/popterm-config-theme-file.toml";
+    {
+        std::ofstream out(themePath);
+        out << "[colors.primary]\n"
+            << "background = \"#123456\"\n"
+            << "foreground = \"#abcdef\"\n";
+    }
+    const std::string path = "/tmp/popterm-config-theme-file-config.toml";
+    {
+        std::ofstream out(path);
+        out << "[theme]\n"
+            << "file = \"" << themePath << "\"\n";
+    }
+
+    std::string err;
+    const Config cfg = Config::load(path, &err);
+    CHECK(err.empty());
+    CHECK(cfg.themeFile == themePath);
+    CHECK(cfg.theme.defaultBg == Color::rgb(0x12, 0x34, 0x56));
+    CHECK(cfg.theme.defaultFg == Color::rgb(0xAB, 0xCD, 0xEF));
+
+    std::remove(path.c_str());
+    std::remove(themePath.c_str());
+}
+
 }  // namespace
 
 int main() {
     testDiff();
     testPatchFile();
+    testTabsConfig();
+    testThemeConfig();
+    testThemeFileConfig();
 
     if (gFailures) {
         std::fprintf(stderr, "%d test(s) failed\n", gFailures);

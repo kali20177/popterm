@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "core/Hotkey.h"
+#include "core/Locale.h"
 #include "core/Log.h"
 
 namespace pt {
@@ -120,9 +121,6 @@ void applyStyle(const Theme& theme) {
     c[ImGuiCol_TextSelectedBg] = withAlpha(selection, 0.7f);
 }
 
-const char* kPlacements[] = {"center",      "cursor-screen", "dropdown-top",
-                             "bottom",      "left",          "right"};
-
 // Form layout: label in a fixed left column, control fills the rest.
 void rowLabel(const char* text) {
     ImGui::AlignTextToFramePadding();
@@ -131,10 +129,11 @@ void rowLabel(const char* text) {
     ImGui::SetNextItemWidth(-1.0f);
 }
 
-std::string validate(const Config& cfg) {
+std::string validate(const Config& cfg, bool chinese) {
     if (!cfg.font.path.empty() &&
         !std::filesystem::exists(cfg.font.path)) {
-        return "Font file not found: " + cfg.font.path;
+        return std::string(chinese ? "找不到字体文件：" : "Font file not found: ") +
+               cfg.font.path;
     }
     struct Key {
         const char* label;
@@ -151,13 +150,18 @@ std::string validate(const Config& cfg) {
         {"scroll_bottom", &cfg.keyScrollBottom},
         {"copy", &cfg.keyCopy},
         {"paste", &cfg.keyPaste},
+        {"new_tab", &cfg.keyNewTab},
+        {"close_tab", &cfg.keyCloseTab},
+        {"next_tab", &cfg.keyNextTab},
+        {"prev_tab", &cfg.keyPrevTab},
     };
     for (const Key& k : keys) {
         if (k.value->empty()) continue;  // disabled
         HotkeySpec spec;
         std::string err;
         if (!parseHotkey(*k.value, &spec, &err)) {
-            return std::string("keys.") + k.label + ": " + err;
+            return std::string(chinese ? "快捷键 " : "keys.") + k.label +
+                   ": " + err;
         }
     }
     return {};
@@ -183,6 +187,10 @@ struct SettingsWindow::Impl {
     char keyScrollBottom[128] = {};
     char keyCopy[128] = {};
     char keyPaste[128] = {};
+    char keyNewTab[128] = {};
+    char keyCloseTab[128] = {};
+    char keyNextTab[128] = {};
+    char keyPrevTab[128] = {};
 
     void seed(const Config& cfg) {
         copyTo(fontPath, sizeof(fontPath), cfg.font.path);
@@ -196,6 +204,10 @@ struct SettingsWindow::Impl {
         copyTo(keyScrollBottom, sizeof(keyScrollBottom), cfg.keyScrollBottom);
         copyTo(keyCopy, sizeof(keyCopy), cfg.keyCopy);
         copyTo(keyPaste, sizeof(keyPaste), cfg.keyPaste);
+        copyTo(keyNewTab, sizeof(keyNewTab), cfg.keyNewTab);
+        copyTo(keyCloseTab, sizeof(keyCloseTab), cfg.keyCloseTab);
+        copyTo(keyNextTab, sizeof(keyNextTab), cfg.keyNextTab);
+        copyTo(keyPrevTab, sizeof(keyPrevTab), cfg.keyPrevTab);
         status.clear();
     }
 
@@ -211,6 +223,10 @@ struct SettingsWindow::Impl {
         cfg->keyScrollBottom = keyScrollBottom;
         cfg->keyCopy = keyCopy;
         cfg->keyPaste = keyPaste;
+        cfg->keyNewTab = keyNewTab;
+        cfg->keyCloseTab = keyCloseTab;
+        cfg->keyNextTab = keyNextTab;
+        cfg->keyPrevTab = keyPrevTab;
     }
 
     bool loadFont(const Config& cfg) {
@@ -226,22 +242,59 @@ struct SettingsWindow::Impl {
         candidates.push_back(
             "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf");
 #endif
+        bool loaded = false;
         for (const std::string& path : candidates) {
             if (!std::filesystem::exists(path)) continue;
             if (io.Fonts->AddFontFromFileTTF(path.c_str(), 16.0f) != nullptr) {
-                return true;
+                loaded = true;
+                break;
             }
         }
-        io.Fonts->AddFontDefault();
-        return false;
+        if (!loaded) io.Fonts->AddFontDefault();
+
+        // Merge a CJK face for the Chinese UI. The simplified-common range
+        // covers every label and every setting text a user is likely to type;
+        // loading it up front makes switching languages instant.
+        static const ImWchar* const kCjkRanges =
+            io.Fonts->GetGlyphRangesChineseSimplifiedCommon();
+        std::vector<std::string> cjkCandidates;
+#if defined(__APPLE__)
+        cjkCandidates.push_back("/System/Library/Fonts/Hiragino Sans GB.ttc");
+        cjkCandidates.push_back(
+            "/System/Library/Fonts/Supplemental/Arial Unicode.ttf");
+        cjkCandidates.push_back("/Library/Fonts/Arial Unicode.ttf");
+#else
+        cjkCandidates.push_back(
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc");
+        cjkCandidates.push_back(
+            "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc");
+        cjkCandidates.push_back(
+            "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc");
+        cjkCandidates.push_back(
+            "/usr/share/fonts/truetype/arphic/uming.ttc");
+#endif
+        for (const std::string& path : cjkCandidates) {
+            if (!std::filesystem::exists(path)) continue;
+            ImFontConfig merge;
+            merge.MergeMode = true;
+            merge.PixelSnapH = true;
+            merge.FontNo = 0;
+            if (io.Fonts->AddFontFromFileTTF(path.c_str(), 16.0f, &merge,
+                                             kCjkRanges) != nullptr) {
+                logInfo("settings: merged CJK font %s", path.c_str());
+                break;
+            }
+            logWarn("settings: could not load CJK font %s", path.c_str());
+        }
+        return loaded;
     }
 
-    void themeCombo(Config* cfg) {
+    void themeCombo(Config* cfg, const char* customLabel) {
         const int current = matchThemePreset(cfg->theme);
         const int presetCount = themePresetCount();
         std::vector<const char*> items;
         std::vector<int> map;
-        items.push_back("Custom");
+        items.push_back(customLabel);
         map.push_back(-1);
         for (int i = 0; i < presetCount; ++i) {
             items.push_back(themePresetName(i));
@@ -256,7 +309,13 @@ struct SettingsWindow::Impl {
         }
         if (ImGui::Combo("##theme", &selected, items.data(),
                          static_cast<int>(items.size()))) {
-            if (map[selected] >= 0) applyThemePreset(map[selected], &cfg->theme);
+            // A preset brings the full 16-colour palette; an external theme
+            // file would otherwise override it again on the next reload.
+            if (map[selected] >= 0) {
+                applyThemePreset(map[selected], &cfg->theme);
+                cfg->themeName = themePresetSlug(map[selected]);
+                cfg->themeFile.clear();
+            }
         }
     }
 
@@ -284,126 +343,209 @@ struct SettingsWindow::Impl {
                 ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoCollapse |
                 ImGuiWindowFlags_NoSavedSettings);
 
-        ImGui::TextUnformatted("Settings");
+        const UiLanguage language = resolveUiLanguage(cfg->language);
+        const bool zh = language == UiLanguage::Chinese;
+        auto T = [zh](const char* en, const char* zhText) {
+            return zh ? zhText : en;
+        };
+
+        ImGui::TextUnformatted(T("Settings", "设置"));
         ImGui::SameLine();
-        ImGui::TextDisabled("Esc cancels - Cmd/Ctrl+S applies");
+        ImGui::TextDisabled(
+            "%s",
+            T("Esc cancels - Cmd/Ctrl+S applies", "Esc 取消 - Cmd/Ctrl+S 应用"));
         ImGui::Separator();
 
         const float footerH = ImGui::GetFrameHeightWithSpacing() + 6.0f;
         ImGui::BeginChild("body", ImVec2(0, -footerH),
                           ImGuiChildFlags_None);
-        ImGui::TextDisabled("Config: %s", configPath.c_str());
+        ImGui::TextDisabled(T("Config: %s", "配置文件：%s"),
+                            configPath.c_str());
         ImGui::Spacing();
 
         if (ImGui::BeginTabBar("tabs")) {
-            if (ImGui::BeginTabItem("Appearance")) {
-                rowLabel("Font file");
+            const std::string appearanceTab =
+                    std::string(T("Appearance", "外观")) + "###appearance";
+                if (ImGui::BeginTabItem(appearanceTab.c_str())) {
+                rowLabel(T("Font file", "字体文件"));
                 ImGui::InputTextWithHint(
-                    "##font", "system default / Nerd Font Mono path", fontPath,
-                    sizeof(fontPath));
+                    "##font",
+                    T("system default / Nerd Font Mono path",
+                      "系统默认 / Nerd Font Mono 路径"),
+                    fontPath, sizeof(fontPath));
                 if (ImGui::IsItemHovered()) {
                     ImGui::SetTooltip(
-                        "Empty = system monospace. Point this at a Nerd Font "
-                        "Mono file for icons.");
+                        "%s",
+                        T("Empty = system monospace. Point this at a Nerd Font "
+                          "Mono file for icons.",
+                          "留空使用系统等宽字体；Nerd Font Mono 文件可显示图标。"));
                 }
-                rowLabel("Font size");
+                rowLabel(T("Font size", "字号"));
                 ImGui::SliderInt("##font_size", &cfg->font.px, 8, 40);
-                rowLabel("Line height");
+                rowLabel(T("Line height", "行高"));
                 ImGui::SliderFloat("##line_height", &cfg->font.lineHeight, 0.8f,
                                    2.0f, "%.2f");
-                rowLabel("Theme");
-                themeCombo(cfg);
-                rowLabel("Padding");
+                rowLabel(T("Theme", "主题"));
+                themeCombo(cfg, T("Custom", "自定义"));
+                if (!cfg->themeFile.empty()) {
+                    rowLabel(T("Theme file", "主题文件"));
+                    ImGui::TextDisabled(
+                        "%s",
+                        std::filesystem::path(cfg->themeFile)
+                            .filename()
+                            .string()
+                            .c_str());
+                }
+                rowLabel(T("Padding", "内边距"));
                 ImGui::SliderInt("##padding", &cfg->paddingPx, 0, 40);
                 ImGui::EndTabItem();
             }
-            if (ImGui::BeginTabItem("Window")) {
-                rowLabel("Placement");
+            const std::string windowTab =
+                    std::string(T("Window", "窗口")) + "###window";
+                if (ImGui::BeginTabItem(windowTab.c_str())) {
+                rowLabel(T("Placement", "弹出位置"));
+                static const char* const kPlacementsEn[] = {
+                    "center", "cursor-screen", "dropdown-top",
+                    "bottom", "left",          "right"};
+                static const char* const kPlacementsZh[] = {
+                    "居中", "跟随光标屏幕", "顶部下拉",
+                    "底部", "左侧",         "右侧"};
+                const char* const* placements =
+                    zh ? kPlacementsZh : kPlacementsEn;
                 int placement = static_cast<int>(cfg->window.placement);
-                if (ImGui::Combo("##placement", &placement, kPlacements,
-                                 IM_ARRAYSIZE(kPlacements))) {
+                if (ImGui::Combo("##placement", &placement, placements,
+                                 IM_ARRAYSIZE(kPlacementsEn))) {
                     cfg->window.placement =
                         static_cast<PlacementMode>(placement);
                 }
-                rowLabel("Width");
+                rowLabel(T("Width", "宽度"));
                 ImGui::SliderInt("##width", &cfg->window.widthPx, 400, 3000);
-                rowLabel("Height");
+                rowLabel(T("Height", "高度"));
                 ImGui::SliderInt("##height", &cfg->window.heightPx, 200, 2000);
-                rowLabel("Animate");
+                rowLabel(T("Animate", "动画"));
                 ImGui::Checkbox("##animate", &cfg->window.animation.enabled);
-                rowLabel("Duration (ms)");
+                rowLabel(T("Duration (ms)", "时长（毫秒）"));
                 ImGui::SliderInt("##duration",
                                  &cfg->window.animation.durationMs, 0, 1000);
-                rowLabel("Corner radius");
+                rowLabel(T("Corner radius", "圆角半径"));
                 ImGui::SliderInt("##radius", &cfg->window.cornerRadiusPx, 0,
                                  32);
-                rowLabel("Shadow");
+                rowLabel(T("Shadow", "阴影"));
                 ImGui::Checkbox("##shadow", &cfg->window.shadow);
-                rowLabel("Always on top");
+                rowLabel(T("Always on top", "置顶"));
                 ImGui::Checkbox("##ontop", &cfg->window.alwaysOnTop);
+                rowLabel(T("Opacity", "透明度"));
+                ImGui::SliderFloat("##opacity", &cfg->window.opacity, 0.30f,
+                                   1.0f, "%.2f");
+                if (ImGui::IsItemHovered()) {
+                    ImGui::SetTooltip(
+                        "%s", T("Whole-window transparency; text fades with "
+                                "it.",
+                                "整窗半透明，文字也会一起变淡。"));
+                }
+                rowLabel(T("Show tab bar", "显示标签栏"));
+                ImGui::Checkbox("##tabbar", &cfg->showTabBar);
+                rowLabel(T("Tab bar height", "标签栏高度"));
+                ImGui::SliderInt("##tabbar_h", &cfg->tabBarHeightPx, 0, 60);
+                if (ImGui::IsItemHovered()) {
+                    ImGui::SetTooltip(
+                        "%s", T("0 = fit the font's line height",
+                                "0 = 按字体行高自动"));
+                }
                 ImGui::EndTabItem();
             }
-            if (ImGui::BeginTabItem("Terminal")) {
-                rowLabel("Scrollback (MB)");
+            const std::string terminalTab =
+                    std::string(T("Terminal", "终端")) + "###terminal";
+                if (ImGui::BeginTabItem(terminalTab.c_str())) {
+                rowLabel(T("Scrollback (MB)", "回滚缓冲（MB）"));
                 int mb = cfg->scrollbackBytes / (1024 * 1024);
                 if (ImGui::SliderInt("##scrollback", &mb, 0, 64)) {
                     cfg->scrollbackBytes = mb * 1024 * 1024;
                 }
-                rowLabel("Cursor");
-                static const char* cursors[] = {"block", "underline", "bar"};
+                rowLabel(T("Cursor", "光标"));
+                const char* const cursorsEn[] = {"block", "underline", "bar"};
+                const char* const cursorsZh[] = {"方块", "下划线", "竖线"};
+                const char* const* cursors = zh ? cursorsZh : cursorsEn;
                 int shape = std::clamp(cfg->cursorShape - 1, 0, 2);
                 if (ImGui::Combo("##cursor", &shape, cursors, 3)) {
                     cfg->cursorShape = shape + 1;
                 }
-                rowLabel("Cursor blink");
+                rowLabel(T("Cursor blink", "光标闪烁"));
                 ImGui::Checkbox("##blink", &cfg->cursorBlink);
-                rowLabel("Bell");
-                static const char* bells[] = {"visual", "audible", "off"};
+                rowLabel(T("Bell", "响铃"));
+                const char* const bellsEn[] = {"visual", "audible", "off"};
+                const char* const bellsZh[] = {"视觉", "声音", "关闭"};
+                const char* const* bells = zh ? bellsZh : bellsEn;
                 int bell = std::clamp(static_cast<int>(cfg->bell), 0, 2);
                 if (ImGui::Combo("##bell", &bell, bells, 3)) {
                     cfg->bell = static_cast<BellMode>(bell);
                 }
                 ImGui::EndTabItem();
             }
-            if (ImGui::BeginTabItem("Behavior")) {
-                rowLabel("Hide on focus loss");
+            const std::string behaviorTab =
+                    std::string(T("Behavior", "行为")) + "###behavior";
+                if (ImGui::BeginTabItem(behaviorTab.c_str())) {
+                rowLabel(T("Language", "语言"));
+                const char* const languages[] = {"Auto", "中文", "English"};
+                int langIndex = cfg->language == "zh"
+                                    ? 1
+                                    : (cfg->language == "en" ? 2 : 0);
+                if (ImGui::Combo("##language", &langIndex, languages, 3)) {
+                    static const char* const kValues[] = {"auto", "zh", "en"};
+                    cfg->language = kValues[langIndex];
+                }
+                rowLabel(T("Hide on focus loss", "失焦时隐藏"));
                 ImGui::Checkbox("##hide_focus", &cfg->hideOnFocusLoss);
-                rowLabel("Hide delay (ms)");
+                rowLabel(T("Hide delay (ms)", "隐藏延迟（毫秒）"));
                 ImGui::SliderInt("##hide_delay", &cfg->hideDelayMs, 0, 2000);
                 ImGui::EndTabItem();
             }
-            if (ImGui::BeginTabItem("Shortcuts")) {
+            const std::string shortcutsTab =
+                    std::string(T("Shortcuts", "快捷键")) + "###shortcuts";
+                if (ImGui::BeginTabItem(shortcutsTab.c_str())) {
                 ImGui::TextDisabled(
-                    "Syntax: ctrl+shift+up, super+c, alt+f1. Empty disables.");
+                    "%s", T("Syntax: ctrl+shift+up, super+c, alt+f1. "
+                            "Empty disables.",
+                            "语法：ctrl+shift+up、super+c、alt+f1；留空表示禁用。"));
                 ImGui::Spacing();
-                rowLabel("Show / hide");
+                rowLabel(T("Show / hide", "显示 / 隐藏"));
                 ImGui::InputText("##hotkey", hotkey, sizeof(hotkey));
-                rowLabel("Open settings");
+                rowLabel(T("Open settings", "打开设置"));
                 ImGui::InputText("##settings_key", keySettings,
                                  sizeof(keySettings));
-                ImGui::SeparatorText("Scrolling");
-                rowLabel("Scroll up");
+                ImGui::SeparatorText(T("Scrolling", "滚动"));
+                rowLabel(T("Scroll up", "向上滚动"));
                 ImGui::InputText("##scroll_up", keyScrollUp,
                                  sizeof(keyScrollUp));
-                rowLabel("Scroll down");
+                rowLabel(T("Scroll down", "向下滚动"));
                 ImGui::InputText("##scroll_down", keyScrollDown,
                                  sizeof(keyScrollDown));
-                rowLabel("Page up");
+                rowLabel(T("Page up", "向上翻页"));
                 ImGui::InputText("##page_up", keyPageUp, sizeof(keyPageUp));
-                rowLabel("Page down");
+                rowLabel(T("Page down", "向下翻页"));
                 ImGui::InputText("##page_down", keyPageDown,
                                  sizeof(keyPageDown));
-                rowLabel("History top");
+                rowLabel(T("History top", "历史顶部"));
                 ImGui::InputText("##scroll_top", keyScrollTop,
                                  sizeof(keyScrollTop));
-                rowLabel("Live bottom");
+                rowLabel(T("Live bottom", "实时底部"));
                 ImGui::InputText("##scroll_bottom", keyScrollBottom,
                                  sizeof(keyScrollBottom));
-                ImGui::SeparatorText("Clipboard");
-                rowLabel("Copy");
+                ImGui::SeparatorText(T("Clipboard", "剪贴板"));
+                rowLabel(T("Copy", "复制"));
                 ImGui::InputText("##copy", keyCopy, sizeof(keyCopy));
-                rowLabel("Paste");
+                rowLabel(T("Paste", "粘贴"));
                 ImGui::InputText("##paste", keyPaste, sizeof(keyPaste));
+                ImGui::SeparatorText(T("Tabs", "标签页"));
+                rowLabel(T("New tab", "新建标签页"));
+                ImGui::InputText("##new_tab", keyNewTab, sizeof(keyNewTab));
+                rowLabel(T("Close tab", "关闭标签页"));
+                ImGui::InputText("##close_tab", keyCloseTab,
+                                 sizeof(keyCloseTab));
+                rowLabel(T("Next tab", "下一个标签页"));
+                ImGui::InputText("##next_tab", keyNextTab, sizeof(keyNextTab));
+                rowLabel(T("Previous tab", "上一个标签页"));
+                ImGui::InputText("##prev_tab", keyPrevTab, sizeof(keyPrevTab));
                 ImGui::EndTabItem();
             }
             ImGui::EndTabBar();
@@ -415,17 +557,18 @@ struct SettingsWindow::Impl {
             ImGui::TextColored(ImVec4(0.95f, 0.45f, 0.45f, 1.0f), "%s",
                                status.c_str());
         } else {
-            ImGui::TextDisabled("Cmd/Ctrl+S to apply");
+            ImGui::TextDisabled("%s",
+                                T("Cmd/Ctrl+S to apply", "Cmd/Ctrl+S 应用"));
         }
         ImGui::SameLine();
         const float buttonsWidth = 240.0f;
         ImGui::SetCursorPosX(std::max(ImGui::GetCursorPosX(),
                                       ImGui::GetWindowWidth() - buttonsWidth));
-        if (ImGui::Button("Apply & Save", ImVec2(140, 0))) {
+        if (ImGui::Button(T("Apply & Save", "应用并保存"), ImVec2(140, 0))) {
             action = Action::Apply;
         }
         ImGui::SameLine();
-        if (ImGui::Button("Cancel", ImVec2(88, 0))) {
+        if (ImGui::Button(T("Cancel", "取消"), ImVec2(88, 0))) {
             action = Action::Cancel;
         }
 
@@ -441,7 +584,7 @@ struct SettingsWindow::Impl {
 
         writeBack(cfg);
         if (action == Action::Apply) {
-            const std::string problem = validate(*cfg);
+            const std::string problem = validate(*cfg, zh);
             if (!problem.empty()) {
                 status = problem;
                 action = Action::None;

@@ -55,6 +55,16 @@ void testParsing() {
     const HotkeySpec grave = mustParse("ctrl+alt+`");
     CHECK(grave.key == SDLK_GRAVE);
 
+    // Tab bindings: "tab" is a key name, not a modifier.
+    const HotkeySpec nextTab = mustParse("ctrl+tab");
+    CHECK(nextTab.key == SDLK_TAB);
+    CHECK((nextTab.mods & kModCtrl) != 0);
+    CHECK((nextTab.mods & kModShift) == 0);
+
+    const HotkeySpec prevTab = mustParse("ctrl+shift+tab");
+    CHECK(prevTab.key == SDLK_TAB);
+    CHECK((prevTab.mods & kModShift) != 0);
+
     HotkeySpec bad;
     std::string err;
     CHECK(!parseHotkey("ctrl+nosuchkey", &bad, &err));

@@ -9,6 +9,8 @@ quit_on_shell_exit = false
 # Grace period before hiding after focus loss, so clicking the desktop or
 # another window does not make the terminal vanish instantly. 0 = immediate.
 hide_delay_ms = 120
+# Settings panel language: auto (follow the OS), zh or en.
+language = "auto"
 
 [window]
 placement = "dropdown-top"
@@ -16,6 +18,7 @@ width = 900
 height = 420
 margin = 8
 screen_padding = 16
+# Whole-window opacity (0.30-1.00); text fades with it.
 opacity = 1.0
 always_on_top = true
 animate = true
@@ -49,6 +52,18 @@ paste = "super+v"
 # Opens the settings panel (also available from the right-click menu and
 # `popterm --settings`).
 settings = "super+comma"
+# Tabs: "+" and the tab strip are clickable; these are the keyboard paths.
+new_tab = "super+t"          # Linux: ctrl+shift+t
+close_tab = "super+w"        # Linux: ctrl+shift+w
+next_tab = "ctrl+tab"
+prev_tab = "ctrl+shift+tab"
+
+[tabs]
+# Thin strip above the grid with one entry per shell and a gear icon (top
+# right) that opens the settings panel.
+show = true
+# 0 = derived from the font's line height.
+height = 0
 
 [term]
 shell = "/bin/zsh"
@@ -64,5 +79,22 @@ bell = "visual"          # visual | audible | off
 padding = 10
 
 [theme]
+# Named preset: catppuccin-mocha | catppuccin-latte | nord | solarized-dark |
+# gruvbox-dark | tokyo-night. Explicit colours below override the preset.
+name = "catppuccin-mocha"
+# Or load a whole scheme from a file (Alacritty TOML, Windows Terminal JSON,
+# iTerm2 .itermcolors). Relative paths are relative to this config file.
+# file = "~/themes/nord.toml"
 background = "#1e1e2e"
 foreground = "#cdd6f4"
+
+# Alacritty colour blocks can be pasted verbatim; they override the preset:
+# [colors.normal]
+# black = "#45475a"
+# red = "#f38ba8"
+# [colors.bright]
+# black = "#585b70"
+# [colors.cursor]
+# cursor = "#f5e0dc"
+# [colors.selection]
+# background = "#585b70"

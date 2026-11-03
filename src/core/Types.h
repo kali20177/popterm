@@ -129,7 +129,8 @@ struct PreeditOverlay {
 };
 
 // Inline context menu (SDL3 has no native menus). Items are fixed:
-// 0 = Copy, 1 = Paste.
+// 0 = Copy, 1 = Paste, 2 = Settings. Labels are supplied by the app so they can
+// follow the UI language.
 constexpr int kMenuPadding = 4;
 
 struct MenuOverlay {
@@ -138,8 +139,11 @@ struct MenuOverlay {
     int w = 0;
     int h = 0;
     int itemHeight = 0;
-    int hovered = -1;       // -1 = none, 0 = Copy, 1 = Paste
+    int hovered = -1;  // -1 = none, 0 = Copy, 1 = Paste, 2 = Settings
     bool copyEnabled = false;
+    std::string copyLabel = "Copy";
+    std::string pasteLabel = "Paste";
+    std::string settingsLabel = "Settings";
 };
 
 // ---------------------------------------------------------------------------
@@ -196,12 +200,16 @@ struct Theme {
 // xterm-256colour default palette (16 system colours + 6x6x6 cube + greys).
 Theme makeDefaultTheme();
 
-// Named base-colour presets for the settings UI. Only the four base colours
-// change; the 256-colour palette stays whatever was loaded.
+// Named theme presets: four base colours plus the 16 ANSI colours.
 int themePresetCount();
 const char* themePresetName(int index);
+const char* themePresetSlug(int index);
+// Accepts a slug ("tokyo-night") or a display name ("Tokyo Night"),
+// case-insensitively. Returns -1 when unknown.
+int findThemePreset(const std::string& name);
 void applyThemePreset(int index, Theme* theme);
-// Index of the preset matching the four base colours, or -1 for custom.
+// Index of the preset matching the base colours and the 16-colour palette, or
+// -1 for custom.
 int matchThemePreset(const Theme& theme);
 
 // ---------------------------------------------------------------------------

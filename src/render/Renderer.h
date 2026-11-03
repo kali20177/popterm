@@ -10,6 +10,7 @@
 
 #include "core/Types.h"
 #include "term/ScreenView.h"
+#include "ui/TabBar.h"
 
 struct SDL_Renderer;
 
@@ -57,12 +58,15 @@ public:
     // padding is inside the window; focused controls the cursor style.
     // selection is in display coordinates and may be null; cursorVisible
     // implements the blink phase. preedit is the uncommitted IME composition
-    // and menu is the inline context menu, both drawn above the grid.
+    // and menu is the inline context menu, both drawn above the grid. tabBar,
+    // when non-null and taller than zero, occupies the top strip and pushes
+    // the grid down by its height.
     void draw(const ScreenView& screen, int windowW, int windowH, int padding,
               bool focused, const SelRange* selection = nullptr,
               bool cursorVisible = true,
               const PreeditOverlay* preedit = nullptr,
-              const MenuOverlay* menu = nullptr);
+              const MenuOverlay* menu = nullptr,
+              const TabBarOverlay* tabBar = nullptr);
 
 private:
     struct Impl;

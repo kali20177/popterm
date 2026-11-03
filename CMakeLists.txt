@@ -66,6 +66,8 @@ set(POPTERM_SOURCES
     src/main.cpp
     src/core/Log.cpp
     src/core/Theme.cpp
+    src/core/ThemeIO.cpp
+    src/core/Locale.cpp
     src/core/Hotkey.cpp
     src/term/VTermEngine.cpp
     src/term/Pty.cpp
@@ -78,6 +80,7 @@ set(POPTERM_SOURCES
     src/app/WindowController.cpp
     src/app/SingleInstance.cpp
     src/ui/SettingsWindow.cpp
+    src/ui/TabBar.cpp
 )
 
 if(APPLE)
@@ -171,9 +174,32 @@ add_executable(popterm_config_tests
     tests/test_config.cpp
     src/app/Config.cpp
     src/core/Theme.cpp
+    src/core/ThemeIO.cpp
     src/core/Log.cpp
 )
 target_include_directories(popterm_config_tests
     PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_compile_options(popterm_config_tests PRIVATE -Wall -Wextra)
 add_test(NAME popterm_config_tests COMMAND popterm_config_tests)
+
+# Tab strip layout: widths, overflow and hit-testing.
+add_executable(popterm_tabbar_tests
+    tests/test_tabbar.cpp
+    src/ui/TabBar.cpp
+)
+target_include_directories(popterm_tabbar_tests
+    PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_compile_options(popterm_tabbar_tests PRIVATE -Wall -Wextra)
+add_test(NAME popterm_tabbar_tests COMMAND popterm_tabbar_tests)
+
+# Theme presets and theme-file import (Alacritty / Windows Terminal / iTerm2).
+add_executable(popterm_theme_tests
+    tests/test_theme.cpp
+    src/core/Theme.cpp
+    src/core/ThemeIO.cpp
+    src/core/Log.cpp
+)
+target_include_directories(popterm_theme_tests
+    PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_compile_options(popterm_theme_tests PRIVATE -Wall -Wextra)
+add_test(NAME popterm_theme_tests COMMAND popterm_theme_tests)

@@ -6,15 +6,18 @@
 #include <cctype>
 #include <chrono>
 #include <cmath>
+#include <cstddef>
 #include <memory>
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 #include "app/Config.h"
 #include "app/SingleInstance.h"
 #include "app/WindowController.h"
 #include "core/Hotkey.h"
+#include "core/Locale.h"
 #include "core/Log.h"
 #include "platform/IPlatform.h"
 #include "render/Renderer.h"
@@ -22,6 +25,7 @@
 #include "term/Pty.h"
 #include "term/VTermEngine.h"
 #include "ui/SettingsWindow.h"
+#include "ui/TabBar.h"
 
 namespace pt {
 namespace {
@@ -91,13 +95,29 @@ int64_t steadyNs() {
 constexpr const char* kDefaultCopyKey = "super+c";
 constexpr const char* kDefaultPasteKey = "super+v";
 constexpr const char* kDefaultSettingsKey = "super+comma";
+constexpr const char* kDefaultNewTabKey = "super+t";
+constexpr const char* kDefaultCloseTabKey = "super+w";
 #else
 constexpr const char* kDefaultCopyKey = "ctrl+shift+c";
 constexpr const char* kDefaultPasteKey = "ctrl+shift+v";
 constexpr const char* kDefaultSettingsKey = "ctrl+comma";
+constexpr const char* kDefaultNewTabKey = "ctrl+shift+t";
+constexpr const char* kDefaultCloseTabKey = "ctrl+shift+w";
 #endif
+constexpr const char* kDefaultNextTabKey = "ctrl+tab";
+constexpr const char* kDefaultPrevTabKey = "ctrl+shift+tab";
 
 }  // namespace
+
+// One terminal session: its own PTY, screen engine and shell process.
+struct Tab {
+    int id = 0;          // IoThread session id (also the tab's identity)
+    int number = 1;      // stable "Shell N" fallback label
+    Pty pty;
+    std::unique_ptr<VTermEngine> engine;
+    std::string title;   // last OSC 0/2 title, empty until the shell sets one
+    bool gotOutput = false;
+};
 
 struct App::Impl {
     struct Bindings {
@@ -110,6 +130,10 @@ struct App::Impl {
         HotkeySpec copy;
         HotkeySpec paste;
         HotkeySpec settings;
+        HotkeySpec newTab;
+        HotkeySpec closeTab;
+        HotkeySpec nextTab;
+        HotkeySpec prevTab;
     };
 
     Config cfg_{};
@@ -118,24 +142,22 @@ struct App::Impl {
     // Device pixels per window point; glyphs are rasterised at this density so
     // a HiDPI output samples the atlas 1:1 instead of upscaling 1x bitmaps.
     float pixelDensity_ = 1.0f;
-    // The child shell exited; the next show starts a fresh one.
-    bool shellExited_ = false;
-    // The shell has written something (its prompt). Until then a popup would
-    // show an empty rectangle, so a requested show is deferred briefly.
-    bool firstShellOutput_ = false;
     bool pendingShow_ = false;
     uint64_t pendingShowDeadlineMs_ = 0;
     Renderer renderer_;
-    VTermEngine engine_;
-    Pty pty_;
     IoThread io_;
     WindowController wc_;
     std::unique_ptr<Platform> platform_{};
     SingleInstance single_{};
 
+    // Terminal sessions. The active one owns the visible grid, focus and IME.
+    std::vector<std::unique_ptr<Tab>> tabs_;
+    size_t active_ = 0;
+    int nextTabId_ = 1;
+    int nextShellNumber_ = 1;
+
     bool sdlInitialized_ = false;
     bool rendererReady_ = false;
-    bool engineReady_ = false;
     bool ioStarted_ = false;
     bool running_ = false;
     bool dirty_ = true;
@@ -192,12 +214,21 @@ struct App::Impl {
     // Focus-loss hide delay (0 = hide immediately).
     uint64_t hideDeadlineMs_ = 0;
 
+    // Tab bar hover state (ids, 0 = none) and the press-swallow flag so the
+    // release of a bar click never reaches the shell.
+    int hoveredTabId_ = 0;
+    int hoveredCloseId_ = 0;
+    bool hoverPlus_ = false;
+    bool hoverGear_ = false;
+    bool tabBarPressConsumed_ = false;
+
     // POPTERM_BENCH=1 timing probes.
     bool benchEnabled_ = false;
     int64_t runStartNs_ = 0;
     int64_t showRequestNs_ = 0;
     bool benchFirstFrameLogged_ = false;
     bool benchShowFrameLogged_ = false;
+    bool promptLogged_ = false;
 
     // Failures that would otherwise repeat every frame.
     bool warnedVsync_ = false;
@@ -218,7 +249,25 @@ struct App::Impl {
     FontSpec displayFont() const;
     bool updatePixelDensity();
     void refreshPixelDensity();
-    void ensureLiveShell();
+
+    // Tabs -------------------------------------------------------------------
+    Tab* activeTab();
+    const Tab* activeTab() const;
+    VTermEngine& engine();
+    Tab* tabById(int id);
+    int tabIndexById(int id) const;
+    std::unique_ptr<Tab> spawnTabProcess(int cols, int rows);
+    bool initTabEngine(Tab& tab);
+    void addTab();
+    void closeTab(size_t index);
+    void activateTab(size_t index);
+    void ensureTab();
+    void resizeTabs();
+    int tabBarHeight() const;
+    TabBarOverlay buildTabBar(int windowWidth) const;
+    void updateTabBarHover(float x, float y);
+    bool handleTabBarButton(const SDL_Event& event);
+
     void showWindow();
     void toggleWindow();
     void updateLogicalPresentation(int windowW, int windowH);
@@ -300,17 +349,13 @@ int App::Impl::run(std::string_view initialCommand) {
 
     // Start the shell before SDL: zsh + prompt frameworks take a few hundred
     // milliseconds, and that time overlaps SDL init instead of showing an empty
-    // popup. The real grid size arrives with pty_.resize() below; until then
-    // the child only sees a provisional 100x30 window.
+    // popup. The real grid size arrives with pty.resize() below; until then the
+    // child only sees a provisional 100x30 window.
     {
-        PtyOptions early;
-        early.shell = cfg_.shell;
-        early.cols = 100;
-        early.rows = 30;
-        if (!pty_.spawn(early, &err)) {
-            logError("pty spawn failed: %s", err.c_str());
-            return 1;
-        }
+        std::unique_ptr<Tab> first = spawnTabProcess(100, 30);
+        if (!first) return 1;
+        tabs_.push_back(std::move(first));
+        active_ = 0;
     }
     benchStage("pty");
 
@@ -385,19 +430,7 @@ int App::Impl::run(std::string_view initialCommand) {
     updateLogicalPresentation(contentW, contentH);
 
     err.clear();
-    engine_.setCursorDefaults(cfg_.cursorShape, cfg_.cursorBlink);
-    if (!engine_.init(cols_, rows_,
-                      [this](std::string_view bytes) { pty_.write(bytes); },
-                      &err)) {
-        logError("terminal engine init failed: %s", err.c_str());
-        return fail();
-    }
-    engineReady_ = true;
-    engine_.setScrollbackLimit(
-        static_cast<size_t>(std::max(0, cfg_.scrollbackBytes)));
-    if (!pty_.resize(cols_, rows_)) {
-        logWarn("pty resize to %dx%d failed", cols_, rows_);
-    }
+    if (!initTabEngine(*tabs_[0])) return fail();
     benchStage("engine");
 
     err.clear();
@@ -406,7 +439,7 @@ int App::Impl::run(std::string_view initialCommand) {
         return fail();
     }
     ioStarted_ = true;
-    io_.addSession(0, pty_.fd());
+    io_.addSession(tabs_[0]->id, tabs_[0]->pty.fd());
 
     platform_ = createPlatform();
     if (!platform_) {
@@ -434,7 +467,9 @@ int App::Impl::run(std::string_view initialCommand) {
     benchStage("ipc+hotkey");
 
     wc_.onShown = [this]() {
-        engine_.markAllDirty();
+        if (Tab* tab = activeTab(); tab && tab->engine) {
+            tab->engine->markAllDirty();
+        }
         resetCursorBlink();
         dirty_ = true;
         if (platform_ && platform_->activateApp) platform_->activateApp();
@@ -477,40 +512,46 @@ int App::Impl::run(std::string_view initialCommand) {
         });
 
         io_.pump(
-            [this](int /*session*/, std::string_view data) {
-                if (!firstShellOutput_) {
-                    firstShellOutput_ = true;
-                    if (benchEnabled_) {
+            [this](int session, std::string_view data) {
+                Tab* tab = tabById(session);
+                if (!tab || !tab->engine) return;
+                if (!tab->gotOutput) {
+                    tab->gotOutput = true;
+                    if (benchEnabled_ && !promptLogged_) {
+                        promptLogged_ = true;
                         logInfo("bench: shell prompt %.1f ms after start",
                                 static_cast<double>(steadyNs() - runStartNs_) /
                                     1e6);
                     }
                 }
-                engine_.feed(data);
-                dirty_ = true;
+                tab->engine->feed(data);
+                if (tab == activeTab()) dirty_ = true;
             },
             [this](int session, int status) {
                 logInfo("pty session %d exited with status %d", session,
                         status);
-                if (session != 0) return;
-                // The popup has no shell left: close it like a terminal window
-                // and start a fresh shell the next time it is summoned (or
-                // leave for good when the config asks for that).
-                shellExited_ = true;
-                clearSelection();
-                closeContextMenu();
-                closeSettings();
-                if (cfg_.quitOnShellExit) {
+                const int index = tabIndexById(session);
+                if (index < 0) return;  // already closed (e.g. by the user)
+                if (tabs_.size() == 1 && cfg_.quitOnShellExit) {
                     logInfo("shell exited; quitting (app.quit_on_shell_exit)");
                     running_ = false;
                     return;
                 }
-                logInfo("shell exited; popup hidden (hotkey = new shell, "
-                        "--quit = stop the resident process)");
-                wc_.hide();
+                if (tabs_.size() == 1) {
+                    // The popup has no shell left: close it like a terminal
+                    // window and start a fresh one the next time it is
+                    // summoned.
+                    logInfo("shell exited; popup hidden (hotkey = new shell, "
+                            "--quit = stop the resident process)");
+                }
+                closeTab(static_cast<size_t>(index));
             });
 
-        if (engine_.takeBellCount() > 0) {
+        bool rang = false;
+        for (const std::unique_ptr<Tab>& tab : tabs_) {
+            if (tab->engine && tab->engine->takeBellCount() > 0) rang = true;
+        }
+        if (rang) {
             switch (cfg_.bell) {
                 case BellMode::Off:
                     break;
@@ -528,9 +569,12 @@ int App::Impl::run(std::string_view initialCommand) {
         }
         syncTitle();
 
-        if (pty_.tryReap() >= 0) {
-            // Keep the window so the user can read the final output.
-            dirty_ = true;
+        for (const std::unique_ptr<Tab>& tab : tabs_) {
+            if (tab->pty.tryReap() >= 0) {
+                // Let the I/O thread's exit callback close the tab so any
+                // queued final output is parsed first.
+                dirty_ = true;
+            }
         }
 
         if (platform_ && platform_->pollEvents) platform_->pollEvents();
@@ -538,8 +582,10 @@ int App::Impl::run(std::string_view initialCommand) {
         const uint64_t nowMs = SDL_GetTicks();
         wc_.tick(nowMs);
 
+        const Tab* activeTabPtr = activeTab();
         if (pendingShow_ &&
-            (firstShellOutput_ || nowMs >= pendingShowDeadlineMs_)) {
+            ((activeTabPtr && activeTabPtr->gotOutput) ||
+             nowMs >= pendingShowDeadlineMs_)) {
             pendingShow_ = false;
             wc_.show();
         }
@@ -553,7 +599,8 @@ int App::Impl::run(std::string_view initialCommand) {
         const bool onScreen = wc_.isVisible() || wc_.isAnimating();
         if (!settingsOpen_) updateTextInputArea();
         if (!settingsOpen_ && onScreen && wc_.isVisible() && focused_ &&
-            engine_.modes().cursorBlink) {
+            activeTabPtr && activeTabPtr->engine &&
+            activeTabPtr->engine->modes().cursorBlink) {
             if (nowMs >= blinkNextMs_) {
                 cursorOn_ = !cursorOn_;
                 blinkNextMs_ = nowMs + 500;
@@ -586,12 +633,13 @@ void App::Impl::cleanup() {
         io_.stop();
         ioStarted_ = false;
     }
-    pty_.close();
-    wc_.shutdown();
-    if (engineReady_) {
-        engine_.shutdown();
-        engineReady_ = false;
+    for (const std::unique_ptr<Tab>& tab : tabs_) {
+        tab->pty.close();
+        if (tab->engine) tab->engine->shutdown();
     }
+    tabs_.clear();
+    active_ = 0;
+    wc_.shutdown();
     if (rendererReady_) {
         renderer_.shutdown();
         rendererReady_ = false;
@@ -620,12 +668,298 @@ void App::Impl::checkSdl(bool ok, bool& warned, const char* what) {
     logWarn("%s failed: %s", what, SDL_GetError());
 }
 
+// ---------------------------------------------------------------------------
+// Tabs
+// ---------------------------------------------------------------------------
+
+Tab* App::Impl::activeTab() {
+    return active_ < tabs_.size() ? tabs_[active_].get() : nullptr;
+}
+
+const Tab* App::Impl::activeTab() const {
+    return active_ < tabs_.size() ? tabs_[active_].get() : nullptr;
+}
+
+VTermEngine& App::Impl::engine() { return *tabs_[active_]->engine; }
+
+Tab* App::Impl::tabById(int id) {
+    for (const std::unique_ptr<Tab>& tab : tabs_) {
+        if (tab->id == id) return tab.get();
+    }
+    return nullptr;
+}
+
+int App::Impl::tabIndexById(int id) const {
+    for (size_t i = 0; i < tabs_.size(); ++i) {
+        if (tabs_[i]->id == id) return static_cast<int>(i);
+    }
+    return -1;
+}
+
+// Spawns a shell; the engine is attached once the renderer (and therefore the
+// font metrics) exists. The first tab does this before SDL_Init so the shell
+// can warm up while SDL and the window are created.
+std::unique_ptr<Tab> App::Impl::spawnTabProcess(int cols, int rows) {
+    auto tab = std::make_unique<Tab>();
+    tab->id = nextTabId_++;
+    tab->number = nextShellNumber_++;
+
+    PtyOptions options;
+    options.shell = cfg_.shell;
+    options.cols = cols;
+    options.rows = rows;
+
+    std::string err;
+    if (!tab->pty.spawn(options, &err)) {
+        logError("pty spawn failed: %s", err.c_str());
+        return nullptr;
+    }
+    return tab;
+}
+
+bool App::Impl::initTabEngine(Tab& tab) {
+    std::string err;
+    tab.engine = std::make_unique<VTermEngine>();
+    tab.engine->setCursorDefaults(cfg_.cursorShape, cfg_.cursorBlink);
+    Tab* target = &tab;
+    if (!tab.engine->init(
+            cols_, rows_,
+            [target](std::string_view bytes) { target->pty.write(bytes); },
+            &err)) {
+        logError("terminal engine init failed: %s", err.c_str());
+        tab.engine.reset();
+        return false;
+    }
+    tab.engine->setScrollbackLimit(
+        static_cast<size_t>(std::max(0, cfg_.scrollbackBytes)));
+    if (!tab.pty.resize(cols_, rows_)) {
+        logWarn("pty resize to %dx%d failed", cols_, rows_);
+    }
+    if (ioStarted_) io_.addSession(tab.id, tab.pty.fd());
+    return true;
+}
+
+// New tab from a bar click or a shortcut: spawn, attach, switch to it.
+void App::Impl::addTab() {
+    std::unique_ptr<Tab> tab = spawnTabProcess(cols_, rows_);
+    if (!tab) return;
+    if (!initTabEngine(*tab)) return;
+
+    tabs_.push_back(std::move(tab));
+    active_ = tabs_.size() - 1;
+    clearSelection();
+    closeContextMenu();
+    clearPreedit();
+    resetCursorBlink();
+    dirty_ = true;
+    logInfo("tab %d created (shell %d)", tabs_[active_]->id,
+            tabs_[active_]->number);
+}
+
+void App::Impl::closeTab(size_t index) {
+    if (index >= tabs_.size()) return;
+    const int id = tabs_[index]->id;
+
+    io_.removeSession(id);
+    tabs_[index]->pty.close();
+    if (tabs_[index]->engine) tabs_[index]->engine->shutdown();
+    tabs_.erase(tabs_.begin() + static_cast<std::ptrdiff_t>(index));
+
+    if (tabs_.empty()) {
+        active_ = 0;
+    } else if (index < active_) {
+        --active_;
+    } else if (index == active_) {
+        active_ = std::min(active_, tabs_.size() - 1);
+    }
+
+    clearSelection();
+    closeContextMenu();
+    clearPreedit();
+    resetCursorBlink();
+    dirty_ = true;
+    logInfo("tab %d closed (%zu remaining)", id, tabs_.size());
+
+    if (tabs_.empty()) {
+        closeSettings();
+        windowTitle_ = "popterm";
+        if (window_) SDL_SetWindowTitle(window_, "popterm");
+        wc_.hide();
+    }
+}
+
+void App::Impl::activateTab(size_t index) {
+    if (index >= tabs_.size() || index == active_) return;
+    active_ = index;
+    clearSelection();
+    closeContextMenu();
+    clearPreedit();
+    resetCursorBlink();
+    // Force the IME candidate window to follow the new cursor next frame.
+    inputAreaX_ = inputAreaY_ = inputAreaW_ = inputAreaH_ = -1;
+    dirty_ = true;
+}
+
+// The popup may outlive its last shell: create a fresh tab on the next summon.
+void App::Impl::ensureTab() {
+    if (!tabs_.empty()) return;
+    std::unique_ptr<Tab> tab = spawnTabProcess(cols_, rows_);
+    if (!tab) return;
+    if (!initTabEngine(*tab)) return;
+    tabs_.push_back(std::move(tab));
+    active_ = 0;
+    resetCursorBlink();
+    dirty_ = true;
+    logInfo("tab %d created (shell %d, lazy)", tabs_.front()->id,
+            tabs_.front()->number);
+}
+
+void App::Impl::resizeTabs() {
+    for (const std::unique_ptr<Tab>& tab : tabs_) {
+        if (tab->engine) tab->engine->resize(cols_, rows_);
+        if (!tab->pty.resize(cols_, rows_)) {
+            logWarn("pty resize to %dx%d failed for tab %d", cols_, rows_,
+                    tab->id);
+        }
+    }
+}
+
+int App::Impl::tabBarHeight() const {
+    if (!cfg_.showTabBar) return 0;
+    return tabBarHeightFor(std::max(1, renderer_.cellHeight()),
+                           cfg_.tabBarHeightPx);
+}
+
+TabBarOverlay App::Impl::buildTabBar(int windowWidth) const {
+    TabBarOverlay bar;
+    bar.height = tabBarHeight();
+    if (bar.height <= 0) return bar;
+
+    std::vector<TabInfo> infos;
+    infos.reserve(tabs_.size());
+    for (size_t i = 0; i < tabs_.size(); ++i) {
+        const Tab& tab = *tabs_[i];
+        TabInfo info;
+        info.id = tab.id;
+        info.title =
+            tab.title.empty()
+                ? std::string(tr(resolveUiLanguage(cfg_.language), "Shell ",
+                                 "终端 ")) +
+                      std::to_string(tab.number)
+                : tab.title;
+        info.active = i == active_;
+        infos.push_back(std::move(info));
+    }
+    return layoutTabBar(windowWidth, bar.height,
+                        std::max(1, renderer_.cellWidth()),
+                        std::max(1, renderer_.cellHeight()), infos,
+                        hoveredTabId_, hoveredCloseId_, hoverPlus_,
+                        hoverGear_);
+}
+
+void App::Impl::updateTabBarHover(float x, float y) {
+    if (tabBarHeight() <= 0 || y < 0.0f ||
+        y >= static_cast<float>(tabBarHeight())) {
+        if (hoveredTabId_ != 0 || hoveredCloseId_ != 0 || hoverPlus_ ||
+            hoverGear_) {
+            hoveredTabId_ = 0;
+            hoveredCloseId_ = 0;
+            hoverPlus_ = false;
+            hoverGear_ = false;
+            dirty_ = true;
+        }
+        return;
+    }
+
+    int width = cfg_.window.widthPx;
+    int height = 0;
+    if (window_) SDL_GetWindowSize(window_, &width, &height);
+    const TabBarOverlay bar = buildTabBar(width);
+    const TabBarHitResult hit = hitTestTabBar(bar, x, y);
+
+    int tabId = 0;
+    int closeId = 0;
+    bool plus = hit.kind == TabBarHit::Plus;
+    bool gear = hit.kind == TabBarHit::Gear;
+    if (hit.kind == TabBarHit::Tab) tabId = hit.tabId;
+    if (hit.kind == TabBarHit::Close) {
+        tabId = hit.tabId;
+        closeId = hit.tabId;
+    }
+    if (tabId != hoveredTabId_ || closeId != hoveredCloseId_ ||
+        plus != hoverPlus_ || gear != hoverGear_) {
+        hoveredTabId_ = tabId;
+        hoveredCloseId_ = closeId;
+        hoverPlus_ = plus;
+        hoverGear_ = gear;
+        dirty_ = true;
+    }
+}
+
+bool App::Impl::handleTabBarButton(const SDL_Event& event) {
+    if (tabBarHeight() <= 0) return false;
+    const bool inBar =
+        event.button.y >= 0.0f &&
+        event.button.y < static_cast<float>(tabBarHeight());
+    if (event.button.down) {
+        if (!inBar) return false;
+        tabBarPressConsumed_ = true;
+        updateTabBarHover(event.button.x, event.button.y);
+        if (event.button.button != SDL_BUTTON_LEFT) return true;
+
+        int width = cfg_.window.widthPx;
+        int height = 0;
+        if (window_) SDL_GetWindowSize(window_, &width, &height);
+        const TabBarOverlay bar = buildTabBar(width);
+        const TabBarHitResult hit =
+            hitTestTabBar(bar, event.button.x, event.button.y);
+        if (SDL_getenv("POPTERM_DEBUG_TABS")) {
+            logInfo("tabbar: window %dx%d bar %d click %.1f,%.1f -> hit %d "
+                    "(id %d), gear x=%d..%d plus x=%d..%d",
+                    width, height, tabBarHeight(), event.button.x,
+                    event.button.y, static_cast<int>(hit.kind), hit.tabId,
+                    bar.gearRect.x, bar.gearRect.x + bar.gearRect.w,
+                    bar.plusRect.x, bar.plusRect.x + bar.plusRect.w);
+        }
+        switch (hit.kind) {
+            case TabBarHit::Gear:
+                openSettings();
+                return true;
+            case TabBarHit::Plus:
+                addTab();
+                return true;
+            case TabBarHit::Close: {
+                const int index = tabIndexById(hit.tabId);
+                if (index >= 0) closeTab(static_cast<size_t>(index));
+                return true;
+            }
+            case TabBarHit::Tab: {
+                const int index = tabIndexById(hit.tabId);
+                if (index >= 0) activateTab(static_cast<size_t>(index));
+                return true;
+            }
+            case TabBarHit::None:
+                return true;  // empty strip: swallow, never type into the shell
+        }
+        return true;
+    }
+
+    // Release: swallow the up that belongs to a bar press even if the pointer
+    // has wandered off the bar in the meantime.
+    if (tabBarPressConsumed_) {
+        tabBarPressConsumed_ = false;
+        return true;
+    }
+    return inBar;
+}
+
 void App::Impl::computeGrid(int windowW, int windowH) {
     const int cellW = std::max(1, renderer_.cellWidth());
     const int cellH = std::max(1, renderer_.cellHeight());
     const int padding = std::max(0, cfg_.paddingPx);
+    const int bar = tabBarHeight();
     cols_ = std::max(2, (windowW - 2 * padding) / cellW);
-    rows_ = std::max(2, (windowH - 2 * padding) / cellH);
+    rows_ = std::max(2, (windowH - 2 * padding - bar) / cellH);
 }
 
 // Window size in points that the current grid needs. One source of truth:
@@ -637,7 +971,8 @@ void App::Impl::contentSize(int* outW, int* outH) const {
         *outW = std::max(1, renderer_.widthForCols(cols_) + 2 * padding);
     }
     if (outH) {
-        *outH = std::max(1, renderer_.heightForRows(rows_) + 2 * padding);
+        *outH = std::max(1, renderer_.heightForRows(rows_) + 2 * padding +
+                               tabBarHeight());
     }
 }
 
@@ -699,10 +1034,7 @@ void App::Impl::refreshPixelDensity() {
     int h = 0;
     if (SDL_GetWindowSize(window_, &w, &h)) {
         computeGrid(w, h);
-        engine_.resize(cols_, rows_);
-        if (!pty_.resize(cols_, rows_)) {
-            logWarn("pty resize to %dx%d failed", cols_, rows_);
-        }
+        resizeTabs();
         int contentW = 0;
         int contentH = 0;
         contentSize(&contentW, &contentH);
@@ -795,13 +1127,10 @@ void App::Impl::onWindowResized(int eventW, int eventH) {
 
     updateLogicalPresentation(w, h);
     computeGrid(w, h);
-    engine_.resize(cols_, rows_);
+    resizeTabs();
     // Cell coordinates from before the resize no longer mean anything.
     clearSelection();
     closeContextMenu();
-    if (!pty_.resize(cols_, rows_)) {
-        logWarn("pty resize to %dx%d failed", cols_, rows_);
-    }
     int contentW = 0;
     int contentH = 0;
     contentSize(&contentW, &contentH);
@@ -819,7 +1148,9 @@ int App::Impl::cellX(float windowX) const {
 int App::Impl::cellY(float windowY) const {
     const int cellH = std::max(1, renderer_.cellHeight());
     const int padding = std::max(0, cfg_.paddingPx);
-    const int y = static_cast<int>(std::floor(windowY - padding)) / cellH;
+    const int y = static_cast<int>(
+                      std::floor(windowY - padding - tabBarHeight())) /
+                  cellH;
     return std::clamp(y, 0, std::max(0, rows_ - 1));
 }
 
@@ -850,13 +1181,13 @@ void App::Impl::resetCursorBlink() {
 
 void App::Impl::scrollByLines(int lines) {
     if (lines == 0) return;
-    const int before = engine_.scrollOffset();
+    const int before = engine().scrollOffset();
     if (lines > 0) {
-        engine_.scrollUp(lines);
+        engine().scrollUp(lines);
     } else {
-        engine_.scrollDown(-lines);
+        engine().scrollDown(-lines);
     }
-    const int moved = engine_.scrollOffset() - before;
+    const int moved = engine().scrollOffset() - before;
     if (moved == 0) return;
     // The viewport moved down by `moved` rows, so the highlight anchored to
     // the text must move with it.
@@ -890,11 +1221,11 @@ void App::Impl::selectAt(int x, int y, int clicks) {
     if (clicks == 2) {
         selDragging_ = false;
         const int lastCol = std::max(0, cols_ - 1);
-        if (isWordCodepoint(engine_.cell(x, y).cp)) {
+        if (isWordCodepoint(engine().cell(x, y).cp)) {
             int sx = x;
             int ex = x;
-            while (sx > 0 && isWordCodepoint(engine_.cell(sx - 1, y).cp)) --sx;
-            while (ex < lastCol && isWordCodepoint(engine_.cell(ex + 1, y).cp)) {
+            while (sx > 0 && isWordCodepoint(engine().cell(sx - 1, y).cp)) --sx;
+            while (ex < lastCol && isWordCodepoint(engine().cell(ex + 1, y).cp)) {
                 ++ex;
             }
             selAnchorX_ = sx;
@@ -911,7 +1242,7 @@ void App::Impl::selectAt(int x, int y, int clicks) {
 void App::Impl::copySelection() {
     if (!hasSelection()) return;
     const SelRange r = selection();
-    const std::string text = engine_.toUtf8(r.startX, r.startY, r.endX, r.endY);
+    const std::string text = engine().toUtf8(r.startX, r.startY, r.endX, r.endY);
     if (text.empty()) return;
     if (!SDL_SetClipboardText(text.c_str())) {
         logWarn("clipboard write failed: %s", SDL_GetError());
@@ -926,8 +1257,8 @@ void App::Impl::pasteClipboard() {
         return;
     }
     if (*text) {
-        engine_.scrollToBottom();
-        engine_.sendPaste(text);
+        engine().scrollToBottom();
+        engine().sendPaste(text);
         clearSelection();
         resetCursorBlink();
         dirty_ = true;
@@ -936,10 +1267,30 @@ void App::Impl::pasteClipboard() {
 }
 
 void App::Impl::syncTitle() {
-    if (!window_ || engine_.title() == windowTitle_) return;
-    windowTitle_ = engine_.title();
-    SDL_SetWindowTitle(window_, windowTitle_.empty() ? "popterm"
-                                                     : windowTitle_.c_str());
+    if (!window_) return;
+
+    // Background tabs can rename themselves too: their labels must follow.
+    bool labelsChanged = false;
+    for (const std::unique_ptr<Tab>& tab : tabs_) {
+        if (!tab->engine) continue;
+        if (tab->engine->title() != tab->title) {
+            tab->title = tab->engine->title();
+            labelsChanged = true;
+        }
+    }
+    if (labelsChanged) dirty_ = true;
+
+    const Tab* tab = activeTab();
+    const std::string title =
+        tab ? (tab->title.empty()
+                   ? std::string(tr(resolveUiLanguage(cfg_.language), "Shell ",
+                                    "终端 ")) +
+                         std::to_string(tab->number)
+                   : tab->title)
+            : "popterm";
+    if (title == windowTitle_) return;
+    windowTitle_ = title;
+    SDL_SetWindowTitle(window_, windowTitle_.c_str());
 }
 
 void App::Impl::handleKeyDown(const SDL_Event& event) {
@@ -958,6 +1309,27 @@ void App::Impl::handleKeyDown(const SDL_Event& event) {
         openSettings();
         return;
     }
+    if (hotkeyMatches(bindings_.newTab, key, mods)) {
+        addTab();
+        return;
+    }
+    if (hotkeyMatches(bindings_.closeTab, key, mods)) {
+        if (!tabs_.empty()) closeTab(active_);
+        return;
+    }
+    if (hotkeyMatches(bindings_.nextTab, key, mods)) {
+        if (tabs_.size() > 1) {
+            activateTab((active_ + 1) % tabs_.size());
+        }
+        return;
+    }
+    if (hotkeyMatches(bindings_.prevTab, key, mods)) {
+        if (tabs_.size() > 1) {
+            activateTab((active_ + tabs_.size() - 1) % tabs_.size());
+        }
+        return;
+    }
+    if (tabs_.empty()) return;
     if (hotkeyMatches(bindings_.copy, key, mods)) {
         copySelection();
         return;
@@ -975,11 +1347,11 @@ void App::Impl::handleKeyDown(const SDL_Event& event) {
         return;
     }
     if (hotkeyMatches(bindings_.scrollTop, key, mods)) {
-        scrollByLines(engine_.historyLines());
+        scrollByLines(engine().historyLines());
         return;
     }
     if (hotkeyMatches(bindings_.scrollBottom, key, mods)) {
-        engine_.scrollToBottom();
+        engine().scrollToBottom();
         dirty_ = true;
         return;
     }
@@ -994,13 +1366,19 @@ void App::Impl::handleKeyDown(const SDL_Event& event) {
 
     // Everything else belongs to the application and brings the live screen
     // back into view.
-    engine_.scrollToBottom();
+    engine().scrollToBottom();
     clearSelection();
     resetCursorBlink();
-    engine_.keyEvent(key, mods, true);
+    engine().keyEvent(key, mods, true);
 }
 
 void App::Impl::handleMouseMotion(const SDL_Event& event) {
+    updateTabBarHover(event.motion.x, event.motion.y);
+    if (tabBarHeight() > 0 &&
+        event.motion.y < static_cast<float>(tabBarHeight())) {
+        return;
+    }
+    if (tabs_.empty()) return;
     if (menuOpen_) {
         const int hover = menuItemAt(event.motion.x, event.motion.y);
         if (hover != menuHover_) {
@@ -1019,21 +1397,26 @@ void App::Impl::handleMouseMotion(const SDL_Event& event) {
         }
         return;
     }
-    engine_.mouseMove(cellX(event.motion.x), cellY(event.motion.y),
+    engine().mouseMove(cellX(event.motion.x), cellY(event.motion.y),
                       static_cast<uint16_t>(SDL_GetModState()));
 }
 
 void App::Impl::handleMouseButton(const SDL_Event& event) {
+    // The context menu may overlap the strip; while it is open it owns the
+    // click, otherwise a menu item drawn in the top rows would activate a tab.
+    if (!menuOpen_ && handleTabBarButton(event)) return;
+    if (tabs_.empty()) return;
+
     const uint16_t mods = static_cast<uint16_t>(SDL_GetModState());
     const bool shift = (mods & SDL_KMOD_SHIFT) != 0;
     const bool reportMouse =
-        engine_.modes().mouseMode != 0 && engine_.scrollOffset() == 0;
+        engine().modes().mouseMode != 0 && engine().scrollOffset() == 0;
 
     // Right button: open the inline menu, unless the application owns the
     // mouse (then shift+right-click still opens it).
     if (event.button.button == SDL_BUTTON_RIGHT) {
         if (reportMouse && !shift) {
-            engine_.mouseButton(3, event.button.down, mods);
+            engine().mouseButton(3, event.button.down, mods);
             return;
         }
         if (event.button.down) {
@@ -1071,7 +1454,7 @@ void App::Impl::handleMouseButton(const SDL_Event& event) {
         const int x = cellX(event.button.x);
         const int y = cellY(event.button.y);
         if (reportMouse && !shift) {
-            engine_.mouseButton(1, event.button.down, mods);
+            engine().mouseButton(1, event.button.down, mods);
             return;
         }
         if (event.button.down) {
@@ -1099,11 +1482,16 @@ void App::Impl::handleMouseButton(const SDL_Event& event) {
     }
 
     if (reportMouse) {
-        engine_.mouseButton(event.button.button, event.button.down, mods);
+        engine().mouseButton(event.button.button, event.button.down, mods);
     }
 }
 
 void App::Impl::handleMouseWheel(const SDL_Event& event) {
+    if (tabBarHeight() > 0 &&
+        event.wheel.mouse_y < static_cast<float>(tabBarHeight())) {
+        return;
+    }
+    if (tabs_.empty()) return;
     if (menuOpen_) closeContextMenu();
     const uint16_t mods = static_cast<uint16_t>(SDL_GetModState());
     const float dy = event.wheel.y;
@@ -1113,9 +1501,9 @@ void App::Impl::handleMouseWheel(const SDL_Event& event) {
     if (steps == 0) steps = dy > 0.0f ? 1 : -1;
     const bool shift = (mods & SDL_KMOD_SHIFT) != 0;
 
-    const TermModes& modes = engine_.modes();
-    if (modes.mouseMode != 0 && engine_.scrollOffset() == 0 && !shift) {
-        engine_.mouseWheel(steps, mods);
+    const TermModes& modes = engine().modes();
+    if (modes.mouseMode != 0 && engine().scrollOffset() == 0 && !shift) {
+        engine().mouseWheel(steps, mods);
         return;
     }
 
@@ -1124,7 +1512,7 @@ void App::Impl::handleMouseWheel(const SDL_Event& event) {
     if (modes.altScreen && !shift) {
         const uint32_t key = steps > 0 ? SDLK_UP : SDLK_DOWN;
         const int count = std::min(steps > 0 ? steps : -steps, 10);
-        for (int i = 0; i < count; ++i) engine_.keyEvent(key, 0, true);
+        for (int i = 0; i < count; ++i) engine().keyEvent(key, 0, true);
         resetCursorBlink();
         return;
     }
@@ -1149,8 +1537,12 @@ void App::Impl::clearPreedit() {
 // rectangle is in window points, the same space the renderer uses.
 void App::Impl::updateTextInputArea() {
     if (!window_) return;
-    const CursorState cur = engine_.cursor();
-    const bool show = wc_.isVisible() && focused_ && cur.visible;
+    const Tab* tab = activeTab();
+    const bool hasCursor = tab && tab->engine;
+    const CursorState cur =
+        hasCursor ? tab->engine->cursor() : CursorState{};
+    const bool show =
+        hasCursor && wc_.isVisible() && focused_ && cur.visible;
 
     int x = 0;
     int y = 0;
@@ -1161,7 +1553,8 @@ void App::Impl::updateTextInputArea() {
         const int ch = std::max(1, renderer_.cellHeight());
         const int padding = std::max(0, cfg_.paddingPx);
         x = padding + std::clamp(cur.x, 0, std::max(0, cols_ - 1)) * cw;
-        y = padding + std::clamp(cur.y, 0, std::max(0, rows_ - 1)) * ch;
+        y = padding + tabBarHeight() +
+            std::clamp(cur.y, 0, std::max(0, rows_ - 1)) * ch;
         w = cw;
         h = ch;
     }
@@ -1186,8 +1579,10 @@ void App::Impl::updateTextInputArea() {
 void App::Impl::openContextMenu(float x, float y) {
     const int cw = std::max(1, renderer_.cellWidth());
     const int ch = std::max(1, renderer_.cellHeight());
+    const UiLanguage lang = resolveUiLanguage(cfg_.language);
+    const std::string settingsLabel = tr(lang, "Settings", "设置");
     menuItemH_ = std::max(26, ch + 10);
-    menuW_ = cw * 8 + 24;  // "Settings" is the widest label
+    menuW_ = std::max(cw * 4, tabTextWidth(settingsLabel, cw)) + 24;
     menuH_ = menuItemH_ * 3 + 2 * kMenuPadding;
 
     int ww = 0;
@@ -1246,7 +1641,7 @@ void App::Impl::handleEvent(const SDL_Event& event) {
                 break;
             case SDL_EVENT_WINDOW_FOCUS_GAINED:
                 focused_ = true;
-                engine_.focusEvent(true);
+                engine().focusEvent(true);
                 if (!SDL_TextInputActive(window_) &&
                     !SDL_StartTextInput(window_)) {
                     logWarn("SDL_StartTextInput failed: %s", SDL_GetError());
@@ -1255,7 +1650,7 @@ void App::Impl::handleEvent(const SDL_Event& event) {
                 break;
             case SDL_EVENT_WINDOW_FOCUS_LOST:
                 focused_ = false;
-                engine_.focusEvent(false);
+                engine().focusEvent(false);
                 clearPreedit();
                 dirty_ = true;
                 if (cfg_.hideOnFocusLoss) {
@@ -1271,6 +1666,29 @@ void App::Impl::handleEvent(const SDL_Event& event) {
                 break;
             case SDL_EVENT_WINDOW_RESIZED:
                 onWindowResized(event.window.data1, event.window.data2);
+                break;
+            default:
+                break;
+        }
+        return;
+    }
+
+    // No live session (last tab closed while the window is still animating
+    // out): keep the window plumbing responsive but touch no engine.
+    if (tabs_.empty()) {
+        switch (event.type) {
+            case SDL_EVENT_QUIT:
+                running_ = false;
+                break;
+            case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
+                wc_.hide();
+                break;
+            case SDL_EVENT_WINDOW_RESIZED:
+                onWindowResized(event.window.data1, event.window.data2);
+                break;
+            case SDL_EVENT_WINDOW_SHOWN:
+            case SDL_EVENT_WINDOW_EXPOSED:
+                dirty_ = true;
                 break;
             default:
                 break;
@@ -1294,15 +1712,15 @@ void App::Impl::handleEvent(const SDL_Event& event) {
             break;
 
         case SDL_EVENT_KEY_UP:
-            engine_.keyEvent(event.key.key,
+            engine().keyEvent(event.key.key,
                              static_cast<uint16_t>(event.key.mod), false);
             break;
 
         case SDL_EVENT_TEXT_INPUT:
             clearPreedit();
             if (event.text.text) {
-                engine_.scrollToBottom();
-                engine_.textInput(event.text.text);
+                engine().scrollToBottom();
+                engine().textInput(event.text.text);
                 resetCursorBlink();
             }
             dirty_ = true;
@@ -1328,7 +1746,7 @@ void App::Impl::handleEvent(const SDL_Event& event) {
         case SDL_EVENT_WINDOW_FOCUS_GAINED:
         case SDL_EVENT_WINDOW_FOCUS_LOST:
             focused_ = event.type == SDL_EVENT_WINDOW_FOCUS_GAINED;
-            engine_.focusEvent(focused_);
+            engine().focusEvent(focused_);
             if (focused_) {
                 if (!SDL_TextInputActive(window_) &&
                     !SDL_StartTextInput(window_)) {
@@ -1402,6 +1820,11 @@ void App::Impl::loadBindings() {
     parse(cfg_.keyPaste, "paste", kDefaultPasteKey, &bindings_.paste);
     parse(cfg_.keySettings, "settings", kDefaultSettingsKey,
           &bindings_.settings);
+    parse(cfg_.keyNewTab, "new_tab", kDefaultNewTabKey, &bindings_.newTab);
+    parse(cfg_.keyCloseTab, "close_tab", kDefaultCloseTabKey,
+          &bindings_.closeTab);
+    parse(cfg_.keyNextTab, "next_tab", kDefaultNextTabKey, &bindings_.nextTab);
+    parse(cfg_.keyPrevTab, "prev_tab", kDefaultPrevTabKey, &bindings_.prevTab);
 }
 
 void App::Impl::applyWindowChrome() {
@@ -1453,7 +1876,10 @@ void App::Impl::applySettings() {
     if (!updates.empty()) {
         std::string err;
         if (!Config::patchFile(path, updates, &err)) {
-            settings_.setStatus("Save failed: " + err);
+            settings_.setStatus(
+                std::string(tr(resolveUiLanguage(cfg_.language), "Save failed: ",
+                               "保存失败：")) +
+                err);
             dirty_ = true;
             return;
         }
@@ -1467,9 +1893,12 @@ void App::Impl::applySettings() {
 void App::Impl::applyConfig(Config next) {
     cfg_ = std::move(next);
 
-    engine_.setScrollbackLimit(
-        static_cast<size_t>(std::max(0, cfg_.scrollbackBytes)));
-    engine_.setCursorDefaults(cfg_.cursorShape, cfg_.cursorBlink);
+    for (const std::unique_ptr<Tab>& tab : tabs_) {
+        if (!tab->engine) continue;
+        tab->engine->setScrollbackLimit(
+            static_cast<size_t>(std::max(0, cfg_.scrollbackBytes)));
+        tab->engine->setCursorDefaults(cfg_.cursorShape, cfg_.cursorBlink);
+    }
     loadBindings();
     clearSelection();
 
@@ -1484,15 +1913,12 @@ void App::Impl::applyConfig(Config next) {
     applyWindowChrome();
     registerHotkey();
 
-    // Font metrics (and padding) may have changed the grid.
+    // Font metrics, padding and the tab bar height may have changed the grid.
     int w = 0;
     int h = 0;
     if (SDL_GetWindowSize(window_, &w, &h)) {
         computeGrid(w, h);
-        engine_.resize(cols_, rows_);
-        if (!pty_.resize(cols_, rows_)) {
-            logWarn("pty resize to %dx%d failed", cols_, rows_);
-        }
+        resizeTabs();
         int contentW = 0;
         int contentH = 0;
         contentSize(&contentW, &contentH);
@@ -1505,60 +1931,21 @@ void App::Impl::applyConfig(Config next) {
         }
     }
 
-    engine_.markAllDirty();
-    dirty_ = true;
-}
-
-// A shell that exited ended the popup session: the window was hidden, so the
-// next summon starts a clean one. Spawning lazily keeps a hotkey popup from
-// running shells nobody asked for.
-void App::Impl::ensureLiveShell() {
-    if (!shellExited_) return;
-    shellExited_ = false;
-    firstShellOutput_ = false;
-
-    io_.removeSession(0);
-    pty_.close();
-    clearSelection();
-    closeContextMenu();
-    clearPreedit();
-
-    std::string err;
-    PtyOptions ptyOptions;
-    ptyOptions.shell = cfg_.shell;
-    ptyOptions.cols = cols_;
-    ptyOptions.rows = rows_;
-    if (!pty_.spawn(ptyOptions, &err)) {
-        logError("pty restart failed: %s", err.c_str());
-        shellExited_ = true;  // retry on the next summon
-        return;
+    for (const std::unique_ptr<Tab>& tab : tabs_) {
+        if (tab->engine) tab->engine->markAllDirty();
     }
-    engine_.setCursorDefaults(cfg_.cursorShape, cfg_.cursorBlink);
-    if (!engine_.init(
-            cols_, rows_,
-            [this](std::string_view bytes) { pty_.write(bytes); }, &err)) {
-        logError("terminal engine restart failed: %s", err.c_str());
-        shellExited_ = true;
-        return;
-    }
-    engine_.setScrollbackLimit(
-        static_cast<size_t>(std::max(0, cfg_.scrollbackBytes)));
-    if (!pty_.resize(cols_, rows_)) {
-        logWarn("pty resize to %dx%d failed", cols_, rows_);
-    }
-    io_.addSession(0, pty_.fd());
-    resetCursorBlink();
     dirty_ = true;
 }
 
 void App::Impl::showWindow() {
-    ensureLiveShell();
+    ensureTab();
 
     // A popup that opens empty and fills in a moment later looks broken. The
     // shell paints its prompt a few hundred ms after spawn (prompt frameworks
     // re-source their config), so wait for that first output, capped so a
     // silent command cannot keep the window hidden.
-    if (!firstShellOutput_) {
+    const Tab* tab = activeTab();
+    if (tab && !tab->gotOutput) {
         pendingShow_ = true;
         pendingShowDeadlineMs_ = SDL_GetTicks() + kPromptWaitMs;
         return;
@@ -1646,12 +2033,23 @@ void App::Impl::renderFrame() {
     checkSdl(SDL_SetRenderDrawBlendMode(sdlRenderer_, SDL_BLENDMODE_BLEND),
              warnedBlend_, "SDL_SetRenderDrawBlendMode");
 
+    // The last tab was closed: the window is still playing its hide animation,
+    // so present the bare background instead of dereferencing a dead session.
+    Tab* active = activeTab();
+    if (!active || !active->engine) {
+        checkSdl(SDL_RenderPresent(sdlRenderer_), warnedPresent_,
+                 "SDL_RenderPresent");
+        dirty_ = false;
+        return;
+    }
+    VTermEngine& term = *active->engine;
+
     const SelRange selRange = selection();
 
     PreeditOverlay preeditOverlay;
     const PreeditOverlay* preedit = nullptr;
     if (preeditActive_ && !preedit_.empty()) {
-        const CursorState cur = engine_.cursor();
+        const CursorState cur = term.cursor();
         if (cur.visible) {
             preeditOverlay.text = preedit_;
             preeditOverlay.x = cur.x;
@@ -1670,12 +2068,17 @@ void App::Impl::renderFrame() {
         menuOverlay.itemHeight = menuItemH_;
         menuOverlay.hovered = menuHover_;
         menuOverlay.copyEnabled = hasSelection();
+        const UiLanguage lang = resolveUiLanguage(cfg_.language);
+        menuOverlay.copyLabel = tr(lang, "Copy", "复制");
+        menuOverlay.pasteLabel = tr(lang, "Paste", "粘贴");
+        menuOverlay.settingsLabel = tr(lang, "Settings", "设置");
         menu = &menuOverlay;
     }
 
-    renderer_.draw(engine_, w, h, std::max(0, cfg_.paddingPx), focused_,
+    const TabBarOverlay tabBar = buildTabBar(w);
+    renderer_.draw(term, w, h, std::max(0, cfg_.paddingPx), focused_,
                    hasSelection() ? &selRange : nullptr, cursorOn_, preedit,
-                   menu);
+                   menu, tabBar.height > 0 ? &tabBar : nullptr);
 
     SettingsWindow::Action settingsAction = SettingsWindow::Action::None;
     if (settingsOpen_) {
@@ -1707,7 +2110,7 @@ void App::Impl::renderFrame() {
         }
     }
 
-    engine_.clearDamage();
+    term.clearDamage();
     dirty_ = false;
 }
 

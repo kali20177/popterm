@@ -1,48 +1,108 @@
 #include "core/Types.h"
 
+#include <algorithm>
+#include <cctype>
+#include <string>
+
 namespace pt {
 
 namespace {
-constexpr uint32_t rgb(uint32_t r, uint32_t g, uint32_t b) {
-    return (1u << 30) | (r << 16) | (g << 8) | b;
-}
-
 struct Preset {
     const char* name;
+    const char* slug;
     uint32_t fg;
     uint32_t bg;
     uint32_t cursor;
     uint32_t selection;
+    uint32_t ansi[16];
 };
 
+// Complete schemes: the four base colours and the 16 ANSI colours. The 6x6x6
+// cube and greyscale ramp come from makeDefaultTheme().
 const Preset kPresets[] = {
-    {"Catppuccin Mocha", 0xCDD6F4, 0x1E1E2E, 0xF5E0DC, 0x585B70},
-    {"Catppuccin Latte", 0x4C4F69, 0xEFF1F5, 0xDC8A78, 0xBCC0CC},
-    {"Nord", 0xD8DEE9, 0x2E3440, 0xD8DEE9, 0x4C566A},
-    {"Solarized Dark", 0x839496, 0x002B36, 0x93A1A1, 0x073642},
-    {"Gruvbox Dark", 0xEBDBB2, 0x282828, 0xEBDBB2, 0x504945},
-    {"Tokyo Night", 0xC0CAF5, 0x1A1B26, 0xC0CAF5, 0x33467C},
+    {"Catppuccin Mocha",
+     "catppuccin-mocha",
+     0xCDD6F4,
+     0x1E1E2E,
+     0xF5E0DC,
+     0x585B70,
+     {0x45475A, 0xF38BA8, 0xA6E3A1, 0xF9E2AF, 0x89B4FA, 0xCBA6F7, 0x89DCEB,
+      0xBAC2DE, 0x585B70, 0xF38BA8, 0xA6E3A1, 0xF9E2AF, 0x89B4FA, 0xCBA6F7,
+      0x89DCEB, 0xA6ADC8}},
+    {"Catppuccin Latte",
+     "catppuccin-latte",
+     0x4C4F69,
+     0xEFF1F5,
+     0xDC8A78,
+     0xBCC0CC,
+     {0x5C5F77, 0xD20F39, 0x40A02B, 0xDF8E1D, 0x1E66F5, 0xEA76CB, 0x179299,
+      0xACB0BE, 0x6C6F85, 0xD20F39, 0x40A02B, 0xDF8E1D, 0x1E66F5, 0xEA76CB,
+      0x179299, 0xBCC0CC}},
+    {"Nord",
+     "nord",
+     0xD8DEE9,
+     0x2E3440,
+     0xD8DEE9,
+     0x4C566A,
+     {0x3B4252, 0xBF616A, 0xA3BE8C, 0xEBCB8B, 0x81A1C1, 0xB48EAD, 0x88C0D0,
+      0xE5E9F0, 0x4C566A, 0xBF616A, 0xA3BE8C, 0xEBCB8B, 0x81A1C1, 0xB48EAD,
+      0x8FBCBB, 0xECEFF4}},
+    {"Solarized Dark",
+     "solarized-dark",
+     0x839496,
+     0x002B36,
+     0x93A1A1,
+     0x073642,
+     {0x073642, 0xDC322F, 0x859900, 0xB58900, 0x268BD2, 0xD33682, 0x2AA198,
+      0xEEE8D5, 0x002B36, 0xCB4B16, 0x586E75, 0x657B83, 0x839496, 0x6C71C4,
+      0x93A1A1, 0xFDF6E3}},
+    {"Gruvbox Dark",
+     "gruvbox-dark",
+     0xEBDBB2,
+     0x282828,
+     0xEBDBB2,
+     0x504945,
+     {0x282828, 0xCC241D, 0x98971A, 0xD79921, 0x458588, 0xB16286, 0x689D6A,
+      0xA89984, 0x928374, 0xFB4934, 0xB8BB26, 0xFABD2F, 0x83A598, 0xD3869B,
+      0x8EC07C, 0xEBDBB2}},
+    {"Tokyo Night",
+     "tokyo-night",
+     0xC0CAF5,
+     0x1A1B26,
+     0xC0CAF5,
+     0x33467C,
+     {0x15161E, 0xF7768E, 0x9ECE6A, 0xE0AF68, 0x7AA2F7, 0xBB9AF7, 0x7DCFFF,
+      0xA9B1D6, 0x414868, 0xF7768E, 0x9ECE6A, 0xE0AF68, 0x7AA2F7, 0xBB9AF7,
+      0x7DCFFF, 0xC0CAF5}},
 };
 
-Color fromPacked(uint32_t v) { return Color{v}; }
+Color fromPacked(uint32_t v) {
+    return Color{(uint32_t(Color::kRgb) << 30) | (v & 0xFFFFFFu)};
+}
+
+std::string normalized(const std::string& text) {
+    std::string out;
+    out.reserve(text.size());
+    for (char ch : text) {
+        const unsigned char c = static_cast<unsigned char>(ch);
+        if (c == ' ' || c == '_') {
+            out.push_back('-');
+        } else {
+            out.push_back(static_cast<char>(std::tolower(c)));
+        }
+    }
+    return out;
+}
 }  // namespace
 
 Theme makeDefaultTheme() {
     Theme t;
-    t.defaultFg = Color::rgb(0xCD, 0xD6, 0xF4);
-    t.defaultBg = Color::rgb(0x1E, 0x1E, 0x2E);
-    t.cursor = Color::rgb(0xF5, 0xE0, 0xDC);
-    t.selection = Color::rgb(0x58, 0x5B, 0x70);
-
-    static const uint32_t base[16] = {
-        rgb(0x45, 0x47, 0x5A), rgb(0xF3, 0x8B, 0xA8), rgb(0xA6, 0xE3, 0xA1),
-        rgb(0xF9, 0xE2, 0xAF), rgb(0x89, 0xB4, 0xFA), rgb(0xCB, 0xA6, 0xF7),
-        rgb(0x89, 0xDC, 0xEB), rgb(0xBA, 0xC2, 0xDE), rgb(0x58, 0x5B, 0x70),
-        rgb(0xF3, 0x8B, 0xA8), rgb(0xA6, 0xE3, 0xA1), rgb(0xF9, 0xE2, 0xAF),
-        rgb(0x89, 0xB4, 0xFA), rgb(0xCB, 0xA6, 0xF7), rgb(0x89, 0xDC, 0xEB),
-        rgb(0xA6, 0xAD, 0xC8),
-    };
-    for (int i = 0; i < 16; ++i) t.palette[i] = Color{base[i]};
+    const Preset& mocha = kPresets[0];
+    t.defaultFg = fromPacked(mocha.fg);
+    t.defaultBg = fromPacked(mocha.bg);
+    t.cursor = fromPacked(mocha.cursor);
+    t.selection = fromPacked(mocha.selection);
+    for (int i = 0; i < 16; ++i) t.palette[i] = fromPacked(mocha.ansi[i]);
 
     // 6x6x6 colour cube.
     static const uint8_t steps[6] = {0, 95, 135, 175, 215, 255};
@@ -72,6 +132,23 @@ const char* themePresetName(int index) {
     return kPresets[index].name;
 }
 
+const char* themePresetSlug(int index) {
+    if (index < 0 || index >= themePresetCount()) return "";
+    return kPresets[index].slug;
+}
+
+int findThemePreset(const std::string& name) {
+    const std::string wanted = normalized(name);
+    if (wanted.empty()) return -1;
+    for (int i = 0; i < themePresetCount(); ++i) {
+        if (wanted == kPresets[i].slug ||
+            wanted == normalized(kPresets[i].name)) {
+            return i;
+        }
+    }
+    return -1;
+}
+
 void applyThemePreset(int index, Theme* theme) {
     if (!theme || index < 0 || index >= themePresetCount()) return;
     const Preset& p = kPresets[index];
@@ -79,17 +156,28 @@ void applyThemePreset(int index, Theme* theme) {
     theme->defaultBg = fromPacked(p.bg);
     theme->cursor = fromPacked(p.cursor);
     theme->selection = fromPacked(p.selection);
+    for (int i = 0; i < 16; ++i) {
+        theme->palette[i] = fromPacked(p.ansi[i]);
+    }
 }
 
 int matchThemePreset(const Theme& theme) {
     for (int i = 0; i < themePresetCount(); ++i) {
         const Preset& p = kPresets[i];
-        if (theme.defaultFg == fromPacked(p.fg) &&
-            theme.defaultBg == fromPacked(p.bg) &&
-            theme.cursor == fromPacked(p.cursor) &&
-            theme.selection == fromPacked(p.selection)) {
-            return i;
+        if (theme.defaultFg != fromPacked(p.fg) ||
+            theme.defaultBg != fromPacked(p.bg) ||
+            theme.cursor != fromPacked(p.cursor) ||
+            theme.selection != fromPacked(p.selection)) {
+            continue;
         }
+        bool paletteMatches = true;
+        for (int c = 0; c < 16; ++c) {
+            if (theme.palette[c] != fromPacked(p.ansi[c])) {
+                paletteMatches = false;
+                break;
+            }
+        }
+        if (paletteMatches) return i;
     }
     return -1;
 }

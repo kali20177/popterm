@@ -46,6 +46,13 @@ Working:
 - rounded corners and a drop shadow (macOS), configurable default cursor
   style/blink and visual/audible/off bell
 - window title from OSC 0/2; DECSCUSR still overrides the configured cursor
+- thin tab strip with one shell per tab: `+` to open, `×` to close, click to
+  switch, and a gear icon at the far right that opens the settings panel
+- settings UI in English or Chinese (`[app] language`, follows the OS by
+  default) with a merged CJK font; whole-window opacity slider
+- named themes with complete 16-colour ANSI palettes; Alacritty colour blocks
+  paste directly into the config, and `--import-theme` converts Windows
+  Terminal JSON / iTerm2 `.itermcolors`
 - TOML config with hot reload
 
 Not yet implemented (next milestones): HarfBuzz shaping and grapheme clusters
@@ -66,6 +73,10 @@ packaging.
 | `Cmd+V` / `Ctrl+Shift+V` | paste (`paste`) |
 | right-click | context menu (Copy / Paste / Settings); Shift+right-click when a full-screen app owns the mouse |
 | `Cmd+,` / `Ctrl+,` | open the settings panel (`settings` binding) |
+| click a tab / `×` / `+` | switch, close, or open a tab (strip above the grid) |
+| `Cmd+T` / `Ctrl+Shift+T` | new tab (`new_tab`) |
+| `Cmd+W` / `Ctrl+Shift+W` | close the active tab (`close_tab`) |
+| `Ctrl+Tab` / `Ctrl+Shift+Tab` | next / previous tab (`next_tab` / `prev_tab`) |
 
 The defaults are `super+c` / `super+v` on macOS and `ctrl+shift+c` /
 `ctrl+shift+v` elsewhere. An empty binding string disables it. `settings`
@@ -78,8 +89,12 @@ Any other keystroke returns the viewport to the live screen. `scrollback_bytes
 
 `Cmd/Ctrl+,`, the context menu's **Settings** item, or `popterm --settings`
 opens an in-window settings panel as an overlay. It edits the same options as
-the file (font, theme, placement/size/animation, scrollback, cursor, bell,
-focus behaviour, keybindings) and applies them when you press **Apply & Save**.
+the file (font, theme, placement/size/animation, **opacity**, scrollback,
+cursor, bell, focus behaviour, language, keybindings) and applies them when you
+press **Apply & Save**. The panel is available in English and Chinese: the
+Language dropdown switches immediately, and `[app] language = "auto"` follows
+the OS locale. A CJK font is merged into the UI atlas so Chinese labels never
+render as boxes.
 
 Saving patches only the keys that changed, in place: comments, ordering and
 keys the UI does not know about are preserved. **Cancel** closes without
@@ -169,6 +184,8 @@ Other keys:
 |---|---|---|
 | `[app] hide_on_focus_loss` | `true`/`false` | hide when another window takes focus |
 | `[app] hide_delay_ms` | 0..10000 | grace period before hiding (0 = immediate) |
+| `[app] language` | `auto`/`zh`/`en` | settings language; `auto` follows the OS |
+| `[window] opacity` | 0.30..1.00 | whole-window transparency (text fades too) |
 | `[window] corner_radius` | 0..64 | rounded corners (macOS; needs a transparent window) |
 | `[window] shadow` | `true`/`false` | drop shadow (macOS) |
 | `[term] scrollback_bytes` | int | history budget; 0 disables scrollback |
@@ -177,10 +194,67 @@ Other keys:
 | `[term] cursor_blink` | `true`/`false` | blink the cursor |
 | `[term] bell` | `visual`/`audible`/`off` | BEL handling |
 | `[keys] hotkey` | combo | global show/hide hotkey |
-| `[keys] scroll_up`, `scroll_down`, `page_up`, `page_down`, `scroll_top`, `scroll_bottom`, `copy`, `paste` | combo or `""` | terminal bindings (empty disables) |
+| `[keys] scroll_up`, `scroll_down`, `page_up`, `page_down`, `scroll_top`, `scroll_bottom`, `copy`, `paste`, `new_tab`, `close_tab`, `next_tab`, `prev_tab` | combo or `""` | terminal bindings (empty disables) |
+| `[tabs] show` | `true`/`false` | show the tab strip (its right edge holds the settings gear) |
+| `[tabs] height` | 0..200 | strip height in points; 0 fits the font's line height |
 | `[font] path` | file path | explicit font file; required for Nerd Font icons |
 | `[font] size`, `line_height` | int, float | glyph size and line spacing |
-| `[theme] background`, `foreground` | `#rrggbb` | base colours |
+| `[theme] name` | preset slug | base theme with a full 16-colour palette |
+| `[theme] file` | file path | load an external theme (Alacritty / WT JSON / iTerm2) |
+| `[theme] background`, `foreground` | `#rrggbb` | base colours (override the preset) |
+| `[colors.*]` | Alacritty blocks | `[colors.primary]`, `[colors.normal]`, `[colors.bright]`, `[colors.cursor]`, `[colors.selection]` |
+
+## Themes
+
+`[theme] name` selects one of the built-in schemes and brings its complete
+16-colour ANSI palette:
+
+`catppuccin-mocha`, `catppuccin-latte`, `nord`, `solarized-dark`,
+`gruvbox-dark`, `tokyo-night`.
+
+Explicit `background`/`foreground`/`cursor`/`selection`/`palette` values and
+Alacritty `[colors.*]` blocks override the preset, regardless of where they
+appear in the file. The settings panel's Theme dropdown applies a whole preset
+in one step.
+
+**Paste an Alacritty theme directly.** Blocks from the `alacritty-theme`
+collection work unchanged:
+
+```toml
+[colors.primary]
+background = "#1e1e2e"
+foreground = "#cdd6f4"
+
+[colors.normal]
+black = "#45475a"
+red = "#f38ba8"
+# ... green/yellow/blue/magenta/cyan/white
+
+[colors.bright]
+black = "#585b70"
+# ...
+
+[colors.cursor]
+cursor = "#f5e0dc"     # "text" is accepted and ignored
+
+[colors.selection]
+background = "#585b70"
+```
+
+**External files.** `[theme] file = "~/themes/nord.toml"` (relative paths are
+resolved against the config file) loads Alacritty TOML, Windows Terminal colour
+scheme JSON, or iTerm2 `.itermcolors`; format is detected from the extension
+and content.
+
+**Import into the config.** Convert a scheme once and store it inline:
+
+```sh
+popterm --import-theme ~/Downloads/Nord.itermcolors
+popterm --import-theme ~/Downloads/tokyo-night.json
+```
+
+This patches `[theme]` in place (comments and unknown keys preserved) and
+sends `reload` to a running instance.
 
 ### Default font
 
@@ -291,9 +365,21 @@ terminals. `prewarm = true` (the default) pays the cold-start cost at login.
   without one (most CJK fallbacks) get the synthetic embolden.
 - A shell that exits closes the popup: the window hides and the next hotkey
   press spawns a fresh shell, so `exit`/`q`-to-exit behaves like a normal
-  terminal instead of leaving a dead window on screen. Set
+  terminal instead of leaving a dead window on screen. With several tabs only
+  that tab closes; the popup hides when the last one goes. Set
   `[app] quit_on_shell_exit = true` to quit the whole process instead (the
   resident daemon and its hotkey die with it).
+- Each tab owns a shell and its own scrollback budget, so memory grows with
+  the number of open tabs (`scrollback_bytes` is per tab).
+- The settings panel merges a CJK font (≈ simplified-common range) into the
+  ImGui atlas so it can switch between English and Chinese at runtime. This
+  cost is paid only when the panel is first opened.
+- `theme.palette` is not rewritten by `Config::diff`: presets are stored as
+  `theme.name` and expanded on load, while `--import-theme` writes the palette
+  explicitly. Selecting a preset in the settings panel also clears
+  `theme.file` so an external scheme cannot override it after reload.
+- Whole-window opacity uses the compositor's per-window alpha; text fades with
+  the background. Background-only transparency is not implemented.
 - The shell is spawned before SDL initialises, and a requested show waits for
   its first output (capped at 1.2 s) so the popup never opens as an empty
   rectangle while the prompt framework loads. Warm start: popup + prompt in

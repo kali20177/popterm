@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "core/Log.h"
+#include "core/ThemeIO.h"
 
 namespace pt {
 namespace {
@@ -235,7 +236,22 @@ bool parseStringArray(const std::string& raw, std::vector<std::string>* out) {
 // Config sections.
 // ---------------------------------------------------------------------------
 
-enum class Section { Unknown, App, Window, Font, Term, Keys, Theme, Misc };
+enum class Section {
+    Unknown,
+    App,
+    Window,
+    Font,
+    Term,
+    Keys,
+    Theme,
+    ColorsPrimary,
+    ColorsNormal,
+    ColorsBright,
+    ColorsCursor,
+    ColorsSelection,
+    Tabs,
+    Misc
+};
 
 Section sectionFromName(const std::string& name) {
     if (name == "app") return Section::App;
@@ -244,6 +260,13 @@ Section sectionFromName(const std::string& name) {
     if (name == "term") return Section::Term;
     if (name == "keys") return Section::Keys;
     if (name == "theme") return Section::Theme;
+    // Alacritty colour blocks can be pasted verbatim.
+    if (name == "colors.primary") return Section::ColorsPrimary;
+    if (name == "colors.normal") return Section::ColorsNormal;
+    if (name == "colors.bright") return Section::ColorsBright;
+    if (name == "colors.cursor") return Section::ColorsCursor;
+    if (name == "colors.selection") return Section::ColorsSelection;
+    if (name == "tabs") return Section::Tabs;
     if (name == "misc") return Section::Misc;
     return Section::Unknown;
 }
@@ -294,6 +317,88 @@ bool stringValue(const std::string& raw, std::string* value,
     return true;
 }
 
+// Alacritty allows CellForeground / CellBackground as "use the theme default"
+// in colour entries; everything else is #RRGGBB.
+bool themeColorValue(const std::string& raw, const Theme& theme, Color* out,
+                     std::string* error, const std::string& what) {
+    std::string text;
+    if (!parseQuoted(raw, &text)) {
+        *error = "expected a quoted colour for " + what;
+        return false;
+    }
+    if (text == "CellForeground") {
+        *out = theme.defaultFg;
+        return true;
+    }
+    if (text == "CellBackground") {
+        *out = theme.defaultBg;
+        return true;
+    }
+    Color color;
+    if (!parseColorText(text, &color)) {
+        *error = "expected \"#RRGGBB\" for " + what;
+        return false;
+    }
+    *out = color;
+    return true;
+}
+
+bool ansiColorIndex(const std::string& key, bool bright, int* index) {
+    static const char* const kNames[8] = {"black", "red",     "green",
+                                          "yellow", "blue",   "magenta",
+                                          "cyan",  "white"};
+    for (int i = 0; i < 8; ++i) {
+        if (key == kNames[i]) {
+            *index = (bright ? 8 : 0) + i;
+            return true;
+        }
+    }
+    return false;
+}
+
+// [colors.*] blocks copied from Alacritty map straight onto the theme.
+void applyColorsKey(Config& cfg, Section section, const std::string& key,
+                    const std::string& raw, std::string* error) {
+    const Theme& theme = cfg.theme;
+    switch (section) {
+        case Section::ColorsPrimary:
+            if (key == "background") {
+                themeColorValue(raw, theme, &cfg.theme.defaultBg, error,
+                                "colors.primary.background");
+            } else if (key == "foreground") {
+                themeColorValue(raw, theme, &cfg.theme.defaultFg, error,
+                                "colors.primary.foreground");
+            }
+            break;
+        case Section::ColorsCursor:
+            if (key == "cursor") {
+                themeColorValue(raw, theme, &cfg.theme.cursor, error,
+                                "colors.cursor.cursor");
+            }
+            break;
+        case Section::ColorsSelection:
+            if (key == "background") {
+                themeColorValue(raw, theme, &cfg.theme.selection, error,
+                                "colors.selection.background");
+            }
+            break;
+        case Section::ColorsNormal:
+        case Section::ColorsBright: {
+            const bool bright = section == Section::ColorsBright;
+            int index = 0;
+            if (!ansiColorIndex(key, bright, &index)) break;
+            const std::string what = std::string(bright ? "colors.bright."
+                                                        : "colors.normal.") +
+                                     key;
+            themeColorValue(raw, theme, &cfg.theme.palette[index], error,
+                            what);
+            break;
+        }
+        default:
+            break;
+    }
+}
+
 void applyKey(Config& cfg, Section section, const std::string& key,
               const std::string& raw, std::string* error) {
     long long iv = 0;
@@ -326,6 +431,14 @@ void applyKey(Config& cfg, Section section, const std::string& key,
                     cfg.hideDelayMs = static_cast<int>(iv);
                 } else {
                     *error = "expected 0..10000 for app.hide_delay_ms";
+                }
+            } else if (key == "language") {
+                if (stringValue(raw, &sv, error, "app.language")) {
+                    if (sv == "auto" || sv == "zh" || sv == "en") {
+                        cfg.language = sv;
+                    } else {
+                        *error = "expected auto|zh|en for app.language";
+                    }
                 }
             }
             break;
@@ -508,12 +621,43 @@ void applyKey(Config& cfg, Section section, const std::string& key,
             } else if (key == "settings") {
                 stringValue(raw, &sv, error, "keys.settings");
                 if (error->empty()) cfg.keySettings = sv;
+            } else if (key == "new_tab") {
+                stringValue(raw, &sv, error, "keys.new_tab");
+                if (error->empty()) cfg.keyNewTab = sv;
+            } else if (key == "close_tab") {
+                stringValue(raw, &sv, error, "keys.close_tab");
+                if (error->empty()) cfg.keyCloseTab = sv;
+            } else if (key == "next_tab") {
+                stringValue(raw, &sv, error, "keys.next_tab");
+                if (error->empty()) cfg.keyNextTab = sv;
+            } else if (key == "prev_tab") {
+                stringValue(raw, &sv, error, "keys.prev_tab");
+                if (error->empty()) cfg.keyPrevTab = sv;
             }
             break;
 
         case Section::Theme: {
             Color color;
-            if (key == "background") {
+            if (key == "name") {
+                if (stringValue(raw, &sv, error, "theme.name")) {
+                    if (sv.empty()) {
+                        cfg.themeName.clear();
+                    } else if (const int index = findThemePreset(sv);
+                               index >= 0) {
+                        cfg.themeName = themePresetSlug(index);
+                    } else {
+                        // A typo must not discard the whole file; the base
+                        // theme applied by the pre-scan (or the default) stays.
+                        logWarn("config: unknown theme '%s' (known: %s, ...)",
+                                sv.c_str(), themePresetSlug(0));
+                        cfg.themeName = sv;
+                    }
+                }
+            } else if (key == "file") {
+                if (stringValue(raw, &sv, error, "theme.file")) {
+                    cfg.themeFile = sv;
+                }
+            } else if (key == "background") {
                 if (parseColor(raw, &color)) {
                     cfg.theme.defaultBg = color;
                 } else {
@@ -556,6 +700,30 @@ void applyKey(Config& cfg, Section section, const std::string& key,
             }
             break;
         }
+
+        case Section::ColorsPrimary:
+        case Section::ColorsNormal:
+        case Section::ColorsBright:
+        case Section::ColorsCursor:
+        case Section::ColorsSelection:
+            applyColorsKey(cfg, section, key, raw, error);
+            break;
+
+        case Section::Tabs:
+            if (key == "show") {
+                if (parseBool(raw, &bv)) {
+                    cfg.showTabBar = bv;
+                } else {
+                    *error = "expected true/false for tabs.show";
+                }
+            } else if (key == "height") {
+                if (parseInt(raw, &iv) && iv >= 0 && iv <= 200) {
+                    cfg.tabBarHeightPx = static_cast<int>(iv);
+                } else {
+                    *error = "expected 0..200 for tabs.height";
+                }
+            }
+            break;
 
         case Section::Misc:
             if (key == "padding") {
@@ -621,6 +789,78 @@ Config Config::load(const std::string& path, std::string* err) {
                         std::istreambuf_iterator<char>());
     if (content.size() >= 3 && content.compare(0, 3, "\xEF\xBB\xBF") == 0) {
         content.erase(0, 3);  // UTF-8 BOM
+    }
+
+    // Theme base first: [theme] name/file are applied before the line-by-line
+    // pass, so explicit colours and [colors.*] blocks override them no matter
+    // where they appear in the file. This is what makes a pasted Alacritty
+    // colour block win over the selected preset.
+    {
+        std::string nameSetting;
+        std::string fileSetting;
+        Section scanSection = Section::Unknown;
+        std::istringstream scan(content);
+        std::string line;
+        while (std::getline(scan, line)) {
+            line = trim(stripComment(line));
+            if (line.empty()) continue;
+            if (line.front() == '[') {
+                const size_t close = line.find(']');
+                if (close == std::string::npos) continue;
+                scanSection = sectionFromName(
+                    trim(line.substr(1, close - 1)));
+                continue;
+            }
+            if (scanSection != Section::Theme) continue;
+            const size_t equals = findEquals(line);
+            if (equals == std::string::npos) continue;
+            const std::string key = trim(line.substr(0, equals));
+            const std::string raw = trim(line.substr(equals + 1));
+            std::string value;
+            if (key == "name" && parseQuoted(raw, &value)) {
+                nameSetting = value;
+            } else if (key == "file" && parseQuoted(raw, &value)) {
+                fileSetting = value;
+            }
+        }
+
+        if (!nameSetting.empty()) {
+            const int index = findThemePreset(nameSetting);
+            if (index >= 0) {
+                applyThemePreset(index, &cfg.theme);
+                cfg.themeName = themePresetSlug(index);
+            }
+        }
+
+        if (!fileSetting.empty()) {
+            std::string resolved = fileSetting;
+            if (resolved.rfind("~/", 0) == 0) {
+                if (const char* home = std::getenv("HOME")) {
+                    resolved = std::string(home) + resolved.substr(1);
+                }
+            } else if (!resolved.empty() && resolved.front() != '/' &&
+                       !path.empty()) {
+                resolved =
+                    (std::filesystem::path(path).parent_path() / resolved)
+                        .string();
+            }
+            ThemeScheme scheme;
+            std::string themeErr;
+            if (loadThemeFile(resolved, &scheme, &themeErr)) {
+                cfg.theme = scheme.theme;
+                cfg.themeFile = fileSetting;
+                cfg.themeName.clear();
+                if (scheme.name.empty()) {
+                    logInfo("config: theme loaded from %s", resolved.c_str());
+                } else {
+                    logInfo("config: theme '%s' loaded from %s",
+                            scheme.name.c_str(), resolved.c_str());
+                }
+            } else {
+                logWarn("config: theme file %s: %s", resolved.c_str(),
+                        themeErr.c_str());
+            }
+        }
     }
 
     std::istringstream in(content);
@@ -902,6 +1142,9 @@ std::vector<std::pair<std::string, std::string>> Config::diff(
     };
 
     if (prewarm != base.prewarm) add("app.prewarm", boolStr(prewarm));
+    if (language != base.language) {
+        add("app.language", quoteStr(language));
+    }
     if (hideOnFocusLoss != base.hideOnFocusLoss) {
         add("app.hide_on_focus_loss", boolStr(hideOnFocusLoss));
     }
@@ -971,6 +1214,13 @@ std::vector<std::pair<std::string, std::string>> Config::diff(
 
     if (paddingPx != base.paddingPx) add("misc.padding", intStr(paddingPx));
 
+    if (showTabBar != base.showTabBar) {
+        add("tabs.show", boolStr(showTabBar));
+    }
+    if (tabBarHeightPx != base.tabBarHeightPx) {
+        add("tabs.height", intStr(tabBarHeightPx));
+    }
+
     if (hotkey != base.hotkey) add("keys.hotkey", quoteStr(hotkey));
     if (keyScrollUp != base.keyScrollUp) {
         add("keys.scroll_up", quoteStr(keyScrollUp));
@@ -995,7 +1245,25 @@ std::vector<std::pair<std::string, std::string>> Config::diff(
     if (keySettings != base.keySettings) {
         add("keys.settings", quoteStr(keySettings));
     }
+    if (keyNewTab != base.keyNewTab) {
+        add("keys.new_tab", quoteStr(keyNewTab));
+    }
+    if (keyCloseTab != base.keyCloseTab) {
+        add("keys.close_tab", quoteStr(keyCloseTab));
+    }
+    if (keyNextTab != base.keyNextTab) {
+        add("keys.next_tab", quoteStr(keyNextTab));
+    }
+    if (keyPrevTab != base.keyPrevTab) {
+        add("keys.prev_tab", quoteStr(keyPrevTab));
+    }
 
+    if (themeName != base.themeName) {
+        add("theme.name", quoteStr(themeName));
+    }
+    if (themeFile != base.themeFile) {
+        add("theme.file", quoteStr(themeFile));
+    }
     if (theme.defaultBg != base.theme.defaultBg) {
         add("theme.background", colorStr(theme.defaultBg));
     }
