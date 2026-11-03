@@ -1,8 +1,10 @@
 // In-window settings panel, built with Dear ImGui.
 //
 // ImGui is initialised lazily the first time the panel opens, so the resident
-// terminal's cold start never touches it. The panel only edits a Config
-// draft; the app decides when to apply and persist it.
+// terminal's cold start never touches it. The app calls shutdown() when the
+// panel closes, releasing the (CJK-sized) font atlas; the next open builds a
+// fresh context. The panel only edits a Config draft; the app decides when to
+// apply and persist it.
 #pragma once
 
 #include <memory>

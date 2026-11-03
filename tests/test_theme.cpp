@@ -1,6 +1,7 @@
 // Theme presets and theme-file import (Alacritty / Windows Terminal / iTerm2).
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <string>
 
@@ -24,6 +25,10 @@ int gFailures = 0;
 
 bool near(int a, int b) { return a > b - 3 && a < b + 3; }
 
+bool contains(const std::string& haystack, const std::string& needle) {
+    return haystack.find(needle) != std::string::npos;
+}
+
 void writeFile(const std::string& path, const std::string& text) {
     std::ofstream out(path, std::ios::binary);
     out << text;
@@ -33,6 +38,7 @@ void testPresets() {
     CHECK(themePresetCount() == 6);
     CHECK(findThemePreset("nord") == 2);
     CHECK(findThemePreset("Nord") == 2);
+    CHECK(findThemePreset("  Nord  ") == 2);
     CHECK(findThemePreset("tokyo-night") == 5);
     CHECK(findThemePreset("Tokyo Night") == 5);
     CHECK(findThemePreset("nope") == -1);
@@ -92,18 +98,47 @@ void testAlacritty() {
     std::remove(path.c_str());
 }
 
+void testAlacrittySingleQuotesAndBom() {
+    const std::string path = "/tmp/popterm-theme-literal.toml";
+    writeFile(path,
+              "\xEF\xBB\xBF"  // UTF-8 BOM
+              "[colors.primary]\n"
+              "background = '#101010' # trailing # comment\n"
+              "foreground = '#abcdef'\n"
+              "[colors.normal]\n"
+              "red = '#ff0000'  # the '#' inside quotes is not a comment\n"
+              "[colors.cursor]\n"
+              "cursor = \"#123456\"\n");
+    ThemeScheme scheme;
+    std::string err;
+    const bool ok = loadThemeFile(path, &scheme, &err);
+    CHECK(ok);
+    if (!ok) std::fprintf(stderr, "literal: %s\n", err.c_str());
+    CHECK(scheme.theme.defaultBg == Color::rgb(0x10, 0x10, 0x10));
+    CHECK(scheme.theme.defaultFg == Color::rgb(0xAB, 0xCD, 0xEF));
+    CHECK(scheme.theme.palette[1] == Color::rgb(0xFF, 0x00, 0x00));
+    CHECK(scheme.theme.cursor == Color::rgb(0x12, 0x34, 0x56));
+    std::remove(path.c_str());
+}
+
 void testAlacrittyCellSentinels() {
+    // The sentinel is written before the default it refers to: it must stay a
+    // sentinel instead of capturing the old default.
     const std::string path = "/tmp/popterm-theme-cells.toml";
     writeFile(path,
+              "[colors.normal]\n"
+              "black = \"CellBackground\"\n"
               "[colors.primary]\n"
               "background = \"#202020\"\n"
               "foreground = \"#dddddd\"\n"
-              "[colors.normal]\n"
-              "black = \"CellBackground\"\n");
+              "[colors.cursor]\n"
+              "cursor = \"CellForeground\"\n");
     ThemeScheme scheme;
     std::string err;
     CHECK(loadThemeFile(path, &scheme, &err));
-    CHECK(scheme.theme.palette[0] == Color::rgb(0x20, 0x20, 0x20));
+    CHECK(scheme.theme.defaultBg == Color::rgb(0x20, 0x20, 0x20));
+    CHECK(scheme.theme.palette[0].isDefaultBg());
+    CHECK(scheme.theme.cursor.isDefaultFg());
     std::remove(path.c_str());
 }
 
@@ -135,6 +170,62 @@ void testWindowsTerminal() {
     CHECK(scheme.theme.palette[5] == Color::rgb(0xBB, 0x9A, 0xF7));
     CHECK(scheme.theme.palette[12] == Color::rgb(0x7A, 0xA2, 0xF7));
     CHECK(scheme.theme.palette[15] == Color::rgb(0xFF, 0xFF, 0xFF));
+    std::remove(path.c_str());
+}
+
+// A full settings.json must not mix colours across schemes or profiles.
+void testWindowsTerminalSettingsJson() {
+    const std::string path = "/tmp/popterm-theme-wt-settings.json";
+    writeFile(path,
+              "{\n"
+              "  // JSONC comments and trailing commas are allowed\n"
+              "  \"profiles\": {\n"
+              "    \"list\": [\n"
+              "      { \"name\": \"Profile Name\", \"colorScheme\": \"Second\" },\n"
+              "    ]\n"
+              "  },\n"
+              "  \"schemes\": [\n"
+              "    {\n"
+              "      \"name\": \"First\",\n"
+              "      \"background\": \"#111111\",\n"
+              "      \"foreground\": \"#EEEEEE\",\n"
+              "      \"red\": \"#FF0000\",\n"
+              "    },\n"
+              "    {\n"
+              "      \"name\": \"Second\",\n"
+              "      \"background\": \"#222222\",\n"
+              "      \"foreground\": \"#DDDDDD\",\n"
+              "      \"red\": \"#00FF00\",\n"
+              "    },\n"
+              "  ],\n"
+              "}\n");
+
+    ThemeScheme scheme;
+    std::string err;
+    CHECK(loadThemeFile(path, "Second", &scheme, &err));
+    CHECK(scheme.name == "Second");  // the scheme name, not the profile name
+    CHECK(scheme.theme.defaultBg == Color::rgb(0x22, 0x22, 0x22));
+    CHECK(scheme.theme.defaultFg == Color::rgb(0xDD, 0xDD, 0xDD));
+    CHECK(scheme.theme.palette[1] == Color::rgb(0x00, 0xFF, 0x00));
+
+    // Selector matching is case-insensitive.
+    ThemeScheme lower;
+    CHECK(loadThemeFile(path, "second", &lower, &err));
+    CHECK(lower.name == "Second");
+    CHECK(lower.theme.defaultBg == Color::rgb(0x22, 0x22, 0x22));
+
+    // Several schemes without a selector: fail and list the names.
+    ThemeScheme ambiguous;
+    CHECK(!loadThemeFile(path, &ambiguous, &err));
+    CHECK(contains(err, "First"));
+    CHECK(contains(err, "Second"));
+    CHECK(contains(err, "--scheme"));
+
+    // Unknown selector.
+    std::string missingErr;
+    CHECK(!loadThemeFile(path, "Nope", &ambiguous, &missingErr));
+    CHECK(contains(missingErr, "Nope"));
+    CHECK(contains(missingErr, "First"));
     std::remove(path.c_str());
 }
 
@@ -174,14 +265,107 @@ void testIterm() {
     std::remove(path.c_str());
 }
 
+// The plist tag decides the scale: <integer>1</integer> is 1/65535, not 1.0.
+void testItermIntegerScale() {
+    const std::string path = "/tmp/popterm-theme-iterm-int.itermcolors";
+    writeFile(path,
+              "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+              "<plist version=\"1.0\"><dict>\n"
+              "  <key>Ansi 1 Color</key><dict>\n"
+              "    <key>Red Component</key><integer>1</integer>\n"
+              "    <key>Green Component</key><integer>65535</integer>\n"
+              "    <key>Blue Component</key><integer>0</integer>\n"
+              "  </dict>\n"
+              "  <key>Ansi 2 Color</key><dict>\n"
+              "    <key>Red Component</key><real>0.5</real>\n"
+              "    <key>Green Component</key><real>0.0</real>\n"
+              "    <key>Blue Component</key><real>1.0</real>\n"
+              "  </dict>\n"
+              "</dict></plist>\n");
+    ThemeScheme scheme;
+    std::string err;
+    CHECK(loadThemeFile(path, &scheme, &err));
+    CHECK(scheme.theme.palette[1] == Color::rgb(0x00, 0xFF, 0x00));
+    CHECK(scheme.theme.palette[2] == Color::rgb(0x80, 0x00, 0xFF));
+    std::remove(path.c_str());
+}
+
+void testEmptyAndGarbageRejected() {
+    const std::string empty = "/tmp/popterm-theme-empty.toml";
+    writeFile(empty, "");
+    ThemeScheme scheme;
+    std::string err;
+    CHECK(!loadThemeFile(empty, &scheme, &err));
+    CHECK(!err.empty());
+
+    const std::string garbage = "/tmp/popterm-theme-garbage.toml";
+    writeFile(garbage, "this is not a theme at all\n");
+    std::string garbageErr;
+    CHECK(!loadThemeFile(garbage, &scheme, &garbageErr));
+    CHECK(contains(garbageErr, "no recognised colours"));
+
+    const std::string emptyJson = "/tmp/popterm-theme-empty.json";
+    writeFile(emptyJson, "{}\n");
+    std::string jsonErr;
+    CHECK(!loadThemeFile(emptyJson, &scheme, &jsonErr));
+    CHECK(!jsonErr.empty());
+
+    const std::string emptyPlist = "/tmp/popterm-theme-empty.itermcolors";
+    writeFile(emptyPlist,
+              "<?xml version=\"1.0\"?><plist><dict></dict></plist>\n");
+    std::string plistErr;
+    CHECK(!loadThemeFile(emptyPlist, &scheme, &plistErr));
+    CHECK(!plistErr.empty());
+
+    std::remove(empty.c_str());
+    std::remove(garbage.c_str());
+    std::remove(emptyJson.c_str());
+    std::remove(emptyPlist.c_str());
+}
+
+// A dot in a directory name is not an extension; BOM must not break sniffing.
+void testFormatDetection() {
+    const std::string dir = "/tmp/popterm.itermcolors.dir";
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+
+    const std::string alacritty = dir + "/theme";
+    writeFile(alacritty,
+              "[colors.primary]\n"
+              "background = \"#101010\"\n");
+    ThemeScheme scheme;
+    std::string err;
+    CHECK(loadThemeFile(alacritty, &scheme, &err));
+    CHECK(scheme.theme.defaultBg == Color::rgb(0x10, 0x10, 0x10));
+
+    const std::string bomJson = dir + "/scheme";
+    writeFile(bomJson,
+              "\xEF\xBB\xBF"
+              "{\"name\":\"BOM Scheme\",\"background\":\"#0A0B0C\"}\n");
+    ThemeScheme bom;
+    std::string bomErr;
+    CHECK(loadThemeFile(bomJson, &bom, &bomErr));
+    CHECK(bom.name == "BOM Scheme");
+    CHECK(bom.theme.defaultBg == Color::rgb(0x0A, 0x0B, 0x0C));
+
+    std::remove(alacritty.c_str());
+    std::remove(bomJson.c_str());
+    std::filesystem::remove_all(dir, ec);
+}
+
 }  // namespace
 
 int main() {
     testPresets();
     testAlacritty();
+    testAlacrittySingleQuotesAndBom();
     testAlacrittyCellSentinels();
     testWindowsTerminal();
+    testWindowsTerminalSettingsJson();
     testIterm();
+    testItermIntegerScale();
+    testEmptyAndGarbageRejected();
+    testFormatDetection();
     if (gFailures != 0) {
         std::fprintf(stderr, "%d theme check(s) failed\n", gFailures);
         return 1;

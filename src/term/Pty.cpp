@@ -7,6 +7,7 @@
 
 #include <fcntl.h>
 #include <poll.h>
+#include <signal.h>
 #include <spawn.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
@@ -157,6 +158,53 @@ bool isDirectory(const std::string& path) {
            S_ISDIR(st.st_mode);
 }
 
+// Short bounded sleep for the reap grace. poll(nullptr, 0, ms) is portable
+// POSIX and does not touch the C++ runtime.
+void pollMs(int ms) { (void)::poll(nullptr, 0, ms); }
+
+// SIGKILL + reap, bounded. Used when spawn fails before the child can be
+// handed to a Pty object.
+void killAndReapChild(pid_t pid) {
+    if (pid <= 0) return;
+    ::kill(pid, SIGKILL);
+    int status = 0;
+    for (int waited = 0; waited < 500; waited += 10) {
+        const pid_t r = ::waitpid(pid, &status, WNOHANG);
+        if (r == pid || (r < 0 && errno == ECHILD)) return;
+        if (r < 0 && errno != EINTR) return;
+        pollMs(10);
+    }
+}
+
+// Resolves `shell` against the effective PATH before fork(), so the child can
+// call execve() (async-signal-safe) instead of execvp() (which searches PATH
+// and may allocate).
+std::string resolveExecutable(const std::string& shell,
+                              const std::vector<std::string>& env) {
+    if (shell.find('/') != std::string::npos) return shell;
+    std::string path;
+    for (const std::string& entry : env) {
+        if (entry.starts_with("PATH=")) {
+            path = entry.substr(5);
+            break;
+        }
+    }
+    if (path.empty()) path = "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
+    size_t start = 0;
+    for (;;) {
+        const size_t end = path.find(':', start);
+        std::string dir =
+            path.substr(start, end == std::string::npos ? std::string::npos
+                                                        : end - start);
+        if (dir.empty()) dir = ".";
+        const std::string candidate = dir + "/" + shell;
+        if (::access(candidate.c_str(), X_OK) == 0) return candidate;
+        if (end == std::string::npos) break;
+        start = end + 1;
+    }
+    return {};
+}
+
 #if defined(PT_USE_POSIX_SPAWN) && defined(PT_HAVE_SPAWN_CHDIR)
 int addChdir(posix_spawn_file_actions_t* fa, const std::string& dir) {
 #if defined(__APPLE__)
@@ -217,22 +265,48 @@ bool spawnPosix(int master, const char* slaveName, const std::string& shell,
 }
 #endif  // PT_USE_POSIX_SPAWN
 
-// Precondition: no other threads exist yet, so only async-signal-safe calls
-// happen between fork() and exec. Used when posix_spawn cannot setsid.
-bool spawnFork(int master, const char* slaveName, const std::string& shell,
+// Residual risk: on macOS this fork() runs after SDL and the I/O thread have
+// started whenever a tab is spawned lazily. POSIX only guarantees
+// async-signal-safe calls in a child forked from a multithreaded process, and
+// although everything below the fork is restricted to async-signal-safe libc
+// calls with all paths/buffers preallocated in the parent, libc locks held by
+// another thread at fork time are not guaranteed to be reinitialised. The
+// complete fix is an exec broker process; that is deliberately out of scope
+// for this pass.
+//
+// Preconditions: exePath, cwd, argv and envp are owned by the caller and stay
+// alive for the duration of the call. cwdOk/xset are precomputed so the child
+// does not stat() or build a winsize struct after fork.
+bool spawnFork(int master, const char* slaveName, const std::string& exePath,
                std::vector<char*>& argv, std::vector<char*>& envp,
-               const std::string& cwd, int cols, int rows, pid_t* pid,
-               std::string* err) {
+               const std::string& cwd, bool cwdOk, int cols, int rows,
+               pid_t* pid, std::string* err) {
     // Readiness pipe: the parent returns from spawn() only after the child has
     // opened the slave, so later TIOCSWINSZ calls cannot land on a pty whose
     // slave does not exist yet (Darwin drops those silently).
-    int ready[2] = {-1, -1};
-    if (::pipe(ready) != 0) {
+    int raw[2] = {-1, -1};
+    if (::pipe(raw) != 0) {
         setErr(err, "pipe");
         return false;
     }
-    ::fcntl(ready[0], F_SETFD, FD_CLOEXEC);
-    ::fcntl(ready[1], F_SETFD, FD_CLOEXEC);
+    // If stdio was closed before launch, pipe() can return fd 0/1. The child
+    // then redirects 0/1/2 onto the slave, which would clobber the readiness
+    // pipe (and write its readiness byte into the shell's stdin). Move both
+    // ends to >= 3 first. F_DUPFD_CLOEXEC keeps CLOEXEC on the write end, so
+    // it still closes on a successful exec and reports EOF.
+    int ready[2] = {-1, -1};
+    int dupErr = 0;
+    for (int i = 0; i < 2; ++i) {
+        ready[i] = ::fcntl(raw[i], F_DUPFD_CLOEXEC, 3);
+        if (ready[i] < 0 && dupErr == 0) dupErr = errno;
+    }
+    for (int fd : raw) ::close(fd);
+    if (ready[0] < 0 || ready[1] < 0) {
+        setErr(err, "fcntl(F_DUPFD_CLOEXEC)", dupErr);
+        if (ready[0] >= 0) ::close(ready[0]);
+        if (ready[1] >= 0) ::close(ready[1]);
+        return false;
+    }
 
     const pid_t child = ::fork();
     if (child < 0) {
@@ -248,38 +322,92 @@ bool spawnFork(int master, const char* slaveName, const std::string& shell,
         // controlling terminal.
         const int slave = ::open(slaveName, O_RDWR);
         if (slave < 0) ::_exit(127);
-        // Applied here because Darwin discards a winsize set before the slave
-        // exists.
-        applyWinsize(slave, cols, rows);
         if (::dup2(slave, 0) < 0 || ::dup2(slave, 1) < 0 ||
             ::dup2(slave, 2) < 0) {
             ::_exit(127);
         }
         if (slave > 2) ::close(slave);
         if (master > 2) ::close(master);
-        if (isDirectory(cwd)) ::chdir(cwd.c_str());
+        if (cwdOk) ::chdir(cwd.c_str());
         const char readyByte = 1;
         ssize_t ignored = ::write(ready[1], &readyByte, 1);
         (void)ignored;
-        ::close(ready[1]);
-        // execvp() has no envp argument; rebinding environ is a plain pointer
-        // store and therefore safe between fork() and exec.
-        ::environ = envp.data();
-        ::execvp(shell.c_str(), argv.data());
+        ::execve(exePath.c_str(), argv.data(), envp.data());
+        // exec failed: tell the parent instead of silently leaving it with a
+        // dead session. Byte 2 cannot be confused with the readiness byte.
+        const char failByte = 2;
+        ignored = ::write(ready[1], &failByte, 1);
+        (void)ignored;
         ::_exit(127);
     }
 
     ::close(ready[1]);
     struct pollfd pfd {ready[0], POLLIN, 0};
-    char scratch = 0;
-    ssize_t ignored;
+    int polled;
     do {
-        ignored = ::poll(&pfd, 1, 200);
-    } while (ignored < 0 && errno == EINTR);
+        polled = ::poll(&pfd, 1, 200);
+    } while (polled < 0 && errno == EINTR);
+    if (polled <= 0) {
+        if (err) {
+            *err = polled == 0
+                       ? "child did not signal readiness before exec"
+                       : std::string("poll(readiness): ") +
+                             std::strerror(errno);
+        }
+        ::close(ready[0]);
+        killAndReapChild(child);
+        return false;
+    }
+
+    char message = 0;
+    ssize_t n;
     do {
-        ignored = ::read(ready[0], &scratch, 1);
-    } while (ignored < 0 && errno == EINTR);
+        n = ::read(ready[0], &message, 1);
+    } while (n < 0 && errno == EINTR);
+    if (n != 1 || message != 1) {
+        if (err) {
+            *err = n == 0
+                       ? "child exited before signalling readiness"
+                       : "child readiness read failed: " +
+                             std::string(std::strerror(errno));
+        }
+        ::close(ready[0]);
+        killAndReapChild(child);
+        return false;
+    }
+
+    // The child reached exec: EOF now means execve() succeeded, a second byte
+    // means it failed (the child then exits 127 on its own).
+    struct pollfd execPfd {ready[0], POLLIN, 0};
+    int execPolled;
+    do {
+        execPolled = ::poll(&execPfd, 1, 200);
+    } while (execPolled < 0 && errno == EINTR);
+    char execMessage = 0;
+    ssize_t execRead = 0;
+    if (execPolled > 0) {
+        do {
+            execRead = ::read(ready[0], &execMessage, 1);
+        } while (execRead < 0 && errno == EINTR);
+    }
     ::close(ready[0]);
+    if (execPolled <= 0 || execRead != 0) {
+        if (err) {
+            if (execRead == 1 && execMessage == 2) {
+                *err = "execve(" + exePath + ") failed in the child";
+            } else if (execPolled == 0) {
+                *err = "timed out waiting for exec in the child";
+            } else {
+                *err = "exec readiness read failed";
+            }
+        }
+        killAndReapChild(child);
+        return false;
+    }
+
+    // The slave is open now, so Darwin keeps this winsize (it drops one set
+    // while the slave is still closed).
+    (void)applyWinsize(master, cols, rows);
 
     *pid = child;
     return true;
@@ -287,7 +415,7 @@ bool spawnFork(int master, const char* slaveName, const std::string& shell,
 
 }  // namespace
 
-Pty::~Pty() { close(); }
+Pty::~Pty() { terminate(); }
 
 bool Pty::spawn(const PtyOptions& options, std::string* err) {
     if (master_ >= 0) {
@@ -334,6 +462,7 @@ bool Pty::spawn(const PtyOptions& options, std::string* err) {
 
     std::string cwd = options.cwd;
     if (cwd.empty()) cwd = envValue("HOME");
+    const bool cwdOk = isDirectory(cwd);
 
     std::vector<char*> argv = toArgv(args);
     std::vector<char*> envp = toArgv(envStore);
@@ -356,9 +485,15 @@ bool Pty::spawn(const PtyOptions& options, std::string* err) {
 #endif
     if (!ok && !posixAttempted) {
         // posix_spawn cannot express this request (old libc or no SETSID).
-        // fork() is safe here: spawning happens before any thread starts.
-        ok = spawnFork(master, slaveName, shell, argv, envp, cwd, cols, rows,
-                       &pid, err);
+        // Resolve the shell in the parent so the child can use execve().
+        const std::string exePath = resolveExecutable(shell, envStore);
+        if (exePath.empty()) {
+            if (err) *err = "shell not found on PATH: " + shell;
+            ::close(master);
+            return false;
+        }
+        ok = spawnFork(master, slaveName, exePath, argv, envp, cwd, cwdOk,
+                       cols, rows, &pid, err);
     }
     if (!ok) {
         ::close(master);
@@ -375,7 +510,59 @@ void Pty::close() {
         ::close(master_);
         master_ = -1;
     }
-    // The child is reaped via tryReap(); blocking here would freeze the UI.
+    // The child is reaped via tryReap()/terminate(); blocking here would
+    // freeze the UI.
+}
+
+void Pty::terminate() {
+    if (master_ >= 0) {
+        ::close(master_);
+        master_ = -1;
+    }
+
+    const int pid = pid_;
+    if (pid <= 0) return;
+
+    // The child is a session/process-group leader (spawn uses setsid), so the
+    // negative pid reaches foreground jobs such as a running `sleep` too.
+    ::kill(-pid, SIGHUP);
+    ::kill(pid, SIGHUP);
+
+    constexpr int kGraceMs = 150;
+    constexpr int kKillReapMs = 200;
+    constexpr int kStepMs = 10;
+    bool reaped = false;
+    for (int waited = 0;; waited += kStepMs) {
+        int status = 0;
+        const pid_t r = ::waitpid(pid, &status, WNOHANG);
+        if (r == pid) {
+            reaped = true;
+            break;
+        }
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            if (errno == ECHILD) reaped = true;  // someone already reaped it
+            break;
+        }
+        if (waited >= kGraceMs) break;
+        pollMs(kStepMs);
+    }
+
+    if (!reaped) {
+        ::kill(-pid, SIGKILL);
+        ::kill(pid, SIGKILL);
+        int status = 0;
+        for (int waited = 0; waited <= kKillReapMs; waited += kStepMs) {
+            const pid_t r = ::waitpid(pid, &status, WNOHANG);
+            if (r == pid) break;
+            if (r < 0) {
+                if (errno == EINTR) continue;
+                break;  // ECHILD: already gone
+            }
+            pollMs(kStepMs);
+        }
+    }
+    pid_ = -1;
 }
 
 bool Pty::write(std::string_view bytes) {

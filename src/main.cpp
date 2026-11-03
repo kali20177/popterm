@@ -32,6 +32,7 @@ void printUsage() {
         "  --quit           quit the running instance\n"
         "  --import-theme <file>  import an Alacritty / Windows Terminal /\n"
         "                   iTerm2 theme into the config and reload\n"
+        "  --scheme <name>  pick one scheme from a multi-scheme settings.json\n"
         "  --version        print version\n"
         "  --help           this help\n"
         "\n"
@@ -69,10 +70,10 @@ std::string hexColor(const pt::Color& color, const pt::Theme& theme) {
 
 // Writes a self-contained [theme] block (four base colours + 16-colour
 // palette) so the imported scheme no longer depends on the source file.
-int importTheme(const std::string& themePath) {
+int importTheme(const std::string& themePath, const std::string& schemeName) {
     pt::ThemeScheme scheme;
     std::string err;
-    if (!pt::loadThemeFile(themePath, &scheme, &err)) {
+    if (!pt::loadThemeFile(themePath, schemeName, &scheme, &err)) {
         std::fprintf(stderr, "popterm: %s\n", err.c_str());
         return 1;
     }
@@ -101,11 +102,18 @@ int importTheme(const std::string& themePath) {
     }
 
     const std::string socket = pt::SingleInstance::defaultPath();
-    const bool reloaded = pt::SingleInstance::probe(socket) &&
-                          pt::SingleInstance::sendCommand(socket, "reload");
+    const bool reloadAccepted =
+        pt::SingleInstance::probe(socket) &&
+        pt::SingleInstance::sendCommand(socket, "reload");
     const std::string label = scheme.name.empty() ? themePath : scheme.name;
+    // A resident launched with a different --config cannot see this file; the
+    // message names the patched path so that mismatch is visible.
     std::printf("popterm: imported '%s' into %s%s\n", label.c_str(),
-                configPath.c_str(), reloaded ? " (reloaded)" : "");
+                configPath.c_str(),
+                reloadAccepted
+                    ? " (reloaded)"
+                    : " (not reloaded; a running instance must use the same "
+                      "--config to see it)");
     return 0;
 }
 
@@ -114,8 +122,15 @@ int importTheme(const std::string& themePath) {
 int main(int argc, char** argv) {
     std::string command;
     std::string importPath;
+    std::string schemeName;
+    bool importRequested = false;
     bool initialShow = false;
     bool restart = false;
+
+    auto missingValue = [](const char* flag) {
+        std::fprintf(stderr, "popterm: %s requires a value\n", flag);
+        return 2;
+    };
 
     for (int i = 1; i < argc; ++i) {
         const std::string_view a = argv[i];
@@ -145,8 +160,19 @@ int main(int argc, char** argv) {
             return 0;
         } else if (a == "--config" && i + 1 < argc) {
             setenv("POPTERM_CONFIG", argv[++i], 1);
-        } else if (a == "--import-theme" && i + 1 < argc) {
+        } else if (a == "--import-theme") {
+            if (i + 1 >= argc ||
+                std::string_view(argv[i + 1]).rfind("--", 0) == 0) {
+                return missingValue("--import-theme");
+            }
+            importRequested = true;
             importPath = argv[++i];
+        } else if (a == "--scheme") {
+            if (i + 1 >= argc ||
+                std::string_view(argv[i + 1]).rfind("--", 0) == 0) {
+                return missingValue("--scheme");
+            }
+            schemeName = argv[++i];
         } else if (a == "--log-level" && i + 1 < argc) {
             pt::logSetLevel(std::atoi(argv[++i]));
         } else {
@@ -161,7 +187,15 @@ int main(int argc, char** argv) {
         pt::logSetLevel(std::atoi(level));
     }
 
-    if (!importPath.empty()) return importTheme(importPath);
+    if (importRequested) {
+        if (importPath.empty()) {
+            std::fprintf(stderr,
+                         "popterm: --import-theme requires a non-empty file "
+                         "path\n");
+            return 2;
+        }
+        return importTheme(importPath, schemeName);
+    }
 
     const std::string socketPath = pt::SingleInstance::defaultPath();
 
@@ -173,12 +207,18 @@ int main(int argc, char** argv) {
         for (int i = 0; i < 100 && pt::SingleInstance::probe(socketPath); ++i) {
             usleep(20 * 1000);
         }
-        command.clear();
+        if (pt::SingleInstance::probe(socketPath)) {
+            std::fprintf(stderr,
+                         "popterm: old instance did not exit; refusing to "
+                         "start a second daemon\n");
+            return 1;
+        }
     }
 
     // Reuse an existing instance for every command, including the first
-    // launch of --toggle / --show.
-    if (!command.empty()) {
+    // launch of --toggle / --show. After --restart the command belongs to this
+    // new process (e.g. --restart --settings must still open the panel).
+    if (!restart && !command.empty()) {
         if (pt::SingleInstance::sendCommand(socketPath, command)) return 0;
         if (command == "hide" || command == "reload" || command == "quit") {
             // Nothing running: nothing to do.

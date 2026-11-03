@@ -80,10 +80,25 @@ Color fromPacked(uint32_t v) {
     return Color{(uint32_t(Color::kRgb) << 30) | (v & 0xFFFFFFu)};
 }
 
+std::string trimSpaces(const std::string& text) {
+    size_t begin = 0;
+    size_t end = text.size();
+    while (begin < end &&
+           std::isspace(static_cast<unsigned char>(text[begin]))) {
+        ++begin;
+    }
+    while (end > begin &&
+           std::isspace(static_cast<unsigned char>(text[end - 1]))) {
+        --end;
+    }
+    return text.substr(begin, end - begin);
+}
+
 std::string normalized(const std::string& text) {
+    const std::string trimmed = trimSpaces(text);
     std::string out;
-    out.reserve(text.size());
-    for (char ch : text) {
+    out.reserve(trimmed.size());
+    for (char ch : trimmed) {
         const unsigned char c = static_cast<unsigned char>(ch);
         if (c == ' ' || c == '_') {
             out.push_back('-');

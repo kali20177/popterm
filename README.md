@@ -13,7 +13,8 @@ Working:
 - single-instance Unix socket IPC (`popterm --toggle` from a desktop shortcut)
 - placement modes with animated transitions: `center`, `cursor-screen`,
   `dropdown-top` (global drop-down), `bottom`, `left`, `right`
-- PTY (`posix_openpt` + fork/`posix_spawn` + `execvp`) and a dedicated I/O thread
+- PTY (`posix_openpt` + fork/`execve` or `posix_spawn` + a readiness pipe) and a
+  dedicated I/O thread
 - libvterm parser + reference screen, 256-colour/truecolor, wide cells, cursor
 - FreeType glyph rasterisation at the display's pixel density (glyphs stay
   native-resolution on HiDPI output), 1024²/2048² RGBA atlas, one batched
@@ -40,14 +41,19 @@ Working:
 - settings panel (Dear ImGui) for font/theme/window/terminal/behaviour/
   shortcuts, writing back only the keys you changed while preserving comments;
   opened with `Cmd/Ctrl+,`, the context menu, or `popterm --settings`
-- ImGui is created lazily on first open, so cold start never pays for it
+- ImGui is created lazily on the first open and destroyed when the panel
+  closes, so neither cold start nor an idle resident pays for it
 - configurable scrolling/copy/paste keybindings in `[keys]`, with the same
   syntax as the global hotkey and graceful fallback on typos
 - rounded corners and a drop shadow (macOS), configurable default cursor
   style/blink and visual/audible/off bell
 - window title from OSC 0/2; DECSCUSR still overrides the configured cursor
 - thin tab strip with one shell per tab: `+` to open, `×` to close, click to
-  switch, and a gear icon at the far right that opens the settings panel
+  switch, and a gear icon at the far right that opens the settings panel. A
+  configured strip height is promoted to at least 20 px so the icons and close
+  crosses stay inside and clickable; the `+` hides when the window is too
+  narrow to hold it beside the gear, and labels elide without running into the
+  close reserve
 - settings UI in English or Chinese (`[app] language`, follows the OS by
   default) with a merged CJK font; whole-window opacity slider
 - named themes with complete 16-colour ANSI palettes; Alacritty colour blocks
@@ -98,13 +104,18 @@ render as boxes.
 
 Saving patches only the keys that changed, in place: comments, ordering and
 keys the UI does not know about are preserved. **Cancel** closes without
-writing or applying anything; **Esc** does the same. `Cmd/Ctrl+S` applies.
+writing or applying anything; **Esc** does the same and works even while a
+text field is focused (an open dropdown consumes the first Esc itself).
+`Cmd/Ctrl+S` applies even while editing a field. Choosing **Custom** in the
+Theme dropdown detaches the current colours from a preset or theme file
+without changing them; reload reproduces exactly those colours.
 
 The panel is built with [Dear ImGui](https://github.com/ocornut/imgui) using its
 SDL3/SDLRenderer3 backends and fetched at configure time from the Gitee mirror
 [`kali_mufasa/imgui`](https://gitee.com/kali_mufasa/imgui) (a mirror of
-upstream, pinned to `v1.93.0`). The ImGui context is created lazily on first
-open, so the resident terminal's cold start does not include it. For offline
+upstream, pinned to `v1.93.0`). The ImGui context is created lazily when the
+panel opens and destroyed when it closes, so neither the resident terminal nor
+its idle memory footprint includes the UI atlas. For offline
 builds, point CMake at a local checkout:
 `-DFETCHCONTENT_SOURCE_DIR_IMGUI=/path/to/imgui`.
 
@@ -184,7 +195,7 @@ Other keys:
 |---|---|---|
 | `[app] hide_on_focus_loss` | `true`/`false` | hide when another window takes focus |
 | `[app] hide_delay_ms` | 0..10000 | grace period before hiding (0 = immediate) |
-| `[app] language` | `auto`/`zh`/`en` | settings language; `auto` follows the OS |
+| `[app] language` | `auto`/`zh`/`en` | settings language; locale spellings (`zh-CN`, `zh_CN`, `Chinese`, `en-US`, …) are accepted and stored canonically; `auto` follows the OS |
 | `[window] opacity` | 0.30..1.00 | whole-window transparency (text fades too) |
 | `[window] corner_radius` | 0..64 | rounded corners (macOS; needs a transparent window) |
 | `[window] shadow` | `true`/`false` | drop shadow (macOS) |
@@ -201,7 +212,7 @@ Other keys:
 | `[font] size`, `line_height` | int, float | glyph size and line spacing |
 | `[theme] name` | preset slug | base theme with a full 16-colour palette |
 | `[theme] file` | file path | load an external theme (Alacritty / WT JSON / iTerm2) |
-| `[theme] background`, `foreground` | `#rrggbb` | base colours (override the preset) |
+| `[theme] background`, `foreground` | `#rrggbb`/`#rrggbbaa` | base colours (override the preset; alpha is ignored) |
 | `[colors.*]` | Alacritty blocks | `[colors.primary]`, `[colors.normal]`, `[colors.bright]`, `[colors.cursor]`, `[colors.selection]` |
 
 ## Themes
@@ -214,8 +225,32 @@ Other keys:
 
 Explicit `background`/`foreground`/`cursor`/`selection`/`palette` values and
 Alacritty `[colors.*]` blocks override the preset, regardless of where they
-appear in the file. The settings panel's Theme dropdown applies a whole preset
-in one step.
+appear in the file. This is intentional: a pasted colour block is a manual
+override. While `theme.name` or `theme.file` is selected, the settings panel
+also writes the first 16 palette colours, so a preset switch cannot be undone
+by an older imported/overridden palette on the next reload. The same is true
+for the four base colours when the base theme changes, so choosing **Custom**
+keeps the colours currently on screen instead of snapping back to the default
+preset. The settings panel's Theme dropdown applies a whole preset in one step;
+selecting a preset also clears `theme.file`.
+
+Resolution order is `theme.name` → `theme.file` → explicit `[theme]`/
+`[colors.*]` values. A file that fails to load is never reported as active
+(`theme.file` stays empty and the preset/default remains).
+
+`theme.palette` may be written across several lines:
+
+```toml
+[theme]
+palette = [
+  "#45475a",
+  "#f38ba8",  # comments are fine
+  # ...
+]
+```
+
+A malformed key is skipped and logged; the rest of the file still applies.
+More than 256 palette entries is warned about and truncated to 256.
 
 **Paste an Alacritty theme directly.** Blocks from the `alacritty-theme`
 collection work unchanged:
@@ -242,19 +277,33 @@ background = "#585b70"
 ```
 
 **External files.** `[theme] file = "~/themes/nord.toml"` (relative paths are
-resolved against the config file) loads Alacritty TOML, Windows Terminal colour
-scheme JSON, or iTerm2 `.itermcolors`; format is detected from the extension
-and content.
+resolved against the config file; `~` and `~user` are expanded) loads
+Alacritty TOML, Windows Terminal colour scheme JSON, or iTerm2 `.itermcolors`.
+The format is detected from the file's basename extension (a dot in a
+directory does not count) and from the content, with a UTF-8 BOM ignored. A
+Windows Terminal file must contain at least one scheme object; if it is a full
+`settings.json` with several entries under `"schemes"`, pick one:
+
+```sh
+popterm --import-theme settings.json --scheme "One Half Dark"
+```
+
+A file with no recognised colours is rejected rather than silently replacing
+the current theme.
 
 **Import into the config.** Convert a scheme once and store it inline:
 
 ```sh
 popterm --import-theme ~/Downloads/Nord.itermcolors
 popterm --import-theme ~/Downloads/tokyo-night.json
+popterm --import-theme ~/Downloads/settings.json --scheme "One Half Dark"
 ```
 
-This patches `[theme]` in place (comments and unknown keys preserved) and
-sends `reload` to a running instance.
+This patches `[theme]` in place (comments, inline comments, CRLF line endings
+and unknown keys preserved) and sends `reload` to a running instance. The
+message names the patched config file; a resident only reloads it when it was
+started with the same `--config` (or `POPTERM_CONFIG`). `--import-theme`
+without a non-empty path is a usage error (exit 2).
 
 ### Default font
 
@@ -319,12 +368,12 @@ src/platform  macOS (Carbon/AppKit) and Linux (X11/portal) shims
 | metric | value |
 |---|---|
 | binary | ~1.4 MB (SDL3/FreeType dynamic; ImGui is statically linked) |
-| physical footprint | ~23 MB idle before the settings panel is ever opened; ~27 MB with a full 8 MB scrollback and fallback fonts; ~56 MB after opening the settings panel once (the ImGui CJK atlas is retained, see notes) |
+| physical footprint | ~23 MB idle before the settings panel is ever opened; ~27 MB with a full 8 MB scrollback and fallback fonts; while the panel is open it adds the ~25 MB ImGui CJK atlas, which is released again when the panel closes |
 | threads | 2 (main + I/O) |
 | cold start (`POPTERM_BENCH`, warm caches) | ~140–160 ms to first frame: SDL init ~85–105 ms, window+renderer ~22–32 ms, PTY+fonts+engine ~5–8 ms |
 | SDL floor (same machine, blank window, no terminal) | ~95–120 ms |
 | wake-up latency | ~12–23 ms to first frame; "fully visible" ~235–245 ms including the 200 ms animation |
-| settings first open (`--settings`) | ~55–60 ms extra for the ImGui context + font atlas (incl. CJK merge), paid once |
+| settings open (`--settings` or the gear) | ~55–60 ms extra for the ImGui context + font atlas (incl. CJK merge), paid on every open (the context is destroyed on close) |
 
 Cold start is essentially the SDL3/Cocoa floor: there is only ~5–10 ms of
 terminal-specific work left to remove. A very first launch after a rebuild also
@@ -355,6 +404,20 @@ it warm; `prewarm = false` defers that cost to the first summon.
 
 ## Notes / known limitations
 
+- On macOS the PTY spawn path uses `fork()` (the only way to combine a
+  controlling terminal with `setsid()`), including when a tab is created
+  lazily while SDL and the I/O thread are running. The child is restricted to
+  async-signal-safe calls — argv/envp and the winsize are preallocated, the
+  shell path is resolved in the parent and `execve()` is used — and the parent
+  validates a readiness/exec pipe before reporting success, but POSIX gives no
+  guarantee about libc locks another thread held at fork time. The complete fix
+  is an exec broker process; that is deferred. On Linux, when libc can express
+  `setsid` + `chdir` through `posix_spawn`, that path is used instead and the
+  risk does not apply.
+- Closing a tab (or the last shell exiting) closes the master, sends SIGHUP to
+  the shell's process group, waits a bounded 150 ms grace and escalates to
+  SIGKILL before reaping, so no zombie survives. A shell that ignores SIGHUP
+  can therefore add up to ~150 ms to closing its tab.
 - Text is rasterised at the window's backing-store density (measured from
   `SDL_GetWindowSizeInPixels` / `SDL_GetWindowSize`, clamped to 1–4×): 1x
   displays get 1x bitmaps, Retina/HiDPI gets 2x bitmaps drawn into the same
@@ -373,14 +436,22 @@ it warm; `prewarm = false` defers that cost to the first summon.
 - Each tab owns a shell and its own scrollback budget, so memory grows with
   the number of open tabs (`scrollback_bytes` is per tab).
 - The settings panel merges a CJK font (≈ simplified-common range) into the
-  ImGui atlas so it can switch between English and Chinese at runtime. This
-  cost is paid when the panel is first opened and is **retained for the life
-  of the process** (~25 MB extra: the atlas is RGBA8888). Cold start and the
-  terminal grid never pay it.
-- `theme.palette` is not rewritten by `Config::diff`: presets are stored as
-  `theme.name` and expanded on load, while `--import-theme` writes the palette
-  explicitly. Selecting a preset in the settings panel also clears
-  `theme.file` so an external scheme cannot override it after reload.
+  ImGui atlas so it can switch between English and Chinese at runtime. The
+  context and atlas are created when the panel opens and destroyed when it
+  closes (including Cancel, Esc, focus-loss hide and app shutdown), so the
+  ~25 MB RGBA8888 atlas is only resident while the panel is on screen. The
+  next open pays the atlas build again; cold start and the terminal grid never
+  pay it.
+- `Config::diff` rewrites `theme.palette` (the first 16 colours only) when the
+  preset name or theme file changes, and when the custom palette itself
+  differs. It also emits the four base colours on a name/file change, because
+  reload starts from the default preset and a Custom theme has no preset to
+  restore them. This lets a preset switch overwrite an older
+  imported/overridden palette, while explicit `[colors.*]` blocks in the file
+  still win on load by design. Selecting a preset in the settings panel also
+  clears `theme.file` so an external scheme cannot override it after reload;
+  selecting Custom clears both `theme.name` and `theme.file` and keeps the
+  current colours.
 - Whole-window opacity uses the compositor's per-window alpha; text fades with
   the background. Background-only transparency is not implemented.
 - With `prewarm = true` (the default) the shell is spawned before SDL
@@ -420,11 +491,11 @@ it warm; `prewarm = false` defers that cost to the first summon.
   font installed in a non-standard location needs `[font] path`. Verified with
   JetBrainsMono NFM and CaskaydiaMono NFM (Powerline tiling, devicons, Font
   Awesome and plane-15 Material Design icons, plus mixed CJK).
-- The settings panel is English-only and applies on **Apply & Save** (no live
-  preview). `Cmd/Ctrl+,` and other modifier combos could not be verified with
-  synthetic key events (macOS reports modifiers as 0 for injected events); the
-  menu item and `popterm --settings` were verified end-to-end, as was
-  Apply/Cancel writing and discarding `font.size`.
+- The settings panel is available in English and Chinese and applies on
+  **Apply & Save** (no live preview). `Cmd/Ctrl+,` and other modifier combos
+  could not be verified with synthetic key events (macOS reports modifiers as 0
+  for injected events); the menu item and `popterm --settings` were verified
+  end-to-end, as was Apply/Cancel writing and discarding `font.size`.
 - ImGui is only used for the settings overlay; the terminal grid never goes
   through it (see the design red line).
 - The PTY owns `TERM` (`xterm-256color`), `COLORTERM` and `TERM_PROGRAM`

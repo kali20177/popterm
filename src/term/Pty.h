@@ -28,6 +28,12 @@ public:
     bool spawn(const PtyOptions& options, std::string* err);
     void close();
 
+    // Closes the master, sends SIGHUP to the child/process group, waits a
+    // short bounded grace and escalates to SIGKILL, then reaps the child.
+    // Never blocks the UI for more than a fraction of a second; safe to call
+    // on an already-exited or already-reaped child.
+    void terminate();
+
     int fd() const { return master_; }
     int pid() const { return pid_; }
     bool valid() const { return master_ >= 0; }

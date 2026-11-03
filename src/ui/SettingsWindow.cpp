@@ -174,6 +174,10 @@ struct SettingsWindow::Impl {
     SDL_Renderer* renderer = nullptr;
     bool initialized = false;
     std::string status;
+    // Esc / Cmd+S are latched from processEvent() before ImGui sees the key,
+    // so they work while a text field owns the keyboard.
+    bool pendingCancel = false;
+    bool pendingApply = false;
 
     // Text edits live in fixed buffers (ImGui owns the editing state).
     char fontPath[512] = {};
@@ -209,6 +213,8 @@ struct SettingsWindow::Impl {
         copyTo(keyNextTab, sizeof(keyNextTab), cfg.keyNextTab);
         copyTo(keyPrevTab, sizeof(keyPrevTab), cfg.keyPrevTab);
         status.clear();
+        pendingCancel = false;
+        pendingApply = false;
     }
 
     void writeBack(Config* cfg) {
@@ -264,6 +270,16 @@ struct SettingsWindow::Impl {
             "/System/Library/Fonts/Supplemental/Arial Unicode.ttf");
         cjkCandidates.push_back("/Library/Fonts/Arial Unicode.ttf");
 #else
+        // Single-file SC OTFs are common in distro packages, alongside the
+        // region-suffixed TTC collections.
+        cjkCandidates.push_back(
+            "/usr/share/fonts/opentype/noto/NotoSansCJKsc-Regular.otf");
+        cjkCandidates.push_back(
+            "/usr/share/fonts/noto-cjk/NotoSansCJKsc-Regular.otf");
+        cjkCandidates.push_back(
+            "/usr/share/fonts/google-noto-cjk/NotoSansCJKsc-Regular.otf");
+        cjkCandidates.push_back(
+            "/usr/local/share/fonts/NotoSansCJKsc-Regular.otf");
         cjkCandidates.push_back(
             "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc");
         cjkCandidates.push_back(
@@ -290,7 +306,16 @@ struct SettingsWindow::Impl {
     }
 
     void themeCombo(Config* cfg, const char* customLabel) {
-        const int current = matchThemePreset(cfg->theme);
+        // "Custom" is selected when there is no preset name (or an external
+        // file is active), or when the colours no longer match the named
+        // preset. Matching only on colours would snap back to the preset right
+        // after the user chose Custom with those same colours.
+        const int matched = matchThemePreset(cfg->theme);
+        int current = -1;
+        if (cfg->themeFile.empty() && !cfg->themeName.empty() && matched >= 0 &&
+            cfg->themeName == themePresetSlug(matched)) {
+            current = matched;
+        }
         const int presetCount = themePresetCount();
         std::vector<const char*> items;
         std::vector<int> map;
@@ -309,18 +334,25 @@ struct SettingsWindow::Impl {
         }
         if (ImGui::Combo("##theme", &selected, items.data(),
                          static_cast<int>(items.size()))) {
-            // A preset brings the full 16-colour palette; an external theme
-            // file would otherwise override it again on the next reload.
             if (map[selected] >= 0) {
+                // A preset brings the full 16-colour palette; an external
+                // theme file would otherwise override it again on the next
+                // reload.
                 applyThemePreset(map[selected], &cfg->theme);
                 cfg->themeName = themePresetSlug(map[selected]);
+                cfg->themeFile.clear();
+            } else {
+                // "Custom" keeps the colours currently shown but detaches
+                // them from a preset/file. Config::diff emits the palette and
+                // the base colours when name/file change, so a reload keeps
+                // exactly these colours instead of falling back to a preset.
+                cfg->themeName.clear();
                 cfg->themeFile.clear();
             }
         }
     }
 
     Action draw(Config* cfg, const std::string& configPath) {
-        ImGuiIO& io = ImGui::GetIO();
         applyStyle(cfg->theme);
 
         const ImGuiViewport* vp = ImGui::GetMainViewport();
@@ -359,8 +391,11 @@ struct SettingsWindow::Impl {
         const float footerH = ImGui::GetFrameHeightWithSpacing() + 6.0f;
         ImGui::BeginChild("body", ImVec2(0, -footerH),
                           ImGuiChildFlags_None);
-        ImGui::TextDisabled(T("Config: %s", "配置文件：%s"),
-                            configPath.c_str());
+        // Explicit literal format (not a translated format string) so the
+        // compiler can check the arguments; user text is always an argument.
+        const std::string configLine =
+            std::string(T("Config: ", "配置文件：")) + configPath;
+        ImGui::TextDisabled("%s", configLine.c_str());
         ImGui::Spacing();
 
         if (ImGui::BeginTabBar("tabs")) {
@@ -572,14 +607,15 @@ struct SettingsWindow::Impl {
             action = Action::Cancel;
         }
 
-        if (!ImGui::IsAnyItemActive()) {
-            if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
-                action = Action::Cancel;
-            }
-            if ((io.KeySuper || io.KeyCtrl) &&
-                ImGui::IsKeyPressed(ImGuiKey_S, false)) {
-                action = Action::Apply;
-            }
+        // Latched in processEvent() so an active InputText cannot swallow
+        // them. An open combo popup consumes the first Esc itself, so the
+        // panel only cancels on the next one.
+        if (pendingCancel) {
+            pendingCancel = false;
+            action = Action::Cancel;
+        } else if (pendingApply) {
+            pendingApply = false;
+            action = Action::Apply;
         }
 
         writeBack(cfg);
@@ -667,9 +703,30 @@ SettingsWindow::Action SettingsWindow::frame(Config* draft,
 }
 
 void SettingsWindow::processEvent(const SDL_Event& event) {
-    if (impl_ && impl_->initialized) {
-        ImGui_ImplSDL3_ProcessEvent(&event);
+    if (!impl_ || !impl_->initialized) return;
+
+    // Handle the panel shortcuts before ImGui: an active InputText (or the
+    // keyboard navigation layer) would otherwise consume them, so Esc could
+    // not cancel and Cmd/Ctrl+S could not apply while a field was focused.
+    if (event.type == SDL_EVENT_KEY_DOWN && !event.key.repeat) {
+        const SDL_Keymod mod = event.key.mod;
+        if (event.key.key == SDLK_ESCAPE) {
+            const ImGuiPopupFlags anyPopup =
+                ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel;
+            // Let ImGui close an open combo/dropdown with the first Esc; the
+            // next one cancels the panel.
+            if (!ImGui::IsPopupOpen(nullptr, anyPopup)) {
+                impl_->pendingCancel = true;
+                return;
+            }
+        } else if (event.key.key == SDLK_S &&
+                   (mod & (SDL_KMOD_CTRL | SDL_KMOD_GUI)) != 0) {
+            impl_->pendingApply = true;
+            return;
+        }
     }
+
+    ImGui_ImplSDL3_ProcessEvent(&event);
 }
 
 void SettingsWindow::setStatus(std::string text) {

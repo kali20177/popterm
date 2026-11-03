@@ -15,6 +15,11 @@
 #include <utility>
 #include <vector>
 
+#if defined(__unix__) || defined(__APPLE__)
+#include <pwd.h>
+#endif
+
+#include "core/Locale.h"
 #include "core/Log.h"
 #include "core/ThemeIO.h"
 
@@ -88,6 +93,9 @@ size_t findEquals(std::string_view s) {
     return std::string::npos;
 }
 
+int hexDigit(char c);
+void appendUtf8(uint32_t codepoint, std::string* out);
+
 void appendEscape(char escaped, std::string* out) {
     switch (escaped) {
         case 'n': out->push_back('\n'); break;
@@ -113,7 +121,20 @@ bool parseQuotedAt(const std::string& s, size_t& i, std::string* out) {
         const char c = s[i++];
         if (quote == '"' && c == '\\') {
             if (i >= s.size()) return false;
-            appendEscape(s[i++], &result);
+            if (s[i] == 'u') {
+                if (i + 4 >= s.size()) return false;
+                uint32_t codepoint = 0;
+                for (int digit = 0; digit < 4; ++digit) {
+                    const size_t index = i + 1 + static_cast<size_t>(digit);
+                    const int value = hexDigit(s[index]);
+                    if (value < 0) return false;
+                    codepoint = (codepoint << 4) | static_cast<uint32_t>(value);
+                }
+                i += 5;
+                appendUtf8(codepoint, &result);
+            } else {
+                appendEscape(s[i++], &result);
+            }
         } else if (c == quote) {
             *out = std::move(result);
             return true;
@@ -175,12 +196,34 @@ int hexDigit(char c) {
     return -1;
 }
 
+void appendUtf8(uint32_t codepoint, std::string* out) {
+    if (codepoint <= 0x7F) {
+        out->push_back(static_cast<char>(codepoint));
+    } else if (codepoint <= 0x7FF) {
+        out->push_back(static_cast<char>(0xC0 | (codepoint >> 6)));
+        out->push_back(static_cast<char>(0x80 | (codepoint & 0x3F)));
+    } else if (codepoint <= 0xFFFF) {
+        out->push_back(static_cast<char>(0xE0 | (codepoint >> 12)));
+        out->push_back(static_cast<char>(0x80 | ((codepoint >> 6) & 0x3F)));
+        out->push_back(static_cast<char>(0x80 | (codepoint & 0x3F)));
+    } else {
+        out->push_back(static_cast<char>(0xF0 | (codepoint >> 18)));
+        out->push_back(static_cast<char>(0x80 | ((codepoint >> 12) & 0x3F)));
+        out->push_back(static_cast<char>(0x80 | ((codepoint >> 6) & 0x3F)));
+        out->push_back(static_cast<char>(0x80 | (codepoint & 0x3F)));
+    }
+}
+
 bool parseColorText(const std::string& text, Color* out) {
-    if (text.size() != 7 || text[0] != '#') return false;
+    // #RRGGBB or #RRGGBBAA (alpha ignored, matching ThemeIO).
+    if ((text.size() != 7 && text.size() != 9) || text[0] != '#') return false;
     int v[6];
     for (int i = 0; i < 6; ++i) {
         v[i] = hexDigit(text[static_cast<size_t>(i) + 1]);
         if (v[i] < 0) return false;
+    }
+    if (text.size() == 9 && (hexDigit(text[7]) < 0 || hexDigit(text[8]) < 0)) {
+        return false;
     }
     *out = Color::rgb(static_cast<uint8_t>(v[0] * 16 + v[1]),
                       static_cast<uint8_t>(v[2] * 16 + v[3]),
@@ -230,6 +273,103 @@ bool parseStringArray(const std::string& raw, std::vector<std::string>* out) {
         }
     }
     return false;
+}
+
+// ---------------------------------------------------------------------------
+// Multi-line array support.
+// ---------------------------------------------------------------------------
+
+struct LogicalLine {
+    std::string text;
+    int number = 0;
+};
+
+// Net '[' minus ']' on a line, ignoring quoted strings and comments.
+int bracketBalance(std::string_view line) {
+    int depth = 0;
+    bool inDouble = false;
+    bool inSingle = false;
+    bool escaped = false;
+    for (size_t i = 0; i < line.size(); ++i) {
+        const char c = line[i];
+        if (inDouble) {
+            if (escaped) {
+                escaped = false;
+            } else if (c == '\\') {
+                escaped = true;
+            } else if (c == '"') {
+                inDouble = false;
+            }
+        } else if (inSingle) {
+            if (c == '\'') inSingle = false;
+        } else if (c == '#') {
+            break;
+        } else if (c == '"') {
+            inDouble = true;
+        } else if (c == '\'') {
+            inSingle = true;
+        } else if (c == '[') {
+            ++depth;
+        } else if (c == ']') {
+            --depth;
+        }
+    }
+    return depth;
+}
+
+// Joins physical lines while a `key = [ ... ]` value is still open, so arrays
+// may span lines (a common formatting for theme.palette). Comments are dropped
+// only from the lines folded into the logical line; number tracks the first
+// physical line for error messages.
+std::vector<LogicalLine> logicalLines(const std::string& content) {
+    std::vector<LogicalLine> out;
+    std::istringstream in(content);
+    std::string line;
+    int lineNo = 0;
+    bool collecting = false;
+    int pendingNo = 0;
+    int depth = 0;
+    std::string pending;
+
+    while (std::getline(in, line)) {
+        ++lineNo;
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        const std::string noComment = stripComment(line);
+
+        if (collecting) {
+            const std::string part = trim(noComment);
+            if (!part.empty()) {
+                if (!pending.empty()) pending.push_back(' ');
+                pending += part;
+            }
+            depth += bracketBalance(noComment);
+            if (depth <= 0) {
+                out.push_back({pending, pendingNo});
+                collecting = false;
+                pending.clear();
+            }
+            continue;
+        }
+
+        const size_t equals = findEquals(noComment);
+        if (equals != std::string::npos) {
+            const std::string value =
+                trim(std::string_view(noComment).substr(equals + 1));
+            if (!value.empty() && value.front() == '[') {
+                const int delta = bracketBalance(noComment);
+                if (delta > 0) {
+                    collecting = true;
+                    pending = trim(noComment);
+                    pendingNo = lineNo;
+                    depth = delta;
+                    continue;
+                }
+            }
+        }
+        out.push_back({line, lineNo});
+    }
+    if (collecting) out.push_back({pending, pendingNo});
+    return out;
 }
 
 // ---------------------------------------------------------------------------
@@ -318,25 +458,27 @@ bool stringValue(const std::string& raw, std::string* value,
 }
 
 // Alacritty allows CellForeground / CellBackground as "use the theme default"
-// in colour entries; everything else is #RRGGBB.
-bool themeColorValue(const std::string& raw, const Theme& theme, Color* out,
-                     std::string* error, const std::string& what) {
+// in colour entries; everything else is #RRGGBB or #RRGGBBAA. Sentinels stay
+// as sentinels until the renderer resolves them, so their result never depends
+// on where in the file the block appears.
+bool themeColorValue(const std::string& raw, Color* out, std::string* error,
+                     const std::string& what) {
     std::string text;
     if (!parseQuoted(raw, &text)) {
         *error = "expected a quoted colour for " + what;
         return false;
     }
     if (text == "CellForeground") {
-        *out = theme.defaultFg;
+        *out = Color::defaultFg();
         return true;
     }
     if (text == "CellBackground") {
-        *out = theme.defaultBg;
+        *out = Color::defaultBg();
         return true;
     }
     Color color;
     if (!parseColorText(text, &color)) {
-        *error = "expected \"#RRGGBB\" for " + what;
+        *error = "expected \"#RRGGBB\" or \"#RRGGBBAA\" for " + what;
         return false;
     }
     *out = color;
@@ -356,30 +498,33 @@ bool ansiColorIndex(const std::string& key, bool bright, int* index) {
     return false;
 }
 
-// [colors.*] blocks copied from Alacritty map straight onto the theme.
+// [colors.*] blocks copied from Alacritty map straight onto the theme. The
+// value is parsed before the target is touched so a bad entry never applies
+// partially.
 void applyColorsKey(Config& cfg, Section section, const std::string& key,
                     const std::string& raw, std::string* error) {
-    const Theme& theme = cfg.theme;
+    Color* target = nullptr;
+    std::string what;
     switch (section) {
         case Section::ColorsPrimary:
             if (key == "background") {
-                themeColorValue(raw, theme, &cfg.theme.defaultBg, error,
-                                "colors.primary.background");
+                target = &cfg.theme.defaultBg;
+                what = "colors.primary.background";
             } else if (key == "foreground") {
-                themeColorValue(raw, theme, &cfg.theme.defaultFg, error,
-                                "colors.primary.foreground");
+                target = &cfg.theme.defaultFg;
+                what = "colors.primary.foreground";
             }
             break;
         case Section::ColorsCursor:
             if (key == "cursor") {
-                themeColorValue(raw, theme, &cfg.theme.cursor, error,
-                                "colors.cursor.cursor");
+                target = &cfg.theme.cursor;
+                what = "colors.cursor.cursor";
             }
             break;
         case Section::ColorsSelection:
             if (key == "background") {
-                themeColorValue(raw, theme, &cfg.theme.selection, error,
-                                "colors.selection.background");
+                target = &cfg.theme.selection;
+                what = "colors.selection.background";
             }
             break;
         case Section::ColorsNormal:
@@ -387,20 +532,23 @@ void applyColorsKey(Config& cfg, Section section, const std::string& key,
             const bool bright = section == Section::ColorsBright;
             int index = 0;
             if (!ansiColorIndex(key, bright, &index)) break;
-            const std::string what = std::string(bright ? "colors.bright."
-                                                        : "colors.normal.") +
-                                     key;
-            themeColorValue(raw, theme, &cfg.theme.palette[index], error,
-                            what);
+            target = &cfg.theme.palette[index];
+            what = std::string(bright ? "colors.bright." : "colors.normal.") +
+                   key;
             break;
         }
         default:
             break;
     }
+    if (!target) return;  // unknown colour keys are ignored on purpose
+
+    Color parsed;
+    if (!themeColorValue(raw, &parsed, error, what)) return;
+    *target = parsed;
 }
 
 void applyKey(Config& cfg, Section section, const std::string& key,
-              const std::string& raw, std::string* error) {
+              const std::string& raw, bool themeFromFile, std::string* error) {
     long long iv = 0;
     float fv = 0.0f;
     bool bv = false;
@@ -434,10 +582,15 @@ void applyKey(Config& cfg, Section section, const std::string& key,
                 }
             } else if (key == "language") {
                 if (stringValue(raw, &sv, error, "app.language")) {
-                    if (sv == "auto" || sv == "zh" || sv == "en") {
-                        cfg.language = sv;
+                    // Accept the same spellings as Locale::resolveUiLanguage
+                    // and store the canonical "auto"/"zh"/"en" value.
+                    const std::string canonical =
+                        canonicalUiLanguageSetting(sv);
+                    if (!canonical.empty()) {
+                        cfg.language = canonical;
                     } else {
-                        *error = "expected auto|zh|en for app.language";
+                        *error = "expected auto|zh|en (or a Chinese/English "
+                                 "locale name) for app.language";
                     }
                 }
             }
@@ -641,45 +794,56 @@ void applyKey(Config& cfg, Section section, const std::string& key,
             if (key == "name") {
                 if (stringValue(raw, &sv, error, "theme.name")) {
                     if (sv.empty()) {
-                        cfg.themeName.clear();
+                        if (!themeFromFile) cfg.themeName.clear();
                     } else if (const int index = findThemePreset(sv);
                                index >= 0) {
-                        cfg.themeName = themePresetSlug(index);
+                        if (!themeFromFile) {
+                            cfg.themeName = themePresetSlug(index);
+                        }
                     } else {
                         // A typo must not discard the whole file; the base
-                        // theme applied by the pre-scan (or the default) stays.
-                        logWarn("config: unknown theme '%s' (known: %s, ...)",
-                                sv.c_str(), themePresetSlug(0));
-                        cfg.themeName = sv;
+                        // theme applied by the pre-scan (or the default) stays
+                        // and no unknown slug is stored for diff to rewrite.
+                        logWarn("config: unknown theme '%s'%s", sv.c_str(),
+                                themeFromFile
+                                    ? " (ignored; theme.file is active)"
+                                    : "; keeping the current theme");
                     }
                 }
             } else if (key == "file") {
-                if (stringValue(raw, &sv, error, "theme.file")) {
-                    cfg.themeFile = sv;
+                // The pre-scan already loaded the file (or warned and left the
+                // preset/default in place). Only syntax errors are reported
+                // here; themeFile is never set for a file that failed.
+                if (!parseQuoted(raw, &sv)) {
+                    *error = "expected a quoted string for theme.file";
                 }
             } else if (key == "background") {
                 if (parseColor(raw, &color)) {
                     cfg.theme.defaultBg = color;
                 } else {
-                    *error = "expected \"#RRGGBB\" for theme.background";
+                    *error = "expected \"#RRGGBB\" or \"#RRGGBBAA\" for "
+                             "theme.background";
                 }
             } else if (key == "foreground") {
                 if (parseColor(raw, &color)) {
                     cfg.theme.defaultFg = color;
                 } else {
-                    *error = "expected \"#RRGGBB\" for theme.foreground";
+                    *error = "expected \"#RRGGBB\" or \"#RRGGBBAA\" for "
+                             "theme.foreground";
                 }
             } else if (key == "cursor") {
                 if (parseColor(raw, &color)) {
                     cfg.theme.cursor = color;
                 } else {
-                    *error = "expected \"#RRGGBB\" for theme.cursor";
+                    *error = "expected \"#RRGGBB\" or \"#RRGGBBAA\" for "
+                             "theme.cursor";
                 }
             } else if (key == "selection") {
                 if (parseColor(raw, &color)) {
                     cfg.theme.selection = color;
                 } else {
-                    *error = "expected \"#RRGGBB\" for theme.selection";
+                    *error = "expected \"#RRGGBB\" or \"#RRGGBBAA\" for "
+                             "theme.selection";
                 }
             } else if (key == "palette") {
                 std::vector<std::string> items;
@@ -689,13 +853,26 @@ void applyKey(Config& cfg, Section section, const std::string& key,
                     break;
                 }
                 const size_t count = std::min<size_t>(items.size(), 256);
+                if (items.size() > 256) {
+                    logWarn("config: theme.palette has %zu entries; using the "
+                            "first 256",
+                            items.size());
+                }
+                // Parse everything before committing so a bad entry does not
+                // leave the first half of the palette applied.
+                Color parsed[256];
+                bool valid = true;
                 for (size_t i = 0; i < count; ++i) {
-                    if (!parseColorText(items[i], &color)) {
+                    if (!parseColorText(items[i], &parsed[i])) {
                         *error = "invalid colour in theme.palette at index " +
                                  std::to_string(i);
+                        valid = false;
                         break;
                     }
-                    cfg.theme.palette[i] = color;
+                }
+                if (!valid) break;
+                for (size_t i = 0; i < count; ++i) {
+                    cfg.theme.palette[i] = parsed[i];
                 }
             }
             break;
@@ -738,6 +915,33 @@ void applyKey(Config& cfg, Section section, const std::string& key,
         case Section::Unknown:
             break;  // unknown sections/keys are ignored on purpose
     }
+}
+
+// Expands "~" and "~user" in a theme path. Relative paths are left alone; the
+// caller resolves them against the config file's directory.
+std::string expandHomePath(const std::string& path) {
+    if (path.empty() || path.front() != '~') return path;
+#if defined(__unix__) || defined(__APPLE__)
+    if (path.size() == 1 || path[1] == '/') {
+        if (const char* home = std::getenv("HOME")) {
+            if (*home != '\0') return std::string(home) + path.substr(1);
+        }
+        return path;
+    }
+    const size_t slash = path.find('/');
+    const std::string user =
+        path.substr(1, slash == std::string::npos ? std::string::npos
+                                                  : slash - 1);
+    if (!user.empty()) {
+        if (const passwd* pw = getpwnam(user.c_str())) {
+            if (pw->pw_dir && *pw->pw_dir) {
+                return std::string(pw->pw_dir) +
+                       (slash == std::string::npos ? "" : path.substr(slash));
+            }
+        }
+    }
+#endif
+    return path;
 }
 
 }  // namespace
@@ -791,24 +995,25 @@ Config Config::load(const std::string& path, std::string* err) {
         content.erase(0, 3);  // UTF-8 BOM
     }
 
+    const std::vector<LogicalLine> lines = logicalLines(content);
+
     // Theme base first: [theme] name/file are applied before the line-by-line
     // pass, so explicit colours and [colors.*] blocks override them no matter
     // where they appear in the file. This is what makes a pasted Alacritty
     // colour block win over the selected preset.
+    bool themeFromFile = false;
     {
         std::string nameSetting;
         std::string fileSetting;
         Section scanSection = Section::Unknown;
-        std::istringstream scan(content);
-        std::string line;
-        while (std::getline(scan, line)) {
-            line = trim(stripComment(line));
+        for (const LogicalLine& logical : lines) {
+            const std::string line = trim(stripComment(logical.text));
             if (line.empty()) continue;
             if (line.front() == '[') {
                 const size_t close = line.find(']');
                 if (close == std::string::npos) continue;
-                scanSection = sectionFromName(
-                    trim(line.substr(1, close - 1)));
+                scanSection =
+                    sectionFromName(trim(line.substr(1, close - 1)));
                 continue;
             }
             if (scanSection != Section::Theme) continue;
@@ -824,22 +1029,22 @@ Config Config::load(const std::string& path, std::string* err) {
             }
         }
 
+        // Documented precedence: preset name, then an external theme file,
+        // then explicit [theme]/[colors.*] values (applied by the main pass).
         if (!nameSetting.empty()) {
             const int index = findThemePreset(nameSetting);
             if (index >= 0) {
                 applyThemePreset(index, &cfg.theme);
                 cfg.themeName = themePresetSlug(index);
             }
+            // Unknown names are warned about by the main pass; the default
+            // theme stays and no unknown slug is stored.
         }
 
         if (!fileSetting.empty()) {
-            std::string resolved = fileSetting;
-            if (resolved.rfind("~/", 0) == 0) {
-                if (const char* home = std::getenv("HOME")) {
-                    resolved = std::string(home) + resolved.substr(1);
-                }
-            } else if (!resolved.empty() && resolved.front() != '/' &&
-                       !path.empty()) {
+            std::string resolved = expandHomePath(fileSetting);
+            if (!resolved.empty() && resolved.front() != '/' &&
+                resolved.front() != '~' && !path.empty()) {
                 resolved =
                     (std::filesystem::path(path).parent_path() / resolved)
                         .string();
@@ -850,6 +1055,7 @@ Config Config::load(const std::string& path, std::string* err) {
                 cfg.theme = scheme.theme;
                 cfg.themeFile = fileSetting;
                 cfg.themeName.clear();
+                themeFromFile = true;
                 if (scheme.name.empty()) {
                     logInfo("config: theme loaded from %s", resolved.c_str());
                 } else {
@@ -857,43 +1063,32 @@ Config Config::load(const std::string& path, std::string* err) {
                             scheme.name.c_str(), resolved.c_str());
                 }
             } else {
+                // Leave themeFile empty: a file that did not load must never be
+                // presented as the active theme.
                 logWarn("config: theme file %s: %s", resolved.c_str(),
                         themeErr.c_str());
             }
         }
     }
 
-    std::istringstream in(content);
-    std::string line;
-    int lineNo = 0;
+    // Per-key error handling: report the first/collected problems in err and
+    // keep every valid entry. A bad value is never applied partially.
+    auto report = [&](int lineNo, const std::string& msg) {
+        if (!err) return;
+        if (!err->empty()) *err += "; ";
+        *err += "line " + std::to_string(lineNo) + ": " + msg;
+    };
+
     Section section = Section::Unknown;
-
-    auto defaults = [&]() {
-        Config d;
-        d.theme = makeDefaultTheme();
-        d.path = path;
-        return d;
-    };
-
-    auto report = [&](const std::string& msg) {
-        if (err && err->empty()) {
-            *err = "line " + std::to_string(lineNo) + ": " + msg;
-        }
-    };
-
-    bool failed = false;
-    while (std::getline(in, line)) {
-        ++lineNo;
-        if (!line.empty() && line.back() == '\r') line.pop_back();
-
-        const std::string text = trim(stripComment(line));
+    for (const LogicalLine& logical : lines) {
+        const std::string text = trim(stripComment(logical.text));
         if (text.empty()) continue;
 
         if (text.front() == '[') {
             if (text.size() < 2 || text.back() != ']') {
-                report("unterminated section header");
-                failed = true;
-                break;
+                report(logical.number, "unterminated section header");
+                section = Section::Unknown;
+                continue;
             }
             section = sectionFromName(
                 trim(std::string_view(text).substr(1, text.size() - 2)));
@@ -902,35 +1097,26 @@ Config Config::load(const std::string& path, std::string* err) {
 
         const size_t eq = findEquals(text);
         if (eq == std::string::npos) {
-            report("expected 'key = value'");
-            failed = true;
-            break;
+            report(logical.number, "expected 'key = value'");
+            continue;
         }
 
         const std::string key = trim(std::string_view(text).substr(0, eq));
         const std::string value = trim(std::string_view(text).substr(eq + 1));
         if (key.empty()) {
-            report("empty key");
-            failed = true;
-            break;
+            report(logical.number, "empty key");
+            continue;
         }
         if (value.empty()) {
-            report("missing value for '" + key + "'");
-            failed = true;
-            break;
+            report(logical.number, "missing value for '" + key + "'");
+            continue;
         }
 
         std::string keyError;
-        applyKey(cfg, section, key, value, &keyError);
-        if (!keyError.empty()) {
-            report(keyError);
-            failed = true;
-            break;
-        }
+        applyKey(cfg, section, key, value, themeFromFile, &keyError);
+        if (!keyError.empty()) report(logical.number, keyError);
     }
 
-    // A malformed file is not half-applied: the caller asked for defaults.
-    if (failed) return defaults();
     return cfg;
 }
 
@@ -965,6 +1151,44 @@ std::string sectionOfLine(const std::string& line) {
     return trim(std::string_view(text).substr(1, text.size() - 2));
 }
 
+// Byte offset of the inline comment on a line, or npos. Quoted '#' is ignored.
+size_t commentIndex(const std::string& line) {
+    bool inDouble = false;
+    bool inSingle = false;
+    bool escaped = false;
+    for (size_t i = 0; i < line.size(); ++i) {
+        const char c = line[i];
+        if (inDouble) {
+            if (escaped) {
+                escaped = false;
+            } else if (c == '\\') {
+                escaped = true;
+            } else if (c == '"') {
+                inDouble = false;
+            }
+        } else if (inSingle) {
+            if (c == '\'') inSingle = false;
+        } else if (c == '"') {
+            inDouble = true;
+        } else if (c == '\'') {
+            inSingle = true;
+        } else if (c == '#') {
+            return i;
+        }
+    }
+    return std::string::npos;
+}
+
+// True when the line's value starts an array that is still open (multi-line).
+bool arrayValueOpen(const std::string& line) {
+    const std::string text = stripComment(line);
+    const size_t equals = findEquals(text);
+    if (equals == std::string::npos) return false;
+    const std::string value =
+        trim(std::string_view(text).substr(equals + 1));
+    return !value.empty() && value.front() == '[' && bracketBalance(text) > 0;
+}
+
 }  // namespace
 
 bool Config::patchFile(
@@ -976,11 +1200,26 @@ bool Config::patchFile(
         return false;
     }
 
-    std::vector<std::string> lines;
+    std::string content;
     {
         std::ifstream file(path, std::ios::binary);
+        if (file) {
+            content.assign(std::istreambuf_iterator<char>(file),
+                           std::istreambuf_iterator<char>());
+        }
+    }
+    const bool crlf = content.find("\r\n") != std::string::npos;
+    bool hadBom = false;
+    if (content.size() >= 3 && content.compare(0, 3, "\xEF\xBB\xBF") == 0) {
+        content.erase(0, 3);
+        hadBom = true;
+    }
+
+    std::vector<std::string> lines;
+    {
+        std::istringstream in(content);
         std::string line;
-        while (std::getline(file, line)) {
+        while (std::getline(in, line)) {
             if (!line.empty() && line.back() == '\r') line.pop_back();
             lines.push_back(line);
         }
@@ -1010,12 +1249,39 @@ bool Config::patchFile(
         }
 
         if (matching != std::string::npos) {
-            // Preserve the original indentation, replace the whole statement
-            // (an inline comment on that line is dropped).
+            // Preserve the original indentation and any inline comment.
+            std::string suffix;
+            const size_t comment = commentIndex(lines[matching]);
+            if (comment != std::string::npos) {
+                size_t spaces = comment;
+                while (spaces > 0 && (lines[matching][spaces - 1] == ' ' ||
+                                      lines[matching][spaces - 1] == '\t')) {
+                    --spaces;
+                }
+                suffix = spaces == 0
+                             ? " " + lines[matching].substr(comment)
+                             : lines[matching].substr(spaces);
+            }
+
+            // Replacing a multi-line array drops its continuation lines.
+            if (arrayValueOpen(lines[matching])) {
+                int depth = bracketBalance(stripComment(lines[matching]));
+                size_t end = matching;
+                while (depth > 0 && end + 1 < lines.size()) {
+                    ++end;
+                    depth += bracketBalance(stripComment(lines[end]));
+                }
+                lines.erase(
+                    lines.begin() +
+                        static_cast<std::ptrdiff_t>(matching + 1),
+                    lines.begin() + static_cast<std::ptrdiff_t>(end + 1));
+            }
+
             const size_t indent = lines[matching].find_first_not_of(" \t");
             const std::string prefix =
-                indent == std::string::npos ? "" : lines[matching].substr(0, indent);
-            lines[matching] = prefix + keyName + " = " + value;
+                indent == std::string::npos ? ""
+                                            : lines[matching].substr(0, indent);
+            lines[matching] = prefix + keyName + " = " + value + suffix;
             continue;
         }
 
@@ -1042,13 +1308,15 @@ bool Config::patchFile(
     }
 
     const std::string tmp = path + ".tmp";
+    const char* eol = crlf ? "\r\n" : "\n";
     {
         std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
         if (!out) {
             if (err) *err = "cannot write " + tmp;
             return false;
         }
-        for (const std::string& line : lines) out << line << '\n';
+        if (hadBom) out << "\xEF\xBB\xBF";
+        for (const std::string& line : lines) out << line << eol;
         out.flush();
         if (!out) {
             if (err) *err = "write failed: " + tmp;
@@ -1067,9 +1335,26 @@ namespace {
 
 std::string quoteStr(const std::string& s) {
     std::string out = "\"";
-    for (char c : s) {
-        if (c == '"' || c == '\\') out.push_back('\\');
-        out.push_back(c);
+    for (const unsigned char c : s) {
+        switch (c) {
+            case '"': out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            case '\b': out += "\\b"; break;
+            case '\f': out += "\\f"; break;
+            default:
+                if (c < 0x20 || c == 0x7F) {
+                    char escape[8];
+                    std::snprintf(escape, sizeof(escape), "\\u%04X",
+                                  static_cast<unsigned>(c));
+                    out += escape;
+                } else {
+                    out.push_back(static_cast<char>(c));
+                }
+                break;
+        }
     }
     out.push_back('"');
     return out;
@@ -1085,12 +1370,36 @@ std::string floatStr(float v) {
     return buf;
 }
 
-std::string colorStr(const Color& c) {
+uint32_t resolveThemeRgb(const Color& color, const Theme& theme, int depth = 0) {
+    switch (color.kind()) {
+        case Color::kRgb:
+            return color.rgbValue();
+        case Color::kDefaultFg:
+            return depth < 4 ? resolveThemeRgb(theme.defaultFg, theme, depth + 1)
+                             : 0;
+        case Color::kDefaultBg:
+            return depth < 4 ? resolveThemeRgb(theme.defaultBg, theme, depth + 1)
+                             : 0;
+        case Color::kPalette: {
+            const Color& entry = theme.palette[color.index() & 0xFFu];
+            // A palette entry pointing at itself would recurse forever.
+            if (entry.kind() == Color::kPalette &&
+                entry.index() == color.index()) {
+                return 0;
+            }
+            return depth < 4 ? resolveThemeRgb(entry, theme, depth + 1) : 0;
+        }
+    }
+    return 0;
+}
+
+std::string colorStr(const Color& c, const Theme& theme) {
+    const uint32_t rgb = resolveThemeRgb(c, theme);
     char buf[16];
     std::snprintf(buf, sizeof(buf), "\"#%02x%02x%02x\"",
-                  static_cast<unsigned>((c.rgbValue() >> 16) & 0xFFu),
-                  static_cast<unsigned>((c.rgbValue() >> 8) & 0xFFu),
-                  static_cast<unsigned>(c.rgbValue() & 0xFFu));
+                  static_cast<unsigned>((rgb >> 16) & 0xFFu),
+                  static_cast<unsigned>((rgb >> 8) & 0xFFu),
+                  static_cast<unsigned>(rgb & 0xFFu));
     return buf;
 }
 
@@ -1264,17 +1573,40 @@ std::vector<std::pair<std::string, std::string>> Config::diff(
     if (themeFile != base.themeFile) {
         add("theme.file", quoteStr(themeFile));
     }
-    if (theme.defaultBg != base.theme.defaultBg) {
-        add("theme.background", colorStr(theme.defaultBg));
+    // Switching base theme (name/file) must emit the four base colours even
+    // when they happen to equal the snapshot: reload starts from the default
+    // preset, and "Custom" (empty name) has nothing else to restore them from.
+    const bool themeBaseChanged = themeName != base.themeName ||
+                                  themeFile != base.themeFile;
+    if (themeBaseChanged || theme.defaultBg != base.theme.defaultBg) {
+        add("theme.background", colorStr(theme.defaultBg, theme));
     }
-    if (theme.defaultFg != base.theme.defaultFg) {
-        add("theme.foreground", colorStr(theme.defaultFg));
+    if (themeBaseChanged || theme.defaultFg != base.theme.defaultFg) {
+        add("theme.foreground", colorStr(theme.defaultFg, theme));
     }
-    if (theme.cursor != base.theme.cursor) {
-        add("theme.cursor", colorStr(theme.cursor));
+    if (themeBaseChanged || theme.cursor != base.theme.cursor) {
+        add("theme.cursor", colorStr(theme.cursor, theme));
     }
-    if (theme.selection != base.theme.selection) {
-        add("theme.selection", colorStr(theme.selection));
+    if (themeBaseChanged || theme.selection != base.theme.selection) {
+        add("theme.selection", colorStr(theme.selection, theme));
+    }
+
+    // A preset/file switch must also rewrite the first 16 palette colours:
+    // otherwise an old explicit/imported palette keeps overriding the newly
+    // selected preset after reload. A changed custom palette needs the same
+    // treatment. Never emit all 256 entries; the index cube is derived.
+    bool paletteChanged = themeBaseChanged;
+    for (int i = 0; i < 16 && !paletteChanged; ++i) {
+        paletteChanged = theme.palette[i] != base.theme.palette[i];
+    }
+    if (paletteChanged) {
+        std::string palette = "[";
+        for (int i = 0; i < 16; ++i) {
+            if (i != 0) palette += ", ";
+            palette += colorStr(theme.palette[i], theme);
+        }
+        palette += "]";
+        add("theme.palette", std::move(palette));
     }
 
     return out;

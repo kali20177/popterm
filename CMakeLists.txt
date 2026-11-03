@@ -175,12 +175,31 @@ add_executable(popterm_config_tests
     src/app/Config.cpp
     src/core/Theme.cpp
     src/core/ThemeIO.cpp
+    src/core/Locale.cpp
     src/core/Log.cpp
 )
 target_include_directories(popterm_config_tests
     PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_compile_options(popterm_config_tests PRIVATE -Wall -Wextra)
+if(APPLE)
+    target_link_libraries(popterm_config_tests PRIVATE
+        "-framework CoreFoundation")
+endif()
 add_test(NAME popterm_config_tests COMMAND popterm_config_tests)
+
+# UI language resolution: explicit spellings, POSIX precedence, macOS prefs.
+add_executable(popterm_locale_tests
+    tests/test_locale.cpp
+    src/core/Locale.cpp
+)
+target_include_directories(popterm_locale_tests
+    PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_compile_options(popterm_locale_tests PRIVATE -Wall -Wextra)
+if(APPLE)
+    target_link_libraries(popterm_locale_tests PRIVATE
+        "-framework CoreFoundation")
+endif()
+add_test(NAME popterm_locale_tests COMMAND popterm_locale_tests)
 
 # Tab strip layout: widths, overflow and hit-testing.
 add_executable(popterm_tabbar_tests
@@ -191,6 +210,28 @@ target_include_directories(popterm_tabbar_tests
     PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_compile_options(popterm_tabbar_tests PRIVATE -Wall -Wextra)
 add_test(NAME popterm_tabbar_tests COMMAND popterm_tabbar_tests)
+
+# PTY spawn/terminate: exit status, bounded teardown and child reaping.
+add_executable(popterm_pty_tests
+    tests/test_pty.cpp
+    src/term/Pty.cpp
+    src/core/Log.cpp
+)
+target_include_directories(popterm_pty_tests
+    PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_compile_options(popterm_pty_tests PRIVATE -Wall -Wextra)
+add_test(NAME popterm_pty_tests COMMAND popterm_pty_tests)
+
+# IoThread: dup ownership and add/remove delivery isolation (no SDL).
+add_executable(popterm_io_tests
+    tests/test_io.cpp
+    src/term/IoThread.cpp
+    src/core/Log.cpp
+)
+target_include_directories(popterm_io_tests
+    PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_compile_options(popterm_io_tests PRIVATE -Wall -Wextra)
+add_test(NAME popterm_io_tests COMMAND popterm_io_tests)
 
 # Theme presets and theme-file import (Alacritty / Windows Terminal / iTerm2).
 add_executable(popterm_theme_tests
@@ -203,3 +244,9 @@ target_include_directories(popterm_theme_tests
     PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_compile_options(popterm_theme_tests PRIVATE -Wall -Wextra)
 add_test(NAME popterm_theme_tests COMMAND popterm_theme_tests)
+
+# CLI usage errors for --import-theme / --scheme (exit codes, no startup).
+add_test(NAME popterm_cli_tests
+    COMMAND ${CMAKE_COMMAND}
+        -DPOPTERM=$<TARGET_FILE:popterm>
+        -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_cli.cmake)

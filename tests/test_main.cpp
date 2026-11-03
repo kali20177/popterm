@@ -2,6 +2,7 @@
 #include <cstdio>
 #include <cstdlib>
 
+#include "app/AppInput.h"
 #include "core/Transition.h"
 
 using namespace pt;
@@ -122,6 +123,37 @@ void testCodepointWidth() {
     CHECK(codepointCellWidth(0x0007) == 0);   // BEL
 }
 
+void testInputHelpers() {
+    // Bindings fire on the physical press only, but a matched chord is always
+    // consumed: its auto-repeat must never leak into the shell. Unmatched keys
+    // keep their normal terminal repeat.
+    CHECK(bindingAllowed(false));
+    CHECK(!bindingAllowed(true));
+    CHECK(bindingConsumed(true, false));
+    CHECK(bindingConsumed(true, true));    // repeat of a bound chord: swallowed
+    CHECK(!bindingConsumed(false, false)); // unmatched: terminal input
+    CHECK(!bindingConsumed(false, true));  // unmatched repeat: terminal input
+
+    // The active tab always paints its cross, so a click there closes even
+    // without a fresh hover. An idle tab only closes when its cross was
+    // already hovered; otherwise the click activates it.
+    CHECK(tabBarClickCloses(3, 0, 3));   // active tab, no hover -> close
+    CHECK(tabBarClickCloses(3, 3, 0));   // idle tab, matching hover -> close
+    CHECK(tabBarClickCloses(3, 3, 3));   // active and hovered -> close
+    CHECK(!tabBarClickCloses(3, 0, 1));  // idle tab, no hover -> activate
+    CHECK(!tabBarClickCloses(3, 4, 1));  // hover belongs to another tab
+    CHECK(!tabBarClickCloses(0, 0, 0));  // no tab id -> never a close
+
+    // Context menu metrics are derived from the widest current label so a
+    // language switch cannot leave text overflowing the panel.
+    CHECK(contextMenuItemHeight(18) == 28);
+    CHECK(contextMenuItemHeight(10) == 26);
+    CHECK(contextMenuWidth(8, 40) == 64);   // 40 + 2*12 padding
+    CHECK(contextMenuWidth(8, 0) == 56);    // 4 cells * 8 px + padding
+    CHECK(contextMenuWidth(0, 10) == 34);   // degenerate cell width is 1
+    CHECK(contextMenuWidth(8, -5) == 56);   // negative label width is ignored
+}
+
 }  // namespace
 
 int main() {
@@ -132,6 +164,7 @@ int main() {
     testClampToScreen();
     testTransitionProgress();
     testCodepointWidth();
+    testInputHelpers();
 
     if (gFailures) {
         std::fprintf(stderr, "%d test(s) failed\n", gFailures);

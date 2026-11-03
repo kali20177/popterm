@@ -38,6 +38,13 @@ bool fillAddress(const std::string& path, sockaddr_un* addr, std::string* err) {
     return true;
 }
 
+// A listening socket must never leak into a spawned shell: the shell would
+// keep the IPC channel alive after popterm exits and could hold the path open.
+bool setCloexec(int fd) {
+    const int flags = ::fcntl(fd, F_GETFD, 0);
+    return flags >= 0 && ::fcntl(fd, F_SETFD, flags | FD_CLOEXEC) == 0;
+}
+
 // Writing to a closed peer raises SIGPIPE by default. The signal would kill the
 // whole terminal, so suppress it per socket where the platform requires it.
 void suppressSigPipe(int fd) {
@@ -104,6 +111,7 @@ bool SingleInstance::sendCommand(const std::string& path,
         logWarn("ipc: socket(): %s", std::strerror(errno));
         return false;
     }
+    (void)setCloexec(fd);
     suppressSigPipe(fd);
 
     if (::connect(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) !=
@@ -144,6 +152,7 @@ bool SingleInstance::probe(const std::string& path) {
 
     const int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
     if (fd < 0) return false;
+    (void)setCloexec(fd);
     suppressSigPipe(fd);
 
     const bool alive =
@@ -173,6 +182,8 @@ bool SingleInstance::listen(const std::string& path, std::string* err) {
         if (err) *err = std::string("socket(): ") + std::strerror(errno);
         return false;
     }
+    // Set before bind/listen so a failed later step cannot leak the socket.
+    (void)setCloexec(fd);
     suppressSigPipe(fd);
 
     if (::bind(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) !=
@@ -236,6 +247,7 @@ void SingleInstance::poll(const std::function<void(std::string_view)>& cb) {
         }
 
         suppressSigPipe(client);
+        (void)setCloexec(client);
         timeval timeout{};
         timeout.tv_sec = 0;
         timeout.tv_usec = 100 * 1000;

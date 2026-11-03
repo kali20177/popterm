@@ -10,6 +10,7 @@
 #include <cstring>
 #include <deque>
 #include <mutex>
+#include <set>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -22,6 +23,13 @@ namespace pt {
 namespace {
 
 constexpr size_t kReadSize = 64 * 1024;
+// A busy session is drained at most this much per wake so it cannot hold the
+// session mutex for an unbounded time.
+constexpr size_t kMaxDrainPerWake = 1024 * 1024;
+// On hang-up there is no more writer, so the rest of the buffered output must
+// be read before the exit event is queued. Use a much larger safety bound; if
+// it is ever hit the session stays polled and the next wake continues.
+constexpr size_t kMaxHangupDrainPerWake = 16 * 1024 * 1024;
 
 struct Session {
     int id = 0;
@@ -42,7 +50,12 @@ struct Core {
     std::thread thread;
     std::atomic<bool> running{false};
     std::mutex mutex;
+    // The IoThread owns a dup() of every master so a concurrent pty.close()
+    // on the main thread cannot pull the fd number out from under poll().
     std::vector<Session> sessions;
+    // Ids removed since their last add. Chunks queued before/around a removal
+    // are dropped in pump() so a stale wake cannot deliver another tab's data.
+    std::set<int> removed;
     std::deque<Chunk> chunks;
     std::deque<Exit> exits;
     int wakeRead = -1;
@@ -80,15 +93,25 @@ void enqueueChunk(Core& c, int id, const char* data, size_t len) {
     wakeCore(c);
 }
 
+bool isLiveLocked(const Core& c, int id, int fd) {
+    for (const Session& s : c.sessions) {
+        if (s.id == id && s.fd == fd) return true;
+    }
+    return false;
+}
+
 // Removes the session so the fd is not polled again, and reports the hangup
-// exactly once. Removing rather than flagging keeps the fd out of a poll set
-// that the main thread may already have closed.
+// exactly once. The dup is closed here (the IoThread owns it). Unlike
+// removeSession(), the id is *not* marked removed: the final output and the
+// exit event must still reach the app so the tab can close cleanly.
 void enqueueExit(Core& c, const Session& session) {
     bool found = false;
+    int fd = -1;
     {
         std::lock_guard<std::mutex> lock(c.mutex);
         for (auto it = c.sessions.begin(); it != c.sessions.end(); ++it) {
             if (it->id == session.id && it->fd == session.fd) {
+                fd = it->fd;
                 c.sessions.erase(it);
                 found = true;
                 break;
@@ -96,6 +119,7 @@ void enqueueExit(Core& c, const Session& session) {
         }
         if (found) c.exits.push_back(Exit{session.id, -1});
     }
+    if (fd >= 0) ::close(fd);
     if (found) wakeCore(c);
 }
 
@@ -135,28 +159,61 @@ void ioLoop(Core* core) {
             const short revents = pfds[i].revents;
             if (revents == 0) continue;
             const Session session = polled[i - 1];
+            const bool hangup =
+                (revents & (POLLHUP | POLLERR | POLLNVAL)) != 0;
 
+            // Validate and drain while holding the lock: removeSession() closes
+            // the dup, so the id/fd pair must still be live between the check
+            // and the read. Data is moved out and queued after unlocking.
+            std::string data;
+            bool live = false;
             bool eof = false;
-            if (revents & POLLIN) {
-                do {
-                    const ssize_t n =
-                        ::read(session.fd, buffer.data(), buffer.size());
-                    if (n > 0) {
-                        enqueueChunk(c, session.id, buffer.data(),
-                                     static_cast<size_t>(n));
-                        continue;
-                    }
-                    if (n == 0) {
-                        eof = true;
+            bool capped = false;
+            {
+                std::lock_guard<std::mutex> lock(c.mutex);
+                if (!isLiveLocked(c, session.id, session.fd)) continue;
+                live = true;
+                // On hang-up keep reading even when poll() did not also report
+                // POLLIN: bytes buffered before the peer closed must not be
+                // dropped. The small cap applies to ordinary POLLIN only; the
+                // hangup path uses a much larger bound and defers the exit
+                // event if it is ever hit, so no output can be lost.
+                if ((revents & POLLIN) || hangup) {
+                    const size_t cap = hangup ? kMaxHangupDrainPerWake
+                                              : kMaxDrainPerWake;
+                    for (;;) {
+                        const ssize_t n =
+                            ::read(session.fd, buffer.data(), buffer.size());
+                        if (n > 0) {
+                            data.append(buffer.data(), static_cast<size_t>(n));
+                            if (data.size() >= cap) {
+                                capped = true;
+                                break;
+                            }
+                            continue;
+                        }
+                        if (n == 0) {
+                            eof = true;
+                            break;
+                        }
+                        if (errno == EINTR) continue;
+                        if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+                        eof = true;  // EIO (Linux) once the child has exited
                         break;
                     }
-                    if (errno == EINTR) continue;
-                    if (errno == EAGAIN || errno == EWOULDBLOCK) break;
-                    eof = true;  // EIO (Linux) once the child has exited
-                    break;
-                } while (revents & (POLLHUP | POLLERR));
+                }
             }
-            if (revents & (POLLHUP | POLLERR | POLLNVAL)) eof = true;
+            if (!live) continue;
+            if (hangup && !eof && !capped) {
+                // The peer is gone and the drain hit EAGAIN without EOF: the
+                // session is finished even if read() never returned 0.
+                eof = true;
+            }
+            if (!data.empty()) {
+                enqueueChunk(c, session.id, data.data(), data.size());
+            }
+            // A capped hangup drain is not EOF: the session stays polled, so
+            // the next wake reads the remainder before the exit event.
             if (eof) enqueueExit(c, session);
         }
     }
@@ -211,38 +268,65 @@ void IoThread::stop() {
     wakeRead_ = -1;
 
     std::lock_guard<std::mutex> lock(c.mutex);
+    for (const Session& session : c.sessions) {
+        if (session.fd >= 0) ::close(session.fd);
+    }
     c.sessions.clear();
+    c.removed.clear();
 }
 
 void IoThread::addSession(int id, int fd) {
     if (!impl_ || fd < 0) return;
+
+    // The main thread may close/reuse its master at any time; poll the dup.
+    const int dupFd = ::dup(fd);
+    if (dupFd < 0) {
+        logWarn("IoThread: dup session %d failed: %s", id,
+                std::strerror(errno));
+        return;
+    }
+    const int fdFlags = ::fcntl(dupFd, F_GETFD, 0);
+    if (fdFlags >= 0) ::fcntl(dupFd, F_SETFD, fdFlags | FD_CLOEXEC);
+    const int statusFlags = ::fcntl(dupFd, F_GETFL, 0);
+    if (statusFlags >= 0) {
+        ::fcntl(dupFd, F_SETFL, statusFlags | O_NONBLOCK);
+    }
+
+    int oldFd = -1;
     {
         std::lock_guard<std::mutex> lock(impl_->mutex);
+        impl_->removed.erase(id);
         bool updated = false;
         for (Session& s : impl_->sessions) {
             if (s.id == id) {
-                s.fd = fd;
+                oldFd = s.fd;
+                s.fd = dupFd;
                 updated = true;
                 break;
             }
         }
-        if (!updated) impl_->sessions.push_back(Session{id, fd});
+        if (!updated) impl_->sessions.push_back(Session{id, dupFd});
     }
+    if (oldFd >= 0) ::close(oldFd);
     wakeCore(*impl_);
 }
 
 void IoThread::removeSession(int id) {
     if (!impl_) return;
+    int fd = -1;
     {
         std::lock_guard<std::mutex> lock(impl_->mutex);
+        impl_->removed.insert(id);
         for (auto it = impl_->sessions.begin(); it != impl_->sessions.end();
              ++it) {
             if (it->id == id) {
+                fd = it->fd;
                 impl_->sessions.erase(it);
                 break;
             }
         }
     }
+    if (fd >= 0) ::close(fd);
     wakeCore(*impl_);
 }
 
@@ -251,23 +335,37 @@ void IoThread::drainWake() {
     drainCore(*impl_);
 }
 
+size_t IoThread::pendingChunks() const {
+    if (!impl_) return 0;
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    return impl_->chunks.size();
+}
+
 void IoThread::pump(const DataFn& onData, const ExitFn& onExit) {
     std::deque<Chunk> chunks;
     std::deque<Exit> exits;
+    std::set<int> removed;
     {
         std::lock_guard<std::mutex> lock(impl_->mutex);
         chunks.swap(impl_->chunks);
         exits.swap(impl_->exits);
+        removed = impl_->removed;
     }
 
     if (onData) {
         for (const Chunk& chunk : chunks) {
+            // A chunk that was queued before removeSession() must not reach
+            // the tab that now lives under a different id.
+            if (removed.count(chunk.id) != 0) continue;
             onData(chunk.id,
                    std::string_view(chunk.data.data(), chunk.data.size()));
         }
     }
     if (onExit) {
-        for (const Exit& exit : exits) onExit(exit.id, exit.status);
+        for (const Exit& exit : exits) {
+            if (removed.count(exit.id) != 0) continue;
+            onExit(exit.id, exit.status);
+        }
     }
 }
 

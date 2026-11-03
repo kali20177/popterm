@@ -24,6 +24,8 @@ struct Config {
     // when colours are customised so the 16-colour palette survives reloads);
     // `themeFile` optionally loads a whole scheme from an external file. Both
     // are applied before explicit [theme]/[colors.*] values, which override.
+    // A successfully loaded file clears `themeName` and is the only way
+    // `themeFile` becomes non-empty; a failed file leaves it empty.
     std::string themeName = "catppuccin-mocha";
     std::string themeFile;
 
@@ -79,13 +81,15 @@ struct Config {
     static std::string defaultPath();
 
     // Missing file is not an error: returns defaults and leaves err empty.
-    // Parse errors are reported in err and defaults are kept.
+    // Invalid entries are recorded in err (line-prefixed, maybe several) and
+    // skipped; every valid entry still applies. A bad value is never applied
+    // partially.
     static Config load(const std::string& path, std::string* err);
 
     // Rewrites only the given "section.key" entries in an existing TOML file,
-    // preserving comments, ordering and unknown keys. Missing keys/sections
-    // are appended; values must already be TOML-rendered. Used by the
-    // settings panel.
+    // preserving comments (including inline comments), ordering, line endings
+    // and unknown keys. Missing keys/sections are appended; values must already
+    // be TOML-rendered. Used by the settings panel and --import-theme.
     static bool patchFile(
         const std::string& path,
         const std::vector<std::pair<std::string, std::string>>& updates,

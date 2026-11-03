@@ -358,11 +358,14 @@ struct Renderer::Impl {
                              float rightLimit, float baseline,
                              const SDL_FColor& color) {
             const int maxW = static_cast<int>(rightLimit - left);
-            if (maxW <= 0 || text.empty()) return;
+            // One cell is the smallest useful label: without room for it a
+            // truncated label could only be an ellipsis spilling over the
+            // close reserve, so draw nothing.
+            if (maxW < cellW || text.empty()) return;
             const size_t fit = tabTextFit(text, cellW, maxW);
             const bool cut = fit < text.size();
             const size_t shown =
-                cut ? tabTextFit(text, cellW, std::max(0, maxW - cellW)) : fit;
+                cut ? tabTextFit(text, cellW, maxW - cellW) : fit;
             const std::string prefix = text.substr(0, shown);
             const char* p = prefix.data();
             size_t remaining = prefix.size();
@@ -375,7 +378,9 @@ struct Renderer::Impl {
                 addGlyph(px, baseline, cp, 0, w * cellW, color);
                 px += static_cast<float>(w * cellW);
             }
-            if (cut) addGlyph(px, baseline, 0x2026u, 0, cellW, color);
+            if (cut && px + static_cast<float>(cellW) <= rightLimit) {
+                addGlyph(px, baseline, 0x2026u, 0, cellW, color);
+            }
         };
 
         for (const TabBarItem& item : bar.items) {
@@ -401,10 +406,12 @@ struct Renderer::Impl {
                 item.active ? fg
                             : (item.hovered ? mix(bg, fg, 0.88f) : dimText);
 
-            constexpr float kTabPadX = 10.0f;
-            constexpr float kCloseReserve = 20.0f;
-            drawLabel(item.title, x0 + kTabPadX, x1 - kTabPadX - kCloseReserve,
-                      baseline, textColor);
+            // The layout owns the close reserve: the label area ends before
+            // the cross, so an ellipsis can never paint over it.
+            const float textX0 = static_cast<float>(item.textRect.x);
+            const float textX1 =
+                textX0 + static_cast<float>(item.textRect.w);
+            drawLabel(item.title, textX0, textX1, baseline, textColor);
 
             if (item.showClose) {
                 const float cx0 = static_cast<float>(item.closeRect.x);
@@ -750,7 +757,7 @@ void Renderer::draw(const ScreenView& screen, int windowW, int windowH,
     }
 
     // Inline context menu, drawn above everything else.
-    if (menu && menu->w > 0 && menu->h > 0) {
+    if (menu && menu->w > 0 && menu->h > 0 && menu->itemHeight > 0) {
         const SDL_FColor bg = toFColor(resolveRgb(d.theme.defaultBg, d.theme));
         const SDL_FColor fg = toFColor(resolveRgb(d.theme.defaultFg, d.theme));
         auto mix = [](const SDL_FColor& a, const SDL_FColor& b, float t) {
@@ -775,10 +782,18 @@ void Renderer::draw(const ScreenView& screen, int windowW, int windowH,
         d.addSolidQuad(x0, y0, x0 + 1.0f, y1, border);
         d.addSolidQuad(x1 - 1.0f, y0, x1, y1, border);
 
-        auto drawLabel = [&](const std::string& label, float left, float top,
+        auto drawLabel = [&](const std::string& label, float left,
+                             float rightLimit, float top,
                              const SDL_FColor& color) {
-            const char* p = label.data();
-            size_t remaining = label.size();
+            const int maxW = static_cast<int>(rightLimit - left);
+            if (maxW < cw || label.empty()) return;
+            const size_t fit = tabTextFit(label, cw, maxW);
+            const bool cut = fit < label.size();
+            const size_t shown =
+                cut ? tabTextFit(label, cw, maxW - cw) : fit;
+            const std::string prefix = label.substr(0, shown);
+            const char* p = prefix.data();
+            size_t remaining = prefix.size();
             float px = left;
             while (remaining > 0) {
                 const Uint32 cp = SDL_StepUTF8(&p, &remaining);
@@ -788,9 +803,13 @@ void Renderer::draw(const ScreenView& screen, int windowW, int windowH,
                 d.addGlyph(px, top + ascent, cp, 0, w * cw, color);
                 px += static_cast<float>(w * cw);
             }
+            if (cut && px + static_cast<float>(cw) <= rightLimit) {
+                d.addGlyph(px, top + ascent, 0x2026u, 0, cw, color);
+            }
         };
 
         const float itemLeft = x0 + 12.0f;
+        const float itemRight = x1 - 12.0f;
         const std::string labels[] = {menu->copyLabel, menu->pasteLabel,
                                       menu->settingsLabel};
         const int itemCount =
@@ -799,6 +818,11 @@ void Renderer::draw(const ScreenView& screen, int windowW, int windowH,
             const bool enabled = i == 0 ? menu->copyEnabled : true;
             const float iy = y0 + static_cast<float>(kMenuPadding) +
                              static_cast<float>(i * menu->itemHeight);
+            // A clamped (very small) window may cut the panel short; never
+            // paint a row outside it.
+            if (iy < y0 || iy + static_cast<float>(menu->itemHeight) > y1) {
+                continue;
+            }
             if (i == menu->hovered && enabled) {
                 SDL_FColor hl =
                     toFColor(resolveRgb(d.theme.selection, d.theme));
@@ -812,7 +836,8 @@ void Renderer::draw(const ScreenView& screen, int windowW, int windowH,
                 iy + (static_cast<float>(menu->itemHeight) -
                       static_cast<float>(ch)) *
                          0.5f;
-            drawLabel(labels[i], itemLeft, textTop, enabled ? fg : disabled);
+            drawLabel(labels[i], itemLeft, itemRight, textTop,
+                      enabled ? fg : disabled);
         }
     }
 

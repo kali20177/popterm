@@ -23,11 +23,14 @@ struct TabBarItem {
     int id = 0;
     std::string title;
     Rect rect;       // whole tab, including the close button area
-    Rect closeRect;  // hit area for the close cross
+    Rect textRect;   // label area; always ends before the close reserve
+    Rect closeRect;  // hit area for the close cross; zero-sized if too narrow
     bool active = false;
     bool hovered = false;
     bool closeHovered = false;
-    bool showClose = false;  // draw the cross (layout always reserves room)
+    // Draw the cross. Layout reserves closeRect whenever the tab is wide
+    // enough, even for inactive tabs (so hovering does not shift the label).
+    bool showClose = false;
 };
 
 struct TabBarOverlay {
@@ -48,6 +51,9 @@ struct TabBarHitResult {
 
 // Auto height when [tabs] height = 0.
 constexpr int kTabBarMinHeight = 28;
+// A configured height below this cannot hold the icons and the close cross;
+// the app promotes it so the strip stays usable.
+constexpr int kTabBarEffectiveMinHeight = 20;
 constexpr int kTabBarTabMinWidth = 70;
 constexpr int kTabBarTabMaxWidth = 220;
 

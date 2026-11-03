@@ -6,6 +6,7 @@
 // keeps the first implementation obviously correct.
 #pragma once
 
+#include <cstddef>
 #include <functional>
 #include <string>
 #include <string_view>
@@ -27,6 +28,8 @@ public:
     bool start(std::string* err);
     void stop();
 
+    // Dups `fd` (FD_CLOEXEC, non-blocking); the caller keeps ownership of the
+    // original. removeSession()/stop() close the duplicate.
     void addSession(int id, int fd);
     void removeSession(int id);
 
@@ -37,6 +40,10 @@ public:
     // Main-thread consumption. Moves pending chunks out under the lock, then
     // invokes the callbacks without holding it.
     void pump(const DataFn& onData, const ExitFn& onExit);
+
+    // Number of chunks queued by the I/O thread but not yet moved out by
+    // pump(). Diagnostic/test helper; the app itself only uses pump().
+    size_t pendingChunks() const;
 
 private:
     struct Impl;
