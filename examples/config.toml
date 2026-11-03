@@ -1,0 +1,68 @@
+# Local test configuration for popterm.
+[app]
+prewarm = true
+hide_on_focus_loss = false
+# false: an exited shell only hides the popup; the resident process (and the
+# global hotkey) stays alive, and the next summon starts a fresh shell.
+# true: exiting the shell quits popterm entirely, like closing a terminal window.
+quit_on_shell_exit = false
+# Grace period before hiding after focus loss, so clicking the desktop or
+# another window does not make the terminal vanish instantly. 0 = immediate.
+hide_delay_ms = 120
+
+[window]
+placement = "dropdown-top"
+width = 900
+height = 420
+margin = 8
+screen_padding = 16
+opacity = 1.0
+always_on_top = true
+animate = true
+duration_ms = 220
+ease = "outcubic"
+# macOS only: rounded corners make the window transparent outside the radius.
+# Linux compositors handle rounding and shadows themselves.
+corner_radius = 10
+shadow = true
+
+[font]
+# Nerd Font icons (Powerline/devicons/Font Awesome) need a patched font.
+# Point this at a Nerd Font **Mono** file; empty uses the system monospace.
+# path = "/Users/you/Library/Fonts/JetBrainsMonoNerdFontMono-Regular.ttf"
+size = 14
+line_height = 1.05
+
+[keys]
+hotkey = "ctrl+alt+grave"
+# Keybindings use the same syntax as the global hotkey (core/Hotkey.h).
+# An empty string disables a binding. Defaults are super+c/super+v on macOS
+# and ctrl+shift+c/ctrl+shift+v elsewhere.
+scroll_up = "ctrl+shift+up"
+scroll_down = "ctrl+shift+down"
+page_up = "shift+pageup"
+page_down = "shift+pagedown"
+scroll_top = "ctrl+shift+home"
+scroll_bottom = "ctrl+shift+end"
+copy = "super+c"
+paste = "super+v"
+# Opens the settings panel (also available from the right-click menu and
+# `popterm --settings`).
+settings = "super+comma"
+
+[term]
+shell = "/bin/zsh"
+# Scrollback budget in bytes; 0 disables history. Lines are stored with
+# trailing blanks trimmed, so this is a cap rather than a line count.
+scrollback_bytes = 8388608
+# Default cursor; a full-screen application's DECSCUSR overrides it.
+cursor_style = "block"   # block | underline | bar
+cursor_blink = true
+bell = "visual"          # visual | audible | off
+
+[misc]
+padding = 10
+
+[theme]
+background = "#1e1e2e"
+foreground = "#cdd6f4"
