@@ -183,6 +183,9 @@ struct App::Impl {
     uint64_t blinkNextMs_ = 0;
 
     std::string windowTitle_ = "popterm";
+    // Resolved once per config apply; auto-detection on macOS allocates a
+    // CFLocale, so it must not run per frame/per tab.
+    UiLanguage uiLanguage_ = UiLanguage::English;
 
     Bindings bindings_{};
 
@@ -336,6 +339,7 @@ int App::Impl::run(std::string_view initialCommand) {
 
     std::string err;
     cfg_ = Config::load(Config::defaultPath(), &err);
+    uiLanguage_ = resolveUiLanguage(cfg_.language);
     if (!err.empty()) {
         // Invalid entries fall back to their defaults; a broken file must never
         // keep the terminal from starting.
@@ -950,8 +954,7 @@ TabBarOverlay App::Impl::buildTabBar(int windowWidth) const {
         info.id = tab.id;
         info.title =
             tab.title.empty()
-                ? std::string(tr(resolveUiLanguage(cfg_.language), "Shell ",
-                                 "终端 ")) +
+                ? std::string(tr(uiLanguage_, "Shell ", "终端 ")) +
                       std::to_string(tab.number)
                 : tab.title;
         info.active = i == active_;
@@ -1440,8 +1443,7 @@ void App::Impl::syncTitle() {
     const Tab* tab = activeTab();
     const std::string title =
         tab ? (tab->title.empty()
-                   ? std::string(tr(resolveUiLanguage(cfg_.language), "Shell ",
-                                    "终端 ")) +
+                   ? std::string(tr(uiLanguage_, "Shell ", "终端 ")) +
                          std::to_string(tab->number)
                    : tab->title)
             : "popterm";
@@ -1763,7 +1765,7 @@ void App::Impl::refreshContextMenuLayout() {
     if (!menuOpen_) return;
     const int cw = std::max(1, renderer_.cellWidth());
     const int ch = std::max(1, renderer_.cellHeight());
-    const UiLanguage lang = resolveUiLanguage(cfg_.language);
+    const UiLanguage lang = uiLanguage_;
     const int widest = std::max(
         {tabTextWidth(tr(lang, "Copy", "复制"), cw),
          tabTextWidth(tr(lang, "Paste", "粘贴"), cw),
@@ -2110,9 +2112,10 @@ void App::Impl::applySettings() {
 }
 
 void App::Impl::applyConfig(Config next) {
-    const UiLanguage oldLanguage = resolveUiLanguage(cfg_.language);
+    const UiLanguage oldLanguage = uiLanguage_;
     cfg_ = std::move(next);
     const UiLanguage newLanguage = resolveUiLanguage(cfg_.language);
+    uiLanguage_ = newLanguage;
 
     for (const std::unique_ptr<Tab>& tab : tabs_) {
         if (!tab->engine) continue;
@@ -2305,7 +2308,7 @@ void App::Impl::renderFrame() {
             menuOverlay.itemHeight = menuItemH_;
             menuOverlay.hovered = menuHover_;
             menuOverlay.copyEnabled = hasSelection();
-            const UiLanguage lang = resolveUiLanguage(cfg_.language);
+            const UiLanguage lang = uiLanguage_;
             menuOverlay.copyLabel = tr(lang, "Copy", "复制");
             menuOverlay.pasteLabel = tr(lang, "Paste", "粘贴");
             menuOverlay.settingsLabel = tr(lang, "Settings", "设置");
