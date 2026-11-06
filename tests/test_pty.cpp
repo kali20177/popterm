@@ -241,9 +241,10 @@ void testEnvPathResolvesShell() {
 void testTerminateDoesNotBlock() {
     Pty pty;
     std::string err;
-    CHECK(pty.spawn(exitOptions("trap '' HUP; while :; do sleep 0.05; done"),
+    CHECK(pty.spawn(exitOptions("trap '' HUP; echo ready; exec sleep 30"),
                     &err));
     CHECK(err.empty());
+    CHECK(readUntil(pty, "ready", 2000));
     const int pid = pty.pid();
     CHECK(pid > 0);
 

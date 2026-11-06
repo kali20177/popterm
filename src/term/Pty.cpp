@@ -1,4 +1,5 @@
-// Linux needs _GNU_SOURCE for posix_spawn_file_actions_addchdir_np().
+// Linux needs _GNU_SOURCE for posix_openpt()/grantpt()/ptsname() and the
+// closefrom file action used by spawnViaHelper().
 #if defined(__linux__) && !defined(_GNU_SOURCE)
 #define _GNU_SOURCE 1
 #endif
@@ -46,8 +47,8 @@ constexpr char kExecFailed = 2;
 constexpr char kChdirFailed = 3;
 constexpr char kSlaveFailed = 4;
 constexpr char kSessionFailed = 5;
-constexpr int kReadyTimeoutMs = 1000;
-constexpr int kExecTimeoutMs = 1000;
+constexpr int kReadyTimeoutMs = 500;
+constexpr int kExecTimeoutMs = 500;
 
 // Set in the helper's environment until runPtyHelper() removes it before
 // exec'ing the shell. If a binary that links Pty forgets to dispatch the
@@ -350,10 +351,19 @@ bool spawnViaHelper(int master, const char* slaveName,
     if (rc == 0 && ready[1] != kReadyFd) {
         rc = ::posix_spawn_file_actions_addclose(&fa, ready[1]);
     }
+#if defined(POSIX_SPAWN_CLOEXEC_DEFAULT)
+    // macOS: close every descriptor except the readiness pipe, so the helper
+    // (and then the shell) cannot inherit unrelated app fds.
+    if (rc == 0) rc = ::posix_spawn_file_actions_addinherit_np(&fa, kReadyFd);
+#elif defined(__GLIBC__) && defined(__GLIBC_PREREQ) && \
+    __GLIBC_PREREQ(2, 34)
+    // glibc: the readiness fd is 3; close everything above it at exec.
+    if (rc == 0) rc = ::posix_spawn_file_actions_addclosefrom_np(&fa, 4);
+#endif
 
-    // The reaper blocks SIGCHLD process-wide. The shell must start with an
-    // empty mask (masks survive exec) or job control never sees child exits;
-    // reset dispositions a launcher may have ignored as well.
+    // A launcher may have blocked signals (the mask survives exec) or left
+    // some ignored; the shell needs an empty mask and default dispositions for
+    // job control. The reaper itself does not touch the process signal mask.
     sigset_t empty;
     sigemptyset(&empty);
     sigset_t defaults;
@@ -365,9 +375,11 @@ bool spawnViaHelper(int master, const char* slaveName,
     if (rc == 0) rc = ::posix_spawnattr_setsigmask(&attr, &empty);
     if (rc == 0) rc = ::posix_spawnattr_setsigdefault(&attr, &defaults);
     if (rc == 0) {
-        rc = ::posix_spawnattr_setflags(&attr,
-                                        POSIX_SPAWN_SETSIGMASK |
-                                            POSIX_SPAWN_SETSIGDEF);
+        short spawnFlags = POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF;
+#if defined(POSIX_SPAWN_CLOEXEC_DEFAULT)
+        spawnFlags |= POSIX_SPAWN_CLOEXEC_DEFAULT;
+#endif
+        rc = ::posix_spawnattr_setflags(&attr, spawnFlags);
     }
     if (rc == 0) {
         rc = ::posix_spawn(pid, self.c_str(), &fa, &attr,
@@ -425,6 +437,14 @@ bool isPtyHelperInvocation(int argc, char** argv) {
 // shell replaces this process via execve(), so the parent's pid stays valid.
 int runPtyHelper(int argc, char** argv) {
     if (argc < 7 || std::string_view(argv[5]) != "--") return 127;
+
+    // fd 3 must be the private readiness pipe. A manual invocation (or a
+    // caller that passed a different descriptor) must not write into it.
+    struct stat readyStat {};
+    if (::fstat(kReadyFd, &readyStat) != 0 || !S_ISFIFO(readyStat.st_mode)) {
+        return 127;
+    }
+
     const char* slaveName = argv[2];
     const char* cwd = argv[3];
     const char* exePath = argv[4];
@@ -458,8 +478,13 @@ int runPtyHelper(int argc, char** argv) {
     ::unsetenv(kHelperDepthEnv);
 
     // Close the report pipe on exec so the parent sees EOF = exec succeeded.
+    // Without CLOEXEC the parent would time out and kill a healthy shell.
     const int fdFlags = ::fcntl(kReadyFd, F_GETFD, 0);
-    if (fdFlags >= 0) ::fcntl(kReadyFd, F_SETFD, fdFlags | FD_CLOEXEC);
+    if (fdFlags < 0 ||
+        ::fcntl(kReadyFd, F_SETFD, fdFlags | FD_CLOEXEC) != 0) {
+        helperReport(kReadyFd, kExecFailed);
+        return 127;
+    }
 
     std::vector<char*> args;
     args.reserve(static_cast<size_t>(argc - 6) + 1);
@@ -486,6 +511,10 @@ bool Pty::spawn(const PtyOptions& options, std::string* err) {
         }
         return false;
     }
+
+    // Every child is reaped on this thread; start it lazily for embedders that
+    // did not do so during startup. Idempotent and cheap.
+    ChildReaper::instance().start();
 
     const int master = ::posix_openpt(O_RDWR | O_NOCTTY | O_CLOEXEC);
     if (master < 0) {
@@ -567,8 +596,8 @@ void Pty::close() {
         ::close(master_);
         master_ = -1;
     }
-    // The child is reaped via tryReap()/terminate(); blocking here would
-    // freeze the UI.
+    // The child is still reaped by ChildReaper (waitpid(-1)); closing the
+    // master only hangs up the terminal. It is not signalled here.
 }
 
 void Pty::terminate() {
@@ -611,24 +640,8 @@ bool Pty::resize(int cols, int rows) {
 int Pty::tryReap() {
     if (pid_ <= 0) return -1;
     const int code = ChildReaper::instance().takeStatus(pid_);
-    if (code >= 0) {
-        pid_ = -1;
-        return code;
-    }
-
-    // EOF can arrive before the reaper has consumed the SIGCHLD. One
-    // non-blocking wait keeps the exit-status log exact without blocking.
-    int status = 0;
-    const pid_t r = ::waitpid(pid_, &status, WNOHANG);
-    if (r == pid_) {
-        pid_ = -1;
-        return normalizeWaitStatus(status);
-    }
-    if (r < 0 && errno == ECHILD) {
-        // Already reaped by the reaper; its status lands in the map next tick.
-        return -1;
-    }
-    return -1;  // still running
+    if (code >= 0) pid_ = -1;
+    return code;
 }
 
 }  // namespace pt

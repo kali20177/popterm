@@ -3,6 +3,7 @@
 // Not a CTest target: it prints timings so the previous fork-based spawn and
 // the posix_spawn helper can be compared by compiling the same file against
 // both source trees.
+#include <poll.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -125,7 +126,27 @@ std::vector<SpawnSample> benchSpawn(int count, bool churn) {
     return samples;
 }
 
-std::vector<TermSample> benchTerminate(int count, const char* line) {
+// Reads the master until `needle` appears (or timeout). Used to make sure the
+// child installed its signal handlers before teardown starts.
+void readUntil(Pty& pty, const char* needle, int timeoutMs) {
+    const int fd = pty.fd();
+    if (fd < 0) return;
+    std::string out;
+    char buffer[512];
+    const double start = nowMs();
+    while (nowMs() - start < timeoutMs) {
+        struct pollfd pfd {fd, POLLIN, 0};
+        const int ready = ::poll(&pfd, 1, 20);
+        if (ready <= 0) continue;
+        const ssize_t n = ::read(fd, buffer, sizeof(buffer));
+        if (n <= 0) continue;
+        out.append(buffer, static_cast<size_t>(n));
+        if (out.find(needle) != std::string::npos) return;
+    }
+}
+
+std::vector<TermSample> benchTerminate(int count, const char* line,
+                                       bool waitReady) {
     std::vector<TermSample> samples;
     samples.reserve(static_cast<size_t>(count));
     for (int i = 0; i < count; ++i) {
@@ -135,6 +156,7 @@ std::vector<TermSample> benchTerminate(int count, const char* line) {
             std::fprintf(stderr, "spawn failed: %s\n", err.c_str());
             continue;
         }
+        if (waitReady) readUntil(pty, "ready", 2000);
         const int pid = pty.pid();
         const double start = nowMs();
         pty.terminate();
@@ -188,12 +210,15 @@ int main(int argc, char** argv) {
 #endif
 
     std::printf("popterm_bench_pty\n");
+    // Warm up dyld / page cache so the first measured phase is not penalised.
+    (void)benchSpawn(3, false);
     printSpawn("spawn", benchSpawn(20, false));
     printSpawn("spawn_multithreaded", benchSpawn(20, true));
-    printTerminate("terminate_running", benchTerminate(10, "sleep 30"));
+    printTerminate("terminate_running", benchTerminate(10, "sleep 30", false));
     printTerminate("terminate_hup_ignored",
                    benchTerminate(5,
-                                  "trap '' HUP; while :; do sleep 0.05; done"));
+                                  "trap '' HUP; echo ready; exec sleep 30",
+                                  true));
 
 #if POPTERM_HAS_REAPER
     std::printf("reaped_total=%llu\n",

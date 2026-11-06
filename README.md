@@ -369,7 +369,7 @@ src/platform  macOS (Carbon/AppKit) and Linux (X11/portal) shims
 |---|---|
 | binary | ~1.4 MB (SDL3/FreeType dynamic; ImGui is statically linked) |
 | physical footprint | ~23 MB idle before the settings panel is ever opened; ~27 MB with a full 8 MB scrollback and fallback fonts; while the panel is open it adds the ~25 MB ImGui CJK atlas, which is released again when the panel closes |
-| threads | 2 (main + I/O) |
+| threads | 3 (main + I/O + child reaper) |
 | cold start (`POPTERM_BENCH`, warm caches) | ~140–160 ms to first frame: SDL init ~85–105 ms, window+renderer ~22–32 ms, PTY+fonts+engine ~5–8 ms |
 | SDL floor (same machine, blank window, no terminal) | ~95–120 ms |
 | wake-up latency | ~12–23 ms to first frame; "fully visible" ~235–245 ms including the 200 ms animation |
@@ -379,6 +379,25 @@ Cold start is essentially the SDL3/Cocoa floor: there is only ~5–10 ms of
 terminal-specific work left to remove. A very first launch after a rebuild also
 pays about 1 s of code-signature validation (`SDL_Init` alone shows ~740 ms),
 so benchmark warm-cache runs, not the first one.
+
+### PTY spawn and tab teardown
+
+`popterm_bench_pty` measures the spawn and teardown paths without SDL
+(`cmake --build build --target popterm_bench_pty`, then run it). Numbers below
+are 3 runs, `-O3`, same machine; the "before" column was compiled from
+`c1b36c6` (the commit before the re-exec helper):
+
+| phase | before (`fork`, blocking) | after (helper + reaper) |
+|---|---|---|
+| spawn (mean) | 2.85 ms | 4.22 ms |
+| spawn with a concurrent allocating thread | 1.77 ms | 3.02 ms |
+| close tab, child exits on SIGHUP | 10.9 ms UI block | 0.02 ms |
+| close tab, child ignores SIGHUP | 174.4 ms UI block | 0.04 ms (reaped off-thread at ~171 ms) |
+
+The helper costs ~1.4 ms per spawn (one extra exec). It buys the removal of
+`fork()` from a multithreaded process and a controlling terminal without the
+Darwin file-action ordering trap. Tab close no longer blocks the UI; the 150 ms
+SIGHUP grace and SIGKILL escalation happen on the reaper thread.
 
 ### Startup vs other terminals
 

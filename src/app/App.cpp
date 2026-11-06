@@ -668,8 +668,10 @@ void App::Impl::cleanup() {
         if (tab->engine) tab->engine->shutdown();
     }
     tabs_.clear();
-    // Every shell was handed to the reaper above; kill and reap what is left
-    // before the process exits so no child outlives the terminal.
+    // Every tab shell was handed to the reaper above. stop() gives pending
+    // SIGKILLs their grace (bounded), force-kills the rest and reaps them.
+    // Children closed via Pty::close() are not tracked here, but the reaper's
+    // waitpid(-1) still collects them once they exit.
     ChildReaper::instance().stop();
     active_ = 0;
     wc_.shutdown();

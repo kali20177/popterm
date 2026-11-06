@@ -225,6 +225,19 @@ target_include_directories(popterm_pty_tests
 target_compile_options(popterm_pty_tests PRIVATE -Wall -Wextra)
 add_test(NAME popterm_pty_tests COMMAND popterm_pty_tests)
 
+# A binary that deliberately omits the helper dispatch: the recursion guard
+# must turn that into one clear spawn failure instead of a process bomb.
+add_executable(popterm_pty_nodispatch
+    tests/pty_nodispatch.cpp
+    src/term/Pty.cpp
+    src/term/ChildReaper.cpp
+    src/core/Log.cpp
+)
+target_include_directories(popterm_pty_nodispatch
+    PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_compile_options(popterm_pty_nodispatch PRIVATE -Wall -Wextra)
+add_test(NAME popterm_pty_nodispatch COMMAND popterm_pty_nodispatch)
+
 # IoThread: dup ownership and add/remove delivery isolation (no SDL).
 add_executable(popterm_io_tests
     tests/test_io.cpp
