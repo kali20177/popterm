@@ -61,5 +61,6 @@
 | 优先级 | 事项 | 验收 |
 |---|---|---|
 | P0（已完成） | 版本号单一来源；依赖清单 | `--version`、Info.plist、CMake 一致；`docs/dependencies.md` 存在 |
-| P1 | `[app] config_version` + 迁移骨架；IPC `hello` 握手 | 旧配置可加载；新旧二进制握手失败时给出 `--restart` 提示 |
+| P1a（已完成） | IPC `hello` 握手（protocol 1） | 旧 daemon 只回 `ok` 时 `--show/--toggle/--settings/--reload` 提示 `--restart`；`quit/hide` 不受影响 |
+| P1b | `[app] config_version` + 迁移骨架 | 旧配置可加载并迁移；迁移前备份 `config.toml.bak` |
 | P2 | CI 矩阵；签名/公证 + `.dmg`/`.deb`；可选 Sparkle | 三平台构建通过；安装包可回退 |

@@ -21,9 +21,22 @@ public:
     //   macOS: $TMPDIR/popterm-$UID.sock
     static std::string defaultPath();
 
+    // Wire protocol version spoken over the socket. Bump it whenever a new
+    // command or reply could be misread by an older daemon.
+    static constexpr int kProtocolVersion = 1;
+
+    // The full hello reply: "popterm <version> protocol <n>".
+    static std::string helloResponse();
+
     // Connects, sends one line, waits briefly for "ok" and returns true if the
     // running instance accepted the command.
     static bool sendCommand(const std::string& path, std::string_view command);
+
+    // Asks a running instance for its hello line. Returns false when nobody is
+    // listening, the reply times out, or an older daemon answers "ok" instead
+    // of naming a protocol version.
+    static bool queryProtocol(const std::string& path, std::string* version,
+                              int* protocol);
 
     // True when a process is listening on `path`.
     static bool probe(const std::string& path);

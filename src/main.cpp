@@ -213,6 +213,26 @@ int main(int argc, char** argv) {
     // launch of --toggle / --show. After --restart the command belongs to this
     // new process (e.g. --restart --settings must still open the panel).
     if (!restart && !command.empty()) {
+        // A newly built binary must never push new commands into a daemon that
+        // speaks an older protocol: ask `hello` first and refuse on a missing
+        // or different version. `quit` and `hide` stay ungated so an old
+        // daemon can still be shut down or hidden.
+        const bool handshake = command == "show" || command == "toggle" ||
+                               command == "settings" || command == "reload";
+        if (handshake && pt::SingleInstance::probe(socketPath)) {
+            std::string version;
+            int protocol = 0;
+            if (!pt::SingleInstance::queryProtocol(socketPath, &version,
+                                                   &protocol) ||
+                protocol != pt::SingleInstance::kProtocolVersion) {
+                std::fprintf(stderr,
+                             "popterm: running instance is %s (protocol %d); "
+                             "run popterm --restart\n",
+                             version.empty() ? "unknown" : version.c_str(),
+                             protocol);
+                return 1;
+            }
+        }
         if (pt::SingleInstance::sendCommand(socketPath, command)) return 0;
         if (command == "hide" || command == "reload" || command == "quit") {
             // Nothing running: nothing to do.

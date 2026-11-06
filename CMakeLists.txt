@@ -94,6 +94,7 @@ set(POPTERM_SOURCES
     src/render/FontProviderFreeType.cpp
     src/app/App.cpp
     src/app/Config.cpp
+    src/app/TerminalSession.cpp
     src/app/WindowController.cpp
     src/app/SingleInstance.cpp
     src/ui/SettingsWindow.cpp
@@ -240,6 +241,33 @@ target_include_directories(popterm_pty_tests
     PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_compile_options(popterm_pty_tests PRIVATE -Wall -Wextra)
 add_test(NAME popterm_pty_tests COMMAND popterm_pty_tests)
+
+# TerminalSession: PTY + engine + IoThread aggregate and ordered teardown.
+add_executable(popterm_session_tests
+    tests/test_session.cpp
+    src/app/TerminalSession.cpp
+    src/term/Pty.cpp
+    src/term/ChildReaper.cpp
+    src/term/IoThread.cpp
+    src/term/VTermEngine.cpp
+    src/core/Log.cpp
+)
+target_include_directories(popterm_session_tests
+    PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(popterm_session_tests PRIVATE vterm PkgConfig::SDL3)
+target_compile_options(popterm_session_tests PRIVATE -Wall -Wextra)
+add_test(NAME popterm_session_tests COMMAND popterm_session_tests)
+
+# SingleInstance IPC: hello handshake, protocol negotiation, legacy rejection.
+add_executable(popterm_ipc_tests
+    tests/test_ipc.cpp
+    src/app/SingleInstance.cpp
+    src/core/Log.cpp
+)
+target_include_directories(popterm_ipc_tests
+    PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_compile_options(popterm_ipc_tests PRIVATE -Wall -Wextra)
+add_test(NAME popterm_ipc_tests COMMAND popterm_ipc_tests)
 
 # A binary that deliberately omits the helper dispatch: the recursion guard
 # must turn that into one clear spawn failure instead of a process bomb.

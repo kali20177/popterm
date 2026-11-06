@@ -16,6 +16,7 @@
 #include "app/AppInput.h"
 #include "app/Config.h"
 #include "app/SingleInstance.h"
+#include "app/TerminalSession.h"
 #include "app/WindowController.h"
 #include "core/GridGeometry.h"
 #include "core/Hotkey.h"
@@ -94,15 +95,9 @@ constexpr const char* kDefaultPrevTabKey = "ctrl+shift+tab";
 
 }  // namespace
 
-// One terminal session: its own PTY, screen engine and shell process.
-struct Tab {
-    int id = 0;          // IoThread session id (also the tab's identity)
-    int number = 1;      // stable "Shell N" fallback label
-    Pty pty;
-    std::unique_ptr<VTermEngine> engine;
-    std::string title;   // last OSC 0/2 title, empty until the shell sets one
-    bool gotOutput = false;
-};
+// A tab is one terminal session. The aggregate owns the PTY, the engine and
+// the shell lifecycle; the alias keeps the tab-bar vocabulary local to App.
+using Tab = TerminalSession;
 
 struct App::Impl {
     struct Bindings {
@@ -136,7 +131,7 @@ struct App::Impl {
     SingleInstance single_{};
 
     // Terminal sessions. The active one owns the visible grid, focus and IME.
-    std::vector<std::unique_ptr<Tab>> tabs_;
+    std::vector<std::unique_ptr<TerminalSession>> tabs_;
     size_t active_ = 0;
     int nextTabId_ = 1;
     int nextShellNumber_ = 1;
@@ -247,8 +242,7 @@ struct App::Impl {
     VTermEngine& engine();
     Tab* tabById(int id);
     int tabIndexById(int id) const;
-    std::unique_ptr<Tab> spawnTabProcess(int cols, int rows);
-    bool initTabEngine(Tab& tab);
+    std::unique_ptr<TerminalSession> newSession(int cols, int rows);
     void addTab();
     void closeTab(size_t index);
     void activateTab(size_t index);
@@ -350,7 +344,7 @@ int App::Impl::run(std::string_view initialCommand) {
     // child only sees a provisional 100x30 window. app.prewarm = false defers
     // the spawn to the first summon instead.
     if (cfg_.prewarm) {
-        std::unique_ptr<Tab> first = spawnTabProcess(100, 30);
+        std::unique_ptr<TerminalSession> first = newSession(100, 30);
         if (!first) return 1;
         tabs_.push_back(std::move(first));
         active_ = 0;
@@ -427,8 +421,9 @@ int App::Impl::run(std::string_view initialCommand) {
     contentSize(&contentW, &contentH);
     updateLogicalPresentation(contentW, contentH);
 
-    err.clear();
-    if (!tabs_.empty() && !initTabEngine(*tabs_[0])) return fail();
+    // The prewarmed session was created at a provisional 100x30 grid before
+    // the font metrics existed; apply the real grid now.
+    if (!tabs_.empty()) resizeTabs();
     benchStage("engine");
 
     err.clear();
@@ -439,13 +434,6 @@ int App::Impl::run(std::string_view initialCommand) {
         return fail();
     }
     ioStarted_ = true;
-    if (!tabs_.empty()) {
-        auto added = io_.addSession(tabs_[0]->id, tabs_[0]->pty.fd());
-        if (!added) {
-            logWarn("io session attach failed: %s",
-                    added.error().message.c_str());
-        }
-    }
 
     platform_ = createPlatform();
     if (!platform_) {
@@ -473,8 +461,8 @@ int App::Impl::run(std::string_view initialCommand) {
     benchStage("ipc+hotkey");
 
     wc_.onShown = [this]() {
-        if (Tab* tab = activeTab(); tab && tab->engine) {
-            tab->engine->markAllDirty();
+        if (Tab* tab = activeTab()) {
+            tab->engine().markAllDirty();
         }
         resetCursorBlink();
         dirty_ = true;
@@ -525,9 +513,9 @@ int App::Impl::run(std::string_view initialCommand) {
         io_.pump(
             [this](int session, std::string_view data) {
                 Tab* tab = tabById(session);
-                if (!tab || !tab->engine) return;
-                if (!tab->gotOutput) {
-                    tab->gotOutput = true;
+                if (!tab) return;
+                if (!tab->gotOutput()) {
+                    tab->markGotOutput();
                     if (benchEnabled_ && !promptLogged_) {
                         promptLogged_ = true;
                         logInfo("bench: shell prompt %.1f ms after start",
@@ -535,7 +523,7 @@ int App::Impl::run(std::string_view initialCommand) {
                                     1e6);
                     }
                 }
-                tab->engine->feed(data);
+                tab->feed(data);
                 if (tab == activeTab()) dirty_ = true;
             },
             [this](int session, int status) {
@@ -545,7 +533,7 @@ int App::Impl::run(std::string_view initialCommand) {
                 // The child usually exited by the time its pty reports EOF;
                 // report the real code when it can be reaped, otherwise say
                 // "ended" instead of fabricating a status.
-                const int exitCode = tabs_[index]->pty.tryReap();
+                const int exitCode = tabs_[index]->pty().tryReap();
                 if (exitCode >= 0) {
                     logInfo("pty session %d ended (status %d)", session,
                             exitCode);
@@ -569,7 +557,7 @@ int App::Impl::run(std::string_view initialCommand) {
 
         bool rang = false;
         for (const std::unique_ptr<Tab>& tab : tabs_) {
-            if (tab->engine && tab->engine->takeBellCount() > 0) rang = true;
+            if (tab->engine().takeBellCount() > 0) rang = true;
         }
         if (rang) {
             switch (cfg_.bell) {
@@ -601,11 +589,11 @@ int App::Impl::run(std::string_view initialCommand) {
 
         const Tab* activeTabPtr = activeTab();
         if (pendingShow_) {
-            if (!activeTabPtr || !activeTabPtr->engine) {
+            if (!activeTabPtr) {
                 // The session vanished (or never initialised): the deadline
                 // must not pop an empty window.
                 pendingShow_ = false;
-            } else if (activeTabPtr->gotOutput ||
+            } else if (activeTabPtr->gotOutput() ||
                        nowMs >= pendingShowDeadlineMs_) {
                 pendingShow_ = false;
                 wc_.show();
@@ -621,8 +609,8 @@ int App::Impl::run(std::string_view initialCommand) {
         const bool onScreen = wc_.isVisible() || wc_.isAnimating();
         if (!settingsOpen_) updateTextInputArea();
         if (!settingsOpen_ && onScreen && wc_.isVisible() && focused_ &&
-            activeTabPtr && activeTabPtr->engine &&
-            activeTabPtr->engine->modes().cursorBlink) {
+            activeTabPtr &&
+            activeTabPtr->engine().modes().cursorBlink) {
             if (nowMs >= blinkNextMs_) {
                 cursorOn_ = !cursorOn_;
                 blinkNextMs_ = nowMs + 500;
@@ -658,8 +646,7 @@ void App::Impl::cleanup() {
         ioStarted_ = false;
     }
     for (const std::unique_ptr<Tab>& tab : tabs_) {
-        tab->pty.terminate();
-        if (tab->engine) tab->engine->shutdown();
+        tab->close();
     }
     tabs_.clear();
     // Every tab shell was handed to the reaper above. stop() gives pending
@@ -709,84 +696,57 @@ const Tab* App::Impl::activeTab() const {
     return active_ < tabs_.size() ? tabs_[active_].get() : nullptr;
 }
 
-VTermEngine& App::Impl::engine() { return *tabs_[active_]->engine; }
+VTermEngine& App::Impl::engine() { return tabs_[active_]->engine(); }
 
 Tab* App::Impl::tabById(int id) {
     for (const std::unique_ptr<Tab>& tab : tabs_) {
-        if (tab->id == id) return tab.get();
+        if (tab->id() == id) return tab.get();
     }
     return nullptr;
 }
 
 int App::Impl::tabIndexById(int id) const {
     for (size_t i = 0; i < tabs_.size(); ++i) {
-        if (tabs_[i]->id == id) return static_cast<int>(i);
+        if (tabs_[i]->id() == id) return static_cast<int>(i);
     }
     return -1;
 }
 
-// Spawns a shell; the engine is attached once the renderer (and therefore the
-// font metrics) exists. The first tab does this before SDL_Init so the shell
-// can warm up while SDL and the window are created.
-std::unique_ptr<Tab> App::Impl::spawnTabProcess(int cols, int rows) {
-    auto tab = std::make_unique<Tab>();
-    tab->id = nextTabId_++;
-    tab->number = nextShellNumber_++;
+// Spawns a shell and its engine. The first tab does this before SDL_Init so
+// the shell can warm up while SDL and the window are created.
+std::unique_ptr<TerminalSession> App::Impl::newSession(int cols, int rows) {
+    // Ids and labels are consumed even when creation fails, so a failed spawn
+    // never makes a later tab reuse a number the user already saw.
+    const int id = nextTabId_++;
+    const int number = nextShellNumber_++;
 
-    PtyOptions options;
-    options.shell = cfg_.shell;
+    TerminalSessionOptions options;
+    options.pty.shell = cfg_.shell;
+    options.pty.cols = cols;
+    options.pty.rows = rows;
     options.cols = cols;
     options.rows = rows;
+    options.scrollbackBytes = cfg_.scrollbackBytes;
+    options.cursorShape = cfg_.cursorShape;
+    options.cursorBlink = cfg_.cursorBlink;
 
-    auto spawned = tab->pty.spawn(options);
-    if (!spawned) {
-        logError("pty spawn failed: %s", spawned.error().message.c_str());
+    auto created = TerminalSession::create(id, number, options, io_);
+    if (!created) {
+        logError("terminal session %d create failed: %s", id,
+                 created.error().message.c_str());
         return nullptr;
     }
-    return tab;
+    return std::move(*created);
 }
 
-bool App::Impl::initTabEngine(Tab& tab) {
-    std::string err;
-    tab.engine = std::make_unique<VTermEngine>();
-    tab.engine->setCursorDefaults(cfg_.cursorShape, cfg_.cursorBlink);
-    Tab* target = &tab;
-    if (!tab.engine->init(
-            cols_, rows_,
-            [target](std::string_view bytes) { target->pty.write(bytes); },
-            &err)) {
-        logError("terminal engine init failed: %s", err.c_str());
-        tab.engine.reset();
-        return false;
-    }
-    tab.engine->setScrollbackLimit(
-        static_cast<size_t>(std::max(0, cfg_.scrollbackBytes)));
-    if (!tab.pty.resize(cols_, rows_)) {
-        logWarn("pty resize to %dx%d failed", cols_, rows_);
-    }
-    if (ioStarted_) {
-        auto added = io_.addSession(tab.id, tab.pty.fd());
-        if (!added) {
-            logWarn("io session attach failed: %s",
-                    added.error().message.c_str());
-        }
-    }
-    return true;
-}
-
-// New tab from a bar click or a shortcut: spawn, attach, switch to it.
+// New tab from a bar click or a shortcut: create, attach, switch to it.
 void App::Impl::addTab() {
-    std::unique_ptr<Tab> tab = spawnTabProcess(cols_, rows_);
+    std::unique_ptr<TerminalSession> tab = newSession(cols_, rows_);
     if (!tab) return;
-    if (!initTabEngine(*tab)) {
-        logError("terminal engine init failed; discarding the new shell");
-        tab->pty.terminate();
-        return;
-    }
 
     Tab* previous = activeTab();
-    if (focused_ && previous && previous->engine) {
-        previous->engine->focusEvent(false);
+    if (focused_ && previous) {
+        previous->engine().focusEvent(false);
     }
     tabs_.push_back(std::move(tab));
     active_ = tabs_.size() - 1;
@@ -796,27 +756,24 @@ void App::Impl::addTab() {
     clearTabBarHover();
     resetClickState();
     resetCursorBlink();
-    if (focused_ && tabs_.back()->engine) tabs_.back()->engine->focusEvent(true);
+    if (focused_) tabs_.back()->engine().focusEvent(true);
     dirty_ = true;
-    logInfo("tab %d created (shell %d)", tabs_[active_]->id,
-            tabs_[active_]->number);
+    logInfo("tab %d created (shell %d)", tabs_[active_]->id(),
+            tabs_[active_]->number());
 }
 
 void App::Impl::closeTab(size_t index) {
     if (index >= tabs_.size()) return;
-    const int id = tabs_[index]->id;
+    const int id = tabs_[index]->id();
     const bool wasActive = index == active_;
 
     if (focused_ && wasActive) {
-        Tab* closing = tabs_[index].get();
-        if (closing->engine) closing->engine->focusEvent(false);
+        tabs_[index]->engine().focusEvent(false);
     }
 
-    io_.removeSession(id);
-    // Close the pty, hang up the shell (and its process group) and reap it:
+    // Engine shutdown, detach from the I/O thread, hang up and reap the shell:
     // erasing the tab must not leave a zombie behind.
-    tabs_[index]->pty.terminate();
-    if (tabs_[index]->engine) tabs_[index]->engine->shutdown();
+    tabs_[index]->close();
     tabs_.erase(tabs_.begin() + static_cast<std::ptrdiff_t>(index));
 
     if (tabs_.empty()) {
@@ -847,7 +804,7 @@ void App::Impl::closeTab(size_t index) {
         hideWindow();
     } else if (focused_ && wasActive) {
         Tab* current = activeTab();
-        if (current && current->engine) current->engine->focusEvent(true);
+        if (current) current->engine().focusEvent(true);
     }
 }
 
@@ -855,8 +812,8 @@ void App::Impl::activateTab(size_t index) {
     if (index >= tabs_.size() || index == active_) return;
 
     Tab* previous = activeTab();
-    if (focused_ && previous && previous->engine) {
-        previous->engine->focusEvent(false);
+    if (focused_ && previous) {
+        previous->engine().focusEvent(false);
     }
     active_ = index;
     clearSelection();
@@ -869,7 +826,7 @@ void App::Impl::activateTab(size_t index) {
     inputAreaX_ = inputAreaY_ = inputAreaW_ = inputAreaH_ = -1;
     if (focused_) {
         Tab* current = activeTab();
-        if (current && current->engine) current->engine->focusEvent(true);
+        if (current) current->engine().focusEvent(true);
     }
     dirty_ = true;
 }
@@ -877,19 +834,14 @@ void App::Impl::activateTab(size_t index) {
 // The popup may outlive its last shell: create a fresh tab on the next summon.
 bool App::Impl::ensureTab() {
     if (!tabs_.empty()) return true;
-    std::unique_ptr<Tab> tab = spawnTabProcess(cols_, rows_);
+    std::unique_ptr<TerminalSession> tab = newSession(cols_, rows_);
     if (!tab) return false;
-    if (!initTabEngine(*tab)) {
-        logError("terminal engine init failed; discarding the lazy shell");
-        tab->pty.terminate();
-        return false;
-    }
     tabs_.push_back(std::move(tab));
     active_ = 0;
     resetCursorBlink();
     dirty_ = true;
-    logInfo("tab %d created (shell %d, lazy)", tabs_.front()->id,
-            tabs_.front()->number);
+    logInfo("tab %d created (shell %d, lazy)", tabs_.front()->id(),
+            tabs_.front()->number());
     return true;
 }
 
@@ -913,10 +865,9 @@ void App::Impl::resetClickState() {
 
 void App::Impl::resizeTabs() {
     for (const std::unique_ptr<Tab>& tab : tabs_) {
-        if (tab->engine) tab->engine->resize(cols_, rows_);
-        if (!tab->pty.resize(cols_, rows_)) {
+        if (!tab->resize(cols_, rows_)) {
             logWarn("pty resize to %dx%d failed for tab %d", cols_, rows_,
-                    tab->id);
+                    tab->id());
         }
     }
 }
@@ -957,12 +908,12 @@ TabBarOverlay App::Impl::buildTabBar(int windowWidth) const {
     for (size_t i = 0; i < tabs_.size(); ++i) {
         const Tab& tab = *tabs_[i];
         TabInfo info;
-        info.id = tab.id;
+        info.id = tab.id();
         info.title =
-            tab.title.empty()
+            tab.title().empty()
                 ? std::string(tr(uiLanguage_, "Shell ", "终端 ")) +
-                      std::to_string(tab.number)
-                : tab.title;
+                      std::to_string(tab.number())
+                : tab.title();
         info.active = i == active_;
         infos.push_back(std::move(info));
     }
@@ -1077,7 +1028,7 @@ bool App::Impl::handleTabBarButton(const SDL_Event& event) {
                 const int index = tabIndexById(hit.tabId);
                 if (index < 0) return true;
                 const int activeId =
-                    active_ < tabs_.size() ? tabs_[active_]->id : 0;
+                    active_ < tabs_.size() ? tabs_[active_]->id() : 0;
                 if (tabBarClickCloses(hit.tabId, closeIdBefore, activeId)) {
                     closeTab(static_cast<size_t>(index));
                 } else {
@@ -1419,9 +1370,8 @@ void App::Impl::syncTitle() {
     // Background tabs can rename themselves too: their labels must follow.
     bool labelsChanged = false;
     for (const std::unique_ptr<Tab>& tab : tabs_) {
-        if (!tab->engine) continue;
-        if (tab->engine->title() != tab->title) {
-            tab->title = tab->engine->title();
+        if (tab->engine().title() != tab->title()) {
+            tab->setTitle(tab->engine().title());
             labelsChanged = true;
         }
     }
@@ -1429,10 +1379,10 @@ void App::Impl::syncTitle() {
 
     const Tab* tab = activeTab();
     const std::string title =
-        tab ? (tab->title.empty()
+        tab ? (tab->title().empty()
                    ? std::string(tr(uiLanguage_, "Shell ", "终端 ")) +
-                         std::to_string(tab->number)
-                   : tab->title)
+                         std::to_string(tab->number())
+                   : tab->title())
             : "popterm";
     if (title == windowTitle_) return;
     windowTitle_ = title;
@@ -1698,9 +1648,9 @@ void App::Impl::clearPreedit() {
 void App::Impl::updateTextInputArea() {
     if (!window_) return;
     const Tab* tab = activeTab();
-    const bool hasCursor = tab && tab->engine;
+    const bool hasCursor = tab != nullptr;
     const CursorState cur =
-        hasCursor ? tab->engine->cursor() : CursorState{};
+        hasCursor ? tab->engine().cursor() : CursorState{};
     const bool show =
         hasCursor && wc_.isVisible() && focused_ && cur.visible;
 
@@ -1820,8 +1770,8 @@ void App::Impl::handleEvent(const SDL_Event& event) {
                 break;
             case SDL_EVENT_WINDOW_FOCUS_GAINED:
                 focused_ = true;
-                if (Tab* tab = activeTab(); tab && tab->engine) {
-                    tab->engine->focusEvent(true);
+                if (Tab* tab = activeTab()) {
+                    tab->engine().focusEvent(true);
                 }
                 if (!SDL_TextInputActive(window_) &&
                     !SDL_StartTextInput(window_)) {
@@ -1831,8 +1781,8 @@ void App::Impl::handleEvent(const SDL_Event& event) {
                 break;
             case SDL_EVENT_WINDOW_FOCUS_LOST:
                 focused_ = false;
-                if (Tab* tab = activeTab(); tab && tab->engine) {
-                    tab->engine->focusEvent(false);
+                if (Tab* tab = activeTab()) {
+                    tab->engine().focusEvent(false);
                 }
                 clearPreedit();
                 dirty_ = true;
@@ -2104,10 +2054,9 @@ void App::Impl::applyConfig(Config next) {
     uiLanguage_ = newLanguage;
 
     for (const std::unique_ptr<Tab>& tab : tabs_) {
-        if (!tab->engine) continue;
-        tab->engine->setScrollbackLimit(
+        tab->engine().setScrollbackLimit(
             static_cast<size_t>(std::max(0, cfg_.scrollbackBytes)));
-        tab->engine->setCursorDefaults(cfg_.cursorShape, cfg_.cursorBlink);
+        tab->engine().setCursorDefaults(cfg_.cursorShape, cfg_.cursorBlink);
     }
     loadBindings();
     clearSelection();
@@ -2150,7 +2099,7 @@ void App::Impl::applyConfig(Config next) {
     }
 
     for (const std::unique_ptr<Tab>& tab : tabs_) {
-        if (tab->engine) tab->engine->markAllDirty();
+        tab->engine().markAllDirty();
     }
     dirty_ = true;
 }
@@ -2169,11 +2118,11 @@ void App::Impl::showWindow() {
     // re-source their config), so wait for that first output, capped so a
     // silent command cannot keep the window hidden.
     const Tab* tab = activeTab();
-    if (!tab || !tab->engine) {
+    if (!tab) {
         pendingShow_ = false;
         return;
     }
-    if (!tab->gotOutput) {
+    if (!tab->gotOutput()) {
         pendingShow_ = true;
         pendingShowDeadlineMs_ = SDL_GetTicks() + kPromptWaitMs;
         return;
@@ -2268,8 +2217,7 @@ void App::Impl::renderFrame() {
     // no session at all: draw the background first, then the settings panel,
     // instead of returning before it.
     Tab* active = activeTab();
-    VTermEngine* term =
-        (active && active->engine) ? active->engine.get() : nullptr;
+    VTermEngine* term = active ? &active->engine() : nullptr;
 
     if (term) {
         const SelRange selRange = selection();

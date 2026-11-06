@@ -86,7 +86,7 @@ thread.join();
 | fd 手动 close、错误路径泄漏 | RAII / 单一所有权 | `core/UniqueFd.h` + `Pty`/`IoThread`/`ChildReaper` | 已完成 |
 | `bool + std::string*` 易忽略 | Result / 显式失败 | `core/Result.h` + `Pty`/`IoThread` | 已完成 |
 | 线程退出靠原子变量与手工 join | 协作式取消（stop_token） | `IoThread`、`ChildReaper` | 已完成 |
-| `Tab` 是字段袋、int id 路由 | 聚合根 / 会话所有权 | `TerminalSession` | Phase 2 |
+| `Tab` 是字段袋、int id 路由 | 聚合根 / 会话所有权 | `TerminalSession` | 已完成（Wave 2；IoThread 仍按 int id 派发） |
 | 尺寸/网格四处推导 | 值对象 | `GridGeometry` + `std::mdspan`/`span` | 已完成（Wave 1） |
 | App 事件循环里的鼠标状态机 | 状态机 | `InputRouter` | Phase 3 |
 | 可见性策略分散、时间直接读 SDL | 状态机 + 适配器 | `PresentationController` + `WindowController` 适配器 | Phase 3 |
@@ -99,7 +99,7 @@ thread.join();
 | # | 候选 | 阶段 | 说明 |
 |---|---|---|---|
 | 1 | GridGeometry（布局值对象） | **已完成（Wave 1）** | 纯算术、可单测，已删掉三处重算和两个死函数 |
-| 2 | TerminalSession | Phase 2 | 第二个做；牵动 App/IoThread，单独一轮 |
+| 2 | TerminalSession | **已完成（Wave 2）** | 已替换 Tab 字段袋；IoThread 仍按 int id 派发，channel 化留作后续 |
 | 3 | InputRouter | Phase 3 | 鼠标状态机与 swallow 规则收拢 |
 | 4 | PresentationController | Phase 3 | 可见性状态机 + SDL 适配器 |
 | 5 | TextPainter / overlay painters | Phase 3 | Renderer 拆成组合式 painter |
@@ -113,23 +113,34 @@ helper 会引入第二个打包产物和版本匹配问题，收益主要是接�
 二进制、或打包流程允许附带 helper 时再重新评估。
 
 
-## Phase 2 预览：TerminalSession
+## 已落地：TerminalSession（Wave 2）
 
 ```cpp
+struct TerminalSessionOptions {
+    PtyOptions pty;
+    int cols, rows, scrollbackBytes, cursorShape;
+    bool cursorBlink;
+};
+
 class TerminalSession {
 public:
     static Result<std::unique_ptr<TerminalSession>> create(
-        const PtyOptions&, IoThread&);
+        int id, int number, const TerminalSessionOptions&, IoThread&);
     void close();                 // 有序 teardown：engine → io → pty
+    bool resize(int cols, int rows);
     int id() const;
-private:
-    Pty pty_;
-    std::unique_ptr<VTermEngine> engine_;
+    int number() const;
+    Pty& pty();
+    VTermEngine& engine();
+    void feed(std::string_view);
+    // title/gotOutput accessors
 };
 ```
 
-`IoThread` 按 session 句柄/channel 派发，不再用全局 int id + `removed` set 补偿。回调捕获 session 的
-弱句柄而不是裸 `Tab*`；`std::function` 仍可用，因为生命周期由句柄保证。
+App 不再直接拼 Pty + engine + io 注册；`Tab` 只是 `TerminalSession` 的别名。`IoThread` 目前仍按
+int id 派发，并用全局 `removed` set 抑制 stale 投递；下一步可以把它换成 session channel/handle，
+把 id 彻底收进 session。回调仍用 `std::function`（`std::move_only_function` 在 Apple libc++ 缺失），
+生命周期由 session 拥有 engine 保证。
 
 ## 已落地：GridGeometry（Wave 1）
 
@@ -154,9 +165,9 @@ App 在 resize 时算一次，`WindowController` 和 `Renderer` 只消费 `gridT
 
 ## 验证
 
-- `build`：13/13 通过（新增 `popterm_grid_tests`）
-- `build-asan`（ASan + UBSan，`UBSAN_OPTIONS=halt_on_error=1`）：13/13
-- `build-ubsan`（`-fsanitize=undefined -fno-sanitize-recover=all`）：13/13
+- `build`：15/15 通过（新增 `popterm_grid_tests`、`popterm_session_tests`、`popterm_ipc_tests`）
+- `build-asan`（ASan + UBSan，`UBSAN_OPTIONS=halt_on_error=1`）：15/15
+- `build-ubsan`（`-fsanitize=undefined -fno-sanitize-recover=all`）：15/15
 - `popterm_bench_pty`：spawn ~4 ms；关 tab UI 调用 ~0.04 ms，SIGKILL 回收在 reaper 线程（~172 ms）
-- 实机 `--restart --show`：提示符出现在网格左上角，`--quit` 正常退出
+- 实机 `--restart --show` → `--show`（协议握手通过）→ `--quit`：全部退出 0，无残留
 - `Pty` move 后源对象不再误杀子进程；`UniqueFd` 覆盖 readiness/wake/session/master 四类 fd
