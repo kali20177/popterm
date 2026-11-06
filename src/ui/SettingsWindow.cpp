@@ -28,32 +28,10 @@ void copyTo(char* dst, size_t cap, const std::string& src) {
     dst[n] = '\0';
 }
 
-ImVec4 colorOf(const Color& c, const Theme& theme, int depth = 0) {
-    switch (c.kind()) {
-        case Color::kRgb: {
-            const uint32_t v = c.rgbValue();
-            return ImVec4(static_cast<float>((v >> 16) & 0xFF) / 255.0f,
-                          static_cast<float>((v >> 8) & 0xFF) / 255.0f,
-                          static_cast<float>(v & 0xFF) / 255.0f, 1.0f);
-        }
-        case Color::kPalette:
-            if (depth < 4) {
-                return colorOf(theme.palette[c.index() & 0xFFu], theme,
-                               depth + 1);
-            }
-            break;
-        case Color::kDefaultFg:
-            if (depth < 4) {
-                return colorOf(theme.defaultFg, theme, depth + 1);
-            }
-            break;
-        case Color::kDefaultBg:
-            if (depth < 4) {
-                return colorOf(theme.defaultBg, theme, depth + 1);
-            }
-            break;
-    }
-    return ImVec4(1, 1, 1, 1);
+ImVec4 toImVec4(uint32_t v) {
+    return ImVec4(static_cast<float>((v >> 16) & 0xFF) / 255.0f,
+                  static_cast<float>((v >> 8) & 0xFF) / 255.0f,
+                  static_cast<float>(v & 0xFF) / 255.0f, 1.0f);
 }
 
 ImVec4 mix(const ImVec4& a, const ImVec4& b, float t) {
@@ -67,10 +45,10 @@ ImVec4 withAlpha(ImVec4 c, float alpha) {
 }
 
 void applyStyle(const Theme& theme) {
-    const ImVec4 bg = colorOf(theme.defaultBg, theme);
-    const ImVec4 fg = colorOf(theme.defaultFg, theme);
-    const ImVec4 accent = colorOf(theme.cursor, theme);
-    const ImVec4 selection = colorOf(theme.selection, theme);
+    const ImVec4 bg = toImVec4(theme.resolve(theme.defaultBg));
+    const ImVec4 fg = toImVec4(theme.resolve(theme.defaultFg));
+    const ImVec4 accent = toImVec4(theme.resolve(theme.cursor));
+    const ImVec4 selection = toImVec4(theme.resolve(theme.selection));
     const ImVec4 frame = mix(bg, fg, 0.08f);
     const ImVec4 frameHover = mix(bg, fg, 0.16f);
     const ImVec4 panel = mix(bg, fg, 0.03f);

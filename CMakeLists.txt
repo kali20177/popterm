@@ -84,6 +84,7 @@ set(POPTERM_SOURCES
     src/core/ThemeIO.cpp
     src/core/Locale.cpp
     src/core/Hotkey.cpp
+    src/core/GridGeometry.cpp
     src/term/VTermEngine.cpp
     src/term/Pty.cpp
     src/term/ChildReaper.cpp
@@ -275,6 +276,16 @@ target_include_directories(popterm_theme_tests
     PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_compile_options(popterm_theme_tests PRIVATE -Wall -Wextra)
 add_test(NAME popterm_theme_tests COMMAND popterm_theme_tests)
+
+# Grid layout arithmetic: cell fitting, content size, hit-test clamping.
+add_executable(popterm_grid_tests
+    tests/test_grid.cpp
+    src/core/GridGeometry.cpp
+)
+target_include_directories(popterm_grid_tests
+    PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_compile_options(popterm_grid_tests PRIVATE -Wall -Wextra)
+add_test(NAME popterm_grid_tests COMMAND popterm_grid_tests)
 
 # CLI usage errors for --import-theme / --scheme (exit codes, no startup).
 add_test(NAME popterm_cli_tests

@@ -45,25 +45,8 @@ void printUsage() {
         "  POPTERM_LOG      log level: 0=error 1=warn 2=info 3=debug\n");
 }
 
-uint32_t resolveRgb(const pt::Color& color, const pt::Theme& theme) {
-    switch (color.kind()) {
-        case pt::Color::kRgb:
-            return color.rgbValue();
-        case pt::Color::kDefaultFg:
-            return theme.defaultFg.rgbValue();
-        case pt::Color::kDefaultBg:
-            return theme.defaultBg.rgbValue();
-        case pt::Color::kPalette: {
-            const pt::Color& entry = theme.palette[color.index() & 0xFFu];
-            return entry.kind() == pt::Color::kPalette ? 0xFFFFFFu
-                                                       : resolveRgb(entry, theme);
-        }
-    }
-    return 0xFFFFFFu;
-}
-
 std::string hexColor(const pt::Color& color, const pt::Theme& theme) {
-    const uint32_t rgb = resolveRgb(color, theme);
+    const uint32_t rgb = theme.resolve(color);
     char buffer[16];
     std::snprintf(buffer, sizeof(buffer), "\"#%02x%02x%02x\"",
                   static_cast<unsigned>((rgb >> 16) & 0xFF),

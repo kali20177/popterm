@@ -9,6 +9,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "core/GridGeometry.h"
 #include "core/Types.h"
 #include "render/GlyphAtlas.h"
 #include "render/FontProvider.h"
@@ -20,24 +21,6 @@ namespace pt {
 namespace {
 
 constexpr int kMaxQuads = 8192;
-
-uint32_t resolveRgb(const Color& c, const Theme& theme, int depth = 0) {
-    switch (c.kind()) {
-        case Color::kRgb:
-            return c.rgbValue();
-        case Color::kPalette:
-            if (depth >= 4) return 0xFFFFFFu;
-            return resolveRgb(theme.palette[c.index()], theme, depth + 1);
-        case Color::kDefaultFg:
-            if (depth >= 4) return 0xFFFFFFu;
-            return resolveRgb(theme.defaultFg, theme, depth + 1);
-        case Color::kDefaultBg:
-            if (depth >= 4) return 0x000000u;
-            return resolveRgb(theme.defaultBg, theme, depth + 1);
-        default:
-            return 0xFFFFFFu;
-    }
-}
 
 SDL_FColor toFColor(uint32_t rgb) {
     return SDL_FColor{static_cast<float>((rgb >> 16) & 0xFFu) / 255.0f,
@@ -334,8 +317,8 @@ struct Renderer::Impl {
     // and hit-testing can never disagree.
     void drawTabBar(const TabBarOverlay& bar, int windowW, int cellW, int cellH,
                     float ascent) {
-        const SDL_FColor bg = toFColor(resolveRgb(theme.defaultBg, theme));
-        const SDL_FColor fg = toFColor(resolveRgb(theme.defaultFg, theme));
+        const SDL_FColor bg = toFColor(theme.resolve(theme.defaultBg));
+        const SDL_FColor fg = toFColor(theme.resolve(theme.defaultFg));
         auto mix = [](const SDL_FColor& a, const SDL_FColor& b, float t) {
             return SDL_FColor{a.r + (b.r - a.r) * t,
                               a.g + (b.g - a.g) * t,
@@ -346,7 +329,7 @@ struct Renderer::Impl {
         const SDL_FColor hoverBg = mix(bg, fg, 0.13f);
         const SDL_FColor dimText = mix(bg, fg, 0.42f);
         const SDL_FColor iconColor = mix(bg, fg, 0.72f);
-        SDL_FColor accent = toFColor(resolveRgb(theme.cursor, theme));
+        SDL_FColor accent = toFColor(theme.resolve(theme.cursor));
         accent = mix(accent, fg, 0.20f);
 
         const float fullW = static_cast<float>(windowW);
@@ -545,32 +528,6 @@ int Renderer::cellHeight() const {
 }
 
 
-int Renderer::widthForCols(int cols) const {
-    const int cw = cellWidth();
-    if (cols <= 0 || cw <= 0) return 0;
-    return cols * cw;
-}
-
-int Renderer::heightForRows(int rows) const {
-    const int ch = cellHeight();
-    if (rows <= 0 || ch <= 0) return 0;
-    return rows * ch;
-}
-
-int Renderer::colsForWidth(int px) const {
-    const int cw = cellWidth();
-    if (cw <= 0) return 1;
-    const int cols = px / cw;
-    return cols < 1 ? 1 : cols;
-}
-
-int Renderer::rowsForHeight(int px) const {
-    const int ch = cellHeight();
-    if (ch <= 0) return 1;
-    const int rows = px / ch;
-    return rows < 1 ? 1 : rows;
-}
-
 void Renderer::draw(const ScreenView& screen, int windowW, int windowH,
                     int padding, bool focused, const SelRange* selection,
                     bool cursorVisible, const PreeditOverlay* preedit,
@@ -592,7 +549,7 @@ void Renderer::draw(const ScreenView& screen, int windowW, int windowH,
     d.indices.clear();
 
     // Opaque base layer so areas outside the grid never keep stale pixels.
-    const SDL_FColor base = toFColor(resolveRgb(d.theme.defaultBg, d.theme));
+    const SDL_FColor base = toFColor(d.theme.resolve(d.theme.defaultBg));
     SDL_SetRenderDrawColorFloat(d.renderer, base.r, base.g, base.b, base.a);
     const SDL_FRect full{0.0f, 0.0f, static_cast<float>(windowW),
                          static_cast<float>(windowH)};
@@ -600,11 +557,13 @@ void Renderer::draw(const ScreenView& screen, int windowW, int windowH,
 
     const int barHeight =
         tabBar ? std::clamp(tabBar->height, 0, windowH) : 0;
-    const int gridTop = padding + barHeight;
+    const GridGeometry grid =
+        GridGeometry::compute(windowW, windowH, cw, ch, padding, barHeight);
     if (barHeight > 0) d.drawTabBar(*tabBar, windowW, cw, ch, ascent);
 
     for (int y = 0; y < rows; ++y) {
-        const float rowTop = static_cast<float>(gridTop + y * ch);
+        const float rowTop =
+            static_cast<float>(grid.gridTop() + y * ch);
 
         // Background runs: one quad per run of equal, non-default bg.
         int runStart = -1;
@@ -613,7 +572,7 @@ void Renderer::draw(const ScreenView& screen, int windowW, int windowH,
             const Cell cell = screen.cell(x, y);
             const Color bg =
                 (cell.flags & kCellReverse) ? cell.fg : cell.bg;
-            const uint32_t rgb = resolveRgb(bg, d.theme);
+            const uint32_t rgb = d.theme.resolve(bg);
             const bool visible = !bg.isDefaultBg();
 
             if (visible && runStart >= 0 && rgb == runRgb) continue;
@@ -646,7 +605,7 @@ void Renderer::draw(const ScreenView& screen, int windowW, int windowH,
             const int x1 = std::min(
                 cols - 1, y == selection->endY ? selection->endX : cols - 1);
             if (x0 <= x1) {
-                SDL_FColor sel = toFColor(resolveRgb(d.theme.selection, d.theme));
+                SDL_FColor sel = toFColor(d.theme.resolve(d.theme.selection));
                 sel.a = 0.45f;
                 d.addSolidQuad(static_cast<float>(padding + x0 * cw), rowTop,
                                static_cast<float>(padding + (x1 + 1) * cw),
@@ -661,8 +620,8 @@ void Renderer::draw(const ScreenView& screen, int windowW, int windowH,
             const bool reverse = (cell.flags & kCellReverse) != 0;
             const Color fgColor = reverse ? cell.bg : cell.fg;
             const Color bgColor = reverse ? cell.fg : cell.bg;
-            SDL_FColor fg = toFColor(resolveRgb(fgColor, d.theme));
-            const SDL_FColor bg = toFColor(resolveRgb(bgColor, d.theme));
+            SDL_FColor fg = toFColor(d.theme.resolve(fgColor));
+            const SDL_FColor bg = toFColor(d.theme.resolve(bgColor));
             if (cell.flags & kCellDim) fg = halfBlend(fg, bg);
 
             const uint32_t style = ((cell.flags & kCellBold) ? 1u : 0u) |
@@ -694,11 +653,12 @@ void Renderer::draw(const ScreenView& screen, int windowW, int windowH,
     if (preedit && !preedit->text.empty()) {
         const int startX = std::clamp(preedit->x, 0, cols - 1);
         const int startY = std::clamp(preedit->y, 0, rows - 1);
-        const float rowTop = static_cast<float>(gridTop + startY * ch);
+        const float rowTop =
+            static_cast<float>(grid.gridTop() + startY * ch);
         const float underlineY =
             rowTop + std::min(static_cast<float>(ch - 1), ascent + 2.0f);
         const SDL_FColor preeditColor =
-            toFColor(resolveRgb(d.theme.defaultFg, d.theme));
+            toFColor(d.theme.resolve(d.theme.defaultFg));
 
         int cellX = startX;
         float px = static_cast<float>(padding + startX * cw);
@@ -731,12 +691,13 @@ void Renderer::draw(const ScreenView& screen, int windowW, int windowH,
         const Cell cell = screen.cell(cur.x, cur.y);
         const int wide = (cell.width() >= 2 && cur.x + 1 < cols) ? 2 : 1;
         const float x0 = static_cast<float>(padding + cur.x * cw);
-        const float y0 = static_cast<float>(gridTop + cur.y * ch);
+        const float y0 =
+            static_cast<float>(grid.gridTop() + cur.y * ch);
         const float cursorRight =
             x0 + static_cast<float>(wide * cw);
         const float cursorBottom = y0 + static_cast<float>(ch);
         const SDL_FColor cursorColor =
-            toFColor(resolveRgb(d.theme.cursor, d.theme));
+            toFColor(d.theme.resolve(d.theme.cursor));
 
         const int shape = cur.shape;
         if (shape == 3) {  // bar
@@ -751,15 +712,15 @@ void Renderer::draw(const ScreenView& screen, int windowW, int windowH,
                 const uint32_t style = ((cell.flags & kCellBold) ? 1u : 0u) |
                                        ((cell.flags & kCellItalic) ? 2u : 0u);
                 d.addGlyph(x0, y0 + ascent, cell.cp, style, wide * cw,
-                           toFColor(resolveRgb(d.theme.defaultBg, d.theme)));
+                           toFColor(d.theme.resolve(d.theme.defaultBg)));
             }
         }
     }
 
     // Inline context menu, drawn above everything else.
     if (menu && menu->w > 0 && menu->h > 0 && menu->itemHeight > 0) {
-        const SDL_FColor bg = toFColor(resolveRgb(d.theme.defaultBg, d.theme));
-        const SDL_FColor fg = toFColor(resolveRgb(d.theme.defaultFg, d.theme));
+        const SDL_FColor bg = toFColor(d.theme.resolve(d.theme.defaultBg));
+        const SDL_FColor fg = toFColor(d.theme.resolve(d.theme.defaultFg));
         auto mix = [](const SDL_FColor& a, const SDL_FColor& b, float t) {
             return SDL_FColor{a.r + (b.r - a.r) * t,
                               a.g + (b.g - a.g) * t,
@@ -825,7 +786,7 @@ void Renderer::draw(const ScreenView& screen, int windowW, int windowH,
             }
             if (i == menu->hovered && enabled) {
                 SDL_FColor hl =
-                    toFColor(resolveRgb(d.theme.selection, d.theme));
+                    toFColor(d.theme.resolve(d.theme.selection));
                 hl.a = 0.85f;
                 d.addSolidQuad(x0 + 1.0f, iy + 1.0f, x1 - 1.0f,
                                iy + static_cast<float>(menu->itemHeight) -

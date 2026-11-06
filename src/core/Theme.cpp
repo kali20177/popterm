@@ -110,6 +110,40 @@ std::string normalized(const std::string& text) {
 }
 }  // namespace
 
+namespace {
+// Follows palette entries and default sentinels until a truecolor value is
+// reached. `depth` counts links already taken, so at most four are followed
+// before the walk gives up and returns the caller's fallback.
+uint32_t resolveColor(Color color, const Theme& theme, uint32_t fallback,
+                      int depth) {
+    switch (color.kind()) {
+        case Color::kRgb:
+            return color.rgbValue();
+        case Color::kPalette: {
+            if (depth >= 4) return fallback;
+            const Color entry = theme.palette[color.index() & 0xFFu];
+            // A palette entry pointing at itself would recurse forever.
+            if (entry.kind() == Color::kPalette &&
+                entry.index() == color.index()) {
+                return fallback;
+            }
+            return resolveColor(entry, theme, fallback, depth + 1);
+        }
+        case Color::kDefaultFg:
+            if (depth >= 4) return fallback;
+            return resolveColor(theme.defaultFg, theme, fallback, depth + 1);
+        case Color::kDefaultBg:
+            if (depth >= 4) return fallback;
+            return resolveColor(theme.defaultBg, theme, fallback, depth + 1);
+    }
+    return fallback;
+}
+}  // namespace
+
+uint32_t Theme::resolve(Color color, uint32_t fallback) const {
+    return resolveColor(color, *this, fallback, 0);
+}
+
 Theme makeDefaultTheme() {
     Theme t;
     const Preset& mocha = kPresets[0];

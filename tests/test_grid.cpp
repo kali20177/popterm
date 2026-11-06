@@ -1,0 +1,166 @@
+// GridGeometry: pure layout arithmetic. No SDL, no renderer, no config.
+#include <cstdio>
+#include <cstdlib>
+
+#include "core/GridGeometry.h"
+
+using namespace pt;
+
+namespace {
+
+int gFailures = 0;
+
+#define CHECK(cond)                                                       \
+    do {                                                                  \
+        if (!(cond)) {                                                    \
+            std::fprintf(stderr, "%s:%d: CHECK failed: %s\n", __FILE__,   \
+                         __LINE__, #cond);                                \
+            ++gFailures;                                                  \
+        }                                                                 \
+    } while (0)
+
+void testWindow900x420() {
+    // 900x420 with 8x18 cells fits 112 whole columns and 23 whole rows.
+    const GridGeometry plain = GridGeometry::compute(900, 420, 8, 18, 0, 0);
+    CHECK(plain.cols == 112);
+    CHECK(plain.rows == 23);
+    CHECK(plain.gridTop() == 0);
+    CHECK(plain.contentWidth() == 896);
+    CHECK(plain.contentHeight() == 414);
+
+    // Padding shrinks the fitting area on both sides but is added back to the
+    // content size, so the window still shows the same number of pixels.
+    const GridGeometry padded = GridGeometry::compute(900, 420, 8, 18, 8, 0);
+    CHECK(padded.cols == 110);
+    CHECK(padded.rows == 22);
+    CHECK(padded.gridTop() == 8);
+    CHECK(padded.contentWidth() == 896);
+    CHECK(padded.contentHeight() == 412);
+
+    // The tab bar takes height off the top and is part of the content height.
+    const GridGeometry barred = GridGeometry::compute(900, 420, 8, 18, 0, 30);
+    CHECK(barred.cols == 112);
+    CHECK(barred.rows == 21);
+    CHECK(barred.gridTop() == 30);
+    CHECK(barred.contentWidth() == 896);
+    CHECK(barred.contentHeight() == 408);
+
+    const GridGeometry both = GridGeometry::compute(900, 420, 8, 18, 8, 30);
+    CHECK(both.cols == 110);
+    CHECK(both.rows == 20);
+    CHECK(both.gridTop() == 38);
+    CHECK(both.contentWidth() == 896);
+    CHECK(both.contentHeight() == 406);
+}
+
+void testMinimumTwoByTwo() {
+    // Tiny or negative windows still get a usable 2x2 grid, never an empty one.
+    const int windows[][2] = {{0, 0}, {1, 1}, {10, 10}, {15, 17}, {-50, -50}};
+    for (const auto& window : windows) {
+        const GridGeometry g =
+            GridGeometry::compute(window[0], window[1], 8, 18, 0, 0);
+        CHECK(g.cols == 2);
+        CHECK(g.rows == 2);
+    }
+
+    // Padding and bar larger than the window cannot push the grid below 2x2.
+    const GridGeometry squeezed =
+        GridGeometry::compute(10, 10, 8, 18, 100, 50);
+    CHECK(squeezed.cols == 2);
+    CHECK(squeezed.rows == 2);
+    CHECK(squeezed.contentWidth() == 216);   // 2 * 8 + 2 * 100
+    CHECK(squeezed.contentHeight() == 286);  // 2 * 18 + 2 * 100 + 50
+}
+
+void testContentSizeAtLeastOne() {
+    // Degenerate metrics are clamped instead of producing a zero-sized frame.
+    const GridGeometry g = GridGeometry::compute(0, 0, 0, 0, -5, -5);
+    CHECK(g.cellW == 1);
+    CHECK(g.cellH == 1);
+    CHECK(g.padding == 0);
+    CHECK(g.tabBarHeight == 0);
+    CHECK(g.cols == 2);
+    CHECK(g.rows == 2);
+    CHECK(g.contentWidth() == 2);
+    CHECK(g.contentHeight() == 2);
+    CHECK(g.contentWidth() >= 1);
+    CHECK(g.contentHeight() >= 1);
+}
+
+void testCellCoordinatesClamp() {
+    const GridGeometry g = GridGeometry::compute(900, 420, 8, 18, 8, 30);
+
+    // Cell boundaries: the point at x=16 is the first pixel of column 1.
+    CHECK(g.cellX(8.0f) == 0);
+    CHECK(g.cellX(15.9f) == 0);
+    CHECK(g.cellX(16.0f) == 1);
+    CHECK(g.cellY(38.0f) == 0);
+    CHECK(g.cellY(55.9f) == 0);
+    CHECK(g.cellY(56.0f) == 1);
+
+    // Before the grid: negative coordinates, padding and the tab bar strip.
+    CHECK(g.cellX(-100.0f) == 0);
+    CHECK(g.cellX(0.0f) == 0);
+    CHECK(g.cellX(7.9f) == 0);
+    CHECK(g.cellY(-100.0f) == 0);
+    CHECK(g.cellY(0.0f) == 0);
+    CHECK(g.cellY(37.9f) == 0);
+
+    // Past the right/bottom edge clamps to the last cell.
+    CHECK(g.cellX(900.0f) == g.cols - 1);
+    CHECK(g.cellX(1.0e6f) == g.cols - 1);
+    CHECK(g.cellY(420.0f) == g.rows - 1);
+    CHECK(g.cellY(1.0e6f) == g.rows - 1);
+}
+
+void testCellRectRoundtrip() {
+    const GridGeometry g = GridGeometry::compute(900, 420, 8, 18, 8, 30);
+    const int cells[][2] = {{0, 0}, {3, 2}, {109, 19}};
+    for (const auto& cell : cells) {
+        const Rect r = g.cellRect(cell[0], cell[1]);
+        CHECK(r.x == 8 + cell[0] * 8);
+        CHECK(r.y == 38 + cell[1] * 18);
+        CHECK(r.w == 8);
+        CHECK(r.h == 18);
+        CHECK(g.cellX(static_cast<float>(r.x)) == cell[0]);
+        CHECK(g.cellY(static_cast<float>(r.y)) == cell[1]);
+        CHECK(g.cellX(static_cast<float>(r.x + r.w / 2)) == cell[0]);
+        CHECK(g.cellY(static_cast<float>(r.y + r.h / 2)) == cell[1]);
+    }
+
+    // Same roundtrip with 2x cell metrics (double-width font).
+    const GridGeometry wide = GridGeometry::compute(900, 420, 16, 36, 8, 30);
+    CHECK(wide.cols == 55);
+    CHECK(wide.rows == 10);
+    CHECK(wide.contentWidth() == 896);
+    CHECK(wide.contentHeight() == 406);
+    const int wideCells[][2] = {{0, 0}, {10, 4}, {54, 9}};
+    for (const auto& cell : wideCells) {
+        const Rect r = wide.cellRect(cell[0], cell[1]);
+        CHECK(r.x == 8 + cell[0] * 16);
+        CHECK(r.y == 38 + cell[1] * 36);
+        CHECK(r.w == 16);
+        CHECK(r.h == 36);
+        CHECK(wide.cellX(static_cast<float>(r.x)) == cell[0]);
+        CHECK(wide.cellY(static_cast<float>(r.y)) == cell[1]);
+        CHECK(wide.cellX(static_cast<float>(r.x + r.w / 2)) == cell[0]);
+        CHECK(wide.cellY(static_cast<float>(r.y + r.h / 2)) == cell[1]);
+    }
+}
+
+}  // namespace
+
+int main() {
+    testWindow900x420();
+    testMinimumTwoByTwo();
+    testContentSizeAtLeastOne();
+    testCellCoordinatesClamp();
+    testCellRectRoundtrip();
+
+    if (gFailures) {
+        std::fprintf(stderr, "%d test(s) failed\n", gFailures);
+        return EXIT_FAILURE;
+    }
+    std::printf("all tests passed\n");
+    return EXIT_SUCCESS;
+}

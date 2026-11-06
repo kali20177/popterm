@@ -1370,31 +1370,8 @@ std::string floatStr(float v) {
     return buf;
 }
 
-uint32_t resolveThemeRgb(const Color& color, const Theme& theme, int depth = 0) {
-    switch (color.kind()) {
-        case Color::kRgb:
-            return color.rgbValue();
-        case Color::kDefaultFg:
-            return depth < 4 ? resolveThemeRgb(theme.defaultFg, theme, depth + 1)
-                             : 0;
-        case Color::kDefaultBg:
-            return depth < 4 ? resolveThemeRgb(theme.defaultBg, theme, depth + 1)
-                             : 0;
-        case Color::kPalette: {
-            const Color& entry = theme.palette[color.index() & 0xFFu];
-            // A palette entry pointing at itself would recurse forever.
-            if (entry.kind() == Color::kPalette &&
-                entry.index() == color.index()) {
-                return 0;
-            }
-            return depth < 4 ? resolveThemeRgb(entry, theme, depth + 1) : 0;
-        }
-    }
-    return 0;
-}
-
 std::string colorStr(const Color& c, const Theme& theme) {
-    const uint32_t rgb = resolveThemeRgb(c, theme);
+    const uint32_t rgb = theme.resolve(c, 0);
     char buf[16];
     std::snprintf(buf, sizeof(buf), "\"#%02x%02x%02x\"",
                   static_cast<unsigned>((rgb >> 16) & 0xFFu),

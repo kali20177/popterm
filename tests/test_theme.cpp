@@ -353,6 +353,53 @@ void testFormatDetection() {
     std::filesystem::remove_all(dir, ec);
 }
 
+// The single colour resolver used by every consumer.
+void testThemeResolve() {
+    Theme theme = makeDefaultTheme();
+    theme.defaultFg = Color::rgb(0x11, 0x22, 0x33);
+    theme.defaultBg = Color::rgb(0x44, 0x55, 0x66);
+
+    // Direct truecolor.
+    CHECK(theme.resolve(Color::rgb(0xAB, 0xCD, 0xEF)) == 0xABCDEFu);
+
+    // A palette entry holding truecolor.
+    theme.palette[1] = Color::rgb(0x01, 0x02, 0x03);
+    CHECK(theme.resolve(Color::palette(1)) == 0x010203u);
+
+    // Default sentinels resolve to the matching theme colours.
+    CHECK(theme.resolve(Color::defaultFg()) == 0x112233u);
+    CHECK(theme.resolve(Color::defaultBg()) == 0x445566u);
+
+    // A default that is itself symbolic keeps resolving.
+    theme.defaultFg = Color::palette(1);
+    CHECK(theme.resolve(Color::defaultFg()) == 0x010203u);
+    theme.defaultFg = Color::rgb(0x11, 0x22, 0x33);
+
+    // Nested palette: palette -> palette -> truecolor.
+    theme.palette[2] = Color::palette(3);
+    theme.palette[3] = Color::rgb(0x10, 0x20, 0x30);
+    CHECK(theme.resolve(Color::palette(2)) == 0x102030u);
+
+    // Palette self-cycle returns the fallback.
+    theme.palette[4] = Color::palette(4);
+    CHECK(theme.resolve(Color::palette(4)) == 0xFFFFFFu);
+    CHECK(theme.resolve(Color::palette(4), 0x123456u) == 0x123456u);
+
+    // Four hops resolve; a fifth is depth exhaustion.
+    theme.palette[5] = Color::palette(6);
+    theme.palette[6] = Color::palette(7);
+    theme.palette[7] = Color::palette(8);
+    theme.palette[8] = Color::rgb(0x0A, 0x0B, 0x0C);
+    CHECK(theme.resolve(Color::palette(5)) == 0x0A0B0Cu);
+    theme.palette[9] = Color::palette(5);
+    CHECK(theme.resolve(Color::palette(9)) == 0xFFFFFFu);
+    CHECK(theme.resolve(Color::palette(9), 0u) == 0u);
+
+    // Custom fallback also covers default-sentinel runaway.
+    theme.defaultBg = Color::defaultBg();
+    CHECK(theme.resolve(Color::defaultBg(), 0x0u) == 0u);
+}
+
 }  // namespace
 
 int main() {
@@ -366,6 +413,7 @@ int main() {
     testItermIntegerScale();
     testEmptyAndGarbageRejected();
     testFormatDetection();
+    testThemeResolve();
     if (gFailures != 0) {
         std::fprintf(stderr, "%d theme check(s) failed\n", gFailures);
         return 1;

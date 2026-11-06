@@ -195,6 +195,11 @@ struct Theme {
     Color cursor    = Color::rgb(0xF5, 0xE0, 0xDC);
     Color selection = Color::rgb(0x58, 0x5B, 0x70);
     Color palette[256] = {};
+
+    // The single colour resolver: palette entries and the default sentinels
+    // are followed recursively (at most 4 hops) until a truecolor value is
+    // reached. A palette self-cycle or depth exhaustion yields `fallback`.
+    uint32_t resolve(Color color, uint32_t fallback = 0xFFFFFF) const;
 };
 
 // xterm-256colour default palette (16 system colours + 6x6x6 cube + greys).

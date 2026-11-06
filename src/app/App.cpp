@@ -17,6 +17,7 @@
 #include "app/Config.h"
 #include "app/SingleInstance.h"
 #include "app/WindowController.h"
+#include "core/GridGeometry.h"
 #include "core/Hotkey.h"
 #include "core/Locale.h"
 #include "core/Log.h"
@@ -46,24 +47,6 @@ Rgb unpackRgb(uint32_t v) {
     return Rgb{static_cast<uint8_t>((v >> 16) & 0xFF),
                static_cast<uint8_t>((v >> 8) & 0xFF),
                static_cast<uint8_t>(v & 0xFF)};
-}
-
-// Theme colours can be palette indices, truecolor, or the two "default"
-// sentinels; renderer/clear needs concrete bytes.
-Rgb resolveColor(Color c, const Theme& theme) {
-    switch (c.kind()) {
-        case Color::kPalette: {
-            const Color entry = theme.palette[c.index() & 0xFFu];
-            return unpackRgb(entry.rgbValue());
-        }
-        case Color::kRgb:
-            return unpackRgb(c.rgbValue());
-        case Color::kDefaultFg:
-            return unpackRgb(theme.defaultFg.rgbValue());
-        case Color::kDefaultBg:
-            return unpackRgb(theme.defaultBg.rgbValue());
-    }
-    return Rgb{};
 }
 
 std::string_view trimView(std::string_view s) {
@@ -164,6 +147,9 @@ struct App::Impl {
     bool running_ = false;
     bool dirty_ = true;
     bool focused_ = false;
+    // Single source of truth for layout; cols_/rows_ mirror it for the code
+    // that still speaks in grid dimensions.
+    GridGeometry grid_{};
     int cols_ = 80;
     int rows_ = 24;
 
@@ -1122,26 +1108,19 @@ bool App::Impl::handleTabBarButton(const SDL_Event& event) {
 }
 
 void App::Impl::computeGrid(int windowW, int windowH) {
-    const int cellW = std::max(1, renderer_.cellWidth());
-    const int cellH = std::max(1, renderer_.cellHeight());
-    const int padding = std::max(0, cfg_.paddingPx);
-    const int bar = tabBarHeight();
-    cols_ = std::max(2, (windowW - 2 * padding) / cellW);
-    rows_ = std::max(2, (windowH - 2 * padding - bar) / cellH);
+    grid_ = GridGeometry::compute(windowW, windowH, renderer_.cellWidth(),
+                                  renderer_.cellHeight(), cfg_.paddingPx,
+                                  tabBarHeight());
+    cols_ = grid_.cols;
+    rows_ = grid_.rows;
 }
 
 // Window size in points that the current grid needs. One source of truth:
 // the window is resized to this and the logical presentation is set to it, so
 // the two can never drift apart and force SDL to rescale the frame.
 void App::Impl::contentSize(int* outW, int* outH) const {
-    const int padding = std::max(0, cfg_.paddingPx);
-    if (outW) {
-        *outW = std::max(1, renderer_.widthForCols(cols_) + 2 * padding);
-    }
-    if (outH) {
-        *outH = std::max(1, renderer_.heightForRows(rows_) + 2 * padding +
-                               tabBarHeight());
-    }
+    if (outW) *outW = grid_.contentWidth();
+    if (outH) *outH = grid_.contentHeight();
 }
 
 // The configured font size is in logical pixels; the raster scale follows the
@@ -1318,21 +1297,9 @@ void App::Impl::onWindowResized(int eventW, int eventH) {
     dirty_ = true;
 }
 
-int App::Impl::cellX(float windowX) const {
-    const int cellW = std::max(1, renderer_.cellWidth());
-    const int padding = std::max(0, cfg_.paddingPx);
-    const int x = static_cast<int>(std::floor(windowX - padding)) / cellW;
-    return std::clamp(x, 0, std::max(0, cols_ - 1));
-}
+int App::Impl::cellX(float windowX) const { return grid_.cellX(windowX); }
 
-int App::Impl::cellY(float windowY) const {
-    const int cellH = std::max(1, renderer_.cellHeight());
-    const int padding = std::max(0, cfg_.paddingPx);
-    const int y = static_cast<int>(
-                      std::floor(windowY - padding - tabBarHeight())) /
-                  cellH;
-    return std::clamp(y, 0, std::max(0, rows_ - 1));
-}
+int App::Impl::cellY(float windowY) const { return grid_.cellY(windowY); }
 
 SelRange App::Impl::selection() const {
     return normalizeSelection(selAnchorX_, selAnchorY_, selEndX_, selEndY_);
@@ -1742,14 +1709,13 @@ void App::Impl::updateTextInputArea() {
     int w = 0;
     int h = 0;
     if (show) {
-        const int cw = std::max(1, renderer_.cellWidth());
-        const int ch = std::max(1, renderer_.cellHeight());
-        const int padding = std::max(0, cfg_.paddingPx);
-        x = padding + std::clamp(cur.x, 0, std::max(0, cols_ - 1)) * cw;
-        y = padding + tabBarHeight() +
-            std::clamp(cur.y, 0, std::max(0, rows_ - 1)) * ch;
-        w = cw;
-        h = ch;
+        const int col = std::clamp(cur.x, 0, std::max(0, grid_.cols - 1));
+        const int row = std::clamp(cur.y, 0, std::max(0, grid_.rows - 1));
+        const Rect cell = grid_.cellRect(col, row);
+        x = cell.x;
+        y = cell.y;
+        w = cell.w;
+        h = cell.h;
     }
 
     if (x == inputAreaX_ && y == inputAreaY_ && w == inputAreaW_ &&
@@ -2287,7 +2253,10 @@ void App::Impl::renderFrame() {
         contentSize(&w, &h);
     }
 
-    const Rgb background = resolveColor(cfg_.theme.defaultBg, cfg_.theme);
+    // Theme::resolve follows nested palette/default chains all the way down;
+    // the local resolver this replaced stopped after a single palette hop and
+    // so read a nested entry as a raw index.
+    const Rgb background = unpackRgb(cfg_.theme.resolve(cfg_.theme.defaultBg));
     checkSdl(SDL_SetRenderDrawColor(sdlRenderer_, background.r, background.g,
                                     background.b, 255),
              warnedDrawColor_, "SDL_SetRenderDrawColor");

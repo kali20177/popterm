@@ -48,12 +48,6 @@ public:
     int cellWidth() const;
     int cellHeight() const;
 
-    // Requested pixel size for a given grid size.
-    int widthForCols(int cols) const;
-    int heightForRows(int rows) const;
-    int colsForWidth(int px) const;
-    int rowsForHeight(int px) const;
-
     // Draws the whole visible grid into the current render target.
     // padding is inside the window; focused controls the cursor style.
     // selection is in display coordinates and may be null; cursorVisible

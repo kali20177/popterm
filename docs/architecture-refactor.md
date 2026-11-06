@@ -87,23 +87,23 @@ thread.join();
 | `bool + std::string*` 易忽略 | Result / 显式失败 | `core/Result.h` + `Pty`/`IoThread` | 已完成 |
 | 线程退出靠原子变量与手工 join | 协作式取消（stop_token） | `IoThread`、`ChildReaper` | 已完成 |
 | `Tab` 是字段袋、int id 路由 | 聚合根 / 会话所有权 | `TerminalSession` | Phase 2 |
-| 尺寸/网格四处推导 | 值对象 | `GridGeometry` + `std::mdspan`/`span` | Phase 2 |
+| 尺寸/网格四处推导 | 值对象 | `GridGeometry` + `std::mdspan`/`span` | 已完成（Wave 1） |
 | App 事件循环里的鼠标状态机 | 状态机 | `InputRouter` | Phase 3 |
 | 可见性策略分散、时间直接读 SDL | 状态机 + 适配器 | `PresentationController` + `WindowController` 适配器 | Phase 3 |
 | Renderer 全包、10 参数 draw | 组合 | `TextPainter` / `GridPainter` / `TabBarPainter` / `MenuPainter` | Phase 3 |
-| 颜色解析 5 份、Config 反向依赖、两套 TOML | 单一事实源 + 描述表 | `Theme::resolve` + `core/Toml` + schema | Phase 3 |
+| 颜色解析 5 份、Config 反向依赖、两套 TOML | 单一事实源 + 描述表 | `Theme::resolve` + `core/Toml` + schema | 部分完成（Wave 1：`Theme::resolve`）；Toml/schema 仍 Phase 3 |
 | 平台能力是可选函数袋 | 接口 + 适配器 | `IPlatform` 无空实现接口 | Phase 3 |
 
 ## 8 个候选的归属
 
 | # | 候选 | 阶段 | 说明 |
 |---|---|---|---|
-| 1 | GridGeometry（布局值对象） | Phase 2 | 第一个做；纯算术、可单测，直接删掉三处重算和两个死函数 |
+| 1 | GridGeometry（布局值对象） | **已完成（Wave 1）** | 纯算术、可单测，已删掉三处重算和两个死函数 |
 | 2 | TerminalSession | Phase 2 | 第二个做；牵动 App/IoThread，单独一轮 |
 | 3 | InputRouter | Phase 3 | 鼠标状态机与 swallow 规则收拢 |
 | 4 | PresentationController | Phase 3 | 可见性状态机 + SDL 适配器 |
 | 5 | TextPainter / overlay painters | Phase 3 | Renderer 拆成组合式 painter |
-| 6 | Theme::resolve + Config schema/Toml | Phase 3 | 分两步：先 `Theme::resolve`（最小），最后做 Toml/schema（最大） |
+| 6 | Theme::resolve + Config schema/Toml | 部分完成（Wave 1：`Theme::resolve`）；Toml/schema 仍 Phase 3 | 五份颜色解析已收拢；描述表与迁移链未做 |
 | 7 | Platform interface | Phase 3 | 能力袋改无空实现接口 + capability 查询 |
 | 8 | helper 独立可执行文件 | **暂缓** | 见下 |
 
@@ -131,23 +131,32 @@ private:
 `IoThread` 按 session 句柄/channel 派发，不再用全局 int id + `removed` set 补偿。回调捕获 session 的
 弱句柄而不是裸 `Tab*`；`std::function` 仍可用，因为生命周期由句柄保证。
 
-## Phase 2 预览：GridGeometry
+## 已落地：GridGeometry（Wave 1）
 
 ```cpp
 struct GridGeometry {
-    int cellW, cellH, padding, tabBarHeight;
-    int cols, rows, gridTop, contentW, contentH;
-    static GridGeometry compute(...);
-    int cellAtX(int x) const;
-    int pointForCell(int col) const;
+    int cellW, cellH, padding, tabBarHeight, cols, rows;
+    static GridGeometry compute(int windowW, int windowH, int cellW,
+                                int cellH, int padding, int tabBarHeight);
+    int contentWidth() const;
+    int contentHeight() const;
+    int gridTop() const;
+    int cellX(float windowX) const;
+    int cellY(float windowY) const;
+    Rect cellRect(int col, int row) const;
 };
 ```
 
-App 在 resize 时算一次；`WindowController` 和 `Renderer` 只消费。`ScreenView` 的行可以用
-`std::span<const Cell>` 暴露，2D 访问可以用 `std::mdspan`，但只在确实减少边界检查时才引入。
+App 在 resize 时算一次，`WindowController` 和 `Renderer` 只消费 `gridTop()`/`contentSize()`。
+`Renderer::colsForWidth/rowsForHeight` 与 `widthForCols/heightForRows` 已删除。
+`ScreenView` 的行可以用 `std::span<const Cell>` 暴露，2D 访问可以用 `std::mdspan`，但只在确实
+减少边界检查时才引入（尚未使用）。
 
 ## 验证
 
-- `build` / `build-asan`：12/12 通过
+- `build`：13/13 通过（新增 `popterm_grid_tests`）
+- `build-asan`（ASan + UBSan，`UBSAN_OPTIONS=halt_on_error=1`）：13/13
+- `build-ubsan`（`-fsanitize=undefined -fno-sanitize-recover=all`）：13/13
 - `popterm_bench_pty`：spawn ~4 ms；关 tab UI 调用 ~0.04 ms，SIGKILL 回收在 reaper 线程（~172 ms）
+- 实机 `--restart --show`：提示符出现在网格左上角，`--quit` 正常退出
 - `Pty` move 后源对象不再误杀子进程；`UniqueFd` 覆盖 readiness/wake/session/master 四类 fd
