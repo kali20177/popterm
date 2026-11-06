@@ -18,7 +18,9 @@
 
 namespace {
 
-constexpr const char* kVersion = "popterm 0.1.0";
+// The only version string in the binary; CMake injects POPTERM_VERSION from
+// project(VERSION ...), so a release bump is one line in CMakeLists.txt.
+constexpr const char* kVersion = "popterm " POPTERM_VERSION;
 
 void printUsage() {
     std::printf(

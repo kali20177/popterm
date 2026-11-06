@@ -64,12 +64,11 @@ bool makePipe(int fds[2]) { return ::pipe(fds) == 0; }
 // The thread owns a dup: closing the caller's copy must not stop delivery.
 void testDupOwnership() {
     IoThread io;
-    std::string err;
-    CHECK(io.start(&err));
+    CHECK(io.start());
 
     int fds[2] = {-1, -1};
     CHECK(makePipe(fds));
-    io.addSession(1, fds[0]);
+    CHECK(io.addSession(1, fds[0]));
     ::close(fds[0]);  // IoThread keeps its own duplicate
 
     CHECK(::write(fds[1], "hello", 5) == 5);
@@ -87,12 +86,11 @@ void testDupOwnership() {
 // Data written after removeSession() must not be attributed to that id.
 void testRemovedSessionStopsDelivery() {
     IoThread io;
-    std::string err;
-    CHECK(io.start(&err));
+    CHECK(io.start());
 
     int fds[2] = {-1, -1};
     CHECK(makePipe(fds));
-    io.addSession(7, fds[0]);
+    CHECK(io.addSession(7, fds[0]));
 
     CHECK(::write(fds[1], "before", 6) == 6);
     Received got;
@@ -118,13 +116,12 @@ void testRemovedSessionStopsDelivery() {
 // stale wake may deliver another session's bytes.
 void testChurnKeepsIdsApart() {
     IoThread io;
-    std::string err;
-    CHECK(io.start(&err));
+    CHECK(io.start());
 
     int fds[2] = {-1, -1};
     CHECK(makePipe(fds));
 
-    io.addSession(10, fds[0]);
+    CHECK(io.addSession(10, fds[0]));
     CHECK(::write(fds[1], "ten", 3) == 3);
     Received got;
     CHECK(waitFor(io, got, [](const Received& r) {
@@ -133,7 +130,7 @@ void testChurnKeepsIdsApart() {
 
     io.removeSession(10);
     // Reuse the same main-owned fd under a new id; the old dup is gone.
-    io.addSession(11, fds[0]);
+    CHECK(io.addSession(11, fds[0]));
     CHECK(::write(fds[1], "eleven", 6) == 6);
     CHECK(waitFor(io, got, [](const Received& r) {
         return r.data.count(11) != 0 && r.data.at(11) == "eleven";
@@ -143,7 +140,7 @@ void testChurnKeepsIdsApart() {
 
     io.removeSession(11);
     for (int i = 0; i < 20; ++i) {
-        io.addSession(100 + i, fds[0]);
+        CHECK(io.addSession(100 + i, fds[0]));
         io.removeSession(100 + i);
         std::this_thread::sleep_for(std::chrono::milliseconds(2));
     }
@@ -160,12 +157,11 @@ void testChurnKeepsIdsApart() {
 // the exit event (pump() delivers all data callbacks before all exits).
 void testFinalDataBeforeExitIsDelivered() {
     IoThread io;
-    std::string err;
-    CHECK(io.start(&err));
+    CHECK(io.start());
 
     int fds[2] = {-1, -1};
     CHECK(makePipe(fds));
-    io.addSession(4, fds[0]);
+    CHECK(io.addSession(4, fds[0]));
     ::close(fds[0]);  // IoThread owns its duplicate
 
     CHECK(::write(fds[1], "final", 5) == 5);
@@ -186,12 +182,11 @@ void testFinalDataBeforeExitIsDelivered() {
 // removes that session before pumping: the id may already belong to a new tab.
 void testQueuedChunkDroppedAfterRemove() {
     IoThread io;
-    std::string err;
-    CHECK(io.start(&err));
+    CHECK(io.start());
 
     int fds[2] = {-1, -1};
     CHECK(makePipe(fds));
-    io.addSession(9, fds[0]);
+    CHECK(io.addSession(9, fds[0]));
 
     CHECK(::write(fds[1], "queued", 6) == 6);
     // Wait until the I/O thread has queued the chunk; pump() is the only
@@ -261,9 +256,8 @@ void testHangupDrainsLargeBacklog() {
     CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
 
     IoThread io;
-    std::string err;
-    CHECK(io.start(&err));
-    io.addSession(5, sv[0]);
+    CHECK(io.start());
+    CHECK(io.addSession(5, sv[0]));
     ::close(sv[0]);
 
     Received got;

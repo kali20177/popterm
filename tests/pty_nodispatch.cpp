@@ -41,14 +41,14 @@ int main(int, char**) {
         ::setenv("POPTERM_NODISPATCH_MARKER", path, 1);
 
         pt::Pty pty;
-        std::string err;
-        const bool ok = pty.spawn(shellOptions(), &err);
-        if (ok) {
+        auto spawned = pty.spawn(shellOptions());
+        if (spawned) {
             pty.terminate();
             ::unlink(path);
             std::fprintf(stderr, "nodispatch: spawn unexpectedly succeeded\n");
             return 2;
         }
+        const std::string err = spawned.error().message;
         const bool fired = ::access(path, F_OK) == 0;
         ::unlink(path);
         std::printf("nodispatch: %s (%s)\n",
@@ -59,12 +59,12 @@ int main(int, char**) {
 
     // Helper-copy run: spawn must be refused before it creates a grandchild.
     pt::Pty pty;
-    std::string err;
-    const bool ok = pty.spawn(shellOptions(), &err);
-    if (ok) {
+    auto spawned = pty.spawn(shellOptions());
+    if (spawned) {
         pty.terminate();
         return 2;
     }
+    const std::string err = spawned.error().message;
     if (err.find("recursion") == std::string::npos) {
         std::fprintf(stderr, "nodispatch: unexpected error: %s\n", err.c_str());
         return 1;

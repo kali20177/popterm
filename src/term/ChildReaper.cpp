@@ -12,10 +12,12 @@
 #include <cstring>
 #include <map>
 #include <mutex>
+#include <stop_token>
 #include <thread>
 #include <vector>
 
 #include "core/Log.h"
+#include "core/UniqueFd.h"
 
 namespace pt {
 namespace {
@@ -56,8 +58,7 @@ void sleepMs(int ms) {
 }  // namespace
 
 struct ChildReaper::Impl {
-    std::thread thread;
-    std::atomic<bool> running{false};
+    std::jthread thread;
     std::atomic<uint64_t> reaped{0};
     mutable std::mutex mutex;
     // Serializes every waitpid() with the terminate() decision. Without it the
@@ -77,8 +78,8 @@ struct ChildReaper::Impl {
     // SIGKILL was sent and the pid is not reaped yet. Shutdown waits for this
     // list to empty.
     std::vector<int> awaitingReap;
-    int wakeRead = -1;
-    int wakeWrite = -1;
+    UniqueFd wakeRead;
+    UniqueFd wakeWrite;
 
     // Caller holds mutex. A pid can only be in one of the two lists, but
     // erasing from both is cheap and keeps callers simple.
@@ -98,20 +99,20 @@ struct ChildReaper::Impl {
     }
 
     void wake() {
-        if (wakeWrite < 0) return;
+        if (!wakeWrite) return;
         const char byte = 1;
         ssize_t n;
         do {
-            n = ::write(wakeWrite, &byte, 1);
+            n = ::write(wakeWrite.get(), &byte, 1);
         } while (n < 0 && errno == EINTR);
         // EAGAIN means a wake byte is already pending.
     }
 
     void drainWake() {
-        if (wakeRead < 0) return;
+        if (!wakeRead) return;
         char scratch[64];
         for (;;) {
-            const ssize_t n = ::read(wakeRead, scratch, sizeof(scratch));
+            const ssize_t n = ::read(wakeRead.get(), scratch, sizeof(scratch));
             if (n > 0) continue;
             if (n < 0 && errno == EINTR) continue;
             break;  // EAGAIN: drained
@@ -184,8 +185,8 @@ struct ChildReaper::Impl {
     // Sleeps until a wake byte, the reap tick, or an interrupt.
     void waitForWork() const {
         const int tick = hasPendingWork() ? kBusyTickMs : kIdleTickMs;
-        if (wakeRead >= 0) {
-            struct pollfd pfd {wakeRead, POLLIN, 0};
+        if (wakeRead) {
+            struct pollfd pfd {wakeRead.get(), POLLIN, 0};
             int r;
             do {
                 r = ::poll(&pfd, 1, tick);
@@ -234,20 +235,15 @@ ChildReaper::~ChildReaper() {
 
 void ChildReaper::start() {
     Impl& c = *impl_;
-    std::thread stale;
-    {
-        std::lock_guard<std::mutex> lock(c.mutex);
-        if (c.running.load(std::memory_order_relaxed)) return;
-        if (c.thread.joinable()) stale = std::move(c.thread);
-    }
-    // Join outside the lock: the old thread's exit path takes it.
-    if (stale.joinable()) stale.join();
+    std::lock_guard<std::mutex> lock(c.mutex);
+    if (c.thread.joinable()) return;
 
     int fds[2] = {-1, -1};
-    bool haveWakePipe = false;
     if (::pipe(fds) == 0) {
+        UniqueFd read(fds[0]);
+        UniqueFd write(fds[1]);
         bool ok = true;
-        for (const int fd : fds) {
+        for (const int fd : {read.get(), write.get()}) {
             const int status = ::fcntl(fd, F_GETFL, 0);
             if (status < 0 ||
                 ::fcntl(fd, F_SETFL, status | O_NONBLOCK) != 0) {
@@ -260,36 +256,21 @@ void ChildReaper::start() {
             }
         }
         if (ok) {
-            haveWakePipe = true;
+            c.wakeRead = std::move(read);
+            c.wakeWrite = std::move(write);
         } else {
-            ::close(fds[0]);
-            ::close(fds[1]);
-            fds[0] = fds[1] = -1;
+            logWarn("ChildReaper: wake pipe setup failed; using the poll tick");
         }
-    }
-
-    std::lock_guard<std::mutex> lock(c.mutex);
-    if (c.running.load(std::memory_order_relaxed)) {
-        // Lost a race with another start(); discard the pipe we just made.
-        if (haveWakePipe) {
-            ::close(fds[0]);
-            ::close(fds[1]);
-        }
-        return;
-    }
-    if (!haveWakePipe) {
-        logWarn("ChildReaper: wake pipe unavailable; reaping on the poll tick");
-        c.wakeRead = -1;
-        c.wakeWrite = -1;
     } else {
-        c.wakeRead = fds[0];
-        c.wakeWrite = fds[1];
+        logWarn("ChildReaper: wake pipe unavailable; reaping on the poll tick");
     }
 
-    c.running.store(true, std::memory_order_relaxed);
-    c.thread = std::thread([this] {
+    c.thread = std::jthread([this](std::stop_token token) {
         Impl& core = *impl_;
-        while (core.running.load(std::memory_order_relaxed)) {
+        // request_stop() runs this callback in the stopping thread, so poll()
+        // wakes immediately instead of waiting for its tick.
+        std::stop_callback wakeOnStop(token, [&core] { core.wake(); });
+        while (!token.stop_requested()) {
             core.waitForWork();
             core.drainWake();
             core.drainWaitpid();
@@ -298,7 +279,6 @@ void ChildReaper::start() {
         core.finishPending();
     });
 }
-
 void ChildReaper::terminate(int pid) {
     if (pid <= 0) return;
     start();
@@ -375,21 +355,19 @@ uint64_t ChildReaper::reapedCount() const {
 void ChildReaper::stop() {
     if (!impl_) return;
     Impl& c = *impl_;
-    const bool started = c.running.load(std::memory_order_relaxed) ||
-                         c.thread.joinable() || c.wakeRead >= 0 ||
-                         c.wakeWrite >= 0;
+    const bool started = c.thread.joinable() || c.wakeRead || c.wakeWrite;
     if (!started) return;
 
-    c.running.store(false, std::memory_order_relaxed);
-    c.wake();
-    if (c.thread.joinable()) c.thread.join();
+    if (c.thread.joinable()) {
+        // The stop_callback registered by the thread writes the wake byte.
+        c.thread.request_stop();
+        c.thread.join();
+    }
     c.finishPending();
 
     std::lock_guard<std::mutex> lock(c.mutex);
-    if (c.wakeRead >= 0) ::close(c.wakeRead);
-    if (c.wakeWrite >= 0) ::close(c.wakeWrite);
-    c.wakeRead = -1;
-    c.wakeWrite = -1;
+    c.wakeRead.reset();
+    c.wakeWrite.reset();
     c.statuses.clear();
     c.pendingKills.clear();
     c.awaitingReap.clear();

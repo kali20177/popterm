@@ -1208,7 +1208,7 @@ bool Config::patchFile(
                            std::istreambuf_iterator<char>());
         }
     }
-    const bool crlf = content.find("\r\n") != std::string::npos;
+    const bool crlf = content.contains("\r\n");
     bool hadBom = false;
     if (content.size() >= 3 && content.compare(0, 3, "\xEF\xBB\xBF") == 0) {
         content.erase(0, 3);

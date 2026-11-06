@@ -121,11 +121,11 @@ std::vector<std::string> discoverNerdFonts() {
                     key.push_back(static_cast<char>(std::tolower(u)));
                 }
             }
-            if (key.find("nerdfont") == std::string::npos) continue;
-            if (key.find("regular") == std::string::npos) continue;
+            if (!key.contains("nerdfont")) continue;
+            if (!key.contains("regular")) continue;
             // "NerdFontMono" variants are one cell per glyph; the plain ones
             // have double-width icons that would misalign the grid.
-            if (key.find("nerdfontmono") != std::string::npos) {
+            if (key.contains("nerdfontmono")) {
                 found.push_back(it->path().string());
             } else {
                 loose.push_back(it->path().string());

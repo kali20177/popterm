@@ -12,6 +12,8 @@
 #include <string_view>
 #include <vector>
 
+#include "core/Result.h"
+
 namespace pt {
 
 class IoThread {
@@ -25,12 +27,12 @@ public:
     IoThread(const IoThread&) = delete;
     IoThread& operator=(const IoThread&) = delete;
 
-    bool start(std::string* err);
+    Result<void> start();
     void stop();
 
     // Dups `fd` (FD_CLOEXEC, non-blocking); the caller keeps ownership of the
     // original. removeSession()/stop() close the duplicate.
-    void addSession(int id, int fd);
+    Result<void> addSession(int id, int fd);
     void removeSession(int id);
 
     // Main loop integration: poll() this fd to know when data is available.

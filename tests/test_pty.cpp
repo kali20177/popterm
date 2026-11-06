@@ -78,6 +78,17 @@ std::string selfPath() {
 #endif
 }
 
+// Adapts Result<void> to the bool+message shape used by the checks below.
+bool spawnOk(Pty& pty, const PtyOptions& options, std::string* err) {
+    auto result = pty.spawn(options);
+    if (!result) {
+        if (err) *err = result.error().message;
+        return false;
+    }
+    if (err) err->clear();
+    return true;
+}
+
 bool waitForReap(Pty& pty, int* status, int timeoutMs) {
     for (int waited = 0; waited < timeoutMs; waited += 5) {
         const int code = pty.tryReap();
@@ -132,7 +143,7 @@ bool readUntil(Pty& pty, std::string_view needle, int timeoutMs) {
 void testExitStatus() {
     Pty pty;
     std::string err;
-    CHECK(pty.spawn(exitOptions("exit 7"), &err));
+    CHECK(spawnOk(pty, exitOptions("exit 7"), &err));
     CHECK(err.empty());
     CHECK(pty.fd() >= 0);
     CHECK(pty.pid() > 0);
@@ -149,7 +160,7 @@ void testExitStatus() {
 void testExitStatusAvailableAfterHangup() {
     Pty pty;
     std::string err;
-    CHECK(pty.spawn(exitOptions("printf hello; exit 9"), &err));
+    CHECK(spawnOk(pty, exitOptions("printf hello; exit 9"), &err));
     CHECK(err.empty());
     const int fd = pty.fd();
     CHECK(fd >= 0);
@@ -187,7 +198,7 @@ void testExitStatusAvailableAfterHangup() {
 void testControllingTerminal() {
     Pty pty;
     std::string err;
-    CHECK(pty.spawn(exitOptions("exec 3</dev/tty && printf ctty-ok"), &err));
+    CHECK(spawnOk(pty, exitOptions("exec 3</dev/tty && printf ctty-ok"), &err));
     CHECK(err.empty());
     CHECK(readUntil(pty, "ctty-ok", 3000));
 
@@ -222,7 +233,7 @@ void testEnvPathResolvesShell() {
 
     Pty pty;
     std::string err;
-    CHECK(pty.spawn(options, &err));
+    CHECK(spawnOk(pty, options, &err));
     CHECK(err.empty());
     CHECK(readUntil(pty, "env-path-ok", 3000));
 
@@ -241,7 +252,7 @@ void testEnvPathResolvesShell() {
 void testTerminateDoesNotBlock() {
     Pty pty;
     std::string err;
-    CHECK(pty.spawn(exitOptions("trap '' HUP; echo ready; exec sleep 30"),
+    CHECK(spawnOk(pty, exitOptions("trap '' HUP; echo ready; exec sleep 30"),
                     &err));
     CHECK(err.empty());
     CHECK(readUntil(pty, "ready", 2000));
@@ -264,7 +275,7 @@ void testTerminateDoesNotBlock() {
 void testTerminateAfterExit() {
     Pty pty;
     std::string err;
-    CHECK(pty.spawn(exitOptions("exit 0"), &err));
+    CHECK(spawnOk(pty, exitOptions("exit 0"), &err));
     const int pid = pty.pid();
     CHECK(pid > 0);
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
@@ -300,7 +311,7 @@ void testTerminateAfterExit() {
 bool runClosedStdioCheck() {
     Pty pty;
     std::string err;
-    const bool spawned = pty.spawn(exitOptions("exit 5"), &err);
+    const bool spawned = spawnOk(pty, exitOptions("exit 5"), &err);
     int status = -1;
     const bool reaped = spawned && waitForReap(pty, &status, 3000);
     pty.terminate();
@@ -343,7 +354,7 @@ void testFailedExecLeavesNoChild() {
     std::string err;
     PtyOptions options;
     options.shell = "/nonexistent/popterm-test-shell";
-    const bool ok = pty.spawn(options, &err);
+    const bool ok = spawnOk(pty, options, &err);
     CHECK(!ok);
     CHECK(!err.empty());
     CHECK(pty.fd() == -1);
@@ -362,7 +373,7 @@ void testMissingShellIsRejected() {
     std::string err;
     PtyOptions options;
     options.shell = "popterm-no-such-shell-on-path";
-    const bool ok = pty.spawn(options, &err);
+    const bool ok = spawnOk(pty, options, &err);
     CHECK(!ok);
     CHECK(!err.empty());
     CHECK(pty.fd() == -1);
@@ -379,7 +390,7 @@ void testHelperRecursionGuard() {
     PtyOptions options;
     options.shell = "/bin/sh";
     options.args = {"-c", "true"};
-    const bool ok = pty.spawn(options, &err);
+    const bool ok = spawnOk(pty, options, &err);
     unsetenv("POPTERM_PTY_HELPER_DEPTH");
     CHECK(!ok);
     CHECK(err.find("recursion") != std::string::npos);
@@ -396,7 +407,7 @@ void testShellDoesNotInheritHelperGuard() {
     options.args = {"-c",
                     "if [ -n \"$POPTERM_PTY_HELPER_DEPTH\" ]; "
                     "then echo BAD; else echo GOOD; fi"};
-    CHECK(pty.spawn(options, &err));
+    CHECK(spawnOk(pty, options, &err));
     CHECK(readUntil(pty, "GOOD", 2000));
     pty.terminate();
 }

@@ -105,14 +105,13 @@ std::vector<SpawnSample> benchSpawn(int count, bool churn) {
 
     for (int i = 0; i < count; ++i) {
         Pty pty;
-        std::string err;
         const double start = nowMs();
-        const bool ok = pty.spawn(command(":"), &err);
+        auto spawned = pty.spawn(command(":"));
         SpawnSample sample;
         sample.callMs = nowMs() - start;
-        sample.ok = ok;
+        sample.ok = spawned.has_value();
         samples.push_back(sample);
-        if (ok) {
+        if (spawned) {
             const int pid = pty.pid();
             pty.terminate();
             (void)waitGone(pid, 3000);
@@ -151,9 +150,10 @@ std::vector<TermSample> benchTerminate(int count, const char* line,
     samples.reserve(static_cast<size_t>(count));
     for (int i = 0; i < count; ++i) {
         Pty pty;
-        std::string err;
-        if (!pty.spawn(command(line), &err)) {
-            std::fprintf(stderr, "spawn failed: %s\n", err.c_str());
+        auto spawned = pty.spawn(command(line));
+        if (!spawned) {
+            std::fprintf(stderr, "spawn failed: %s\n",
+                         spawned.error().message.c_str());
             continue;
         }
         if (waitReady) readUntil(pty, "ready", 2000);

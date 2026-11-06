@@ -58,11 +58,6 @@ constexpr int kExecTimeoutMs = 500;
 constexpr const char* kHelperDepthEnv = "POPTERM_PTY_HELPER_DEPTH";
 
 
-void setErr(std::string* err, const char* what, int code = errno) {
-    if (!err) return;
-    *err = std::string(what) + ": " + std::strerror(code);
-}
-
 std::string envValue(const char* name) {
     const char* v = std::getenv(name);
     return v ? std::string(v) : std::string();
@@ -160,11 +155,9 @@ bool applyWinsize(int fd, int cols, int rows) {
 // actually fails.
 bool applyWinsizeViaSlave(const char* slaveName, int cols, int rows) {
     if (!slaveName) return false;
-    const int fd = ::open(slaveName, O_RDWR | O_NOCTTY | O_CLOEXEC);
-    if (fd < 0) return false;
-    const bool ok = applyWinsize(fd, cols, rows);
-    ::close(fd);
-    return ok;
+    UniqueFd fd(::open(slaveName, O_RDWR | O_NOCTTY | O_CLOEXEC));
+    if (!fd) return false;
+    return applyWinsize(fd.get(), cols, rows);
 }
 
 bool isDirectory(const std::string& path) {
@@ -196,7 +189,7 @@ void killAndReapChild(pid_t pid) {
 // and may allocate).
 std::string resolveExecutable(const std::string& shell,
                               const std::vector<std::string>& env) {
-    if (shell.find('/') != std::string::npos) return shell;
+    if (shell.contains('/')) return shell;
     std::string path;
     for (const std::string& entry : env) {
         if (entry.starts_with("PATH=")) {
@@ -282,39 +275,37 @@ int pollByte(int fd, char* out, int timeoutMs) {
 // process) performs setsid() and opens the slave, so the child is a session
 // leader with a controlling terminal. The target shell is exec'ed in place, so
 // the helper's pid is the shell's pid.
-bool spawnViaHelper(int master, const char* slaveName,
-                    const std::vector<std::string>& args,
-                    const std::string& exePath, std::vector<char*>& envp,
-                    const std::string& cwd, bool cwdOk, int cols, int rows,
-                    pid_t* pid, std::string* err) {
+Result<int> spawnViaHelper(int master, const char* slaveName,
+                           const std::vector<std::string>& args,
+                           const std::string& exePath,
+                           std::vector<char*>& envp, const std::string& cwd,
+                           bool cwdOk, int cols, int rows) {
     const std::string self = selfExecutablePath();
     if (self.empty()) {
-        if (err) *err = "cannot determine the popterm executable path";
-        return false;
+        return fail("cannot determine the popterm executable path");
     }
 
     int raw[2] = {-1, -1};
     if (::pipe(raw) != 0) {
-        setErr(err, "pipe");
-        return false;
+        return fail(std::string("pipe: ") + std::strerror(errno));
     }
+    UniqueFd rawRead(raw[0]);
+    UniqueFd rawWrite(raw[1]);
+
     // Move both ends away from fd 3 (the helper's readiness fd) and from
     // stdio (which the helper redirects onto the slave). F_DUPFD_CLOEXEC
     // keeps them close-on-exec.
-    int ready[2] = {-1, -1};
-    int dupErr = 0;
-    for (int i = 0; i < 2; ++i) {
-        ready[i] = ::fcntl(raw[i], F_DUPFD_CLOEXEC, 10);
-        if (ready[i] < 0 && dupErr == 0) dupErr = errno;
+    UniqueFd readyRead(::fcntl(rawRead.get(), F_DUPFD_CLOEXEC, 10));
+    UniqueFd readyWrite(::fcntl(rawWrite.get(), F_DUPFD_CLOEXEC, 10));
+    if (!readyRead || !readyWrite) {
+        return fail(std::string("fcntl(F_DUPFD_CLOEXEC): ") +
+                    std::strerror(errno));
     }
-    for (int fd : raw) ::close(fd);
-    if (ready[0] < 0 || ready[1] < 0) {
-        setErr(err, "fcntl(F_DUPFD_CLOEXEC)", dupErr);
-        for (int fd : ready) {
-            if (fd >= 0) ::close(fd);
-        }
-        return false;
-    }
+    // The originals are not CLOEXEC (pipe() does not set it); close them now
+    // so the helper cannot inherit a second copy of the write end and keep the
+    // parent waiting for EOF forever.
+    rawRead.reset();
+    rawWrite.reset();
 
     std::vector<std::string> helperArgs;
     helperArgs.reserve(args.size() + 7);
@@ -331,25 +322,25 @@ bool spawnViaHelper(int master, const char* slaveName,
     posix_spawnattr_t attr;
     int rc = ::posix_spawn_file_actions_init(&fa);
     if (rc != 0) {
-        setErr(err, "posix_spawn_file_actions_init", rc);
-        ::close(ready[0]);
-        ::close(ready[1]);
-        return false;
+        return fail(std::string("posix_spawn_file_actions_init: ") +
+                        std::strerror(rc),
+                    rc);
     }
     rc = ::posix_spawnattr_init(&attr);
     if (rc != 0) {
-        setErr(err, "posix_spawnattr_init", rc);
         ::posix_spawn_file_actions_destroy(&fa);
-        ::close(ready[0]);
-        ::close(ready[1]);
-        return false;
+        return fail(std::string("posix_spawnattr_init: ") +
+                        std::strerror(rc),
+                    rc);
     }
 
-    if (rc == 0) rc = ::posix_spawn_file_actions_adddup2(
-                       &fa, ready[1], kReadyFd);
-    if (rc == 0) rc = ::posix_spawn_file_actions_addclose(&fa, ready[0]);
-    if (rc == 0 && ready[1] != kReadyFd) {
-        rc = ::posix_spawn_file_actions_addclose(&fa, ready[1]);
+    if (rc == 0) {
+        rc = ::posix_spawn_file_actions_adddup2(&fa, readyWrite.get(),
+                                                kReadyFd);
+    }
+    if (rc == 0) rc = ::posix_spawn_file_actions_addclose(&fa, readyRead.get());
+    if (rc == 0 && readyWrite.get() != kReadyFd) {
+        rc = ::posix_spawn_file_actions_addclose(&fa, readyWrite.get());
     }
 #if defined(POSIX_SPAWN_CLOEXEC_DEFAULT)
     // macOS: close every descriptor except the readiness pipe, so the helper
@@ -381,51 +372,43 @@ bool spawnViaHelper(int master, const char* slaveName,
 #endif
         rc = ::posix_spawnattr_setflags(&attr, spawnFlags);
     }
+    pid_t child = -1;
     if (rc == 0) {
-        rc = ::posix_spawn(pid, self.c_str(), &fa, &attr,
+        rc = ::posix_spawn(&child, self.c_str(), &fa, &attr,
                            helperArgv.data(), envp.data());
     }
 
     ::posix_spawnattr_destroy(&attr);
     ::posix_spawn_file_actions_destroy(&fa);
-    ::close(ready[1]);
+    readyWrite.reset();
     if (rc != 0) {
-        ::close(ready[0]);
-        setErr(err, "posix_spawn", rc);
-        return false;
+        return fail(std::string("posix_spawn: ") + std::strerror(rc), rc);
     }
 
     char message = 0;
-    const int readyResult = pollByte(ready[0], &message, kReadyTimeoutMs);
+    const int readyResult = pollByte(readyRead.get(), &message,
+                                     kReadyTimeoutMs);
     if (readyResult != 1 || message != kReady) {
-        if (err) {
-            *err = readyResult == 1
-                       ? helperMessageText(message, slaveName, cwd)
-                       : "pty helper did not become ready";
-        }
-        ::close(ready[0]);
-        killAndReapChild(*pid);
-        return false;
+        killAndReapChild(child);
+        return fail(readyResult == 1
+                        ? helperMessageText(message, slaveName, cwd)
+                        : std::string("pty helper did not become ready"));
     }
 
     // EOF now means execve() succeeded; a byte is the helper's exec failure.
-    const int execResult = pollByte(ready[0], &message, kExecTimeoutMs);
-    ::close(ready[0]);
+    const int execResult = pollByte(readyRead.get(), &message, kExecTimeoutMs);
     if (execResult != 0) {
-        if (err) {
-            *err = execResult == 1
-                       ? helperMessageText(message, slaveName, cwd)
-                       : "timed out waiting for exec in the pty helper";
-        }
-        killAndReapChild(*pid);
-        return false;
+        killAndReapChild(child);
+        return fail(execResult == 1
+                        ? helperMessageText(message, slaveName, cwd)
+                        : std::string(
+                              "timed out waiting for exec in the pty helper"));
     }
 
     // The slave is open now, so Darwin keeps this winsize too.
     (void)applyWinsize(master, cols, rows);
-    return true;
+    return static_cast<int>(child);
 }
-
 }  // namespace
 
 bool isPtyHelperInvocation(int argc, char** argv) {
@@ -498,48 +481,37 @@ int runPtyHelper(int argc, char** argv) {
 
 Pty::~Pty() { terminate(); }
 
-bool Pty::spawn(const PtyOptions& options, std::string* err) {
-    if (master_ >= 0) {
-        if (err) *err = "pty is already open";
-        return false;
-    }
+Result<void> Pty::spawn(const PtyOptions& options) {
+    if (master_) return fail("pty is already open");
     if (const char* depth = std::getenv(kHelperDepthEnv);
         depth && *depth != '\0' && std::atoi(depth) > 0) {
-        if (err) {
-            *err = "pty helper recursion: this executable must dispatch "
-                   "isPtyHelperInvocation()/runPtyHelper() in main";
-        }
-        return false;
+        return fail("pty helper recursion: this executable must dispatch "
+                    "isPtyHelperInvocation()/runPtyHelper() in main");
     }
 
     // Every child is reaped on this thread; start it lazily for embedders that
     // did not do so during startup. Idempotent and cheap.
     ChildReaper::instance().start();
 
-    const int master = ::posix_openpt(O_RDWR | O_NOCTTY | O_CLOEXEC);
-    if (master < 0) {
-        setErr(err, "posix_openpt");
-        return false;
+    UniqueFd master(::posix_openpt(O_RDWR | O_NOCTTY | O_CLOEXEC));
+    if (!master) {
+        return fail(std::string("posix_openpt: ") + std::strerror(errno));
     }
-    if (::grantpt(master) != 0 || ::unlockpt(master) != 0) {
-        setErr(err, "grantpt/unlockpt");
-        ::close(master);
-        return false;
+    if (::grantpt(master.get()) != 0 || ::unlockpt(master.get()) != 0) {
+        return fail(std::string("grantpt/unlockpt: ") + std::strerror(errno));
     }
-    const char* slaveName = ::ptsname(master);
+    const char* slaveName = ::ptsname(master.get());
     if (!slaveName) {
-        setErr(err, "ptsname");
-        ::close(master);
-        return false;
+        return fail(std::string("ptsname: ") + std::strerror(errno));
     }
 
     const int cols = options.cols > 0 ? options.cols : 80;
     const int rows = options.rows > 0 ? options.rows : 24;
 
     // Non-blocking master: the UI thread must never stall on a full pty.
-    const int statusFlags = ::fcntl(master, F_GETFL, 0);
+    const int statusFlags = ::fcntl(master.get(), F_GETFL, 0);
     if (statusFlags >= 0) {
-        ::fcntl(master, F_SETFL, statusFlags | O_NONBLOCK);
+        ::fcntl(master.get(), F_SETFL, statusFlags | O_NONBLOCK);
     }
 
     std::string shell = options.shell;
@@ -574,37 +546,26 @@ bool Pty::spawn(const PtyOptions& options, std::string* err) {
     // posix_spawnp/execvp search the caller's PATH, not the envp passed here.
     const std::string exePath = resolveExecutable(shell, envStore);
     if (exePath.empty()) {
-        if (err) *err = "shell not found on PATH: " + shell;
-        ::close(master);
-        return false;
+        return fail("shell not found on PATH: " + shell);
     }
 
-    pid_t pid = -1;
-    if (!spawnViaHelper(master, slaveName, args, exePath, envp, cwd, cwdOk,
-                        cols, rows, &pid, err)) {
-        ::close(master);
-        return false;
-    }
+    auto pid = spawnViaHelper(master.get(), slaveName, args, exePath, envp,
+                              cwd, cwdOk, cols, rows);
+    if (!pid) return std::unexpected(pid.error());
 
-    master_ = master;
-    pid_ = static_cast<int>(pid);
-    return true;
+    master_ = std::move(master);
+    pid_ = *pid;
+    return {};
 }
 
 void Pty::close() {
-    if (master_ >= 0) {
-        ::close(master_);
-        master_ = -1;
-    }
+    master_.reset();
     // The child is still reaped by ChildReaper (waitpid(-1)); closing the
     // master only hangs up the terminal. It is not signalled here.
 }
 
 void Pty::terminate() {
-    if (master_ >= 0) {
-        ::close(master_);
-        master_ = -1;
-    }
+    master_.reset();
 
     const int pid = pid_;
     if (pid <= 0) return;
@@ -615,11 +576,11 @@ void Pty::terminate() {
 }
 
 bool Pty::write(std::string_view bytes) {
-    if (master_ < 0) return false;
+    if (!master_) return false;
     size_t offset = 0;
     while (offset < bytes.size()) {
-        const ssize_t n =
-            ::write(master_, bytes.data() + offset, bytes.size() - offset);
+        const ssize_t n = ::write(master_.get(), bytes.data() + offset,
+                                  bytes.size() - offset);
         if (n > 0) {
             offset += static_cast<size_t>(n);
             continue;
@@ -631,10 +592,10 @@ bool Pty::write(std::string_view bytes) {
 }
 
 bool Pty::resize(int cols, int rows) {
-    if (master_ < 0 || cols <= 0 || rows <= 0) return false;
-    if (applyWinsize(master_, cols, rows)) return true;
+    if (!master_ || cols <= 0 || rows <= 0) return false;
+    if (applyWinsize(master_.get(), cols, rows)) return true;
     // ptsname() reuses a static buffer; resize() is a main-thread call.
-    return applyWinsizeViaSlave(::ptsname(master_), cols, rows);
+    return applyWinsizeViaSlave(::ptsname(master_.get()), cols, rows);
 }
 
 int Pty::tryReap() {

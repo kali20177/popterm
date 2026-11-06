@@ -3,6 +3,9 @@
 A lightweight, hotkey-driven terminal for macOS and Debian-style Linux.
 
 - Design: [`docs/跨平台弹出式终端-设计方案.md`](docs/跨平台弹出式终端-设计方案.md)
+- Architecture refactor plan: [`docs/architecture-refactor.md`](docs/architecture-refactor.md)
+- Upgrade strategy: [`docs/upgrade-strategy.md`](docs/upgrade-strategy.md)
+- Dependency policy: [`docs/dependencies.md`](docs/dependencies.md)
 - Reverse-engineering notes that informed it: [`../Nutty-逆向分析.md`](../Nutty-逆向分析.md)
 
 ## Status (M0–M2 complete; v1.2: tabs, i18n, themes)
@@ -121,7 +124,7 @@ builds, point CMake at a local checkout:
 
 ## Build
 
-macOS (Homebrew):
+macOS (Homebrew; Xcode 15+ / AppleClang 15+ for C++23):
 
 ```bash
 brew install sdl3 freetype cmake ninja
@@ -130,13 +133,15 @@ cmake --build build
 ./build/popterm.app/Contents/MacOS/popterm --config examples/config.toml --show
 ```
 
-Linux (Debian/Ubuntu) needs SDL3 ≥ 3.4, FreeType, Xlib and CMake. SDL3 is not
-packaged in Debian 12 / Ubuntu 22.04, so vendor or build it (the project is
-set up to link `sdl3` through pkg-config):
+Linux (Debian/Ubuntu) needs SDL3 ≥ 3.4, FreeType, Xlib, CMake and a C++23
+compiler (GCC 12+ or Clang 16+). SDL3 is not packaged in Debian 12 / Ubuntu
+22.04, so vendor or build it (the project is set up to link `sdl3` through
+pkg-config). Ubuntu 22.04's default GCC 11 is too old; install `g++-12` and
+point CMake at it:
 
 ```bash
-sudo apt install build-essential cmake ninja-build pkg-config libfreetype-dev libx11-dev
-cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+sudo apt install build-essential g++-12 cmake ninja-build pkg-config libfreetype-dev libx11-dev
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=g++-12
 cmake --build build
 ./build/popterm --help
 ```

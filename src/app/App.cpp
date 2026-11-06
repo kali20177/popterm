@@ -446,12 +446,20 @@ int App::Impl::run(std::string_view initialCommand) {
     benchStage("engine");
 
     err.clear();
-    if (!io_.start(&err)) {
-        logError("io thread failed to start: %s", err.c_str());
+    auto started = io_.start();
+    if (!started) {
+        logError("io thread failed to start: %s",
+                 started.error().message.c_str());
         return fail();
     }
     ioStarted_ = true;
-    if (!tabs_.empty()) io_.addSession(tabs_[0]->id, tabs_[0]->pty.fd());
+    if (!tabs_.empty()) {
+        auto added = io_.addSession(tabs_[0]->id, tabs_[0]->pty.fd());
+        if (!added) {
+            logWarn("io session attach failed: %s",
+                    added.error().message.c_str());
+        }
+    }
 
     platform_ = createPlatform();
     if (!platform_) {
@@ -744,9 +752,9 @@ std::unique_ptr<Tab> App::Impl::spawnTabProcess(int cols, int rows) {
     options.cols = cols;
     options.rows = rows;
 
-    std::string err;
-    if (!tab->pty.spawn(options, &err)) {
-        logError("pty spawn failed: %s", err.c_str());
+    auto spawned = tab->pty.spawn(options);
+    if (!spawned) {
+        logError("pty spawn failed: %s", spawned.error().message.c_str());
         return nullptr;
     }
     return tab;
@@ -770,7 +778,13 @@ bool App::Impl::initTabEngine(Tab& tab) {
     if (!tab.pty.resize(cols_, rows_)) {
         logWarn("pty resize to %dx%d failed", cols_, rows_);
     }
-    if (ioStarted_) io_.addSession(tab.id, tab.pty.fd());
+    if (ioStarted_) {
+        auto added = io_.addSession(tab.id, tab.pty.fd());
+        if (!added) {
+            logWarn("io session attach failed: %s",
+                    added.error().message.c_str());
+        }
+    }
     return true;
 }
 

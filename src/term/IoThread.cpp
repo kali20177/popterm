@@ -11,6 +11,7 @@
 #include <deque>
 #include <mutex>
 #include <set>
+#include <stop_token>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -18,6 +19,7 @@
 #include <vector>
 
 #include "core/Log.h"
+#include "core/UniqueFd.h"
 
 namespace pt {
 namespace {
@@ -33,6 +35,12 @@ constexpr size_t kMaxHangupDrainPerWake = 16 * 1024 * 1024;
 
 struct Session {
     int id = 0;
+    UniqueFd fd;
+};
+
+// A snapshot of a session for one poll() call: the fd is borrowed, not owned.
+struct PollTarget {
+    int id = 0;
     int fd = -1;
 };
 
@@ -47,8 +55,10 @@ struct Exit {
 };
 
 struct Core {
-    std::thread thread;
-    std::atomic<bool> running{false};
+    std::jthread thread;
+    // True while the thread is running. A failed poll() stops the loop, so a
+    // plain joinable() check is not enough for start().
+    std::atomic<bool> active{false};
     std::mutex mutex;
     // The IoThread owns a dup() of every master so a concurrent pty.close()
     // on the main thread cannot pull the fd number out from under poll().
@@ -58,24 +68,25 @@ struct Core {
     std::set<int> removed;
     std::deque<Chunk> chunks;
     std::deque<Exit> exits;
-    int wakeRead = -1;
-    int wakeWrite = -1;
+    UniqueFd wakeRead;
+    UniqueFd wakeWrite;
 };
 
 void wakeCore(Core& c) {
-    if (c.wakeWrite < 0) return;
+    if (!c.wakeWrite) return;
     const char byte = 1;
     ssize_t n;
     do {
-        n = ::write(c.wakeWrite, &byte, 1);
+        n = ::write(c.wakeWrite.get(), &byte, 1);
     } while (n < 0 && errno == EINTR);
     // EAGAIN just means a wake-up is already pending.
 }
 
 void drainCore(Core& c) {
+    if (!c.wakeRead) return;
     char scratch[256];
     for (;;) {
-        const ssize_t n = ::read(c.wakeRead, scratch, sizeof(scratch));
+        const ssize_t n = ::read(c.wakeRead.get(), scratch, sizeof(scratch));
         if (n > 0) continue;
         if (n < 0 && errno == EINTR) continue;
         break;  // EAGAIN: pipe drained
@@ -95,7 +106,7 @@ void enqueueChunk(Core& c, int id, const char* data, size_t len) {
 
 bool isLiveLocked(const Core& c, int id, int fd) {
     for (const Session& s : c.sessions) {
-        if (s.id == id && s.fd == fd) return true;
+        if (s.id == id && s.fd.get() == fd) return true;
     }
     return false;
 }
@@ -104,14 +115,14 @@ bool isLiveLocked(const Core& c, int id, int fd) {
 // exactly once. The dup is closed here (the IoThread owns it). Unlike
 // removeSession(), the id is *not* marked removed: the final output and the
 // exit event must still reach the app so the tab can close cleanly.
-void enqueueExit(Core& c, const Session& session) {
+void enqueueExit(Core& c, const PollTarget& session) {
     bool found = false;
-    int fd = -1;
+    UniqueFd fd;
     {
         std::lock_guard<std::mutex> lock(c.mutex);
         for (auto it = c.sessions.begin(); it != c.sessions.end(); ++it) {
-            if (it->id == session.id && it->fd == session.fd) {
-                fd = it->fd;
+            if (it->id == session.id && it->fd.get() == session.fd) {
+                fd = std::move(it->fd);
                 c.sessions.erase(it);
                 found = true;
                 break;
@@ -119,26 +130,30 @@ void enqueueExit(Core& c, const Session& session) {
         }
         if (found) c.exits.push_back(Exit{session.id, -1});
     }
-    if (fd >= 0) ::close(fd);
+    // fd closes here, after the lock is released.
     if (found) wakeCore(c);
 }
 
-void ioLoop(Core* core) {
-    Core& c = *core;
+void ioLoop(Core& c, std::stop_token token) {
+    std::stop_callback wakeOnStop(token, [&c] { wakeCore(c); });
     std::vector<char> buffer(kReadSize);
     std::vector<pollfd> pfds;
-    std::vector<Session> polled;
+    std::vector<PollTarget> polled;
 
-    while (c.running.load(std::memory_order_relaxed)) {
+    while (!token.stop_requested()) {
         {
             std::lock_guard<std::mutex> lock(c.mutex);
-            polled = c.sessions;
+            polled.clear();
+            polled.reserve(c.sessions.size());
+            for (const Session& s : c.sessions) {
+                polled.push_back(PollTarget{s.id, s.fd.get()});
+            }
         }
 
         pfds.clear();
         pfds.reserve(polled.size() + 1);
-        pfds.push_back(pollfd{c.wakeRead, POLLIN, 0});
-        for (const Session& s : polled) {
+        pfds.push_back(pollfd{c.wakeRead.get(), POLLIN, 0});
+        for (const PollTarget& s : polled) {
             pfds.push_back(pollfd{s.fd, POLLIN, 0});
         }
 
@@ -158,7 +173,7 @@ void ioLoop(Core* core) {
         for (size_t i = 1; i < pfds.size(); ++i) {
             const short revents = pfds[i].revents;
             if (revents == 0) continue;
-            const Session session = polled[i - 1];
+            const PollTarget session = polled[i - 1];
             const bool hangup =
                 (revents & (POLLHUP | POLLERR | POLLNVAL)) != 0;
 
@@ -217,6 +232,7 @@ void ioLoop(Core* core) {
             if (eof) enqueueExit(c, session);
         }
     }
+    c.active.store(false, std::memory_order_relaxed);
 }
 
 }  // namespace
@@ -231,107 +247,125 @@ IoThread::~IoThread() {
     impl_ = nullptr;
 }
 
-bool IoThread::start(std::string* err) {
+Result<void> IoThread::start() {
     Core& c = *impl_;
-    if (c.running.load()) return true;
+    if (c.active.load(std::memory_order_relaxed)) return {};
+    if (c.thread.joinable()) c.thread.join();  // previous stop()
 
     int fds[2] = {-1, -1};
     if (::pipe(fds) != 0) {
-        if (err) *err = std::string("pipe: ") + std::strerror(errno);
-        return false;
+        return fail(std::string("pipe: ") + std::strerror(errno));
     }
-    for (int fd : fds) {
+    UniqueFd read(fds[0]);
+    UniqueFd write(fds[1]);
+    for (const int fd : {read.get(), write.get()}) {
         const int status = ::fcntl(fd, F_GETFL, 0);
-        if (status >= 0) ::fcntl(fd, F_SETFL, status | O_NONBLOCK);
+        if (status < 0 ||
+            ::fcntl(fd, F_SETFL, status | O_NONBLOCK) != 0) {
+            return fail(std::string("fcntl(F_SETFL): ") +
+                        std::strerror(errno));
+        }
         const int fdFlags = ::fcntl(fd, F_GETFD, 0);
-        if (fdFlags >= 0) ::fcntl(fd, F_SETFD, fdFlags | FD_CLOEXEC);
+        if (fdFlags < 0 ||
+            ::fcntl(fd, F_SETFD, fdFlags | FD_CLOEXEC) != 0) {
+            return fail(std::string("fcntl(F_SETFD): ") +
+                        std::strerror(errno));
+        }
     }
 
-    c.wakeRead = fds[0];
-    c.wakeWrite = fds[1];
-    wakeRead_ = c.wakeRead;
-    c.running.store(true);
-    c.thread = std::thread([core = &c] { ioLoop(core); });
-    return true;
+    std::lock_guard<std::mutex> lock(c.mutex);
+    if (c.active.load(std::memory_order_relaxed)) return {};
+    c.wakeRead = std::move(read);
+    c.wakeWrite = std::move(write);
+    c.active.store(true, std::memory_order_relaxed);
+    c.thread = std::jthread(
+        [this](std::stop_token token) { ioLoop(*impl_, token); });
+    wakeRead_ = c.wakeRead.get();
+    return {};
 }
 
 void IoThread::stop() {
     if (!impl_) return;
     Core& c = *impl_;
-    if (c.running.exchange(false)) wakeCore(c);
-    if (c.thread.joinable()) c.thread.join();
-
-    if (c.wakeRead >= 0) ::close(c.wakeRead);
-    if (c.wakeWrite >= 0) ::close(c.wakeWrite);
-    c.wakeRead = -1;
-    c.wakeWrite = -1;
-    wakeRead_ = -1;
+    if (c.thread.joinable()) {
+        // The stop_callback registered by ioLoop writes the wake byte, so the
+        // poll() returns immediately instead of waiting for its 100 ms tick.
+        c.thread.request_stop();
+        c.thread.join();
+    }
+    c.active.store(false, std::memory_order_relaxed);
 
     std::lock_guard<std::mutex> lock(c.mutex);
-    for (const Session& session : c.sessions) {
-        if (session.fd >= 0) ::close(session.fd);
-    }
+    c.wakeRead.reset();
+    c.wakeWrite.reset();
     c.sessions.clear();
     c.removed.clear();
+    wakeRead_ = -1;
 }
 
-void IoThread::addSession(int id, int fd) {
-    if (!impl_ || fd < 0) return;
+Result<void> IoThread::addSession(int id, int fd) {
+    if (!impl_ || fd < 0) return fail("invalid session fd");
 
     // The main thread may close/reuse its master at any time; poll the dup.
-    const int dupFd = ::dup(fd);
-    if (dupFd < 0) {
-        logWarn("IoThread: dup session %d failed: %s", id,
-                std::strerror(errno));
-        return;
+    UniqueFd dupFd(::dup(fd));
+    if (!dupFd) {
+        return fail(std::string("dup session ") + std::to_string(id) + ": " +
+                    std::strerror(errno));
     }
-    const int fdFlags = ::fcntl(dupFd, F_GETFD, 0);
-    if (fdFlags >= 0) ::fcntl(dupFd, F_SETFD, fdFlags | FD_CLOEXEC);
-    const int statusFlags = ::fcntl(dupFd, F_GETFL, 0);
-    if (statusFlags >= 0) {
-        ::fcntl(dupFd, F_SETFL, statusFlags | O_NONBLOCK);
+    const int fdFlags = ::fcntl(dupFd.get(), F_GETFD, 0);
+    if (fdFlags < 0 ||
+        ::fcntl(dupFd.get(), F_SETFD, fdFlags | FD_CLOEXEC) != 0) {
+        return fail(std::string("fcntl(F_SETFD): ") + std::strerror(errno));
+    }
+    const int statusFlags = ::fcntl(dupFd.get(), F_GETFL, 0);
+    if (statusFlags < 0 ||
+        ::fcntl(dupFd.get(), F_SETFL, statusFlags | O_NONBLOCK) != 0) {
+        return fail(std::string("fcntl(F_SETFL): ") + std::strerror(errno));
     }
 
-    int oldFd = -1;
+    UniqueFd old;
     {
         std::lock_guard<std::mutex> lock(impl_->mutex);
         impl_->removed.erase(id);
         bool updated = false;
         for (Session& s : impl_->sessions) {
             if (s.id == id) {
-                oldFd = s.fd;
-                s.fd = dupFd;
+                old = std::move(s.fd);
+                s.fd = std::move(dupFd);
                 updated = true;
                 break;
             }
         }
-        if (!updated) impl_->sessions.push_back(Session{id, dupFd});
+        if (!updated) {
+            impl_->sessions.push_back(Session{id, std::move(dupFd)});
+        }
     }
-    if (oldFd >= 0) ::close(oldFd);
+    // old closes here, after the lock is released.
     wakeCore(*impl_);
+    return {};
 }
 
 void IoThread::removeSession(int id) {
     if (!impl_) return;
-    int fd = -1;
+    UniqueFd fd;
     {
         std::lock_guard<std::mutex> lock(impl_->mutex);
         impl_->removed.insert(id);
         for (auto it = impl_->sessions.begin(); it != impl_->sessions.end();
              ++it) {
             if (it->id == id) {
-                fd = it->fd;
+                fd = std::move(it->fd);
                 impl_->sessions.erase(it);
                 break;
             }
         }
     }
-    if (fd >= 0) ::close(fd);
+    // fd closes here, after the lock is released.
     wakeCore(*impl_);
 }
 
 void IoThread::drainWake() {
-    if (!impl_ || wakeRead_ < 0) return;
+    if (!impl_ || !impl_->wakeRead) return;
     drainCore(*impl_);
 }
 
