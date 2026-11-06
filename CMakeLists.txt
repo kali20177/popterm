@@ -71,6 +71,7 @@ set(POPTERM_SOURCES
     src/core/Hotkey.cpp
     src/term/VTermEngine.cpp
     src/term/Pty.cpp
+    src/term/ChildReaper.cpp
     src/term/IoThread.cpp
     src/render/Renderer.cpp
     src/render/GlyphAtlas.cpp
@@ -211,10 +212,12 @@ target_include_directories(popterm_tabbar_tests
 target_compile_options(popterm_tabbar_tests PRIVATE -Wall -Wextra)
 add_test(NAME popterm_tabbar_tests COMMAND popterm_tabbar_tests)
 
-# PTY spawn/terminate: exit status, bounded teardown and child reaping.
+# PTY spawn/terminate: controlling terminal, exit status, non-blocking
+# teardown and child reaping.
 add_executable(popterm_pty_tests
     tests/test_pty.cpp
     src/term/Pty.cpp
+    src/term/ChildReaper.cpp
     src/core/Log.cpp
 )
 target_include_directories(popterm_pty_tests
@@ -250,3 +253,14 @@ add_test(NAME popterm_cli_tests
     COMMAND ${CMAKE_COMMAND}
         -DPOPTERM=$<TARGET_FILE:popterm>
         -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_cli.cmake)
+
+# PTY spawn/teardown timings (not a pass/fail test).
+add_executable(popterm_bench_pty
+    tests/bench_pty.cpp
+    src/term/Pty.cpp
+    src/term/ChildReaper.cpp
+    src/core/Log.cpp
+)
+target_include_directories(popterm_bench_pty
+    PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_compile_options(popterm_bench_pty PRIVATE -Wall -Wextra)

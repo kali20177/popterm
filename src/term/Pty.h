@@ -7,6 +7,13 @@
 
 namespace pt {
 
+// Internal re-exec helper used to create a controlling terminal without
+// fork(): posix_spawn() runs `popterm --pty-helper <slave> <cwd> <exe> -- ...`,
+// and that fresh process calls setsid() before opening the slave. main() must
+// dispatch this before any other startup work.
+bool isPtyHelperInvocation(int argc, char** argv);
+int runPtyHelper(int argc, char** argv);
+
 struct PtyOptions {
     std::string shell;                     // empty -> $SHELL or /bin/sh
     std::vector<std::string> args;         // extra args after the shell
@@ -28,10 +35,9 @@ public:
     bool spawn(const PtyOptions& options, std::string* err);
     void close();
 
-    // Closes the master, sends SIGHUP to the child/process group, waits a
-    // short bounded grace and escalates to SIGKILL, then reaps the child.
-    // Never blocks the UI for more than a fraction of a second; safe to call
-    // on an already-exited or already-reaped child.
+    // Closes the master and hands the child to ChildReaper: SIGHUP now,
+    // SIGKILL after a short grace, reaped off the UI thread. Returns
+    // immediately; safe on an already-exited or already-reaped child.
     void terminate();
 
     int fd() const { return master_; }

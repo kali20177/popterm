@@ -1,19 +1,34 @@
-// PTY spawn/terminate behaviour: readiness, exit status and child reaping.
+// PTY spawn/terminate behaviour: controlling terminal, readiness, exit
+// status, non-blocking teardown and child reaping.
+#include <fcntl.h>
+#include <limits.h>
 #include <poll.h>
 #include <signal.h>
+#include <spawn.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
+
+#if defined(__APPLE__)
+#include <mach-o/dyld.h>
+#endif
 
 #include <chrono>
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <string>
+#include <string_view>
 #include <thread>
+#include <vector>
 
+#include "term/ChildReaper.h"
 #include "term/Pty.h"
 
 using namespace pt;
+
+extern char** environ;
 
 namespace {
 
@@ -28,6 +43,8 @@ int gFailures = 0;
         }                                                                 \
     } while (0)
 
+constexpr const char* kClosedStdioEnv = "POPTERM_PTY_TEST_CLOSED_STDIO";
+
 PtyOptions exitOptions(const char* command) {
     PtyOptions options;
     options.shell = "/bin/sh";
@@ -35,6 +52,30 @@ PtyOptions exitOptions(const char* command) {
     options.cols = 40;
     options.rows = 10;
     return options;
+}
+
+std::vector<char*> toArgv(std::vector<std::string>& storage) {
+    std::vector<char*> argv;
+    argv.reserve(storage.size() + 1);
+    for (std::string& s : storage) argv.push_back(s.data());
+    argv.push_back(nullptr);
+    return argv;
+}
+
+std::string selfPath() {
+#if defined(__APPLE__)
+    char buffer[PATH_MAX];
+    uint32_t size = sizeof(buffer);
+    if (::_NSGetExecutablePath(buffer, &size) != 0) return {};
+    return buffer;
+#elif defined(__linux__)
+    char buffer[PATH_MAX];
+    const ssize_t n = ::readlink("/proc/self/exe", buffer, sizeof(buffer) - 1);
+    if (n <= 0) return {};
+    return std::string(buffer, static_cast<size_t>(n));
+#else
+    return {};
+#endif
 }
 
 bool waitForReap(Pty& pty, int* status, int timeoutMs) {
@@ -45,6 +86,45 @@ bool waitForReap(Pty& pty, int* status, int timeoutMs) {
             return true;
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    return false;
+}
+
+// Waits for the reaper to collect `pid`. Does not call waitpid(), so the
+// status stays available to the reaper's bookkeeping.
+bool waitForReapedPid(int pid, int timeoutMs) {
+    for (int waited = 0; waited < timeoutMs; waited += 5) {
+        if (ChildReaper::instance().takeStatus(pid) >= 0) return true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    return false;
+}
+
+bool readUntil(Pty& pty, std::string_view needle, int timeoutMs) {
+    const int fd = pty.fd();
+    if (fd < 0) return false;
+    std::string out;
+    char buffer[4096];
+    const auto deadline = std::chrono::steady_clock::now() +
+                          std::chrono::milliseconds(timeoutMs);
+    while (std::chrono::steady_clock::now() < deadline) {
+        struct pollfd pfd {fd, POLLIN, 0};
+        const int r = ::poll(&pfd, 1, 50);
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) continue;
+        if ((pfd.revents & (POLLIN | POLLHUP | POLLERR)) == 0) continue;
+        for (;;) {
+            const ssize_t n = ::read(fd, buffer, sizeof(buffer));
+            if (n > 0) {
+                out.append(buffer, static_cast<size_t>(n));
+                if (out.find(needle) != std::string::npos) return true;
+                continue;
+            }
+            if (n < 0 && errno == EINTR) continue;
+            break;
+        }
+        if (out.find(needle) != std::string::npos) return true;
+        if (pfd.revents & POLLHUP) return false;
     }
     return false;
 }
@@ -101,10 +181,68 @@ void testExitStatusAvailableAfterHangup() {
     CHECK(status == 9);
 }
 
-void testTerminateReapsSleepingShell() {
+// The helper must setsid() before opening the slave: /dev/tty is only
+// available with a controlling terminal, and that is what job control and
+// shell signal generation depend on.
+void testControllingTerminal() {
     Pty pty;
     std::string err;
-    CHECK(pty.spawn(exitOptions("sleep 60"), &err));
+    CHECK(pty.spawn(exitOptions("exec 3</dev/tty && printf ctty-ok"), &err));
+    CHECK(err.empty());
+    CHECK(readUntil(pty, "ctty-ok", 3000));
+
+    int status = -1;
+    CHECK(waitForReap(pty, &status, 2000));
+    CHECK(status == 0);
+    pty.terminate();
+}
+
+// A bare shell name must resolve against the effective (overridden) PATH, not
+// the launcher's environment: glibc's posix_spawnp uses the caller's PATH.
+void testEnvPathResolvesShell() {
+    char tmpl[] = "/tmp/popterm-path-XXXXXX";
+    char* dir = ::mkdtemp(tmpl);
+    CHECK(dir != nullptr);
+    if (!dir) return;
+
+    const std::string script = std::string(dir) + "/popterm-fake-shell";
+    FILE* file = std::fopen(script.c_str(), "w");
+    CHECK(file != nullptr);
+    if (file) {
+        std::fputs("#!/bin/sh\nprintf env-path-ok\n", file);
+        std::fclose(file);
+        CHECK(::chmod(script.c_str(), 0755) == 0);
+    }
+
+    PtyOptions options;
+    options.shell = "popterm-fake-shell";
+    options.env = {"PATH=" + std::string(dir) + ":/usr/bin:/bin"};
+    options.cols = 40;
+    options.rows = 10;
+
+    Pty pty;
+    std::string err;
+    CHECK(pty.spawn(options, &err));
+    CHECK(err.empty());
+    CHECK(readUntil(pty, "env-path-ok", 3000));
+
+    int status = -1;
+    CHECK(waitForReap(pty, &status, 2000));
+    CHECK(status == 0);
+    pty.terminate();
+
+    ::unlink(script.c_str());
+    ::rmdir(dir);
+}
+
+// The UI thread must never wait for the 150 ms HUP grace: a shell that
+// ignores SIGHUP is SIGKILLed by the reaper after terminate() already
+// returned.
+void testTerminateDoesNotBlock() {
+    Pty pty;
+    std::string err;
+    CHECK(pty.spawn(exitOptions("trap '' HUP; while :; do sleep 0.05; done"),
+                    &err));
     CHECK(err.empty());
     const int pid = pty.pid();
     CHECK(pid > 0);
@@ -116,17 +254,10 @@ void testTerminateReapsSleepingShell() {
             std::chrono::steady_clock::now() - start)
             .count();
 
-    // 150 ms HUP grace + 200 ms SIGKILL reap, with scheduling headroom.
-    CHECK(elapsedMs <= 1200);
+    CHECK(elapsedMs < 50);
     CHECK(pty.pid() == -1);
     CHECK(pty.fd() == -1);
-
-    // terminate() must have waited for the child, not left a zombie.
-    int status = 0;
-    errno = 0;
-    const pid_t r = ::waitpid(pid, &status, WNOHANG);
-    CHECK(r == -1);
-    CHECK(errno == ECHILD);
+    CHECK(waitForReapedPid(pid, 3000));
 }
 
 void testTerminateAfterExit() {
@@ -143,57 +274,71 @@ void testTerminateAfterExit() {
         std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now() - start)
             .count();
-    CHECK(elapsedMs < 1000);
+    CHECK(elapsedMs < 50);
     CHECK(pty.pid() == -1);
 
-    int status = 0;
-    errno = 0;
-    CHECK(::waitpid(pid, &status, WNOHANG) == -1);
-    CHECK(errno == ECHILD);
-}
-
-// spawn() must still work when stdio was closed before launch: pipe() would
-// otherwise hand the readiness pipe fd 0/1, which the child's stdio redirect
-// overwrites.
-void testSpawnWithClosedStdio() {
-    int report[2] = {-1, -1};
-    CHECK(::pipe(report) == 0);
-
-    const pid_t child = ::fork();
-    CHECK(child >= 0);
-    if (child == 0) {
-        ::close(report[0]);
-        ::close(STDIN_FILENO);
-        ::close(STDOUT_FILENO);
-        ::close(STDERR_FILENO);
-
-        Pty pty;
-        std::string err;
-        const bool spawned = pty.spawn(exitOptions("exit 5"), &err);
-        int status = -1;
-        const bool reaped = spawned && waitForReap(pty, &status, 3000);
-        const char message[2] = {
-            static_cast<char>(spawned ? 1 : 0),
-            static_cast<char>(reaped && status == 5 ? 1 : 0)};
-        const ssize_t ignored = ::write(report[1], message, sizeof(message));
-        (void)ignored;
-        pty.terminate();
-        ::_exit(0);
+    // Either terminate() consumed the status (child already reaped) or the
+    // reaper does; both leave no waitable child behind.
+    bool gone = false;
+    for (int waited = 0; waited < 2000; waited += 5) {
+        int status = 0;
+        errno = 0;
+        const pid_t r = ::waitpid(pid, &status, WNOHANG);
+        if (r == pid || (r < 0 && errno == ECHILD)) {
+            gone = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
-
-    ::close(report[1]);
-    char message[2] = {0, 0};
-    const ssize_t n = ::read(report[0], message, sizeof(message));
-    ::close(report[0]);
-    int status = 0;
-    ::waitpid(child, &status, 0);
-
-    CHECK(n == 2);
-    CHECK(message[0] == 1);  // spawn succeeded with stdio closed
-    CHECK(message[1] == 1);  // the shell ran and was reaped with status 5
+    CHECK(gone);
 }
 
-void testFailedExecLeavesNoChild() {    Pty pty;
+// Re-exec the test binary with stdio closed. spawn() must still work: pipe()
+// would otherwise hand the helper's readiness pipe fd 0/1, which the slave
+// redirect overwrites.
+bool runClosedStdioCheck() {
+    Pty pty;
+    std::string err;
+    const bool spawned = pty.spawn(exitOptions("exit 5"), &err);
+    int status = -1;
+    const bool reaped = spawned && waitForReap(pty, &status, 3000);
+    pty.terminate();
+    return spawned && reaped && status == 5;
+}
+
+void testSpawnWithClosedStdio() {
+    const std::string self = selfPath();
+    CHECK(!self.empty());
+    if (self.empty()) return;
+
+    std::vector<std::string> env;
+    const std::string marker = std::string(kClosedStdioEnv) + "=";
+    for (char** entry = environ; entry && *entry; ++entry) {
+        if (std::string_view(*entry).rfind(marker, 0) == 0) continue;
+        env.emplace_back(*entry);
+    }
+    env.emplace_back(marker + "1");
+    std::vector<char*> envp = toArgv(env);
+    std::vector<std::string> args = {self};
+    std::vector<char*> argv = toArgv(args);
+
+    pid_t pid = 0;
+    const int rc = ::posix_spawn(&pid, self.c_str(), nullptr, nullptr,
+                                 argv.data(), envp.data());
+    CHECK(rc == 0);
+    if (rc != 0) return;
+
+    int code = -1;
+    for (int waited = 0; waited < 5000; waited += 5) {
+        code = ChildReaper::instance().takeStatus(pid);
+        if (code >= 0) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    CHECK(code == 0);
+}
+
+void testFailedExecLeavesNoChild() {
+    Pty pty;
     std::string err;
     PtyOptions options;
     options.shell = "/nonexistent/popterm-test-shell";
@@ -222,16 +367,68 @@ void testMissingShellIsRejected() {
     CHECK(pty.fd() == -1);
 }
 
+// A binary that links Pty but forgets to dispatch --pty-helper would recurse
+// (helper re-executes the binary, which spawns another helper, ...) until the
+// process table is exhausted. The guard env var must turn that into one clear
+// spawn failure instead.
+void testHelperRecursionGuard() {
+    setenv("POPTERM_PTY_HELPER_DEPTH", "1", 1);
+    Pty pty;
+    std::string err;
+    PtyOptions options;
+    options.shell = "/bin/sh";
+    options.args = {"-c", "true"};
+    const bool ok = pty.spawn(options, &err);
+    unsetenv("POPTERM_PTY_HELPER_DEPTH");
+    CHECK(!ok);
+    CHECK(err.find("recursion") != std::string::npos);
+    CHECK(pty.fd() == -1);
+}
+
+// The helper's guard must not leak into the shell: a popterm launched from
+// inside this terminal would then refuse to spawn its own shells.
+void testShellDoesNotInheritHelperGuard() {
+    Pty pty;
+    std::string err;
+    PtyOptions options;
+    options.shell = "/bin/sh";
+    options.args = {"-c",
+                    "if [ -n \"$POPTERM_PTY_HELPER_DEPTH\" ]; "
+                    "then echo BAD; else echo GOOD; fi"};
+    CHECK(pty.spawn(options, &err));
+    CHECK(readUntil(pty, "GOOD", 2000));
+    pty.terminate();
+}
+
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    // Any binary that links Pty must dispatch the spawn helper: the helper is
+    // this same executable re-executed to acquire a controlling terminal.
+    if (isPtyHelperInvocation(argc, argv)) return runPtyHelper(argc, argv);
+
+    // This process re-executes itself for the closed-stdio case.
+    if (std::getenv(kClosedStdioEnv) != nullptr) {
+        ::close(STDIN_FILENO);
+        ::close(STDOUT_FILENO);
+        ::close(STDERR_FILENO);
+        return runClosedStdioCheck() ? 0 : 1;
+    }
+
+    // Every shell this test spawns is reaped by the shared reaper thread.
+    ChildReaper::instance().start();
+
     testExitStatus();
     testExitStatusAvailableAfterHangup();
-    testTerminateReapsSleepingShell();
+    testControllingTerminal();
+    testEnvPathResolvesShell();
+    testTerminateDoesNotBlock();
     testTerminateAfterExit();
     testSpawnWithClosedStdio();
     testFailedExecLeavesNoChild();
     testMissingShellIsRejected();
+    testHelperRecursionGuard();
+    testShellDoesNotInheritHelperGuard();
 
     if (gFailures != 0) {
         std::fprintf(stderr, "%d pty check(s) failed\n", gFailures);

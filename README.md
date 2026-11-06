@@ -13,8 +13,8 @@ Working:
 - single-instance Unix socket IPC (`popterm --toggle` from a desktop shortcut)
 - placement modes with animated transitions: `center`, `cursor-screen`,
   `dropdown-top` (global drop-down), `bottom`, `left`, `right`
-- PTY (`posix_openpt` + fork/`execve` or `posix_spawn` + a readiness pipe) and a
-  dedicated I/O thread
+- PTY (`posix_openpt` + a `posix_spawn` re-exec helper that setsid/opens the
+  slave; readiness/exec pipe) and a dedicated I/O thread
 - libvterm parser + reference screen, 256-colour/truecolor, wide cells, cursor
 - FreeType glyph rasterisation at the display's pixel density (glyphs stay
   native-resolution on HiDPI output), 1024²/2048² RGBA atlas, one batched
@@ -404,20 +404,19 @@ it warm; `prewarm = false` defers that cost to the first summon.
 
 ## Notes / known limitations
 
-- On macOS the PTY spawn path uses `fork()` (the only way to combine a
-  controlling terminal with `setsid()`), including when a tab is created
-  lazily while SDL and the I/O thread are running. The child is restricted to
-  async-signal-safe calls — argv/envp and the winsize are preallocated, the
-  shell path is resolved in the parent and `execve()` is used — and the parent
-  validates a readiness/exec pipe before reporting success, but POSIX gives no
-  guarantee about libc locks another thread held at fork time. The complete fix
-  is an exec broker process; that is deferred. On Linux, when libc can express
-  `setsid` + `chdir` through `posix_spawn`, that path is used instead and the
-  risk does not apply.
-- Closing a tab (or the last shell exiting) closes the master, sends SIGHUP to
-  the shell's process group, waits a bounded 150 ms grace and escalates to
-  SIGKILL before reaping, so no zombie survives. A shell that ignores SIGHUP
-  can therefore add up to ~150 ms to closing its tab.
+- PTY creation uses a re-exec helper: `posix_spawn(self, "--pty-helper", ...)`
+  starts a fresh process, that process calls `setsid()` and opens the slave,
+  then `execve()`s the shell, so the pid stays valid and no `fork()` happens in
+  a multithreaded process. **Any executable that links `Pty` must dispatch
+  `isPtyHelperInvocation()`/`runPtyHelper()` at the top of `main`** (`popterm`,
+  `popterm_pty_tests` and `popterm_bench_pty` do). A
+  `POPTERM_PTY_HELPER_DEPTH` recursion guard turns a forgotten dispatch into a
+  single spawn failure instead of recursive self-exec that exhausts the process
+  table.
+- Closing a tab (or the last shell exiting) closes the master and hands the
+  child to `ChildReaper`: SIGHUP immediately, SIGKILL after a 150 ms grace if
+  needed, reaped on a dedicated thread, so no zombie survives and the UI never
+  blocks on teardown.
 - Text is rasterised at the window's backing-store density (measured from
   `SDL_GetWindowSizeInPixels` / `SDL_GetWindowSize`, clamped to 1–4×): 1x
   displays get 1x bitmaps, Retina/HiDPI gets 2x bitmaps drawn into the same

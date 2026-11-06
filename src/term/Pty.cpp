@@ -6,6 +6,7 @@
 #include "term/Pty.h"
 
 #include <fcntl.h>
+#include <limits.h>
 #include <poll.h>
 #include <signal.h>
 #include <spawn.h>
@@ -16,6 +17,10 @@
 #include <termios.h>
 #include <unistd.h>
 
+#if defined(__APPLE__)
+#include <mach-o/dyld.h>
+#endif
+
 #include <cerrno>
 #include <cstdlib>
 #include <cstring>
@@ -24,25 +29,33 @@
 #include <utility>
 #include <vector>
 
+#include "term/ChildReaper.h"
+
 extern char** environ;
 
 namespace pt {
 namespace {
 
-#if defined(__APPLE__)
-#define PT_HAVE_SPAWN_CHDIR 1
-#elif defined(__GLIBC__) && defined(__GLIBC_PREREQ) && \
-    __GLIBC_PREREQ(2, 29)
-#define PT_HAVE_SPAWN_CHDIR 1
-#endif
+// The spawn helper receives this fd through a posix_spawn file action. It
+// reports progress on it: 1 = slave open and cwd applied, 2 = exec failed,
+// 3 = chdir failed, 4 = slave open failed, 5 = setsid failed. EOF after 1
+// means execve() succeeded (the fd is close-on-exec in the helper).
+constexpr int kReadyFd = 3;
+constexpr char kReady = 1;
+constexpr char kExecFailed = 2;
+constexpr char kChdirFailed = 3;
+constexpr char kSlaveFailed = 4;
+constexpr char kSessionFailed = 5;
+constexpr int kReadyTimeoutMs = 1000;
+constexpr int kExecTimeoutMs = 1000;
 
-// Darwin accepts POSIX_SPAWN_SETSID and creates a new session, but the child
-// still ends up without a controlling terminal (file actions run before the
-// session change, so tcgetpgrp() on the slave fails). That breaks job control
-// and signal generation, so macOS uses the fork path below.
-#if defined(POSIX_SPAWN_SETSID) && !defined(__APPLE__)
-#define PT_USE_POSIX_SPAWN 1
-#endif
+// Set in the helper's environment until runPtyHelper() removes it before
+// exec'ing the shell. If a binary that links Pty forgets to dispatch the
+// helper, the re-executed copy runs its normal startup with this set, and
+// Pty::spawn() refuses to recurse instead of forking until the process table
+// is exhausted.
+constexpr const char* kHelperDepthEnv = "POPTERM_PTY_HELPER_DEPTH";
+
 
 void setErr(std::string* err, const char* what, int code = errno) {
     if (!err) return;
@@ -141,10 +154,11 @@ bool applyWinsize(int fd, int cols, int rows) {
 }
 
 // Darwin silently drops a master-side TIOCSWINSZ while no slave is open.
-// spawnFork() waits until the child has opened the slave before returning, so
-// resize() only needs this fallback for platforms where the master ioctl
+// spawnViaHelper() waits until the helper has opened the slave before
+// returning, so resize() only needs this fallback where the master ioctl
 // actually fails.
-bool applyWinsizeViaSlave(const char* slaveName, int cols, int rows) {    if (!slaveName) return false;
+bool applyWinsizeViaSlave(const char* slaveName, int cols, int rows) {
+    if (!slaveName) return false;
     const int fd = ::open(slaveName, O_RDWR | O_NOCTTY | O_CLOEXEC);
     if (fd < 0) return false;
     const bool ok = applyWinsize(fd, cols, rows);
@@ -205,221 +219,271 @@ std::string resolveExecutable(const std::string& shell,
     return {};
 }
 
-#if defined(PT_USE_POSIX_SPAWN) && defined(PT_HAVE_SPAWN_CHDIR)
-int addChdir(posix_spawn_file_actions_t* fa, const std::string& dir) {
+void helperReport(int fd, char message) {
+    ssize_t n;
+    do {
+        n = ::write(fd, &message, 1);
+    } while (n < 0 && errno == EINTR);
+}
+
+std::string selfExecutablePath() {
 #if defined(__APPLE__)
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-    return ::posix_spawn_file_actions_addchdir_np(fa, dir.c_str());
-#pragma clang diagnostic pop
+    char buffer[PATH_MAX];
+    uint32_t size = sizeof(buffer);
+    if (::_NSGetExecutablePath(buffer, &size) != 0) return {};
+    return buffer;
+#elif defined(__linux__)
+    char buffer[PATH_MAX];
+    const ssize_t n = ::readlink("/proc/self/exe", buffer, sizeof(buffer) - 1);
+    if (n <= 0) return {};
+    return std::string(buffer, static_cast<size_t>(n));
 #else
-    return ::posix_spawn_file_actions_addchdir_np(fa, dir.c_str());
+    return {};
 #endif
 }
-#endif
 
-#if defined(PT_USE_POSIX_SPAWN)
-bool spawnPosix(int master, const char* slaveName, const std::string& shell,
-                std::vector<char*>& argv, std::vector<char*>& envp,
-                const std::string& cwd, pid_t* pid, std::string* err) {
-    posix_spawn_file_actions_t fa;
-    posix_spawnattr_t attr;
-    int rc = ::posix_spawn_file_actions_init(&fa);
-    if (rc != 0) {
-        setErr(err, "posix_spawn_file_actions_init", rc);
-        return false;
+std::string helperMessageText(char message, const std::string& slaveName,
+                              const std::string& cwd) {
+    switch (message) {
+        case kChdirFailed:
+            return "pty helper: cannot chdir to " + cwd;
+        case kSlaveFailed:
+            return "pty helper: cannot open " + slaveName;
+        case kSessionFailed:
+            return "pty helper: setsid failed";
+        case kExecFailed:
+            return "pty helper: exec failed";
+        default:
+            return "pty helper: unexpected readiness byte";
     }
-    rc = ::posix_spawnattr_init(&attr);
-    if (rc != 0) {
-        ::posix_spawn_file_actions_destroy(&fa);
-        setErr(err, "posix_spawnattr_init", rc);
-        return false;
-    }
-
-    rc = ::posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSID);
-    if (rc == 0) {
-        rc = ::posix_spawn_file_actions_addopen(&fa, 0, slaveName, O_RDWR, 0);
-    }
-    if (rc == 0) rc = ::posix_spawn_file_actions_adddup2(&fa, 0, 1);
-    if (rc == 0) rc = ::posix_spawn_file_actions_adddup2(&fa, 0, 2);
-    if (rc == 0 && master > 2) {
-        rc = ::posix_spawn_file_actions_addclose(&fa, master);
-    }
-#if defined(PT_HAVE_SPAWN_CHDIR)
-    if (rc == 0 && isDirectory(cwd)) rc = addChdir(&fa, cwd);
-#else
-    if (rc == 0 && !cwd.empty()) rc = ENOTSUP;
-#endif
-    if (rc == 0) {
-        rc = ::posix_spawnp(pid, shell.c_str(), &fa, &attr, argv.data(),
-                            envp.data());
-    }
-
-    ::posix_spawnattr_destroy(&attr);
-    ::posix_spawn_file_actions_destroy(&fa);
-    if (rc != 0) {
-        setErr(err, "posix_spawnp", rc);
-        return false;
-    }
-    return true;
 }
-#endif  // PT_USE_POSIX_SPAWN
 
-// Residual risk: on macOS this fork() runs after SDL and the I/O thread have
-// started whenever a tab is spawned lazily. POSIX only guarantees
-// async-signal-safe calls in a child forked from a multithreaded process, and
-// although everything below the fork is restricted to async-signal-safe libc
-// calls with all paths/buffers preallocated in the parent, libc locks held by
-// another thread at fork time are not guaranteed to be reinitialised. The
-// complete fix is an exec broker process; that is deliberately out of scope
-// for this pass.
-//
-// Preconditions: exePath, cwd, argv and envp are owned by the caller and stay
-// alive for the duration of the call. cwdOk/xset are precomputed so the child
-// does not stat() or build a winsize struct after fork.
-bool spawnFork(int master, const char* slaveName, const std::string& exePath,
-               std::vector<char*>& argv, std::vector<char*>& envp,
-               const std::string& cwd, bool cwdOk, int cols, int rows,
-               pid_t* pid, std::string* err) {
-    // Readiness pipe: the parent returns from spawn() only after the child has
-    // opened the slave, so later TIOCSWINSZ calls cannot land on a pty whose
-    // slave does not exist yet (Darwin drops those silently).
+// 1 = one byte read, 0 = EOF (peer closed / exec succeeded), -1 = timeout or
+// error.
+int pollByte(int fd, char* out, int timeoutMs) {
+    struct pollfd pfd {fd, POLLIN, 0};
+    int ready;
+    do {
+        ready = ::poll(&pfd, 1, timeoutMs);
+    } while (ready < 0 && errno == EINTR);
+    if (ready <= 0) return -1;
+    ssize_t n;
+    do {
+        n = ::read(fd, out, 1);
+    } while (n < 0 && errno == EINTR);
+    if (n == 1) return 1;
+    if (n == 0) return 0;
+    return -1;
+}
+
+// Spawns `self --pty-helper ...` with posix_spawn(). posix_spawn is safe to
+// call from a multithreaded process, unlike fork(); the helper (a fresh
+// process) performs setsid() and opens the slave, so the child is a session
+// leader with a controlling terminal. The target shell is exec'ed in place, so
+// the helper's pid is the shell's pid.
+bool spawnViaHelper(int master, const char* slaveName,
+                    const std::vector<std::string>& args,
+                    const std::string& exePath, std::vector<char*>& envp,
+                    const std::string& cwd, bool cwdOk, int cols, int rows,
+                    pid_t* pid, std::string* err) {
+    const std::string self = selfExecutablePath();
+    if (self.empty()) {
+        if (err) *err = "cannot determine the popterm executable path";
+        return false;
+    }
+
     int raw[2] = {-1, -1};
     if (::pipe(raw) != 0) {
         setErr(err, "pipe");
         return false;
     }
-    // If stdio was closed before launch, pipe() can return fd 0/1. The child
-    // then redirects 0/1/2 onto the slave, which would clobber the readiness
-    // pipe (and write its readiness byte into the shell's stdin). Move both
-    // ends to >= 3 first. F_DUPFD_CLOEXEC keeps CLOEXEC on the write end, so
-    // it still closes on a successful exec and reports EOF.
+    // Move both ends away from fd 3 (the helper's readiness fd) and from
+    // stdio (which the helper redirects onto the slave). F_DUPFD_CLOEXEC
+    // keeps them close-on-exec.
     int ready[2] = {-1, -1};
     int dupErr = 0;
     for (int i = 0; i < 2; ++i) {
-        ready[i] = ::fcntl(raw[i], F_DUPFD_CLOEXEC, 3);
+        ready[i] = ::fcntl(raw[i], F_DUPFD_CLOEXEC, 10);
         if (ready[i] < 0 && dupErr == 0) dupErr = errno;
     }
     for (int fd : raw) ::close(fd);
     if (ready[0] < 0 || ready[1] < 0) {
         setErr(err, "fcntl(F_DUPFD_CLOEXEC)", dupErr);
-        if (ready[0] >= 0) ::close(ready[0]);
-        if (ready[1] >= 0) ::close(ready[1]);
+        for (int fd : ready) {
+            if (fd >= 0) ::close(fd);
+        }
         return false;
     }
 
-    const pid_t child = ::fork();
-    if (child < 0) {
-        setErr(err, "fork");
+    std::vector<std::string> helperArgs;
+    helperArgs.reserve(args.size() + 7);
+    helperArgs.push_back(self);
+    helperArgs.push_back("--pty-helper");
+    helperArgs.push_back(slaveName);
+    helperArgs.push_back(cwdOk ? cwd : std::string());
+    helperArgs.push_back(exePath);
+    helperArgs.push_back("--");
+    helperArgs.insert(helperArgs.end(), args.begin(), args.end());
+    std::vector<char*> helperArgv = toArgv(helperArgs);
+
+    posix_spawn_file_actions_t fa;
+    posix_spawnattr_t attr;
+    int rc = ::posix_spawn_file_actions_init(&fa);
+    if (rc != 0) {
+        setErr(err, "posix_spawn_file_actions_init", rc);
         ::close(ready[0]);
         ::close(ready[1]);
         return false;
     }
-    if (child == 0) {
+    rc = ::posix_spawnattr_init(&attr);
+    if (rc != 0) {
+        setErr(err, "posix_spawnattr_init", rc);
+        ::posix_spawn_file_actions_destroy(&fa);
         ::close(ready[0]);
-        ::setsid();
-        // First tty opened by a session leader without O_NOCTTY becomes the
-        // controlling terminal.
-        const int slave = ::open(slaveName, O_RDWR);
-        if (slave < 0) ::_exit(127);
-        if (::dup2(slave, 0) < 0 || ::dup2(slave, 1) < 0 ||
-            ::dup2(slave, 2) < 0) {
-            ::_exit(127);
-        }
-        if (slave > 2) ::close(slave);
-        if (master > 2) ::close(master);
-        if (cwdOk) ::chdir(cwd.c_str());
-        const char readyByte = 1;
-        ssize_t ignored = ::write(ready[1], &readyByte, 1);
-        (void)ignored;
-        ::execve(exePath.c_str(), argv.data(), envp.data());
-        // exec failed: tell the parent instead of silently leaving it with a
-        // dead session. Byte 2 cannot be confused with the readiness byte.
-        const char failByte = 2;
-        ignored = ::write(ready[1], &failByte, 1);
-        (void)ignored;
-        ::_exit(127);
+        ::close(ready[1]);
+        return false;
     }
 
+    if (rc == 0) rc = ::posix_spawn_file_actions_adddup2(
+                       &fa, ready[1], kReadyFd);
+    if (rc == 0) rc = ::posix_spawn_file_actions_addclose(&fa, ready[0]);
+    if (rc == 0 && ready[1] != kReadyFd) {
+        rc = ::posix_spawn_file_actions_addclose(&fa, ready[1]);
+    }
+
+    // The reaper blocks SIGCHLD process-wide. The shell must start with an
+    // empty mask (masks survive exec) or job control never sees child exits;
+    // reset dispositions a launcher may have ignored as well.
+    sigset_t empty;
+    sigemptyset(&empty);
+    sigset_t defaults;
+    sigemptyset(&defaults);
+    for (const int sig : {SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGPIPE, SIGCHLD,
+                          SIGTSTP, SIGTTIN, SIGTTOU}) {
+        sigaddset(&defaults, sig);
+    }
+    if (rc == 0) rc = ::posix_spawnattr_setsigmask(&attr, &empty);
+    if (rc == 0) rc = ::posix_spawnattr_setsigdefault(&attr, &defaults);
+    if (rc == 0) {
+        rc = ::posix_spawnattr_setflags(&attr,
+                                        POSIX_SPAWN_SETSIGMASK |
+                                            POSIX_SPAWN_SETSIGDEF);
+    }
+    if (rc == 0) {
+        rc = ::posix_spawn(pid, self.c_str(), &fa, &attr,
+                           helperArgv.data(), envp.data());
+    }
+
+    ::posix_spawnattr_destroy(&attr);
+    ::posix_spawn_file_actions_destroy(&fa);
     ::close(ready[1]);
-    struct pollfd pfd {ready[0], POLLIN, 0};
-    int polled;
-    do {
-        polled = ::poll(&pfd, 1, 200);
-    } while (polled < 0 && errno == EINTR);
-    if (polled <= 0) {
-        if (err) {
-            *err = polled == 0
-                       ? "child did not signal readiness before exec"
-                       : std::string("poll(readiness): ") +
-                             std::strerror(errno);
-        }
+    if (rc != 0) {
         ::close(ready[0]);
-        killAndReapChild(child);
+        setErr(err, "posix_spawn", rc);
         return false;
     }
 
     char message = 0;
-    ssize_t n;
-    do {
-        n = ::read(ready[0], &message, 1);
-    } while (n < 0 && errno == EINTR);
-    if (n != 1 || message != 1) {
+    const int readyResult = pollByte(ready[0], &message, kReadyTimeoutMs);
+    if (readyResult != 1 || message != kReady) {
         if (err) {
-            *err = n == 0
-                       ? "child exited before signalling readiness"
-                       : "child readiness read failed: " +
-                             std::string(std::strerror(errno));
+            *err = readyResult == 1
+                       ? helperMessageText(message, slaveName, cwd)
+                       : "pty helper did not become ready";
         }
         ::close(ready[0]);
-        killAndReapChild(child);
+        killAndReapChild(*pid);
         return false;
     }
 
-    // The child reached exec: EOF now means execve() succeeded, a second byte
-    // means it failed (the child then exits 127 on its own).
-    struct pollfd execPfd {ready[0], POLLIN, 0};
-    int execPolled;
-    do {
-        execPolled = ::poll(&execPfd, 1, 200);
-    } while (execPolled < 0 && errno == EINTR);
-    char execMessage = 0;
-    ssize_t execRead = 0;
-    if (execPolled > 0) {
-        do {
-            execRead = ::read(ready[0], &execMessage, 1);
-        } while (execRead < 0 && errno == EINTR);
-    }
+    // EOF now means execve() succeeded; a byte is the helper's exec failure.
+    const int execResult = pollByte(ready[0], &message, kExecTimeoutMs);
     ::close(ready[0]);
-    if (execPolled <= 0 || execRead != 0) {
+    if (execResult != 0) {
         if (err) {
-            if (execRead == 1 && execMessage == 2) {
-                *err = "execve(" + exePath + ") failed in the child";
-            } else if (execPolled == 0) {
-                *err = "timed out waiting for exec in the child";
-            } else {
-                *err = "exec readiness read failed";
-            }
+            *err = execResult == 1
+                       ? helperMessageText(message, slaveName, cwd)
+                       : "timed out waiting for exec in the pty helper";
         }
-        killAndReapChild(child);
+        killAndReapChild(*pid);
         return false;
     }
 
-    // The slave is open now, so Darwin keeps this winsize (it drops one set
-    // while the slave is still closed).
+    // The slave is open now, so Darwin keeps this winsize too.
     (void)applyWinsize(master, cols, rows);
-
-    *pid = child;
     return true;
 }
 
 }  // namespace
+
+bool isPtyHelperInvocation(int argc, char** argv) {
+    return argc >= 2 && argv != nullptr && argv[1] != nullptr &&
+           std::string_view(argv[1]) == "--pty-helper";
+}
+
+// Runs in the freshly spawned helper process. Never returns on success: the
+// shell replaces this process via execve(), so the parent's pid stays valid.
+int runPtyHelper(int argc, char** argv) {
+    if (argc < 7 || std::string_view(argv[5]) != "--") return 127;
+    const char* slaveName = argv[2];
+    const char* cwd = argv[3];
+    const char* exePath = argv[4];
+
+    // The helper is its own session leader before it opens the slave: the
+    // first tty opened without O_NOCTTY then becomes the controlling terminal.
+    if (::setsid() < 0) {
+        helperReport(kReadyFd, kSessionFailed);
+        return 127;
+    }
+    const int slave = ::open(slaveName, O_RDWR);
+    if (slave < 0) {
+        helperReport(kReadyFd, kSlaveFailed);
+        return 127;
+    }
+    if (::dup2(slave, 0) < 0 || ::dup2(slave, 1) < 0 ||
+        ::dup2(slave, 2) < 0) {
+        helperReport(kReadyFd, kSlaveFailed);
+        return 127;
+    }
+    if (slave > 2) ::close(slave);
+
+    if (cwd[0] != '\0' && ::chdir(cwd) != 0) {
+        helperReport(kReadyFd, kChdirFailed);
+        return 127;
+    }
+    helperReport(kReadyFd, kReady);
+
+    // The shell must not inherit the recursion guard: it would break a
+    // popterm launched from inside this terminal.
+    ::unsetenv(kHelperDepthEnv);
+
+    // Close the report pipe on exec so the parent sees EOF = exec succeeded.
+    const int fdFlags = ::fcntl(kReadyFd, F_GETFD, 0);
+    if (fdFlags >= 0) ::fcntl(kReadyFd, F_SETFD, fdFlags | FD_CLOEXEC);
+
+    std::vector<char*> args;
+    args.reserve(static_cast<size_t>(argc - 6) + 1);
+    for (int i = 6; i < argc; ++i) args.push_back(argv[i]);
+    args.push_back(nullptr);
+
+    ::execve(exePath, args.data(), environ);
+    helperReport(kReadyFd, kExecFailed);
+    return 127;
+}
 
 Pty::~Pty() { terminate(); }
 
 bool Pty::spawn(const PtyOptions& options, std::string* err) {
     if (master_ >= 0) {
         if (err) *err = "pty is already open";
+        return false;
+    }
+    if (const char* depth = std::getenv(kHelperDepthEnv);
+        depth && *depth != '\0' && std::atoi(depth) > 0) {
+        if (err) {
+            *err = "pty helper recursion: this executable must dispatch "
+                   "isPtyHelperInvocation()/runPtyHelper() in main";
+        }
         return false;
     }
 
@@ -459,43 +523,36 @@ bool Pty::spawn(const PtyOptions& options, std::string* err) {
     for (const std::string& arg : options.args) args.push_back(arg);
 
     std::vector<std::string> envStore = buildEnvironment(options.env);
+    // The helper is this executable re-executed; mark the copy so a binary
+    // that forgot the helper dispatch cannot recursively spawn more helpers.
+    // runPtyHelper() removes it before exec'ing the shell.
+    for (auto it = envStore.begin(); it != envStore.end();) {
+        if (it->rfind("POPTERM_PTY_HELPER_DEPTH=", 0) == 0) {
+            it = envStore.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    envStore.emplace_back("POPTERM_PTY_HELPER_DEPTH=1");
 
     std::string cwd = options.cwd;
     if (cwd.empty()) cwd = envValue("HOME");
     const bool cwdOk = isDirectory(cwd);
 
-    std::vector<char*> argv = toArgv(args);
     std::vector<char*> envp = toArgv(envStore);
 
+    // Resolve the shell in the parent against the *effective* environment:
+    // posix_spawnp/execvp search the caller's PATH, not the envp passed here.
+    const std::string exePath = resolveExecutable(shell, envStore);
+    if (exePath.empty()) {
+        if (err) *err = "shell not found on PATH: " + shell;
+        ::close(master);
+        return false;
+    }
+
     pid_t pid = -1;
-    bool ok = false;
-    bool posixAttempted = false;
-#if defined(PT_USE_POSIX_SPAWN)
-    bool usePosix = true;
-#if !defined(PT_HAVE_SPAWN_CHDIR)
-    // Without a chdir file action the requested cwd cannot be honoured.
-    if (!cwd.empty()) usePosix = false;
-#endif
-    if (usePosix) {
-        posixAttempted = true;
-        // The slave is not open yet, but Linux keeps the winsize on the pty.
-        applyWinsize(master, cols, rows);
-        ok = spawnPosix(master, slaveName, shell, argv, envp, cwd, &pid, err);
-    }
-#endif
-    if (!ok && !posixAttempted) {
-        // posix_spawn cannot express this request (old libc or no SETSID).
-        // Resolve the shell in the parent so the child can use execve().
-        const std::string exePath = resolveExecutable(shell, envStore);
-        if (exePath.empty()) {
-            if (err) *err = "shell not found on PATH: " + shell;
-            ::close(master);
-            return false;
-        }
-        ok = spawnFork(master, slaveName, exePath, argv, envp, cwd, cwdOk,
-                       cols, rows, &pid, err);
-    }
-    if (!ok) {
+    if (!spawnViaHelper(master, slaveName, args, exePath, envp, cwd, cwdOk,
+                        cols, rows, &pid, err)) {
         ::close(master);
         return false;
     }
@@ -522,47 +579,10 @@ void Pty::terminate() {
 
     const int pid = pid_;
     if (pid <= 0) return;
-
-    // The child is a session/process-group leader (spawn uses setsid), so the
-    // negative pid reaches foreground jobs such as a running `sleep` too.
-    ::kill(-pid, SIGHUP);
-    ::kill(pid, SIGHUP);
-
-    constexpr int kGraceMs = 150;
-    constexpr int kKillReapMs = 200;
-    constexpr int kStepMs = 10;
-    bool reaped = false;
-    for (int waited = 0;; waited += kStepMs) {
-        int status = 0;
-        const pid_t r = ::waitpid(pid, &status, WNOHANG);
-        if (r == pid) {
-            reaped = true;
-            break;
-        }
-        if (r < 0) {
-            if (errno == EINTR) continue;
-            if (errno == ECHILD) reaped = true;  // someone already reaped it
-            break;
-        }
-        if (waited >= kGraceMs) break;
-        pollMs(kStepMs);
-    }
-
-    if (!reaped) {
-        ::kill(-pid, SIGKILL);
-        ::kill(pid, SIGKILL);
-        int status = 0;
-        for (int waited = 0; waited <= kKillReapMs; waited += kStepMs) {
-            const pid_t r = ::waitpid(pid, &status, WNOHANG);
-            if (r == pid) break;
-            if (r < 0) {
-                if (errno == EINTR) continue;
-                break;  // ECHILD: already gone
-            }
-            pollMs(kStepMs);
-        }
-    }
     pid_ = -1;
+    // Fire-and-forget: SIGHUP now, SIGKILL after a short grace, reaped on the
+    // ChildReaper thread. Never blocks the UI thread.
+    ChildReaper::instance().terminate(pid);
 }
 
 bool Pty::write(std::string_view bytes) {
@@ -590,14 +610,25 @@ bool Pty::resize(int cols, int rows) {
 
 int Pty::tryReap() {
     if (pid_ <= 0) return -1;
+    const int code = ChildReaper::instance().takeStatus(pid_);
+    if (code >= 0) {
+        pid_ = -1;
+        return code;
+    }
+
+    // EOF can arrive before the reaper has consumed the SIGCHLD. One
+    // non-blocking wait keeps the exit-status log exact without blocking.
     int status = 0;
     const pid_t r = ::waitpid(pid_, &status, WNOHANG);
-    if (r == 0) return -1;   // still running
-    if (r < 0) return -1;    // EINTR or ECHILD: nothing to report yet
-    pid_ = -1;
-    if (WIFEXITED(status)) return WEXITSTATUS(status);
-    if (WIFSIGNALED(status)) return 128 + WTERMSIG(status);
-    return -1;
+    if (r == pid_) {
+        pid_ = -1;
+        return normalizeWaitStatus(status);
+    }
+    if (r < 0 && errno == ECHILD) {
+        // Already reaped by the reaper; its status lands in the map next tick.
+        return -1;
+    }
+    return -1;  // still running
 }
 
 }  // namespace pt

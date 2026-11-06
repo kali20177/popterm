@@ -13,6 +13,8 @@
 #include "app/SingleInstance.h"
 #include "core/Log.h"
 #include "core/ThemeIO.h"
+#include "term/ChildReaper.h"
+#include "term/Pty.h"
 
 namespace {
 
@@ -120,6 +122,13 @@ int importTheme(const std::string& themePath, const std::string& schemeName) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    // Must run before anything else (argument parsing, logging, SDL): this is
+    // a fresh process spawned by a running popterm to acquire a controlling
+    // terminal for one shell.
+    if (pt::isPtyHelperInvocation(argc, argv)) {
+        return pt::runPtyHelper(argc, argv);
+    }
+
     std::string command;
     std::string importPath;
     std::string schemeName;
@@ -225,6 +234,10 @@ int main(int argc, char** argv) {
             return 0;
         }
     }
+
+    // Start the child reaper before the first shell exists: every shell is
+    // reaped and torn down on this thread, never on the UI thread.
+    pt::ChildReaper::instance().start();
 
     pt::App app;
     if (command == "settings") return app.run("settings");

@@ -22,6 +22,7 @@
 #include "core/Log.h"
 #include "platform/IPlatform.h"
 #include "render/Renderer.h"
+#include "term/ChildReaper.h"
 #include "term/IoThread.h"
 #include "term/Pty.h"
 #include "term/VTermEngine.h"
@@ -667,6 +668,9 @@ void App::Impl::cleanup() {
         if (tab->engine) tab->engine->shutdown();
     }
     tabs_.clear();
+    // Every shell was handed to the reaper above; kill and reap what is left
+    // before the process exits so no child outlives the terminal.
+    ChildReaper::instance().stop();
     active_ = 0;
     wc_.shutdown();
     if (rendererReady_) {
