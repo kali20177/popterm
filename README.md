@@ -2,7 +2,7 @@
 
 A lightweight, hotkey-driven terminal for macOS and Debian-style Linux.
 
-- Design: [`../跨平台弹出式终端-设计方案.md`](../跨平台弹出式终端-设计方案.md)
+- Design: [`docs/跨平台弹出式终端-设计方案.md`](docs/跨平台弹出式终端-设计方案.md)
 - Reverse-engineering notes that informed it: [`../Nutty-逆向分析.md`](../Nutty-逆向分析.md)
 
 ## Status (M0–M2 complete; v1.2: tabs, i18n, themes)
