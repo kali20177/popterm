@@ -1,5 +1,7 @@
 // IoThread ownership and removal semantics: the thread dups every fd, and a
-// removed session must never receive data that arrives afterwards.
+// removed session must never receive data that arrives afterwards. Sessions are
+// keyed by their Channel handle, so a re-used numeric id cannot alias the old
+// registration.
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <sys/wait.h>
@@ -15,6 +17,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "term/IoThread.h"
@@ -35,14 +38,26 @@ int gFailures = 0;
     } while (0)
 
 struct Received {
-    std::map<int, std::string> data;
-    std::vector<int> exits;
+    // Keyed by channel identity, not by numeric id: the same id may be
+    // registered twice and the two registrations must stay distinguishable.
+    std::map<const IoThread::Channel*, std::string> data;
+    std::vector<const IoThread::Channel*> exits;
 };
 
 void pumpInto(IoThread& io, Received& out) {
     io.pump(
-        [&out](int id, std::string_view chunk) { out.data[id] += chunk; },
-        [&out](int id, int) { out.exits.push_back(id); });
+        [&out](const IoThread::ChannelPtr& channel, std::string_view chunk) {
+            out.data[channel.get()] += chunk;
+        },
+        [&out](const IoThread::ChannelPtr& channel, int) {
+            out.exits.push_back(channel.get());
+        });
+}
+
+IoThread::ChannelPtr addChannel(IoThread& io, int id, int fd) {
+    auto added = io.addSession(id, fd);
+    if (!added) return nullptr;
+    return std::move(*added);
 }
 
 bool waitFor(IoThread& io,
@@ -68,13 +83,22 @@ void testDupOwnership() {
 
     int fds[2] = {-1, -1};
     CHECK(makePipe(fds));
-    CHECK(io.addSession(1, fds[0]));
+    const IoThread::ChannelPtr channel = addChannel(io, 1, fds[0]);
+    CHECK(channel != nullptr);
+    if (!channel) {
+        ::close(fds[0]);
+        ::close(fds[1]);
+        io.stop();
+        return;
+    }
+    CHECK(channel->id() == 1);
+    CHECK(channel->live());
     ::close(fds[0]);  // IoThread keeps its own duplicate
 
     CHECK(::write(fds[1], "hello", 5) == 5);
     Received got;
-    const bool delivered = waitFor(io, got, [](const Received& r) {
-        auto it = r.data.find(1);
+    const bool delivered = waitFor(io, got, [&](const Received& r) {
+        auto it = r.data.find(channel.get());
         return it != r.data.end() && it->second == "hello";
     });
     CHECK(delivered);
@@ -83,27 +107,30 @@ void testDupOwnership() {
     io.stop();
 }
 
-// Data written after removeSession() must not be attributed to that id.
+// Data written after removeSession() must not be attributed to that channel.
 void testRemovedSessionStopsDelivery() {
     IoThread io;
     CHECK(io.start());
 
     int fds[2] = {-1, -1};
     CHECK(makePipe(fds));
-    CHECK(io.addSession(7, fds[0]));
+    const IoThread::ChannelPtr channel = addChannel(io, 7, fds[0]);
+    CHECK(channel != nullptr);
 
     CHECK(::write(fds[1], "before", 6) == 6);
     Received got;
-    CHECK(waitFor(io, got, [](const Received& r) {
-        return r.data.count(7) != 0 && r.data.at(7) == "before";
+    CHECK(waitFor(io, got, [&](const Received& r) {
+        auto it = r.data.find(channel.get());
+        return it != r.data.end() && it->second == "before";
     }));
 
-    io.removeSession(7);
+    io.removeSession(channel);
+    CHECK(!channel->live());
     CHECK(::write(fds[1], "after", 5) == 5);
     // Let the I/O thread notice anything even if it was already awake.
     std::this_thread::sleep_for(std::chrono::milliseconds(300));
     pumpInto(io, got);
-    auto it = got.data.find(7);
+    auto it = got.data.find(channel.get());
     CHECK(it != got.data.end());
     CHECK(it->second == "before");  // no "after" leaked through
 
@@ -112,7 +139,7 @@ void testRemovedSessionStopsDelivery() {
     io.stop();
 }
 
-// Rapid add/remove churn around arriving data: ids must stay apart and no
+// Rapid add/remove churn around arriving data: channels must stay apart and no
 // stale wake may deliver another session's bytes.
 void testChurnKeepsIdsApart() {
     IoThread io;
@@ -121,32 +148,43 @@ void testChurnKeepsIdsApart() {
     int fds[2] = {-1, -1};
     CHECK(makePipe(fds));
 
-    CHECK(io.addSession(10, fds[0]));
+    const IoThread::ChannelPtr ten = addChannel(io, 10, fds[0]);
+    CHECK(ten != nullptr);
     CHECK(::write(fds[1], "ten", 3) == 3);
     Received got;
-    CHECK(waitFor(io, got, [](const Received& r) {
-        return r.data.count(10) != 0 && r.data.at(10) == "ten";
+    CHECK(waitFor(io, got, [&](const Received& r) {
+        auto it = r.data.find(ten.get());
+        return it != r.data.end() && it->second == "ten";
     }));
 
-    io.removeSession(10);
+    io.removeSession(ten);
     // Reuse the same main-owned fd under a new id; the old dup is gone.
-    CHECK(io.addSession(11, fds[0]));
+    const IoThread::ChannelPtr eleven = addChannel(io, 11, fds[0]);
+    CHECK(eleven != nullptr);
     CHECK(::write(fds[1], "eleven", 6) == 6);
-    CHECK(waitFor(io, got, [](const Received& r) {
-        return r.data.count(11) != 0 && r.data.at(11) == "eleven";
+    CHECK(waitFor(io, got, [&](const Received& r) {
+        auto it = r.data.find(eleven.get());
+        return it != r.data.end() && it->second == "eleven";
     }));
-    CHECK(got.data.count(10) != 0);
-    CHECK(got.data[10] == "ten");
+    CHECK(got.data.count(ten.get()) != 0);
+    CHECK(got.data[ten.get()] == "ten");
 
-    io.removeSession(11);
+    io.removeSession(eleven);
+    std::vector<IoThread::ChannelPtr> churned;
+    churned.reserve(20);
     for (int i = 0; i < 20; ++i) {
-        CHECK(io.addSession(100 + i, fds[0]));
-        io.removeSession(100 + i);
+        const IoThread::ChannelPtr channel = addChannel(io, 100 + i, fds[0]);
+        CHECK(channel != nullptr);
+        if (!channel) break;
+        churned.push_back(channel);
+        io.removeSession(channel);
         std::this_thread::sleep_for(std::chrono::milliseconds(2));
     }
-    // No crash, no data attributed to the churned ids.
+    // No crash, no data attributed to the churned channels.
     pumpInto(io, got);
-    for (int i = 0; i < 20; ++i) CHECK(got.data.count(100 + i) == 0);
+    for (const IoThread::ChannelPtr& channel : churned) {
+        CHECK(got.data.count(channel.get()) == 0);
+    }
 
     ::close(fds[0]);
     ::close(fds[1]);
@@ -161,7 +199,8 @@ void testFinalDataBeforeExitIsDelivered() {
 
     int fds[2] = {-1, -1};
     CHECK(makePipe(fds));
-    CHECK(io.addSession(4, fds[0]));
+    const IoThread::ChannelPtr channel = addChannel(io, 4, fds[0]);
+    CHECK(channel != nullptr);
     ::close(fds[0]);  // IoThread owns its duplicate
 
     CHECK(::write(fds[1], "final", 5) == 5);
@@ -171,22 +210,28 @@ void testFinalDataBeforeExitIsDelivered() {
     CHECK(waitFor(io, got, [](const Received& r) {
         return !r.exits.empty();
     }));
-    CHECK(got.exits.size() == 1 && got.exits[0] == 4);
-    CHECK(got.data.count(4) != 0);
-    CHECK(got.data[4] == "final");
+    CHECK(got.exits.size() == 1 && got.exits[0] == channel.get());
+    CHECK(got.data.count(channel.get()) != 0);
+    CHECK(got.data[channel.get()] == "final");
+
+    // The exit event is reported exactly once.
+    Received again;
+    pumpInto(io, again);
+    CHECK(again.exits.empty());
 
     io.stop();
 }
 
-// A chunk already queued for an id must be dropped when the main thread
-// removes that session before pumping: the id may already belong to a new tab.
+// A chunk already queued for a channel must be dropped when the main thread
+// removes that session before pumping.
 void testQueuedChunkDroppedAfterRemove() {
     IoThread io;
     CHECK(io.start());
 
     int fds[2] = {-1, -1};
     CHECK(makePipe(fds));
-    CHECK(io.addSession(9, fds[0]));
+    const IoThread::ChannelPtr channel = addChannel(io, 9, fds[0]);
+    CHECK(channel != nullptr);
 
     CHECK(::write(fds[1], "queued", 6) == 6);
     // Wait until the I/O thread has queued the chunk; pump() is the only
@@ -199,16 +244,100 @@ void testQueuedChunkDroppedAfterRemove() {
     }
     CHECK(io.pendingChunks() > 0);
 
-    // Remove before letting the main loop pump; removeSession() marks the id
-    // removed, so the already-queued chunk must not be delivered.
-    io.removeSession(9);
+    // Remove before letting the main loop pump; the channel is marked dead, so
+    // the already-queued chunk must not be delivered.
+    io.removeSession(channel);
+    // Give a wake that was already past its liveness check time to enqueue.
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
     Received got;
     pumpInto(io, got);
-    CHECK(got.data.count(9) == 0);
+    CHECK(got.data.count(channel.get()) == 0);
     CHECK(got.exits.empty());
 
     ::close(fds[0]);
     ::close(fds[1]);
+    io.stop();
+}
+
+// Re-adding the same numeric id must create a distinct channel: data queued
+// for the old registration cannot be delivered to the new one.
+void testIdReuseCreatesDistinctChannel() {
+    IoThread io;
+    CHECK(io.start());
+
+    int fds[2] = {-1, -1};
+    CHECK(makePipe(fds));
+    const IoThread::ChannelPtr first = addChannel(io, 21, fds[0]);
+    CHECK(first != nullptr);
+
+    CHECK(::write(fds[1], "old", 3) == 3);
+    const auto deadline = std::chrono::steady_clock::now() +
+                          std::chrono::milliseconds(2000);
+    while (io.pendingChunks() == 0 &&
+           std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    CHECK(io.pendingChunks() > 0);
+
+    // Same id, new registration: addSession() replaces the old session and
+    // gives the caller a fresh channel identity.
+    const IoThread::ChannelPtr second = addChannel(io, 21, fds[0]);
+    CHECK(second != nullptr);
+    CHECK(second.get() != first.get());
+    CHECK(!first->live());
+    CHECK(second->live());
+    CHECK(second->id() == 21);
+
+    Received got;
+    pumpInto(io, got);
+    CHECK(got.data.count(first.get()) == 0);   // stale chunk dropped
+    CHECK(got.data.count(second.get()) == 0);  // and not handed to the new one
+
+    CHECK(::write(fds[1], "new", 3) == 3);
+    CHECK(waitFor(io, got, [&](const Received& r) {
+        auto it = r.data.find(second.get());
+        return it != r.data.end() && it->second == "new";
+    }));
+    CHECK(got.data.count(first.get()) == 0);
+
+    io.removeSession(second);
+    ::close(fds[0]);
+    ::close(fds[1]);
+    io.stop();
+}
+
+// An exit event queued (or about to be queued) for a channel that the main
+// thread removed must be dropped, exactly like stale data.
+void testExitForRemovedChannelIsDropped() {
+    IoThread io;
+    CHECK(io.start());
+
+    int fds[2] = {-1, -1};
+    CHECK(makePipe(fds));
+    const IoThread::ChannelPtr channel = addChannel(io, 31, fds[0]);
+    CHECK(channel != nullptr);
+
+    CHECK(::write(fds[1], "bye", 3) == 3);
+    const auto deadline = std::chrono::steady_clock::now() +
+                          std::chrono::milliseconds(2000);
+    while (io.pendingChunks() == 0 &&
+           std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    CHECK(io.pendingChunks() > 0);
+    ::close(fds[1]);  // EOF: the I/O thread queues an exit for this channel
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+
+    io.removeSession(channel);
+    CHECK(!channel->live());
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+
+    Received got;
+    pumpInto(io, got);
+    CHECK(got.data.count(channel.get()) == 0);
+    CHECK(got.exits.empty());
+
+    ::close(fds[0]);
     io.stop();
 }
 
@@ -257,7 +386,8 @@ void testHangupDrainsLargeBacklog() {
 
     IoThread io;
     CHECK(io.start());
-    CHECK(io.addSession(5, sv[0]));
+    const IoThread::ChannelPtr channel = addChannel(io, 5, sv[0]);
+    CHECK(channel != nullptr);
     ::close(sv[0]);
 
     Received got;
@@ -265,10 +395,10 @@ void testHangupDrainsLargeBacklog() {
         return !r.exits.empty();
     }, 5000);
     CHECK(done);
-    CHECK(got.data.count(5) != 0);
+    CHECK(got.data.count(channel.get()) != 0);
     // pump() runs every data callback before any exit callback, so observing
     // the exit proves the whole backlog arrived first.
-    CHECK(got.data[5].size() == kBacklogBytes);
+    CHECK(got.data[channel.get()].size() == kBacklogBytes);
 
     io.stop();
 }
@@ -281,6 +411,8 @@ int main() {
     testChurnKeepsIdsApart();
     testFinalDataBeforeExitIsDelivered();
     testQueuedChunkDroppedAfterRemove();
+    testIdReuseCreatesDistinctChannel();
+    testExitForRemovedChannelIsDropped();
     testHangupDrainsLargeBacklog();
 
     if (gFailures != 0) {

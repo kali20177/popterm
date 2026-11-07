@@ -1,0 +1,386 @@
+// IPlatform/ITray seam: capability queries, no-op defaults and the tray hook.
+// Also covers the pure Wayland/XWayland startup decision, which is compiled on
+// every platform (no Linux session or SDL window required).
+#include <cstdio>
+#include <cstdlib>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <utility>
+
+#if defined(__linux__)
+#include <SDL3/SDL.h>
+#endif
+
+#include "platform/IPlatform.h"
+#include "platform/PlatformStartup.h"
+
+using namespace pt;
+
+namespace {
+
+int gFailures = 0;
+
+#define CHECK(cond)                                                       \
+    do {                                                                  \
+        if (!(cond)) {                                                    \
+            std::fprintf(stderr, "%s:%d: CHECK failed: %s\n", __FILE__,   \
+                         __LINE__, #cond);                                \
+            ++gFailures;                                                  \
+        }                                                                 \
+    } while (0)
+
+// Only capabilities() is overridden: every other method must come from the
+// interface's safe no-op defaults.
+class MinimalPlatform final : public IPlatform {
+public:
+    PlatformCapabilities capabilities() const override { return caps_; }
+
+    void setCapabilities(const PlatformCapabilities& caps) { caps_ = caps; }
+
+private:
+    PlatformCapabilities caps_{};
+};
+
+// Overriding the five methods is enough to plug a backend into the tray seam.
+class RecordingTray final : public ITray {
+public:
+    void setActions(TrayActions value) override { actions = std::move(value); }
+    void setTooltip(std::string_view text) override { tooltip = text; }
+    void setTitle(std::string_view text) override { title = text; }
+    void pollEvents() override { ++polls; }
+    void setVisible(bool value) override { visible = value; }
+
+    TrayActions actions;
+    std::string tooltip;
+    std::string title;
+    int polls = 0;
+    bool visible = false;
+};
+
+// A platform whose tray() exposes a real backend instead of the nullptr
+// default.
+class TrayPlatform final : public IPlatform {
+public:
+    PlatformCapabilities capabilities() const override {
+        PlatformCapabilities caps;
+        caps.tray = true;
+        return caps;
+    }
+
+    ITray* tray() override { return &tray_; }
+
+    RecordingTray& recorded() { return tray_; }
+
+private:
+    RecordingTray tray_;
+};
+
+void testCapabilitiesDefaultFalse() {
+    MinimalPlatform platform;
+    const PlatformCapabilities caps = platform.capabilities();
+    CHECK(!caps.hotkey);
+    CHECK(!caps.screenBounds);
+    CHECK(!caps.activateApp);
+    CHECK(!caps.pollEvents);
+    CHECK(!caps.windowChrome);
+    CHECK(!caps.audibleBell);
+    CHECK(!caps.tray);
+    CHECK(!caps.nativePlacement);
+    CHECK(!caps.layerShell);
+    CHECK(!caps.globalShortcutsPortal);
+    CHECK(!caps.xdgActivation);
+}
+
+void testCapabilitiesCanBeSet() {
+    PlatformCapabilities caps;
+    caps.hotkey = true;
+    caps.screenBounds = true;
+    caps.activateApp = true;
+    caps.pollEvents = true;
+    caps.windowChrome = true;
+    caps.audibleBell = true;
+    caps.tray = true;
+    caps.nativePlacement = true;
+    caps.layerShell = true;
+    caps.globalShortcutsPortal = true;
+    caps.xdgActivation = true;
+
+    MinimalPlatform platform;
+    platform.setCapabilities(caps);
+    const PlatformCapabilities got = platform.capabilities();
+    CHECK(got.hotkey);
+    CHECK(got.screenBounds);
+    CHECK(got.activateApp);
+    CHECK(got.pollEvents);
+    CHECK(got.windowChrome);
+    CHECK(got.audibleBell);
+    CHECK(got.tray);
+    CHECK(got.nativePlacement);
+    CHECK(got.layerShell);
+    CHECK(got.globalShortcutsPortal);
+    CHECK(got.xdgActivation);
+}
+
+void testDefaultMethodsAreSafeNoOps() {
+    MinimalPlatform platform;
+
+    // None of these may crash or require an SDL window.
+    platform.activateApp();
+    platform.pollEvents();
+    platform.applyWindowChrome(nullptr, 12, true);
+    platform.beep();
+
+    CHECK(platform.hotkey() == nullptr);
+    CHECK(platform.tray() == nullptr);
+    CHECK(platform.activeScreenUsableBounds() == Rect{});
+}
+
+void testTrayDefaultsAreNoOps() {
+    RecordingTray tray;
+    ITray* base = &tray;
+    base->setActions(TrayActions{});
+    base->setTitle("popterm");
+    base->pollEvents();
+    base->setVisible(true);
+    base->setTooltip("popterm");
+    CHECK(tray.title == "popterm");
+    CHECK(tray.polls == 1);
+    CHECK(tray.visible);
+    CHECK(tray.tooltip == "popterm");
+    CHECK(!tray.actions.toggle);
+    CHECK(!tray.actions.settings);
+    CHECK(!tray.actions.quit);
+
+    // A bare ITray keeps every default no-op usable for a backend that only
+    // needs part of the surface.
+    ITray defaults;
+    defaults.setActions(TrayActions{});
+    defaults.setTitle("ignored");
+    defaults.setTooltip("ignored");
+    defaults.pollEvents();
+    defaults.setVisible(true);
+}
+
+void testTrayActionsDispatch() {
+    int toggles = 0;
+    int settings = 0;
+    int quits = 0;
+
+    TrayActions actions;
+    actions.toggle = [&toggles]() { ++toggles; };
+    actions.settings = [&settings]() { ++settings; };
+    actions.quit = [&quits]() { ++quits; };
+
+    actions.toggle();
+    actions.toggle();
+    actions.settings();
+    actions.quit();
+    CHECK(toggles == 2);
+    CHECK(settings == 1);
+    CHECK(quits == 1);
+
+    // An empty TrayActions is the documented way to clear callbacks; every
+    // member is a default-constructed std::function.
+    TrayActions empty;
+    CHECK(!empty.toggle);
+    CHECK(!empty.settings);
+    CHECK(!empty.quit);
+}
+
+void testTrayBackendReceivesCalls() {
+    TrayPlatform platform;
+    CHECK(platform.capabilities().tray);
+
+    ITray* tray = platform.tray();
+    CHECK(tray != nullptr);
+    CHECK(tray == platform.tray());
+
+    int clicks = 0;
+    TrayActions actions;
+    actions.toggle = [&clicks]() { ++clicks; };
+    tray->setActions(std::move(actions));
+    CHECK(platform.recorded().actions.toggle);
+    platform.recorded().actions.toggle();
+    CHECK(clicks == 1);
+
+    tray->setTitle("popterm");
+    tray->setTooltip("show/hide");
+    tray->setVisible(true);
+    tray->pollEvents();
+    CHECK(platform.recorded().title == "popterm");
+    CHECK(platform.recorded().tooltip == "show/hide");
+    CHECK(platform.recorded().visible);
+    CHECK(platform.recorded().polls == 1);
+
+    // Clearing the actions makes the menu a no-op before teardown.
+    tray->setActions({});
+    CHECK(!platform.recorded().actions.toggle);
+    CHECK(clicks == 1);
+}
+
+void testVirtualDestructor() {
+    // unique_ptr<IPlatform> must destroy the concrete subclass through the
+    // interface vtable; the sanitizer builds catch a non-virtual destructor.
+    std::unique_ptr<IPlatform> platform = std::make_unique<MinimalPlatform>();
+    CHECK(platform != nullptr);
+    platform.reset();
+    CHECK(platform == nullptr);
+
+    std::unique_ptr<ITray> tray = std::make_unique<RecordingTray>();
+    tray.reset();
+    CHECK(tray == nullptr);
+}
+
+void testVideoDriverClassification() {
+    CHECK(classifyVideoDriver("x11") == VideoDriverKind::X11);
+    CHECK(classifyVideoDriver("X11") == VideoDriverKind::X11);
+    CHECK(classifyVideoDriver("wayland") == VideoDriverKind::Wayland);
+    CHECK(classifyVideoDriver("Wayland") == VideoDriverKind::Wayland);
+    CHECK(classifyVideoDriver("") == VideoDriverKind::Unknown);
+    CHECK(classifyVideoDriver("dummy") == VideoDriverKind::Other);
+}
+
+void testXWaylandFlagParsing() {
+    CHECK(envFlagEnabled("1"));
+    CHECK(envFlagEnabled("true"));
+    CHECK(envFlagEnabled("YES"));
+    CHECK(envFlagEnabled("On"));
+    CHECK(!envFlagEnabled(""));
+    CHECK(!envFlagEnabled("0"));
+    CHECK(!envFlagEnabled("false"));
+    CHECK(!envFlagEnabled("no"));
+    CHECK(!envFlagEnabled("x11"));
+}
+
+void testStartupDecision() {
+    const StartupDecision x11 = decideStartup("x11", "", "");
+    CHECK(x11.driver == VideoDriverKind::X11);
+    CHECK(!x11.xwaylandRequested);
+    CHECK(!x11.waylandSession);
+    CHECK(x11.guidance == StartupGuidance::None);
+
+    const StartupDecision wayland = decideStartup("wayland", "wayland-0", "");
+    CHECK(wayland.driver == VideoDriverKind::Wayland);
+    CHECK(wayland.waylandSession);
+    CHECK(!wayland.xwaylandRequested);
+    CHECK(wayland.guidance == StartupGuidance::WaylandFallback);
+
+    // WAYLAND_DISPLAY is the fallback signal when SDL has not selected a
+    // driver yet (e.g. createPlatform() called before SDL_Init).
+    const StartupDecision preInit = decideStartup("", "wayland-1", "");
+    CHECK(preInit.driver == VideoDriverKind::Unknown);
+    CHECK(preInit.waylandSession);
+    CHECK(preInit.guidance == StartupGuidance::WaylandFallback);
+
+    const StartupDecision preInitX11 = decideStartup("", "", "");
+    CHECK(!preInitX11.waylandSession);
+    CHECK(preInitX11.guidance == StartupGuidance::None);
+
+    // Before SDL_Init the forced fallback keeps the X11 capability path even
+    // though WAYLAND_DISPLAY is set.
+    const StartupDecision preInitXWayland = decideStartup("", "wayland-0", "1");
+    CHECK(preInitXWayland.xwaylandRequested);
+    CHECK(!preInitXWayland.waylandSession);
+    CHECK(preInitXWayland.guidance == StartupGuidance::XWaylandActive);
+
+    // The fallback is active only when SDL really selected x11.
+    const StartupDecision xwayland = decideStartup("x11", "wayland-0", "1");
+    CHECK(xwayland.xwaylandRequested);
+    CHECK(!xwayland.waylandSession);
+    CHECK(xwayland.guidance == StartupGuidance::XWaylandActive);
+
+    const StartupDecision fallbackFailed =
+        decideStartup("wayland", "wayland-0", "1");
+    CHECK(fallbackFailed.xwaylandRequested);
+    CHECK(fallbackFailed.waylandSession);
+    CHECK(fallbackFailed.guidance == StartupGuidance::XWaylandUnavailable);
+
+    const StartupDecision dummy = decideStartup("dummy", "", "");
+    CHECK(dummy.driver == VideoDriverKind::Other);
+    CHECK(!dummy.waylandSession);
+    CHECK(dummy.guidance == StartupGuidance::None);
+}
+
+void testBackendClassification() {
+    CHECK(isX11Backend(decideStartup("x11", "", "")));
+    // Before SDL_Init a non-Wayland session keeps the X11 assumption.
+    CHECK(isX11Backend(decideStartup("", "", "")));
+    CHECK(!isX11Backend(decideStartup("wayland", "", "")));
+    CHECK(!isX11Backend(decideStartup("", "wayland-0", "")));
+    CHECK(!isX11Backend(decideStartup("dummy", "", "")));
+    // XWayland is the same X11 backend once SDL selected it.
+    CHECK(isX11Backend(decideStartup("x11", "wayland-0", "1")));
+    // ... and also before SDL_Init, because the hint forces x11.
+    CHECK(isX11Backend(decideStartup("", "wayland-0", "1")));
+}
+
+void testGuidanceMessages() {
+    const std::string wayland =
+        startupGuidanceMessage(decideStartup("wayland", "", ""));
+    CHECK(wayland.find("layer-shell") != std::string::npos);
+    CHECK(wayland.find("GlobalShortcuts") != std::string::npos);
+    CHECK(wayland.find("popterm --toggle") != std::string::npos);
+    CHECK(wayland.find("POPTERM_XWAYLAND=1") != std::string::npos);
+
+    const std::string failed =
+        startupGuidanceMessage(decideStartup("wayland", "", "1"));
+    CHECK(failed.find("XWayland") != std::string::npos);
+    CHECK(failed.find("POPTERM_XWAYLAND=1") != std::string::npos);
+
+    const std::string active =
+        startupGuidanceMessage(decideStartup("x11", "", "1"));
+    CHECK(active.find("XWayland") != std::string::npos);
+    CHECK(active.find("XGrabKey") != std::string::npos);
+
+    CHECK(startupGuidanceMessage(decideStartup("x11", "", "")).empty());
+    CHECK(startupGuidanceMessage(decideStartup("dummy", "", "")).empty());
+}
+
+void testStartupHintIsSafeToCall() {
+    // A no-op on macOS; on Linux it only reads POPTERM_XWAYLAND and sets an
+    // SDL hint. It must work before SDL_Init and must never throw/crash.
+    applyPlatformStartupHints();
+    CHECK(true);
+}
+
+#if defined(__linux__)
+void testXWaylandHintSelectsX11() {
+    // Linux-only: the fallback must reach SDL as SDL_VIDEO_DRIVER=x11 before
+    // SDL_Init. No SDL subsystem is initialized by this test.
+    setenv("POPTERM_XWAYLAND", "1", 1);
+    applyPlatformStartupHints();
+    const char* hint = SDL_GetHint(SDL_HINT_VIDEO_DRIVER);
+    CHECK(hint != nullptr);
+    CHECK(hint != nullptr && std::string_view(hint) == "x11");
+    unsetenv("POPTERM_XWAYLAND");
+}
+#endif
+
+}  // namespace
+
+int main() {
+    testCapabilitiesDefaultFalse();
+    testCapabilitiesCanBeSet();
+    testDefaultMethodsAreSafeNoOps();
+    testTrayDefaultsAreNoOps();
+    testTrayActionsDispatch();
+    testTrayBackendReceivesCalls();
+    testVirtualDestructor();
+    testVideoDriverClassification();
+    testXWaylandFlagParsing();
+    testStartupDecision();
+    testBackendClassification();
+    testGuidanceMessages();
+    testStartupHintIsSafeToCall();
+#if defined(__linux__)
+    testXWaylandHintSelectsX11();
+#endif
+
+    if (gFailures) {
+        std::fprintf(stderr, "%d test(s) failed\n", gFailures);
+        return EXIT_FAILURE;
+    }
+    std::printf("all tests passed\n");
+    return EXIT_SUCCESS;
+}

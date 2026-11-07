@@ -4,6 +4,7 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <utility>
 
 #include "core/ThemeIO.h"
 #include "core/Types.h"
@@ -34,6 +35,32 @@ void writeFile(const std::string& path, const std::string& text) {
     out << text;
 }
 
+// Result-returning loader with the old test ergonomics: an unexpected failure
+// is counted and later checks read a default scheme. Tests that assert on the
+// failure call loadThemeFile() directly.
+ThemeScheme loadOrFail(const std::string& path) {
+    auto loaded = loadThemeFile(path);
+    if (!loaded) {
+        std::fprintf(stderr, "loadThemeFile(%s) failed: %s\n", path.c_str(),
+                     loaded.error().message.c_str());
+        ++gFailures;
+        return ThemeScheme{};
+    }
+    return std::move(*loaded);
+}
+
+ThemeScheme loadOrFail(const std::string& path,
+                       const std::string& schemeName) {
+    auto loaded = loadThemeFile(path, schemeName);
+    if (!loaded) {
+        std::fprintf(stderr, "loadThemeFile(%s, %s) failed: %s\n", path.c_str(),
+                     schemeName.c_str(), loaded.error().message.c_str());
+        ++gFailures;
+        return ThemeScheme{};
+    }
+    return std::move(*loaded);
+}
+
 void testPresets() {
     CHECK(themePresetCount() == 6);
     CHECK(findThemePreset("nord") == 2);
@@ -42,6 +69,16 @@ void testPresets() {
     CHECK(findThemePreset("tokyo-night") == 5);
     CHECK(findThemePreset("Tokyo Night") == 5);
     CHECK(findThemePreset("nope") == -1);
+
+    // Compatibility aliases resolve to the same presets as their canonical
+    // slugs, through the same case/space/underscore normalisation.
+    CHECK(findThemePreset("tokyonight") == 5);
+    CHECK(findThemePreset("TOKYONIGHT") == 5);
+    CHECK(findThemePreset("  gruvbox  ") == 4);
+    CHECK(findThemePreset("solarized") == 3);
+    CHECK(findThemePreset("latte") == 1);
+    CHECK(findThemePreset("catppuccin") == 0);
+    CHECK(findThemePreset("tokyo_night") == 5);
 
     Theme theme = makeDefaultTheme();
     CHECK(matchThemePreset(theme) == 0);
@@ -53,6 +90,95 @@ void testPresets() {
 
     theme.palette[3] = Color::rgb(0x01, 0x02, 0x03);
     CHECK(matchThemePreset(theme) == -1);
+}
+
+// Aliases are the compatibility path for preset renames: every target must be
+// a current slug, and the resolver reports alias/deprecation status so callers
+// (Config::load, the settings panel) can canonicalise and warn.
+void testThemePresetAliases() {
+    // Canonical slugs are unique, so an alias target can only mean one preset.
+    for (int i = 0; i < themePresetCount(); ++i) {
+        for (int j = i + 1; j < themePresetCount(); ++j) {
+            CHECK(std::string(themePresetSlug(i)) != themePresetSlug(j));
+        }
+    }
+
+    const std::span<const ThemePresetAlias> aliases = themePresetAliases();
+    CHECK(!aliases.empty());
+    for (std::size_t i = 0; i < aliases.size(); ++i) {
+        const ThemePresetAlias& alias = aliases[i];
+        CHECK(alias.alias != nullptr && *alias.alias != '\0');
+        CHECK(alias.target != nullptr && *alias.target != '\0');
+        // Every target resolves to a preset and is that preset's own slug.
+        const int target = findThemePreset(alias.target);
+        CHECK(target >= 0);
+        if (target >= 0) {
+            CHECK(std::string(themePresetSlug(target)) == alias.target);
+        }
+
+        bool wasAlias = false;
+        bool deprecated = true;  // must be overwritten
+        CHECK(canonicalThemePresetSlug(alias.alias, &wasAlias, &deprecated) ==
+              alias.target);
+        // wasAlias also proves the spelling does not shadow a canonical
+        // slug/name: those match first and would report wasAlias == false.
+        CHECK(wasAlias);
+        CHECK(deprecated == alias.deprecated);
+
+        for (std::size_t j = i + 1; j < aliases.size(); ++j) {
+            CHECK(std::string(alias.alias) != aliases[j].alias);
+        }
+    }
+
+    // Canonical slugs and display names never report alias/deprecation.
+    bool wasAlias = true;
+    bool deprecated = true;
+    CHECK(canonicalThemePresetSlug("Nord", &wasAlias, &deprecated) == "nord");
+    CHECK(!wasAlias);
+    CHECK(!deprecated);
+    wasAlias = true;
+    deprecated = true;
+    CHECK(canonicalThemePresetSlug("tokyo-night", &wasAlias, &deprecated) ==
+          "tokyo-night");
+    CHECK(!wasAlias);
+    CHECK(!deprecated);
+
+    // Unknown and empty spellings stay unknown.
+    wasAlias = true;
+    deprecated = true;
+    CHECK(canonicalThemePresetSlug("definitely-not-a-theme", &wasAlias,
+                                   &deprecated)
+              .empty());
+    CHECK(!wasAlias);
+    CHECK(!deprecated);
+    CHECK(canonicalThemePresetSlug("   ").empty());
+
+    // The explicit-table overload is the query API for the deprecation path.
+    // Production has no legacy spelling yet, so the test supplies one.
+    const ThemePresetAlias legacy[] = {
+        {"legacy-nord", "nord", true},
+        {"tokyo-old", "tokyo-night", false},
+    };
+    wasAlias = false;
+    deprecated = false;
+    CHECK(canonicalThemePresetSlug("LEGACY_NORD", legacy, &wasAlias,
+                                   &deprecated) == "nord");
+    CHECK(wasAlias);
+    CHECK(deprecated);
+    CHECK(canonicalThemePresetSlug("Tokyo Old", legacy, &wasAlias,
+                                   &deprecated) == "tokyo-night");
+    CHECK(wasAlias);
+    CHECK(!deprecated);
+
+    // An alias pointing at a missing preset is refused instead of returning a
+    // slug no preset owns.
+    const ThemePresetAlias broken[] = {{"broken", "not-a-preset", false}};
+    wasAlias = true;
+    deprecated = true;
+    CHECK(canonicalThemePresetSlug("broken", broken, &wasAlias, &deprecated)
+              .empty());
+    CHECK(!wasAlias);
+    CHECK(!deprecated);
 }
 
 void testAlacritty() {
@@ -81,11 +207,7 @@ void testAlacritty() {
               "[colors.selection]\n"
               "background = \"#333333\"\n");
 
-    ThemeScheme scheme;
-    std::string err;
-    const bool ok = loadThemeFile(path, &scheme, &err);
-    CHECK(ok);
-    if (!ok) std::fprintf(stderr, "alacritty: %s\n", err.c_str());
+    const ThemeScheme scheme = loadOrFail(path);
     CHECK(scheme.theme.defaultBg == Color::rgb(0x10, 0x10, 0x10));
     CHECK(scheme.theme.defaultFg == Color::rgb(0xEE, 0xEE, 0xEE));
     CHECK(scheme.theme.palette[1] == Color::rgb(0xFF, 0x00, 0x00));
@@ -109,11 +231,7 @@ void testAlacrittySingleQuotesAndBom() {
               "red = '#ff0000'  # the '#' inside quotes is not a comment\n"
               "[colors.cursor]\n"
               "cursor = \"#123456\"\n");
-    ThemeScheme scheme;
-    std::string err;
-    const bool ok = loadThemeFile(path, &scheme, &err);
-    CHECK(ok);
-    if (!ok) std::fprintf(stderr, "literal: %s\n", err.c_str());
+    const ThemeScheme scheme = loadOrFail(path);
     CHECK(scheme.theme.defaultBg == Color::rgb(0x10, 0x10, 0x10));
     CHECK(scheme.theme.defaultFg == Color::rgb(0xAB, 0xCD, 0xEF));
     CHECK(scheme.theme.palette[1] == Color::rgb(0xFF, 0x00, 0x00));
@@ -133,9 +251,7 @@ void testAlacrittyCellSentinels() {
               "foreground = \"#dddddd\"\n"
               "[colors.cursor]\n"
               "cursor = \"CellForeground\"\n");
-    ThemeScheme scheme;
-    std::string err;
-    CHECK(loadThemeFile(path, &scheme, &err));
+    const ThemeScheme scheme = loadOrFail(path);
     CHECK(scheme.theme.defaultBg == Color::rgb(0x20, 0x20, 0x20));
     CHECK(scheme.theme.palette[0].isDefaultBg());
     CHECK(scheme.theme.cursor.isDefaultFg());
@@ -156,11 +272,7 @@ void testWindowsTerminal() {
               "  \"brightBlue\": \"#7AA2F7\",\n"
               "  \"brightWhite\": \"#FFFFFF\"\n"
               "}\n");
-    ThemeScheme scheme;
-    std::string err;
-    const bool ok = loadThemeFile(path, &scheme, &err);
-    CHECK(ok);
-    if (!ok) std::fprintf(stderr, "wt: %s\n", err.c_str());
+    const ThemeScheme scheme = loadOrFail(path);
     CHECK(scheme.name == "Test Scheme");
     CHECK(scheme.theme.defaultBg == Color::rgb(0x1A, 0x1B, 0x26));
     CHECK(scheme.theme.defaultFg == Color::rgb(0xC0, 0xCA, 0xF5));
@@ -200,32 +312,33 @@ void testWindowsTerminalSettingsJson() {
               "  ],\n"
               "}\n");
 
-    ThemeScheme scheme;
-    std::string err;
-    CHECK(loadThemeFile(path, "Second", &scheme, &err));
+    const ThemeScheme scheme = loadOrFail(path, "Second");
     CHECK(scheme.name == "Second");  // the scheme name, not the profile name
     CHECK(scheme.theme.defaultBg == Color::rgb(0x22, 0x22, 0x22));
     CHECK(scheme.theme.defaultFg == Color::rgb(0xDD, 0xDD, 0xDD));
     CHECK(scheme.theme.palette[1] == Color::rgb(0x00, 0xFF, 0x00));
 
     // Selector matching is case-insensitive.
-    ThemeScheme lower;
-    CHECK(loadThemeFile(path, "second", &lower, &err));
+    const ThemeScheme lower = loadOrFail(path, "second");
     CHECK(lower.name == "Second");
     CHECK(lower.theme.defaultBg == Color::rgb(0x22, 0x22, 0x22));
 
     // Several schemes without a selector: fail and list the names.
-    ThemeScheme ambiguous;
-    CHECK(!loadThemeFile(path, &ambiguous, &err));
-    CHECK(contains(err, "First"));
-    CHECK(contains(err, "Second"));
-    CHECK(contains(err, "--scheme"));
+    auto ambiguous = loadThemeFile(path);
+    CHECK(!ambiguous.has_value());
+    if (!ambiguous) {
+        CHECK(contains(ambiguous.error().message, "First"));
+        CHECK(contains(ambiguous.error().message, "Second"));
+        CHECK(contains(ambiguous.error().message, "--scheme"));
+    }
 
     // Unknown selector.
-    std::string missingErr;
-    CHECK(!loadThemeFile(path, "Nope", &ambiguous, &missingErr));
-    CHECK(contains(missingErr, "Nope"));
-    CHECK(contains(missingErr, "First"));
+    auto missing = loadThemeFile(path, "Nope");
+    CHECK(!missing.has_value());
+    if (!missing) {
+        CHECK(contains(missing.error().message, "Nope"));
+        CHECK(contains(missing.error().message, "First"));
+    }
     std::remove(path.c_str());
 }
 
@@ -251,11 +364,7 @@ void testIterm() {
               "  </dict>\n"
               "</dict>\n"
               "</plist>\n");
-    ThemeScheme scheme;
-    std::string err;
-    const bool ok = loadThemeFile(path, &scheme, &err);
-    CHECK(ok);
-    if (!ok) std::fprintf(stderr, "iterm: %s\n", err.c_str());
+    const ThemeScheme scheme = loadOrFail(path);
     CHECK(scheme.name == "iTerm Test");
     const uint32_t bg = scheme.theme.defaultBg.rgbValue();
     CHECK(near(static_cast<int>((bg >> 16) & 0xFF), 26));
@@ -282,9 +391,7 @@ void testItermIntegerScale() {
               "    <key>Blue Component</key><real>1.0</real>\n"
               "  </dict>\n"
               "</dict></plist>\n");
-    ThemeScheme scheme;
-    std::string err;
-    CHECK(loadThemeFile(path, &scheme, &err));
+    const ThemeScheme scheme = loadOrFail(path);
     CHECK(scheme.theme.palette[1] == Color::rgb(0x00, 0xFF, 0x00));
     CHECK(scheme.theme.palette[2] == Color::rgb(0x80, 0x00, 0xFF));
     std::remove(path.c_str());
@@ -293,29 +400,35 @@ void testItermIntegerScale() {
 void testEmptyAndGarbageRejected() {
     const std::string empty = "/tmp/popterm-theme-empty.toml";
     writeFile(empty, "");
-    ThemeScheme scheme;
-    std::string err;
-    CHECK(!loadThemeFile(empty, &scheme, &err));
-    CHECK(!err.empty());
+    auto emptyResult = loadThemeFile(empty);
+    CHECK(!emptyResult.has_value());
+    CHECK(!emptyResult.error().message.empty());
 
     const std::string garbage = "/tmp/popterm-theme-garbage.toml";
     writeFile(garbage, "this is not a theme at all\n");
-    std::string garbageErr;
-    CHECK(!loadThemeFile(garbage, &scheme, &garbageErr));
-    CHECK(contains(garbageErr, "no recognised colours"));
+    auto garbageResult = loadThemeFile(garbage);
+    CHECK(!garbageResult.has_value());
+    CHECK(contains(garbageResult.error().message, "no recognised colours"));
 
     const std::string emptyJson = "/tmp/popterm-theme-empty.json";
     writeFile(emptyJson, "{}\n");
-    std::string jsonErr;
-    CHECK(!loadThemeFile(emptyJson, &scheme, &jsonErr));
-    CHECK(!jsonErr.empty());
+    auto jsonResult = loadThemeFile(emptyJson);
+    CHECK(!jsonResult.has_value());
+    CHECK(!jsonResult.error().message.empty());
 
     const std::string emptyPlist = "/tmp/popterm-theme-empty.itermcolors";
     writeFile(emptyPlist,
               "<?xml version=\"1.0\"?><plist><dict></dict></plist>\n");
-    std::string plistErr;
-    CHECK(!loadThemeFile(emptyPlist, &scheme, &plistErr));
-    CHECK(!plistErr.empty());
+    auto plistResult = loadThemeFile(emptyPlist);
+    CHECK(!plistResult.has_value());
+    CHECK(!plistResult.error().message.empty());
+
+    // A path that does not exist is an error with the open() message.
+    const std::string missing = "/tmp/popterm-theme-does-not-exist.toml";
+    std::remove(missing.c_str());
+    auto missingResult = loadThemeFile(missing);
+    CHECK(!missingResult.has_value());
+    CHECK(contains(missingResult.error().message, "cannot open"));
 
     std::remove(empty.c_str());
     std::remove(garbage.c_str());
@@ -333,18 +446,14 @@ void testFormatDetection() {
     writeFile(alacritty,
               "[colors.primary]\n"
               "background = \"#101010\"\n");
-    ThemeScheme scheme;
-    std::string err;
-    CHECK(loadThemeFile(alacritty, &scheme, &err));
+    const ThemeScheme scheme = loadOrFail(alacritty);
     CHECK(scheme.theme.defaultBg == Color::rgb(0x10, 0x10, 0x10));
 
     const std::string bomJson = dir + "/scheme";
     writeFile(bomJson,
               "\xEF\xBB\xBF"
               "{\"name\":\"BOM Scheme\",\"background\":\"#0A0B0C\"}\n");
-    ThemeScheme bom;
-    std::string bomErr;
-    CHECK(loadThemeFile(bomJson, &bom, &bomErr));
+    const ThemeScheme bom = loadOrFail(bomJson);
     CHECK(bom.name == "BOM Scheme");
     CHECK(bom.theme.defaultBg == Color::rgb(0x0A, 0x0B, 0x0C));
 
@@ -404,6 +513,7 @@ void testThemeResolve() {
 
 int main() {
     testPresets();
+    testThemePresetAliases();
     testAlacritty();
     testAlacrittySingleQuotesAndBom();
     testAlacrittyCellSentinels();

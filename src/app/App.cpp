@@ -5,38 +5,42 @@
 #include <algorithm>
 #include <cctype>
 #include <chrono>
-#include <cmath>
 #include <cstddef>
+#include <filesystem>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <utility>
 #include <vector>
 
 #include "app/AppInput.h"
 #include "app/Config.h"
+#include "app/ConfigSchema.h"
+#include "app/InputRouter.h"
 #include "app/SingleInstance.h"
 #include "app/TerminalSession.h"
 #include "app/WindowController.h"
+#include "core/Bench.h"
 #include "core/GridGeometry.h"
 #include "core/Hotkey.h"
 #include "core/Locale.h"
 #include "core/Log.h"
+#include "core/Scrollbar.h"
+#include "core/TabBarLayout.h"
+#include "core/UrlDetect.h"
 #include "platform/IPlatform.h"
+#include "platform/PlatformStartup.h"
 #include "render/Renderer.h"
 #include "term/ChildReaper.h"
 #include "term/IoThread.h"
 #include "term/Pty.h"
 #include "term/VTermEngine.h"
 #include "ui/SettingsWindow.h"
-#include "ui/TabBar.h"
 
 namespace pt {
 namespace {
-
-// How long a requested show waits for the shell's first output before opening
-// the popup anyway.
-constexpr uint64_t kPromptWaitMs = 1200;
 
 struct Rgb {
     uint8_t r = 0;
@@ -77,57 +81,42 @@ int64_t steadyNs() {
         .count();
 }
 
-#if defined(__APPLE__)
-constexpr const char* kDefaultCopyKey = "super+c";
-constexpr const char* kDefaultPasteKey = "super+v";
-constexpr const char* kDefaultSettingsKey = "super+comma";
-constexpr const char* kDefaultNewTabKey = "super+t";
-constexpr const char* kDefaultCloseTabKey = "super+w";
-#else
-constexpr const char* kDefaultCopyKey = "ctrl+shift+c";
-constexpr const char* kDefaultPasteKey = "ctrl+shift+v";
-constexpr const char* kDefaultSettingsKey = "ctrl+comma";
-constexpr const char* kDefaultNewTabKey = "ctrl+shift+t";
-constexpr const char* kDefaultCloseTabKey = "ctrl+shift+w";
-#endif
-constexpr const char* kDefaultNextTabKey = "ctrl+tab";
-constexpr const char* kDefaultPrevTabKey = "ctrl+shift+tab";
+// Loads the config for App. Config::load only fails when the path exists but
+// cannot be read (a directory, permission denied); startup and reload both
+// fall back to defaults in that case, exactly as a missing file always did.
+// `context` is the log prefix ("config", "config reload"), so the wording is
+// unchanged from the old bool + std::string* call sites.
+Config loadConfigOrDefaults(const std::string& path, const char* context) {
+    auto loaded = Config::load(path);
+    if (!loaded) {
+        logWarn("%s: %s", context, loaded.error().message.c_str());
+        Config fallback;
+        fallback.theme = makeDefaultTheme();
+        fallback.path = path;
+        return fallback;
+    }
+    if (!loaded->warnings.empty()) {
+        logWarn("%s: %s", context, loaded->warnings.c_str());
+    }
+    return std::move(loaded->config);
+}
 
 }  // namespace
 
 // A tab is one terminal session. The aggregate owns the PTY, the engine and
-// the shell lifecycle; the alias keeps the tab-bar vocabulary local to App.
-using Tab = TerminalSession;
+// the shell lifecycle; App stores the concrete TerminalSession.
 
 struct App::Impl {
-    struct Bindings {
-        HotkeySpec scrollUp;
-        HotkeySpec scrollDown;
-        HotkeySpec pageUp;
-        HotkeySpec pageDown;
-        HotkeySpec scrollTop;
-        HotkeySpec scrollBottom;
-        HotkeySpec copy;
-        HotkeySpec paste;
-        HotkeySpec settings;
-        HotkeySpec newTab;
-        HotkeySpec closeTab;
-        HotkeySpec nextTab;
-        HotkeySpec prevTab;
-    };
-
     Config cfg_{};
     SDL_Window* window_ = nullptr;
     SDL_Renderer* sdlRenderer_ = nullptr;
     // Device pixels per window point; glyphs are rasterised at this density so
     // a HiDPI output samples the atlas 1:1 instead of upscaling 1x bitmaps.
     float pixelDensity_ = 1.0f;
-    bool pendingShow_ = false;
-    uint64_t pendingShowDeadlineMs_ = 0;
     Renderer renderer_;
     IoThread io_;
     WindowController wc_;
-    std::unique_ptr<Platform> platform_{};
+    std::unique_ptr<IPlatform> platform_{};
     SingleInstance single_{};
 
     // Terminal sessions. The active one owns the visible grid, focus and IME.
@@ -135,7 +124,15 @@ struct App::Impl {
     size_t active_ = 0;
     int nextTabId_ = 1;
     int nextShellNumber_ = 1;
+    // Horizontal tab-row scroll, owned here (one int, not duplicated in the
+    // router). layoutTabBar() clamps it; buildTabBar() stores the result and
+    // refreshes the bound the wheel action clamps against.
+    int tabBarScroll_ = 0;
+    int tabBarMaxScroll_ = 0;
 
+    // Teardown latch: the first cleanup() performs the whole ordered
+    // shutdown; every later call is a no-op by construction.
+    bool cleaned_ = false;
     bool sdlInitialized_ = false;
     bool rendererReady_ = false;
     bool ioStarted_ = false;
@@ -148,17 +145,48 @@ struct App::Impl {
     int cols_ = 80;
     int rows_ = 24;
 
-    // Selection, in display coordinates (inclusive).
+    // Selection, in display coordinates (inclusive). The drag itself (and
+    // click counting) lives in the router so one pointer event has one owner.
     bool selActive_ = false;
-    bool selDragging_ = false;
     int selAnchorX_ = 0;
     int selAnchorY_ = 0;
     int selEndX_ = 0;
     int selEndY_ = 0;
-    int clickCount_ = 0;
-    int lastClickX_ = -1;
-    int lastClickY_ = -1;
-    uint64_t lastClickMs_ = 0;
+
+    // URL under the pointer, in display coordinates. hoverLinkRow_ makes the
+    // row explicit because UrlSpan only carries columns; scrolling or resizing
+    // moves the text under a stationary pointer, so those paths clear it.
+    std::optional<UrlSpan> hoverLink_;
+    int hoverLinkRow_ = -1;
+    // System cursors are cached: SDL_CreateSystemCursor must not run per
+    // motion event. The active flag avoids redundant SDL_SetCursor calls.
+    SDL_Cursor* pointerCursor_ = nullptr;
+    bool pointerCursorActive_ = false;
+
+    // In-terminal search. Opening seeds an empty query (last query is not
+    // restored); matches stay in ScreenView absolute-row coordinates, where 0
+    // is the oldest scrollback line, and are translated to display rows when
+    // the frame is built. searchCurrent_ is a 0-based index, -1 when empty.
+    bool searchOpen_ = false;
+    std::string searchQuery_;
+    std::vector<SearchMatch> searchMatches_;
+    int searchCurrent_ = -1;
+    // Set when the active tab produced output while the field is open. The
+    // re-search is deferred to the next frame and throttled so a busy shell
+    // cannot make every byte scan the scrollback.
+    bool searchDirty_ = false;
+    uint64_t searchRefreshEarliestMs_ = 0;
+    static constexpr uint64_t kSearchRefreshThrottleMs = 200;
+    // Keycodes whose press was owned by the search field (including the chord
+    // that opened it). Their release must be swallowed even if the field
+    // closed on the press (Escape, click), or the shell sees an orphan key-up.
+    std::vector<SDL_Keycode> searchConsumedKeys_;
+    // A press inside the bar owns its release, so the terminal never sees a
+    // stray mouse-up from the search panel.
+    bool searchClickConsumed_ = false;
+    // Rows/cols per search bar panel; geometry lives in GridGeometry so the
+    // painter and the hit test use the same rectangle.
+    static constexpr int kSearchBarCells = 28;
 
     // Cursor blink phase.
     bool cursorOn_ = true;
@@ -169,7 +197,11 @@ struct App::Impl {
     // CFLocale, so it must not run per frame/per tab.
     UiLanguage uiLanguage_ = UiLanguage::English;
 
-    Bindings bindings_{};
+    InputBindings bindings_{};
+
+    // Hover/press/repeat/menu ownership plus click counting. App only turns
+    // SDL events into router inputs and executes the returned actions.
+    InputRouter input_{};
 
     // Settings panel (Dear ImGui, lazily initialised on first open).
     SettingsWindow settings_;
@@ -187,27 +219,6 @@ struct App::Impl {
     int inputAreaW_ = -1;
     int inputAreaH_ = -1;
 
-    // Inline context menu (window points).
-    bool menuOpen_ = false;
-    int menuX_ = 0;
-    int menuY_ = 0;
-    int menuW_ = 0;
-    int menuH_ = 0;
-    int menuItemH_ = 0;
-    int menuHover_ = -1;
-    bool menuClickConsumed_ = false;
-
-    // Focus-loss hide delay (0 = hide immediately).
-    uint64_t hideDeadlineMs_ = 0;
-
-    // Tab bar hover state (ids, 0 = none) and the press-swallow flag so the
-    // release of a bar click never reaches the shell.
-    int hoveredTabId_ = 0;
-    int hoveredCloseId_ = 0;
-    bool hoverPlus_ = false;
-    bool hoverGear_ = false;
-    bool tabBarPressConsumed_ = false;
-
     // POPTERM_BENCH=1 timing probes.
     bool benchEnabled_ = false;
     int64_t runStartNs_ = 0;
@@ -215,6 +226,17 @@ struct App::Impl {
     bool benchFirstFrameLogged_ = false;
     bool benchShowFrameLogged_ = false;
     bool promptLogged_ = false;
+
+    // The platform tray (an NSStatusItem on macOS) is created after the first
+    // presented frame instead of before the loop, or on the first idle turn
+    // when the popup starts hidden. It is not needed to paint the first frame,
+    // and moving it out of the init path shortens show-to-frame on a warm
+    // prompt. Hotkey and IPC registration stay eager.
+    bool trayPending_ = false;
+    // Set after the first successful SDL_RenderPresent; the tray setup waits
+    // for it so a show queued behind the shell prompt cannot create the tray
+    // before the frame it is supposed to follow.
+    bool renderedFirstFrame_ = false;
 
     // Failures that would otherwise repeat every frame.
     bool warnedVsync_ = false;
@@ -224,10 +246,18 @@ struct App::Impl {
     bool warnedDrawColor_ = false;
     bool warnedTextInput_ = false;
 
+    // Backstop only. run() owns deterministic release (see the comment on
+    // cleanup()); this destructor exists for early returns and for callers
+    // that destroy the App without run() completing. cleanup() is guarded,
+    // so the backstop call after run() is a true no-op.
     ~Impl() { cleanup(); }
 
     int run(std::string_view initialCommand);
 
+    // Single teardown path, idempotent by construction: the first call tears
+    // everything down in the order below and latches cleaned_; later calls
+    // return before touching SDL, the reaper or the log. Stages that never
+    // ran (partial init) are skipped by their own flags.
     void cleanup();
     void checkSdl(bool ok, bool& warned, const char* what);
     void computeGrid(int windowW, int windowH);
@@ -237,28 +267,36 @@ struct App::Impl {
     void refreshPixelDensity();
 
     // Tabs -------------------------------------------------------------------
-    Tab* activeTab();
-    const Tab* activeTab() const;
+    TerminalSession* activeTab();
+    const TerminalSession* activeTab() const;
     VTermEngine& engine();
-    Tab* tabById(int id);
     int tabIndexById(int id) const;
+    // I/O routing: match the I/O thread's registration handle, never the id.
+    TerminalSession* sessionForChannel(const IoThread::ChannelPtr& channel);
+    int sessionIndexForChannel(const IoThread::ChannelPtr& channel) const;
     std::unique_ptr<TerminalSession> newSession(int cols, int rows);
     void addTab();
     void closeTab(size_t index);
     void activateTab(size_t index);
     bool ensureTab();
+    // Drops UI state that belonged to a visible window (search, hover link,
+    // live selection drag, tab press, click counting). Shared by every hide
+    // start and by the controller's onHidden callback; idempotent.
+    void clearWindowUiState();
     void hideWindow();
     void resetClickState();
     void resizeTabs();
     int frameWidth() const;
     int tabBarHeight() const;
-    TabBarOverlay buildTabBar(int windowWidth) const;
+    TabBarOverlay buildTabBar(int windowWidth);
     void clearTabBarHover();
-    void updateTabBarHover(float x, float y);
-    bool handleTabBarButton(const SDL_Event& event);
+    // Scrolls the tab row just enough to show `tabId` (active tab after a
+    // switch, a new tab, or a close that moved the selection).
+    void revealTabInBar(int tabId);
 
     void showWindow();
     void toggleWindow();
+    void setupTray();
     void updateLogicalPresentation(int windowW, int windowH);
     void syncLogicalPresentation();
     void registerHotkey();
@@ -271,10 +309,10 @@ struct App::Impl {
     void handleTextEditing(const SDL_Event& event);
     void clearPreedit();
     void updateTextInputArea();
-    void openContextMenu(float x, float y);
     void closeContextMenu();
-    void refreshContextMenuLayout();
-    int menuItemAt(float x, float y) const;
+    MenuMetrics menuMetrics() const;
+    PointerScene pointerScene(const TabBarOverlay& bar) const;
+    void runActions(const InputActions& actions);
     void noteShowRequest();
     void loadBindings();
     void applyWindowChrome();
@@ -289,8 +327,33 @@ struct App::Impl {
     void clearSelection();
     SelRange selection() const;
     bool hasSelection() const;
+    // URL hover: detection is pure core code; App owns the pointer hit-test,
+    // the display row and the cached system cursor.
+    std::optional<UrlSpan> linkAtPoint(float x, float y, int* row) const;
+    void updateHoverLink(float x, float y);
+    void clearHoverLink();
+    void syncHoverCursor();
     void shiftSelection(int dy);
     void scrollByLines(int lines);
+    // Absolute viewport move (0 = live screen). Keeps the hover/selection
+    // bookkeeping that a wheel/key/scrollbar scroll all share.
+    void setScrollOffset(int offset);
+    // Search: ownership of the query and the match list. The key/text event
+    // routing lives in handleEvent/handleKeyDown; these only mutate state and
+    // ask the engine for matches/reveals.
+    void openSearch();
+    void closeSearch();
+    void refreshSearch();
+    // preserveCurrent: keep highlighting the match nearest the previous one
+    // (periodic output refresh) instead of selecting/revealing the first hit.
+    void refreshSearchMatches(bool preserveCurrent);
+    // Re-run the query if output marked it dirty and the throttle allows it.
+    // Called before the frame translates matches to display rows.
+    void refreshSearchForOutput();
+    void searchStep(int delta);
+    void searchBackspace();
+    void searchAppend(std::string_view text);
+    std::vector<SearchHighlight> buildSearchHighlights() const;
     void copySelection();
     void pasteClipboard();
     void resetCursorBlink();
@@ -301,6 +364,10 @@ struct App::Impl {
 };
 
 int App::Impl::run(std::string_view initialCommand) {
+    // Must run before SDL_Init: POPTERM_XWAYLAND=1 forces
+    // SDL_HINT_VIDEO_DRIVER=x11. No-op on non-Linux platforms.
+    applyPlatformStartupHints();
+
     benchEnabled_ = SDL_getenv("POPTERM_BENCH") != nullptr;
     if (benchEnabled_) runStartNs_ = steadyNs();
 
@@ -318,16 +385,10 @@ int App::Impl::run(std::string_view initialCommand) {
         return 1;
     };
 
-    std::string err;
-    cfg_ = Config::load(Config::defaultPath(), &err);
-    uiLanguage_ = resolveUiLanguage(cfg_.language);
-    if (!err.empty()) {
-        // Invalid entries fall back to their defaults; a broken file must never
-        // keep the terminal from starting.
-        logWarn("config: %s", err.c_str());
-    }
-    benchStage("config");
-    loadBindings();
+    // Invalid entries fall back to their defaults; a broken file must never
+    // keep the terminal from starting.
+    cfg_ = loadConfigOrDefaults(Config::defaultPath(), "config");
+    benchStage("config.load");
 
     // One resident process owns the socket and the global hotkey. A second
     // launch must not become another daemon (and must never take the hotkey
@@ -344,12 +405,45 @@ int App::Impl::run(std::string_view initialCommand) {
     // child only sees a provisional 100x30 window. app.prewarm = false defers
     // the spawn to the first summon instead.
     if (cfg_.prewarm) {
+        if (benchEnabled_) {
+            // Absolute from App::run() to the moment the shell spawn starts.
+            logInfo("bench: spawn at %.1f ms",
+                    static_cast<double>(steadyNs() - runStartNs_) / 1e6);
+        }
         std::unique_ptr<TerminalSession> first = newSession(100, 30);
         if (!first) return 1;
         tabs_.push_back(std::move(first));
         active_ = 0;
     }
     benchStage("pty");
+
+    // Everything below is needed for rendering or events but not to start the
+    // shell, so it runs after the spawn: the shell prompt is the critical path,
+    // and every millisecond spent here would otherwise delay the child. The
+    // single-instance probe above stays before the spawn on purpose.
+    //
+    // Advertise the file this daemon actually loaded. `--import-theme` patches
+    // a path and compares it against this before asking for a reload; a
+    // resident started with a different --config must not re-read its own
+    // file and silently discard the import. Advertise an absolute path so the
+    // comparison does not depend on the daemon's working directory. The IPC
+    // socket is not listening yet, so the hello cannot see a missing path.
+    {
+        std::error_code ec;
+        const std::filesystem::path loaded = configPath();
+        const std::filesystem::path absolute =
+            std::filesystem::absolute(loaded, ec);
+        single_.setConfigPath(ec ? loaded.string() : absolute.string());
+    }
+    benchStage("config.paths");
+    // Resolved once per config apply (auto-detection on macOS allocates
+    // CFLocale objects); every reader below is past this point and rendering
+    // has not started. uiLanguage_ stays at its English default until here.
+    uiLanguage_ = resolveUiLanguage(cfg_.language);
+    benchStage("config.lang");
+    // Only key events consult the bindings; the prewarmed shell does not.
+    loadBindings();
+    benchStage("config.keys");
 
 #if defined(__APPLE__)
     // Menu-bar agent behaviour: no Dock icon, no app-switcher entry.
@@ -397,9 +491,9 @@ int App::Impl::run(std::string_view initialCommand) {
     }
     benchStage("window+gfx");
 
-    err.clear();
-    if (!renderer_.init(sdlRenderer_, displayFont(), cfg_.theme, &err)) {
-        logError("renderer init failed: %s", err.c_str());
+    if (auto init = renderer_.init(sdlRenderer_, displayFont(), cfg_.theme);
+        !init) {
+        logError("renderer init failed: %s", init.error().message.c_str());
         return fail();
     }
     rendererReady_ = true;
@@ -426,7 +520,6 @@ int App::Impl::run(std::string_view initialCommand) {
     if (!tabs_.empty()) resizeTabs();
     benchStage("engine");
 
-    err.clear();
     auto started = io_.start();
     if (!started) {
         logError("io thread failed to start: %s",
@@ -440,40 +533,52 @@ int App::Impl::run(std::string_view initialCommand) {
         logError("platform layer unavailable");
         return fail();
     }
+    const PlatformCapabilities caps = platform_->capabilities();
+    logInfo("platform: hotkey=%d screenBounds=%d activateApp=%d pollEvents=%d "
+            "windowChrome=%d audibleBell=%d tray=%d nativePlacement=%d "
+            "layerShell=%d globalShortcutsPortal=%d xdgActivation=%d",
+            caps.hotkey, caps.screenBounds, caps.activateApp, caps.pollEvents,
+            caps.windowChrome, caps.audibleBell, caps.tray,
+            caps.nativePlacement, caps.layerShell, caps.globalShortcutsPortal,
+            caps.xdgActivation);
 
     if (!wc_.init(window_, cfg_.window)) {
         logError("window controller init failed");
         return fail();
     }
-    wc_.setScreenBoundsProvider(platform_->activeScreenUsableBounds);
+    wc_.setScreenBoundsProvider([this] {
+        return platform_ ? platform_->activeScreenUsableBounds() : Rect{};
+    });
 
     wc_.setContentSize(contentW, contentH);
     applyWindowChrome();
 
     registerHotkey();
 
-    err.clear();
+    std::string err;
     if (!single_.listen(SingleInstance::defaultPath(), &err)) {
         logWarn("single-instance channel unavailable (%s); "
                 "`popterm --toggle` will not reach this instance",
                 err.c_str());
     }
     benchStage("ipc+hotkey");
+    trayPending_ = caps.tray;
 
     wc_.onShown = [this]() {
-        if (Tab* tab = activeTab()) {
+        if (TerminalSession* tab = activeTab()) {
             tab->engine().markAllDirty();
         }
         resetCursorBlink();
         dirty_ = true;
-        if (platform_ && platform_->activateApp) platform_->activateApp();
+        if (platform_) platform_->activateApp();
     };
     wc_.onHidden = [this]() {
-        // A queued show must not fire its deadline after the window hid, and a
-        // swallowed tab-bar press must not eat the next terminal mouse-up.
-        pendingShow_ = false;
-        tabBarPressConsumed_ = false;
-        hideDeadlineMs_ = 0;
+        // The controller already dropped any queued show when the hide began;
+        // this clears UI state that belonged to the visible window. Run the
+        // same bookkeeping as the hide start again: an event that arrived
+        // during the hide animation must not leave a live search, link or
+        // selection drag behind.
+        clearWindowUiState();
         clearPreedit();
         closeContextMenu();
         closeSettings();
@@ -494,10 +599,14 @@ int App::Impl::run(std::string_view initialCommand) {
     while (running_) {
         // While the window is on screen, animating, or the settings panel is
         // open we want a 60 Hz tick; while hidden a slower wake-up is enough to
-        // service the IPC socket.
+        // service the IPC socket. A show queued behind the shell's first
+        // output polls at 1 ms: the I/O pump runs after the event wait and the
+        // window is still hidden, so the normal 50 ms tick would add up to
+        // 50 ms between the prompt arriving and the first paint. The wait is
+        // bounded by kPromptWaitMs.
         const bool active =
             wc_.isVisible() || wc_.isAnimating() || settingsOpen_;
-        const Sint32 timeout = active ? 16 : 50;
+        const Sint32 timeout = wc_.isPendingShow() ? 1 : (active ? 16 : 50);
 
         SDL_Event event;
         if (SDL_WaitEventTimeout(&event, timeout)) {
@@ -511,8 +620,8 @@ int App::Impl::run(std::string_view initialCommand) {
         });
 
         io_.pump(
-            [this](int session, std::string_view data) {
-                Tab* tab = tabById(session);
+            [this](const IoThread::ChannelPtr& channel, std::string_view data) {
+                TerminalSession* tab = sessionForChannel(channel);
                 if (!tab) return;
                 if (!tab->gotOutput()) {
                     tab->markGotOutput();
@@ -524,21 +633,27 @@ int App::Impl::run(std::string_view initialCommand) {
                     }
                 }
                 tab->feed(data);
-                if (tab == activeTab()) dirty_ = true;
+                if (tab == activeTab()) {
+                    dirty_ = true;
+                    // New output may append lines (or trim scrollback) under
+                    // an open search; refresh its absolute rows before the
+                    // next frame builds highlights.
+                    if (searchOpen_) searchDirty_ = true;
+                }
             },
-            [this](int session, int status) {
+            [this](const IoThread::ChannelPtr& channel, int status) {
                 (void)status;  // the I/O thread only knows "hung up"
-                const int index = tabIndexById(session);
+                const int index = sessionIndexForChannel(channel);
                 if (index < 0) return;  // already closed (e.g. by the user)
                 // The child usually exited by the time its pty reports EOF;
                 // report the real code when it can be reaped, otherwise say
                 // "ended" instead of fabricating a status.
                 const int exitCode = tabs_[index]->pty().tryReap();
                 if (exitCode >= 0) {
-                    logInfo("pty session %d ended (status %d)", session,
+                    logInfo("pty session %d ended (status %d)", channel->id(),
                             exitCode);
                 } else {
-                    logInfo("pty session %d ended", session);
+                    logInfo("pty session %d ended", channel->id());
                 }
                 if (tabs_.size() == 1 && cfg_.quitOnShellExit) {
                     logInfo("shell exited; quitting (app.quit_on_shell_exit)");
@@ -555,8 +670,16 @@ int App::Impl::run(std::string_view initialCommand) {
                 closeTab(static_cast<size_t>(index));
             });
 
+        // Retry input queued when a pty master was full. Empty queues cost
+        // one comparison; a non-empty queue is retried on the next loop turn,
+        // so the loop's 16 ms tick (50 ms while hidden) is the latency bound.
+        // The master fd is owned by this thread, and Pty is not thread-safe.
+        for (const std::unique_ptr<TerminalSession>& tab : tabs_) {
+            tab->flushWrites();
+        }
+
         bool rang = false;
-        for (const std::unique_ptr<Tab>& tab : tabs_) {
+        for (const std::unique_ptr<TerminalSession>& tab : tabs_) {
             if (tab->engine().takeBellCount() > 0) rang = true;
         }
         if (rang) {
@@ -564,7 +687,7 @@ int App::Impl::run(std::string_view initialCommand) {
                 case BellMode::Off:
                     break;
                 case BellMode::Audible:
-                    if (platform_ && platform_->beep) platform_->beep();
+                    if (platform_) platform_->beep();
                     break;
                 case BellMode::Visual:
                 default:
@@ -582,26 +705,26 @@ int App::Impl::run(std::string_view initialCommand) {
         // terminate() unable to signal the process group. Exit events close
         // tabs; cleanup()/terminate() remain responsible for reaping.
 
-        if (platform_ && platform_->pollEvents) platform_->pollEvents();
+        if (platform_) platform_->pollEvents();
 
         const uint64_t nowMs = SDL_GetTicks();
-        wc_.tick(nowMs);
-
-        const Tab* activeTabPtr = activeTab();
-        if (pendingShow_) {
-            if (!activeTabPtr) {
-                // The session vanished (or never initialised): the deadline
-                // must not pop an empty window.
-                pendingShow_ = false;
-            } else if (activeTabPtr->gotOutput() ||
-                       nowMs >= pendingShowDeadlineMs_) {
-                pendingShow_ = false;
-                wc_.show();
-            }
+        // Output can invalidate the search highlights faster than the
+        // throttle allows. Refresh here (not only in renderFrame) so the
+        // loop's own tick guarantees a deferred refresh happens even when
+        // the last chunk did not schedule another repaint.
+        if (searchOpen_ && searchDirty_ && !searchQuery_.empty() &&
+            nowMs >= searchRefreshEarliestMs_) {
+            refreshSearchMatches(true);
         }
-
-        if (hideDeadlineMs_ != 0 && nowMs >= hideDeadlineMs_) {
-            hideDeadlineMs_ = 0;
+        const TerminalSession* activeTabPtr = activeTab();
+        // A queued show must not resurrect the popup after its last shell
+        // closed; the controller's tick owns the prompt wait and the
+        // focus-loss deadline.
+        if (!activeTabPtr) wc_.cancelPendingShow();
+        wc_.tick(nowMs, activeTabPtr && activeTabPtr->gotOutput());
+        if (wc_.takeHideDue()) {
+            // The delayed hide closes the settings panel first so the panel
+            // cannot outlive the popup.
             closeSettings();
             hideWindow();
         }
@@ -625,6 +748,21 @@ int App::Impl::run(std::string_view initialCommand) {
             renderFrame();
         }
 
+        // The tray is not needed to paint. Wait for the first presented frame;
+        // a hidden start has nothing to paint (no show queued), so the first
+        // idle turn is enough there and the menu is never late. A show queued
+        // behind the shell prompt keeps the tray pending until that render.
+        if (trayPending_ &&
+            (renderedFirstFrame_ || (!onScreen && !wc_.isPendingShow()))) {
+            trayPending_ = false;
+            const int64_t trayStart = benchEnabled_ ? steadyNs() : 0;
+            setupTray();
+            if (benchEnabled_ && trayStart != 0) {
+                logInfo("bench: tray setup %.1f ms",
+                        static_cast<double>(steadyNs() - trayStart) / 1e6);
+            }
+        }
+
         if (benchEnabled_ && showRequestNs_ != 0 &&
             wc_.visibility() == Visibility::Visible) {
             logInfo("bench: show -> fully visible %.1f ms",
@@ -639,20 +777,36 @@ int App::Impl::run(std::string_view initialCommand) {
 }
 
 void App::Impl::cleanup() {
+    // One-shot latch: run() calls this before returning so resources die at a
+    // known point; ~Impl() calls it as the backstop. The second call must not
+    // reach SDL_Quit, ChildReaper::stop() or any already-destroyed object, so
+    // it returns here instead of relying on each stage being idempotent.
+    if (cleaned_) return;
+    cleaned_ = true;
+
+    // Break the tray callbacks first: a menu action that fires while the rest
+    // of the App is being torn down must be a no-op. The tray object itself is
+    // owned by the platform and released further down.
+    if (platform_) {
+        if (ITray* tray = platform_->tray(); tray) {
+            tray->setActions({});
+            tray->setVisible(false);
+        }
+    }
+
     // Tear the ImGui context down before the SDL window/renderer it borrows.
     settings_.shutdown();
     if (ioStarted_) {
         io_.stop();
         ioStarted_ = false;
     }
-    for (const std::unique_ptr<Tab>& tab : tabs_) {
+    for (const std::unique_ptr<TerminalSession>& tab : tabs_) {
         tab->close();
     }
     tabs_.clear();
     // Every tab shell was handed to the reaper above. stop() gives pending
-    // SIGKILLs their grace (bounded), force-kills the rest and reaps them.
-    // Children closed via Pty::close() are not tracked here, but the reaper's
-    // waitpid(-1) still collects them once they exit.
+    // SIGKILLs their grace (bounded), force-kills the rest and reaps them;
+    // its waitpid(-1) loop also collects children that exited on their own.
     ChildReaper::instance().stop();
     active_ = 0;
     wc_.shutdown();
@@ -662,6 +816,15 @@ void App::Impl::cleanup() {
     }
     single_.close();
     platform_.reset();
+
+    // The pointing-hand cursor belongs to SDL; restore the stock cursor before
+    // releasing it and calling SDL_Quit.
+    if (pointerCursor_) {
+        SDL_SetCursor(SDL_GetDefaultCursor());
+        SDL_DestroyCursor(pointerCursor_);
+        pointerCursor_ = nullptr;
+    }
+    pointerCursorActive_ = false;
 
     if (sdlRenderer_) {
         SDL_DestroyRenderer(sdlRenderer_);
@@ -688,26 +851,36 @@ void App::Impl::checkSdl(bool ok, bool& warned, const char* what) {
 // Tabs
 // ---------------------------------------------------------------------------
 
-Tab* App::Impl::activeTab() {
+TerminalSession* App::Impl::activeTab() {
     return active_ < tabs_.size() ? tabs_[active_].get() : nullptr;
 }
 
-const Tab* App::Impl::activeTab() const {
+const TerminalSession* App::Impl::activeTab() const {
     return active_ < tabs_.size() ? tabs_[active_].get() : nullptr;
 }
 
 VTermEngine& App::Impl::engine() { return tabs_[active_]->engine(); }
 
-Tab* App::Impl::tabById(int id) {
-    for (const std::unique_ptr<Tab>& tab : tabs_) {
-        if (tab->id() == id) return tab.get();
-    }
-    return nullptr;
-}
-
 int App::Impl::tabIndexById(int id) const {
     for (size_t i = 0; i < tabs_.size(); ++i) {
         if (tabs_[i]->id() == id) return static_cast<int>(i);
+    }
+    return -1;
+}
+
+// Routing key for the I/O thread: compare the registration handle itself, so
+// an id that was reused by a new tab can never receive the old tab's bytes.
+TerminalSession* App::Impl::sessionForChannel(
+    const IoThread::ChannelPtr& channel) {
+    const int index = sessionIndexForChannel(channel);
+    return index >= 0 ? tabs_[static_cast<size_t>(index)].get() : nullptr;
+}
+
+int App::Impl::sessionIndexForChannel(
+    const IoThread::ChannelPtr& channel) const {
+    if (!channel) return -1;
+    for (size_t i = 0; i < tabs_.size(); ++i) {
+        if (tabs_[i]->channel() == channel) return static_cast<int>(i);
     }
     return -1;
 }
@@ -736,7 +909,12 @@ std::unique_ptr<TerminalSession> App::Impl::newSession(int cols, int rows) {
                  created.error().message.c_str());
         return nullptr;
     }
-    return std::move(*created);
+    std::unique_ptr<TerminalSession> session = std::move(*created);
+    // Image placements are sized in cells; the grid is the best metric the app
+    // has until the next computeGrid().
+    session->engine().setCellPixelSize(std::max(1, grid_.cellW),
+                                       std::max(1, grid_.cellH));
+    return session;
 }
 
 // New tab from a bar click or a shortcut: create, attach, switch to it.
@@ -744,19 +922,22 @@ void App::Impl::addTab() {
     std::unique_ptr<TerminalSession> tab = newSession(cols_, rows_);
     if (!tab) return;
 
-    Tab* previous = activeTab();
+    TerminalSession* previous = activeTab();
     if (focused_ && previous) {
         previous->engine().focusEvent(false);
     }
     tabs_.push_back(std::move(tab));
     active_ = tabs_.size() - 1;
     clearSelection();
+    clearHoverLink();
     closeContextMenu();
+    closeSearch();
     clearPreedit();
     clearTabBarHover();
     resetClickState();
     resetCursorBlink();
     if (focused_) tabs_.back()->engine().focusEvent(true);
+    revealTabInBar(tabs_[active_]->id());
     dirty_ = true;
     logInfo("tab %d created (shell %d)", tabs_[active_]->id(),
             tabs_[active_]->number());
@@ -785,39 +966,47 @@ void App::Impl::closeTab(size_t index) {
     }
 
     clearSelection();
+    clearHoverLink();
     closeContextMenu();
+    closeSearch();
     clearPreedit();
     clearTabBarHover();
     resetClickState();
     resetCursorBlink();
-    tabBarPressConsumed_ = false;
+    input_.clearTabBarPress();
     dirty_ = true;
     logInfo("tab %d closed (%zu remaining)", id, tabs_.size());
 
     if (tabs_.empty()) {
-        // No shell left to show: never let a pending deadline pop the empty
-        // window back up.
-        pendingShow_ = false;
+        // No shell left to show: hideWindow() also drops a queued prompt-wait
+        // show, so an empty popup cannot reappear.
+        tabBarScroll_ = 0;
+        tabBarMaxScroll_ = 0;
         closeSettings();
         windowTitle_ = "popterm";
         if (window_) SDL_SetWindowTitle(window_, "popterm");
         hideWindow();
-    } else if (focused_ && wasActive) {
-        Tab* current = activeTab();
-        if (current) current->engine().focusEvent(true);
+    } else {
+        revealTabInBar(tabs_[active_]->id());
+        if (focused_ && wasActive) {
+            TerminalSession* current = activeTab();
+            if (current) current->engine().focusEvent(true);
+        }
     }
 }
 
 void App::Impl::activateTab(size_t index) {
     if (index >= tabs_.size() || index == active_) return;
 
-    Tab* previous = activeTab();
+    TerminalSession* previous = activeTab();
     if (focused_ && previous) {
         previous->engine().focusEvent(false);
     }
     active_ = index;
     clearSelection();
+    clearHoverLink();
     closeContextMenu();
+    closeSearch();
     clearPreedit();
     clearTabBarHover();
     resetClickState();
@@ -825,9 +1014,10 @@ void App::Impl::activateTab(size_t index) {
     // Force the IME candidate window to follow the new cursor next frame.
     inputAreaX_ = inputAreaY_ = inputAreaW_ = inputAreaH_ = -1;
     if (focused_) {
-        Tab* current = activeTab();
+        TerminalSession* current = activeTab();
         if (current) current->engine().focusEvent(true);
     }
+    revealTabInBar(tabs_[active_]->id());
     dirty_ = true;
 }
 
@@ -838,6 +1028,8 @@ bool App::Impl::ensureTab() {
     if (!tab) return false;
     tabs_.push_back(std::move(tab));
     active_ = 0;
+    tabBarScroll_ = 0;
+    tabBarMaxScroll_ = 0;
     resetCursorBlink();
     dirty_ = true;
     logInfo("tab %d created (shell %d, lazy)", tabs_.front()->id(),
@@ -845,26 +1037,38 @@ bool App::Impl::ensureTab() {
     return true;
 }
 
+void App::Impl::clearWindowUiState() {
+    // The tab row forgets its scroll: the next show starts at the left.
+    tabBarScroll_ = 0;
+    tabBarMaxScroll_ = 0;
+    // A bar/search/link/drag that belonged to the visible window must never
+    // keep swallowing keys or own the next pointer event after a hide. The
+    // selection text itself is kept; only the live drag is cancelled.
+    closeSearch();
+    clearTabBarHover();
+    clearHoverLink();
+    input_.cancelSelectionDrag();
+    input_.clearTabBarPress();
+    resetClickState();
+    // Key releases may never arrive while the window is hidden/focus is lost;
+    // stale entries would swallow a later, legitimate release of the same key.
+    searchConsumedKeys_.clear();
+}
+
 void App::Impl::hideWindow() {
-    // A show queued for a prompt must not outlive the hide: its deadline could
-    // otherwise reopen the popup after the user dismissed it.
-    pendingShow_ = false;
     // Stale hover would make the next click look like it landed on a visible
     // close cross (and a stale double-click would select the wrong word).
-    clearTabBarHover();
-    resetClickState();
+    // Unify the bookkeeping with the toggle/tray hide path.
+    clearWindowUiState();
+    // The controller also drops a queued prompt-wait show, so its deadline
+    // cannot reopen the popup after the user dismissed it.
     wc_.hide();
 }
 
-void App::Impl::resetClickState() {
-    clickCount_ = 0;
-    lastClickX_ = -1;
-    lastClickY_ = -1;
-    lastClickMs_ = 0;
-}
+void App::Impl::resetClickState() { input_.resetClickState(); }
 
 void App::Impl::resizeTabs() {
-    for (const std::unique_ptr<Tab>& tab : tabs_) {
+    for (const std::unique_ptr<TerminalSession>& tab : tabs_) {
         if (!tab->resize(cols_, rows_)) {
             logWarn("pty resize to %dx%d failed for tab %d", cols_, rows_,
                     tab->id());
@@ -898,15 +1102,19 @@ int App::Impl::tabBarHeight() const {
                            cfg_.tabBarHeightPx);
 }
 
-TabBarOverlay App::Impl::buildTabBar(int windowWidth) const {
+TabBarOverlay App::Impl::buildTabBar(int windowWidth) {
     TabBarOverlay bar;
     bar.height = tabBarHeight();
-    if (bar.height <= 0) return bar;
+    if (bar.height <= 0) {
+        tabBarScroll_ = 0;
+        tabBarMaxScroll_ = 0;
+        return bar;
+    }
 
     std::vector<TabInfo> infos;
     infos.reserve(tabs_.size());
     for (size_t i = 0; i < tabs_.size(); ++i) {
-        const Tab& tab = *tabs_[i];
+        const TerminalSession& tab = *tabs_[i];
         TabInfo info;
         info.id = tab.id();
         info.title =
@@ -917,145 +1125,32 @@ TabBarOverlay App::Impl::buildTabBar(int windowWidth) const {
         info.active = i == active_;
         infos.push_back(std::move(info));
     }
-    return layoutTabBar(windowWidth, bar.height,
-                        std::max(1, renderer_.cellWidth()),
-                        std::max(1, renderer_.cellHeight()), infos,
-                        hoveredTabId_, hoveredCloseId_, hoverPlus_,
-                        hoverGear_);
+    bar = layoutTabBar(windowWidth, bar.height,
+                       std::max(1, renderer_.cellWidth()),
+                       std::max(1, renderer_.cellHeight()), infos,
+                       input_.hoveredTabId(), input_.hoveredCloseId(),
+                       input_.hoverPlus(), input_.hoverGear(), tabBarScroll_);
+    // Persist the clamped offset so a resize, a tab close, or a scroll at the
+    // end of the row can never leave a stale value behind.
+    tabBarScroll_ = bar.scrollOffset;
+    const int viewportWidth = std::max(0, bar.viewRight - bar.viewLeft);
+    tabBarMaxScroll_ = std::max(0, bar.contentWidth - viewportWidth);
+    return bar;
+}
+
+void App::Impl::revealTabInBar(int tabId) {
+    if (tabBarHeight() <= 0) {
+        tabBarScroll_ = 0;
+        tabBarMaxScroll_ = 0;
+        return;
+    }
+    const TabBarOverlay bar = buildTabBar(frameWidth());
+    tabBarScroll_ = tabBarScrollToTab(bar, tabId, tabBarScroll_);
+    dirty_ = true;
 }
 
 void App::Impl::clearTabBarHover() {
-    if (hoveredTabId_ != 0 || hoveredCloseId_ != 0 || hoverPlus_ ||
-        hoverGear_) {
-        hoveredTabId_ = 0;
-        hoveredCloseId_ = 0;
-        hoverPlus_ = false;
-        hoverGear_ = false;
-        dirty_ = true;
-    }
-}
-
-void App::Impl::updateTabBarHover(float x, float y) {
-    // During the show/hide animation the strip is drawn in the logical
-    // coordinate space and scaled to the window, so raw window points do not
-    // map onto it. No hover feedback (and no clickable targets) until settled.
-    if (wc_.visibility() != Visibility::Visible || tabBarHeight() <= 0 ||
-        y < 0.0f || y >= static_cast<float>(tabBarHeight())) {
-        clearTabBarHover();
-        return;
-    }
-
-    const TabBarOverlay bar = buildTabBar(frameWidth());
-    const TabBarHitResult hit = hitTestTabBar(bar, x, y);
-
-    int tabId = 0;
-    int closeId = 0;
-    bool plus = hit.kind == TabBarHit::Plus;
-    bool gear = hit.kind == TabBarHit::Gear;
-    if (hit.kind == TabBarHit::Tab) tabId = hit.tabId;
-    if (hit.kind == TabBarHit::Close) {
-        tabId = hit.tabId;
-        closeId = hit.tabId;
-    }
-    if (tabId != hoveredTabId_ || closeId != hoveredCloseId_ ||
-        plus != hoverPlus_ || gear != hoverGear_) {
-        hoveredTabId_ = tabId;
-        hoveredCloseId_ = closeId;
-        hoverPlus_ = plus;
-        hoverGear_ = gear;
-        dirty_ = true;
-    }
-}
-
-bool App::Impl::handleTabBarButton(const SDL_Event& event) {
-    if (tabBarHeight() <= 0) {
-        // No strip to own the release: a flag left by an earlier press must
-        // not swallow the next terminal mouse-up.
-        tabBarPressConsumed_ = false;
-        return false;
-    }
-    const bool inBar =
-        event.button.y >= 0.0f &&
-        event.button.y < static_cast<float>(tabBarHeight());
-    // During the show/hide animation drawing and hit-testing use different
-    // coordinate spaces (logical vs. window points). Swallow bar-area input so
-    // a click cannot type into the grid or mutate a tab, and never leave a
-    // press flag behind.
-    if (wc_.visibility() != Visibility::Visible) {
-        if (event.button.down) return inBar;
-        const bool swallow = tabBarPressConsumed_ || inBar;
-        tabBarPressConsumed_ = false;
-        return swallow;
-    }
-    if (event.button.down) {
-        if (!inBar) {
-            // A press outside the bar starts a terminal interaction; clear any
-            // stale swallow left over from a press whose release was eaten
-            // (e.g. by the settings panel).
-            tabBarPressConsumed_ = false;
-            return false;
-        }
-        tabBarPressConsumed_ = true;
-        // Remember the hover state the user could see *before* the click: an
-        // idle tab's cross only counts when it was already hovered, while the
-        // active tab always paints its cross.
-        const int closeIdBefore = hoveredCloseId_;
-        updateTabBarHover(event.button.x, event.button.y);
-        if (event.button.button != SDL_BUTTON_LEFT) return true;
-
-        int windowW = 0;
-        int height = 0;
-        if (window_) SDL_GetWindowSize(window_, &windowW, &height);
-        const TabBarOverlay bar = buildTabBar(frameWidth());
-        const TabBarHitResult hit =
-            hitTestTabBar(bar, event.button.x, event.button.y);
-        if (SDL_getenv("POPTERM_DEBUG_TABS")) {
-            logInfo("tabbar: window %d logical %d bar %d click %.1f,%.1f -> "
-                    "hit %d (id %d), gear x=%d..%d plus x=%d..%d",
-                    windowW, frameWidth(), tabBarHeight(), event.button.x,
-                    event.button.y, static_cast<int>(hit.kind), hit.tabId,
-                    bar.gearRect.x, bar.gearRect.x + bar.gearRect.w,
-                    bar.plusRect.x, bar.plusRect.x + bar.plusRect.w);
-        }
-        switch (hit.kind) {
-            case TabBarHit::Gear:
-                openSettings();
-                return true;
-            case TabBarHit::Plus:
-                addTab();
-                return true;
-            case TabBarHit::Close: {
-                const int index = tabIndexById(hit.tabId);
-                if (index < 0) return true;
-                const int activeId =
-                    active_ < tabs_.size() ? tabs_[active_]->id() : 0;
-                if (tabBarClickCloses(hit.tabId, closeIdBefore, activeId)) {
-                    closeTab(static_cast<size_t>(index));
-                } else {
-                    // The cross was never painted (idle tab, no hover): the
-                    // click means "switch to this tab".
-                    activateTab(static_cast<size_t>(index));
-                }
-                return true;
-            }
-            case TabBarHit::Tab: {
-                const int index = tabIndexById(hit.tabId);
-                if (index >= 0) activateTab(static_cast<size_t>(index));
-                return true;
-            }
-            case TabBarHit::None:
-                return true;  // empty strip: swallow, never type into the shell
-        }
-        return true;
-    }
-
-    // Release: swallow the up that belongs to a bar press even if the pointer
-    // has wandered off the bar in the meantime.
-    if (tabBarPressConsumed_) {
-        tabBarPressConsumed_ = false;
-        return true;
-    }
-    return inBar;
+    if (input_.clearTabBarHover()) dirty_ = true;
 }
 
 void App::Impl::computeGrid(int windowW, int windowH) {
@@ -1064,6 +1159,12 @@ void App::Impl::computeGrid(int windowW, int windowH) {
                                   tabBarHeight());
     cols_ = grid_.cols;
     rows_ = grid_.rows;
+    // Kitty/sixel default placement sizes are in cells; keep every engine in
+    // step with the font metrics the renderer actually uses. Existing
+    // placements are cleared by the engine's own resize, not here.
+    for (const std::unique_ptr<TerminalSession>& tab : tabs_) {
+        tab->engine().setCellPixelSize(grid_.cellW, grid_.cellH);
+    }
 }
 
 // Window size in points that the current grid needs. One source of truth:
@@ -1122,10 +1223,9 @@ void App::Impl::refreshPixelDensity() {
     logInfo("display: raster density %.2fx (window %dx%d points)",
             static_cast<double>(pixelDensity_), windowW, windowH);
 
-    std::string fontErr;
-    if (!renderer_.setFont(displayFont(), &fontErr)) {
+    if (auto font = renderer_.setFont(displayFont()); !font) {
         logWarn("font reload after display change failed: %s",
-                fontErr.c_str());
+                font.error().message.c_str());
     }
 
     int w = 0;
@@ -1185,9 +1285,14 @@ void App::Impl::syncLogicalPresentation() {
 }
 
 void App::Impl::registerHotkey() {
-    if (!platform_ || !platform_->hotkey) return;
+    IHotkey* hotkey = platform_ ? platform_->hotkey() : nullptr;
+    if (!hotkey) return;
+    // On a plain Wayland session the X11 backend cannot register anything.
+    // createPlatform() already logged the actionable fallback (portal/desktop
+    // shortcut/POPTERM_XWAYLAND=1); do not retry and log a second failure.
+    if (!platform_->capabilities().hotkey) return;
 
-    platform_->hotkey->unregister();
+    hotkey->unregister();
 
     HotkeySpec spec;
     std::string err;
@@ -1197,14 +1302,15 @@ void App::Impl::registerHotkey() {
                 cfg_.hotkey.c_str(), err.c_str());
         return;
     }
-    if (!platform_->hotkey->registerHotkey(
+    if (!hotkey->registerHotkey(
             spec,
             [this]() {
                 noteShowRequest();
                 toggleWindow();
             },
             &err)) {
-        // Wayland has no core global-hotkey protocol; this is expected there.
+        // A backend can still fail for a config-independent reason (the chord
+        // is taken, XWayland is missing); keep the actionable line.
         logWarn("hotkey %s could not be registered (%s); bind `popterm "
                 "--toggle` in your desktop settings",
                 hotkeyToString(spec).c_str(), err.c_str());
@@ -1238,9 +1344,15 @@ void App::Impl::onWindowResized(int eventW, int eventH) {
     clearSelection();
     closeContextMenu();
     clearTabBarHover();
+    clearHoverLink();
     resetClickState();
-    tabBarPressConsumed_ = false;
+    input_.clearTabBarPress();
     inputAreaX_ = inputAreaY_ = inputAreaW_ = inputAreaH_ = -1;
+    // The viewport width changed; clamp through a rebuild and keep the active
+    // tab in sight instead of leaving the row scrolled into empty space.
+    tabBarScroll_ = 0;
+    tabBarMaxScroll_ = 0;
+    if (!tabs_.empty()) revealTabInBar(tabs_[active_]->id());
     int contentW = 0;
     int contentH = 0;
     contentSize(&contentW, &contentH);
@@ -1262,14 +1374,105 @@ bool App::Impl::hasSelection() const {
     if (r.startX != r.endX || r.startY != r.endY) return true;
     // A single-cell range is only meaningful when a double/triple click
     // produced it (word or line hit on a one-cell word).
-    return clickCount_ >= 2;
+    return input_.clickCount() >= 2;
 }
 
 void App::Impl::clearSelection() {
     if (!selActive_) return;
     selActive_ = false;
-    selDragging_ = false;
+    input_.cancelSelectionDrag();
     dirty_ = true;
+}
+
+// The URL under a window point, or nullopt when that point is not on the
+// grid: tab strip, padding, the search panel, the context menu, the settings
+// panel, or anywhere while the window animates (raw points then do not map
+// onto the logical-space grid).
+std::optional<UrlSpan> App::Impl::linkAtPoint(float x, float y,
+                                              int* row) const {
+    if (row) *row = -1;
+    const TerminalSession* tab = activeTab();
+    if (!tab || tabs_.empty()) return std::nullopt;
+    if (!wc_.isVisible() || wc_.isAnimating()) return std::nullopt;
+    if (settingsOpen_ || input_.menuOpen()) return std::nullopt;
+    if (searchOpen_ &&
+        grid_.searchBarRect(kSearchBarCells)
+            .contains(static_cast<int>(x), static_cast<int>(y))) {
+        return std::nullopt;
+    }
+    // The scrollbar overlays the right edge of the grid; it is chrome, so a
+    // URL underneath must neither light up nor open.
+    if (!tab->engine().modes().altScreen &&
+        tab->engine().historyLines() > 0) {
+        const Rect scrollbar = grid_.scrollbarRect();
+        if (scrollbar.w > 0 &&
+            scrollbar.contains(static_cast<int>(x), static_cast<int>(y))) {
+            return std::nullopt;
+        }
+    }
+
+    // Only the cells themselves count, not the padding or the empty area
+    // below/right of a grid that does not fill the window.
+    const int left = grid_.padding;
+    const int top = grid_.gridTop();
+    const int right = left + grid_.cols * grid_.cellW;
+    const int bottom = top + grid_.rows * grid_.cellH;
+    if (x < static_cast<float>(left) || x >= static_cast<float>(right) ||
+        y < static_cast<float>(top) || y >= static_cast<float>(bottom)) {
+        return std::nullopt;
+    }
+
+    const int col = grid_.cellX(x);
+    const int displayRow = grid_.cellY(y);
+    const std::optional<UrlSpan> url =
+        urlAt(tab->engine().row(displayRow), col);
+    if (url && row) *row = displayRow;
+    return url;
+}
+
+void App::Impl::updateHoverLink(float x, float y) {
+    int row = -1;
+    std::optional<UrlSpan> next = linkAtPoint(x, y, &row);
+    // Only a change in the span (or its row) needs a repaint: moving inside
+    // one URL must not mark every motion event dirty.
+    if (next == hoverLink_ && row == hoverLinkRow_) {
+        syncHoverCursor();
+        return;
+    }
+    hoverLink_ = std::move(next);
+    hoverLinkRow_ = row;
+    dirty_ = true;
+    syncHoverCursor();
+}
+
+void App::Impl::clearHoverLink() {
+    const bool hadLink = hoverLink_.has_value() || hoverLinkRow_ >= 0;
+    hoverLink_.reset();
+    hoverLinkRow_ = -1;
+    if (hadLink) dirty_ = true;
+    syncHoverCursor();
+}
+
+// Pointing-hand feedback. Cursors are created once and reused; leaving the
+// link restores the default cursor rather than destroying anything.
+void App::Impl::syncHoverCursor() {
+    if (!window_) return;
+    const bool wantPointer = hoverLink_.has_value();
+    if (wantPointer == pointerCursorActive_) return;
+
+    SDL_Cursor* cursor = nullptr;
+    if (wantPointer) {
+        if (!pointerCursor_) {
+            pointerCursor_ = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_POINTER);
+        }
+        cursor = pointerCursor_;
+    } else {
+        // SDL owns the default cursor; it must not be destroyed.
+        cursor = SDL_GetDefaultCursor();
+    }
+    if (!cursor) return;  // leave whatever SDL is showing
+    SDL_SetCursor(cursor);
+    pointerCursorActive_ = wantPointer;
 }
 
 void App::Impl::resetCursorBlink() {
@@ -1277,20 +1480,195 @@ void App::Impl::resetCursorBlink() {
     blinkNextMs_ = SDL_GetTicks() + 500;
 }
 
-void App::Impl::scrollByLines(int lines) {
-    if (lines == 0) return;
+void App::Impl::setScrollOffset(int offset) {
     const int before = engine().scrollOffset();
-    if (lines > 0) {
-        engine().scrollUp(lines);
-    } else {
-        engine().scrollDown(-lines);
-    }
+    engine().setScrollOffset(offset);
     const int moved = engine().scrollOffset() - before;
     if (moved == 0) return;
+    // The viewport moved: the link hover was anchored to a display row, not
+    // to the text that just scrolled under the pointer.
+    clearHoverLink();
     // The viewport moved down by `moved` rows, so the highlight anchored to
     // the text must move with it.
     shiftSelection(moved);
     dirty_ = true;
+}
+
+void App::Impl::scrollByLines(int lines) {
+    if (lines == 0) return;
+    setScrollOffset(engine().scrollOffset() + lines);
+}
+
+// Search opens with an empty query by design: restoring the previous query
+// would make Escape/undo semantics ambiguous, and a stale reveal target can
+// point at a line that scrolled away. Matches are recomputed on every edit.
+void App::Impl::openSearch() {
+    if (tabs_.empty()) return;
+    closeContextMenu();
+    clearSelection();
+    clearPreedit();
+    searchOpen_ = true;
+    searchQuery_.clear();
+    searchMatches_.clear();
+    searchCurrent_ = -1;
+    searchDirty_ = false;
+    searchRefreshEarliestMs_ = 0;
+    resetCursorBlink();
+    dirty_ = true;
+}
+
+void App::Impl::closeSearch() {
+    if (!searchOpen_) return;
+    searchOpen_ = false;
+    searchQuery_.clear();
+    searchMatches_.clear();
+    searchCurrent_ = -1;
+    searchDirty_ = false;
+    searchRefreshEarliestMs_ = 0;
+    searchClickConsumed_ = false;
+    // Keys go back to the terminal: handleKeyDown stops passing searchOpen_.
+    dirty_ = true;
+}
+
+void App::Impl::refreshSearch() { refreshSearchMatches(false); }
+
+void App::Impl::refreshSearchMatches(bool preserveCurrent) {
+    if (!searchOpen_) return;
+    searchDirty_ = false;
+    searchRefreshEarliestMs_ = SDL_GetTicks() + kSearchRefreshThrottleMs;
+
+    TerminalSession* tab = activeTab();
+    if (!tab) {
+        searchMatches_.clear();
+        searchCurrent_ = -1;
+        dirty_ = true;
+        return;
+    }
+    VTermEngine& term = tab->engine();
+
+    // Remember the row/column, not the index: newly appended output can add
+    // matches before the current one, and a trimmed scrollback shifts rows.
+    int previousRow = -1;
+    int previousCol = -1;
+    if (preserveCurrent && searchCurrent_ >= 0 &&
+        searchCurrent_ < static_cast<int>(searchMatches_.size())) {
+        const SearchMatch& previous =
+            searchMatches_[static_cast<std::size_t>(searchCurrent_)];
+        previousRow = previous.row;
+        previousCol = previous.startCol;
+    }
+
+    searchMatches_ = term.search(searchQuery_);
+    if (searchMatches_.empty()) {
+        searchCurrent_ = -1;
+        dirty_ = true;
+        return;
+    }
+    if (previousRow >= 0) {
+        // Output-driven refresh: keep the nearest match highlighted and do
+        // not reveal it. The user's viewport must not jump on every line the
+        // shell prints.
+        searchCurrent_ =
+            nearestSearchMatch(searchMatches_, previousRow, previousCol);
+        dirty_ = true;
+        return;
+    }
+    if (preserveCurrent) {
+        // The query had no current match before (e.g. it just started
+        // matching); select the topmost hit but still do not reveal.
+        searchCurrent_ = 0;
+        dirty_ = true;
+        return;
+    }
+    // A new query selects its first match and brings it into view.
+    searchCurrent_ = 0;
+    term.revealRow(searchMatches_.front().row);
+    clearHoverLink();
+    resetCursorBlink();
+    dirty_ = true;
+}
+
+void App::Impl::refreshSearchForOutput() {
+    if (!searchOpen_ || !searchDirty_) return;
+    if (searchQuery_.empty()) {
+        // An empty query has no matches to keep in sync.
+        searchDirty_ = false;
+        return;
+    }
+    if (SDL_GetTicks() < searchRefreshEarliestMs_) return;
+    refreshSearchMatches(true);
+}
+
+void App::Impl::searchStep(int delta) {
+    if (!searchOpen_ || searchMatches_.empty() || delta == 0) return;
+    const int total = static_cast<int>(searchMatches_.size());
+    searchCurrent_ = ((searchCurrent_ + delta) % total + total) % total;
+    if (TerminalSession* tab = activeTab()) {
+        tab->engine().revealRow(
+            searchMatches_[static_cast<size_t>(searchCurrent_)].row);
+        // revealRow may scroll the viewport.
+        clearHoverLink();
+    }
+    resetCursorBlink();
+    dirty_ = true;
+}
+
+void App::Impl::searchBackspace() {
+    if (!searchOpen_ || searchQuery_.empty()) return;
+    // Erase one UTF-8 codepoint, not one byte: step back over continuation
+    // bytes first.
+    size_t pos = searchQuery_.size() - 1;
+    while (pos > 0 &&
+           (static_cast<unsigned char>(searchQuery_[pos]) & 0xC0) == 0x80) {
+        --pos;
+    }
+    searchQuery_.erase(pos);
+    refreshSearch();
+}
+
+void App::Impl::searchAppend(std::string_view text) {
+    if (!searchOpen_ || text.empty()) return;
+    bool changed = false;
+    for (const char ch : text) {
+        const unsigned char byte = static_cast<unsigned char>(ch);
+        // C0 controls and DEL never belong in the query; UTF-8 continuation
+        // bytes are >= 0x80 and pass through unchanged.
+        if (byte < 0x20 || byte == 0x7f) continue;
+        searchQuery_.push_back(ch);
+        changed = true;
+    }
+    if (changed) refreshSearch();
+}
+
+// Absolute match rows -> display rows for the current viewport. Sorted by row
+// because searchMatches_ is (top-to-bottom); GridPainter relies on that. The
+// visible range is found by binary search instead of scanning every hit on
+// every frame.
+std::vector<SearchHighlight> App::Impl::buildSearchHighlights() const {
+    std::vector<SearchHighlight> highlights;
+    if (!searchOpen_ || searchMatches_.empty()) return highlights;
+    const TerminalSession* tab = activeTab();
+    if (!tab) return highlights;
+
+    const VTermEngine& term = tab->engine();
+    const int firstAbsolute = term.historyLines() - term.scrollOffset();
+    const int rows = term.rows();
+    const auto [first, last] =
+        visibleSearchMatchRange(searchMatches_, firstAbsolute, rows);
+    // Only visible matches end up in the span; a large scrollback search must
+    // not reserve room for all 10,000 hits on every frame.
+    highlights.reserve(
+        std::min(last - first, static_cast<std::size_t>(rows) * 8));
+    for (std::size_t i = first; i < last; ++i) {
+        const SearchMatch& match = searchMatches_[i];
+        SearchHighlight highlight;
+        highlight.row = match.row - firstAbsolute;
+        highlight.startCol = match.startCol;
+        highlight.endCol = match.endCol;
+        highlight.current = static_cast<int>(i) == searchCurrent_;
+        highlights.push_back(highlight);
+    }
+    return highlights;
 }
 
 void App::Impl::shiftSelection(int dy) {
@@ -1310,14 +1688,12 @@ void App::Impl::shiftSelection(int dy) {
 
 void App::Impl::selectAt(int x, int y, int clicks) {
     selActive_ = true;
-    selDragging_ = true;
     selAnchorX_ = x;
     selAnchorY_ = y;
     selEndX_ = x;
     selEndY_ = y;
 
     if (clicks == 2) {
-        selDragging_ = false;
         const int lastCol = std::max(0, cols_ - 1);
         if (isWordCodepoint(engine().cell(x, y).cp)) {
             int sx = x;
@@ -1330,7 +1706,6 @@ void App::Impl::selectAt(int x, int y, int clicks) {
             selEndX_ = ex;
         }
     } else if (clicks >= 3) {
-        selDragging_ = false;
         selAnchorX_ = 0;
         selEndX_ = std::max(0, cols_ - 1);
     }
@@ -1358,6 +1733,7 @@ void App::Impl::pasteClipboard() {
         engine().scrollToBottom();
         engine().sendPaste(text);
         clearSelection();
+        clearHoverLink();
         resetCursorBlink();
         dirty_ = true;
     }
@@ -1369,7 +1745,7 @@ void App::Impl::syncTitle() {
 
     // Background tabs can rename themselves too: their labels must follow.
     bool labelsChanged = false;
-    for (const std::unique_ptr<Tab>& tab : tabs_) {
+    for (const std::unique_ptr<TerminalSession>& tab : tabs_) {
         if (tab->engine().title() != tab->title()) {
             tab->setTitle(tab->engine().title());
             labelsChanged = true;
@@ -1377,7 +1753,7 @@ void App::Impl::syncTitle() {
     }
     if (labelsChanged) dirty_ = true;
 
-    const Tab* tab = activeTab();
+    const TerminalSession* tab = activeTab();
     const std::string title =
         tab ? (tab->title().empty()
                    ? std::string(tr(uiLanguage_, "Shell ", "终端 ")) +
@@ -1390,244 +1766,116 @@ void App::Impl::syncTitle() {
 }
 
 void App::Impl::handleKeyDown(const SDL_Event& event) {
-    const uint32_t key = static_cast<uint32_t>(event.key.key);
-    const uint16_t mods = static_cast<uint16_t>(event.key.mod);
+    KeyInput in;
+    in.key = static_cast<uint32_t>(event.key.key);
+    in.mods = static_cast<uint16_t>(event.key.mod);
+    in.repeat = event.key.repeat != 0;
+    in.escape = event.key.key == SDLK_ESCAPE;
 
-    // Any key dismisses the menu first; Escape is swallowed, everything else
-    // continues to the terminal.
-    if (menuOpen_) {
-        const bool escape = key == SDLK_ESCAPE;
-        closeContextMenu();
-        if (escape) return;
-    }
-
-    // Bindings are edge-triggered. A matched chord is always consumed: the
-    // action fires on the physical press only, and its auto-repeats are
-    // swallowed instead of falling through to the terminal (holding copy or
-    // Ctrl-Tab must not send control bytes to the shell). Keys that match no
-    // binding keep their normal terminal repeat.
-    const bool repeat = event.key.repeat != 0;
-    auto runBinding = [&](const HotkeySpec& spec, auto&& action) {
-        const bool matched = hotkeyMatches(spec, key, mods);
-        if (!bindingConsumed(matched, repeat)) return false;
-        if (!repeat) action();
-        return true;
-    };
-
-    if (runBinding(bindings_.settings, [&] { openSettings(); })) return;
-    if (runBinding(bindings_.newTab, [&] { addTab(); })) return;
-    if (runBinding(bindings_.closeTab, [&] {
-            if (!tabs_.empty()) closeTab(active_);
-        })) {
-        return;
-    }
-    if (runBinding(bindings_.nextTab, [&] {
-            if (tabs_.size() > 1) {
-                activateTab((active_ + 1) % tabs_.size());
-            }
-        })) {
-        return;
-    }
-    if (runBinding(bindings_.prevTab, [&] {
-            if (tabs_.size() > 1) {
-                activateTab((active_ + tabs_.size() - 1) % tabs_.size());
-            }
-        })) {
-        return;
-    }
-    if (tabs_.empty()) return;
-    if (runBinding(bindings_.copy, [&] { copySelection(); })) return;
-    if (runBinding(bindings_.paste, [&] { pasteClipboard(); })) return;
-    if (runBinding(bindings_.scrollUp, [&] { scrollByLines(1); })) return;
-    if (runBinding(bindings_.scrollDown, [&] { scrollByLines(-1); })) return;
-    if (runBinding(bindings_.scrollTop, [&] {
-            scrollByLines(engine().historyLines());
-        })) {
-        return;
-    }
-    if (runBinding(bindings_.scrollBottom, [&] {
-            engine().scrollToBottom();
-            dirty_ = true;
-        })) {
-        return;
-    }
-    if (runBinding(bindings_.pageUp, [&] {
-            scrollByLines(std::max(1, rows_ - 1));
-        })) {
-        return;
-    }
-    if (runBinding(bindings_.pageDown, [&] {
-            scrollByLines(-std::max(1, rows_ - 1));
-        })) {
-        return;
+    // Remember a press the search field owns. The matching release arrives
+    // after Escape/click may have closed the field; without this it would be
+    // forwarded to the shell as a lone key-up. The chord that opens search is
+    // included, and auto-repeat must not duplicate the entry.
+    const bool searchOwnsPress =
+        searchOpen_ || hotkeyMatches(bindings_.search, in.key, in.mods);
+    if (searchOwnsPress && in.key != 0) {
+        const SDL_Keycode key = event.key.key;
+        if (std::find(searchConsumedKeys_.begin(), searchConsumedKeys_.end(),
+                      key) == searchConsumedKeys_.end()) {
+            searchConsumedKeys_.push_back(key);
+        }
     }
 
-    // Everything else belongs to the application and brings the live screen
-    // back into view.
-    engine().scrollToBottom();
-    clearSelection();
-    resetCursorBlink();
-    engine().keyEvent(key, mods, true);
+    runActions(input_.keyDown(in, bindings_, !tabs_.empty(), searchOpen_));
 }
 
 void App::Impl::handleMouseMotion(const SDL_Event& event) {
-    updateTabBarHover(event.motion.x, event.motion.y);
-    if (tabBarHeight() > 0 &&
-        event.motion.y < static_cast<float>(tabBarHeight())) {
-        return;
-    }
-    if (tabs_.empty()) return;
-    if (menuOpen_) {
-        refreshContextMenuLayout();
-        const int hover = menuItemAt(event.motion.x, event.motion.y);
-        if (hover != menuHover_) {
-            menuHover_ = hover;
-            dirty_ = true;
-        }
-        return;
-    }
-    if (selDragging_) {
-        const int x = cellX(event.motion.x);
-        const int y = cellY(event.motion.y);
-        if (x != selEndX_ || y != selEndY_) {
-            selEndX_ = x;
-            selEndY_ = y;
-            dirty_ = true;
-        }
-        return;
-    }
-    engine().mouseMove(cellX(event.motion.x), cellY(event.motion.y),
-                      static_cast<uint16_t>(SDL_GetModState()));
+    // Track link hover before the router decides ownership: a pointer over the
+    // strip/menu/panel clears it, and one over the grid finds the URL under
+    // the cell it lands on.
+    updateHoverLink(event.motion.x, event.motion.y);
+    const TabBarOverlay bar = buildTabBar(frameWidth());
+    PointerMove in;
+    in.x = event.motion.x;
+    in.y = event.motion.y;
+    in.cellX = cellX(event.motion.x);
+    in.cellY = cellY(event.motion.y);
+    in.mods = static_cast<uint16_t>(SDL_GetModState());
+    runActions(input_.pointerMove(in, pointerScene(bar)));
 }
 
 void App::Impl::handleMouseButton(const SDL_Event& event) {
-    // The context menu may overlap the strip; while it is open it owns the
-    // click, otherwise a menu item drawn in the top rows would activate a tab.
-    // An active selection drag owns the release too: letting the strip swallow
-    // a release over the bar would leave selDragging_ stuck.
-    if (!menuOpen_ && !selDragging_ && handleTabBarButton(event)) return;
-    if (tabs_.empty()) return;
-    // Keep the hit-test in step with the width recomputed for the current
-    // labels (a config reload can switch the UI language while it is open).
-    if (menuOpen_) refreshContextMenuLayout();
-
-    const uint16_t mods = static_cast<uint16_t>(SDL_GetModState());
-    const bool shift = (mods & SDL_KMOD_SHIFT) != 0;
-    const bool reportMouse =
-        engine().modes().mouseMode != 0 && engine().scrollOffset() == 0;
-
-    // Right button: open the inline menu, unless the application owns the
-    // mouse (then shift+right-click still opens it).
-    if (event.button.button == SDL_BUTTON_RIGHT) {
-        if (reportMouse && !shift) {
-            engine().mouseButton(3, event.button.down, mods);
-            return;
-        }
+    // Search stays open over wheel/motion, but a click outside its panel
+    // dismisses it and then behaves normally (so the same click also places the
+    // cursor/selection). A click inside the panel only keeps focus there: the
+    // v1 field has no click-to-place text caret.
+    if (searchOpen_) {
+        const Rect panel = grid_.searchBarRect(kSearchBarCells);
+        const bool inside = panel.contains(static_cast<int>(event.button.x),
+                                           static_cast<int>(event.button.y));
         if (event.button.down) {
-            if (menuOpen_) {
-                closeContextMenu();
-            } else {
-                openContextMenu(event.button.x, event.button.y);
-            }
-        }
-        return;
-    }
-
-    if (event.button.button == SDL_BUTTON_LEFT) {
-        if (event.button.down && menuOpen_) {
-            const int item = menuItemAt(event.button.x, event.button.y);
-            if (item == 0) {
-                if (hasSelection()) copySelection();
-            } else if (item == 1) {
-                pasteClipboard();
-            } else if (item == 2) {
-                closeContextMenu();
-                menuClickConsumed_ = true;
-                openSettings();
+            if (inside) {
+                searchClickConsumed_ = true;
+                dirty_ = true;
                 return;
             }
-            closeContextMenu();
-            menuClickConsumed_ = true;
+            closeSearch();
+        } else if (searchClickConsumed_) {
+            searchClickConsumed_ = false;
             return;
         }
-        if (!event.button.down && menuClickConsumed_) {
-            menuClickConsumed_ = false;
-            return;
-        }
-
-        const int x = cellX(event.button.x);
-        const int y = cellY(event.button.y);
-        if (reportMouse && !shift) {
-            engine().mouseButton(1, event.button.down, mods);
-            return;
-        }
-        if (event.button.down) {
-            const uint64_t now = SDL_GetTicks();
-            if (now - lastClickMs_ < 400 && x == lastClickX_ &&
-                y == lastClickY_) {
-                ++clickCount_;
-                if (clickCount_ > 3) clickCount_ = 1;
-            } else {
-                clickCount_ = 1;
-            }
-            lastClickMs_ = now;
-            lastClickX_ = x;
-            lastClickY_ = y;
-            selectAt(x, y, clickCount_);
-        } else {
-            if (selDragging_) {
-                // Release may land in the tab strip after dragging upwards;
-                // cellY() clamps it to the top row, finishing the drag.
-                selEndX_ = cellX(event.button.x);
-                selEndY_ = cellY(event.button.y);
-            }
-            selDragging_ = false;
-            const SelRange r = selection();
-            if (clickCount_ == 1 && r.startX == r.endX && r.startY == r.endY) {
-                clearSelection();
-            }
-            dirty_ = true;
-        }
-        return;
     }
 
-    if (reportMouse) {
-        engine().mouseButton(event.button.button, event.button.down, mods);
+    // A click may arrive without a preceding motion at that position (the
+    // window can appear under a stationary pointer), so refresh the link under
+    // the press/release before routing it.
+    updateHoverLink(event.button.x, event.button.y);
+
+    const TabBarOverlay bar = buildTabBar(frameWidth());
+    PointerButtonInput in;
+    in.x = event.button.x;
+    in.y = event.button.y;
+    in.cellX = cellX(event.button.x);
+    in.cellY = cellY(event.button.y);
+    in.button = static_cast<int>(event.button.button);
+    in.down = event.button.down;
+    const uint16_t mods = static_cast<uint16_t>(SDL_GetModState());
+    in.mods = mods;
+    in.shift = (mods & SDL_KMOD_SHIFT) != 0;
+    in.timeMs = SDL_GetTicks();
+
+    const bool inBar =
+        bar.height > 0 && in.y >= 0.0f &&
+        in.y < static_cast<float>(bar.height);
+    if (SDL_getenv("POPTERM_DEBUG_TABS") && in.down &&
+        in.button == SDL_BUTTON_LEFT && inBar) {
+        int windowW = 0;
+        int windowH = 0;
+        if (window_) SDL_GetWindowSize(window_, &windowW, &windowH);
+        const TabBarHitResult hit = hitTestTabBar(bar, in.x, in.y);
+        logInfo("tabbar: window %d logical %d bar %d click %.1f,%.1f -> "
+                "hit %d (id %d), gear x=%d..%d plus x=%d..%d",
+                windowW, frameWidth(), bar.height, in.x, in.y,
+                std::to_underlying(hit.kind), hit.tabId, bar.gearRect.x,
+                bar.gearRect.x + bar.gearRect.w, bar.plusRect.x,
+                bar.plusRect.x + bar.plusRect.w);
     }
+
+    const PointerScene scene = pointerScene(bar);
+    runActions(event.button.down ? input_.pointerDown(in, scene)
+                                 : input_.pointerUp(in, scene));
 }
 
 void App::Impl::handleMouseWheel(const SDL_Event& event) {
-    if (tabBarHeight() > 0 &&
-        event.wheel.mouse_y < static_cast<float>(tabBarHeight())) {
-        return;
-    }
-    if (tabs_.empty()) return;
-    if (menuOpen_) closeContextMenu();
+    const TabBarOverlay bar = buildTabBar(frameWidth());
+    WheelInput in;
+    in.x = event.wheel.mouse_x;
+    in.y = event.wheel.mouse_y;
+    in.deltaY = event.wheel.y;
     const uint16_t mods = static_cast<uint16_t>(SDL_GetModState());
-    const float dy = event.wheel.y;
-    if (dy == 0.0f) return;
-
-    int steps = static_cast<int>(std::lround(dy));
-    if (steps == 0) steps = dy > 0.0f ? 1 : -1;
-    const bool shift = (mods & SDL_KMOD_SHIFT) != 0;
-
-    const TermModes& modes = engine().modes();
-    if (modes.mouseMode != 0 && engine().scrollOffset() == 0 && !shift) {
-        engine().mouseWheel(steps, mods);
-        return;
-    }
-
-    // Full-screen applications own the alternate screen: with no mouse
-    // reporting, the wheel becomes Up/Down, like xterm's alternate scroll.
-    if (modes.altScreen && !shift) {
-        const uint32_t key = steps > 0 ? SDLK_UP : SDLK_DOWN;
-        const int count = std::min(steps > 0 ? steps : -steps, 10);
-        for (int i = 0; i < count; ++i) engine().keyEvent(key, 0, true);
-        resetCursorBlink();
-        return;
-    }
-
-    scrollByLines(steps * 3);
+    in.mods = mods;
+    in.shift = (mods & SDL_KMOD_SHIFT) != 0;
+    runActions(input_.wheel(in, pointerScene(bar)));
 }
 
 void App::Impl::handleTextEditing(const SDL_Event& event) {
@@ -1647,25 +1895,36 @@ void App::Impl::clearPreedit() {
 // rectangle is in window points, the same space the renderer uses.
 void App::Impl::updateTextInputArea() {
     if (!window_) return;
-    const Tab* tab = activeTab();
+    const TerminalSession* tab = activeTab();
     const bool hasCursor = tab != nullptr;
     const CursorState cur =
         hasCursor ? tab->engine().cursor() : CursorState{};
     const bool show =
-        hasCursor && wc_.isVisible() && focused_ && cur.visible;
+        hasCursor && wc_.isVisible() && focused_ &&
+        (searchOpen_ || cur.visible);
 
     int x = 0;
     int y = 0;
     int w = 0;
     int h = 0;
     if (show) {
-        const int col = std::clamp(cur.x, 0, std::max(0, grid_.cols - 1));
-        const int row = std::clamp(cur.y, 0, std::max(0, grid_.rows - 1));
-        const Rect cell = grid_.cellRect(col, row);
-        x = cell.x;
-        y = cell.y;
-        w = cell.w;
-        h = cell.h;
+        if (searchOpen_) {
+            // Keep the IME candidate window next to the search field while it
+            // owns the keyboard.
+            const Rect panel = grid_.searchBarRect(kSearchBarCells);
+            x = panel.x;
+            y = panel.y;
+            w = panel.w;
+            h = panel.h;
+        } else {
+            const int col = std::clamp(cur.x, 0, std::max(0, grid_.cols - 1));
+            const int row = std::clamp(cur.y, 0, std::max(0, grid_.rows - 1));
+            const Rect cell = grid_.cellRect(col, row);
+            x = cell.x;
+            y = cell.y;
+            w = cell.w;
+            h = cell.h;
+        }
     }
 
     if (x == inputAreaX_ && y == inputAreaY_ && w == inputAreaW_ &&
@@ -1685,20 +1944,9 @@ void App::Impl::updateTextInputArea() {
     }
 }
 
-void App::Impl::openContextMenu(float x, float y) {
-    menuX_ = static_cast<int>(x);
-    menuY_ = static_cast<int>(y);
-    menuOpen_ = true;
-    refreshContextMenuLayout();
-    menuHover_ = menuItemAt(x, y);
-    dirty_ = true;
-}
-
-// Labels can change while the menu is open (language reload): recompute the
-// panel size from the current labels and keep it on screen. Called from the
-// render path and before every menu hit-test, so both agree.
-void App::Impl::refreshContextMenuLayout() {
-    if (!menuOpen_) return;
+// Panel inputs for the router. Labels can change while the menu is open (a
+// language reload): recomputing here keeps rendering and hit-testing in step.
+MenuMetrics App::Impl::menuMetrics() const {
     const int cw = std::max(1, renderer_.cellWidth());
     const int ch = std::max(1, renderer_.cellHeight());
     const UiLanguage lang = uiLanguage_;
@@ -1706,46 +1954,232 @@ void App::Impl::refreshContextMenuLayout() {
         {tabTextWidth(tr(lang, "Copy", "复制"), cw),
          tabTextWidth(tr(lang, "Paste", "粘贴"), cw),
          tabTextWidth(tr(lang, "Settings", "设置"), cw)});
-    menuItemH_ = contextMenuItemHeight(ch);
-    menuW_ = contextMenuWidth(cw, widest);
-    menuH_ = menuItemH_ * 3 + 2 * kMenuPadding;
-
     int ww = cfg_.window.widthPx;
     int wh = cfg_.window.heightPx;
     if (window_ && !SDL_GetWindowSize(window_, &ww, &wh)) {
         ww = cfg_.window.widthPx;
         wh = cfg_.window.heightPx;
     }
-    // Never let the panel (and therefore its text) leave the window.
-    menuW_ = std::clamp(menuW_, 1, std::max(1, ww - 4));
-    menuH_ = std::clamp(menuH_, 1, std::max(1, wh - 4));
-    menuX_ = std::clamp(menuX_, 2, std::max(2, ww - menuW_ - 2));
-    menuY_ = std::clamp(menuY_, 2, std::max(2, wh - menuH_ - 2));
+    return MenuMetrics{cw, ch, widest, ww, wh};
+}
+
+PointerScene App::Impl::pointerScene(const TabBarOverlay& bar) const {
+    PointerScene scene;
+    scene.tabBar = &bar;
+    scene.menu = menuMetrics();
+    scene.windowVisible = wc_.visibility() == Visibility::Visible;
+    scene.hasTabs = !tabs_.empty();
+    const TerminalSession* tab = activeTab();
+    if (tab) {
+        const TermModes& modes = tab->engine().modes();
+        scene.mouseReporting =
+            modes.mouseMode != 0 && tab->engine().scrollOffset() == 0;
+        scene.alternateScreen = modes.altScreen;
+        // Scrollbar: only when there is history, outside the alternate screen
+        // and while the window is settled (during the show/hide animation raw
+        // window points do not map onto the logical-space grid). The search
+        // panel may stay open: its own click handling runs first, and a click
+        // outside it then reaches the bar normally.
+        if (!modes.altScreen && tab->engine().historyLines() > 0 &&
+            wc_.visibility() == Visibility::Visible) {
+            const ScrollbarMetrics metrics = computeScrollbar(
+                grid_.scrollbarRect(), tab->engine().rows(),
+                tab->engine().historyLines(), tab->engine().scrollOffset());
+            if (metrics.visible()) scene.scrollbar = metrics;
+        }
+    }
+    scene.link = hoverLink_ ? &*hoverLink_ : nullptr;
+    return scene;
 }
 
 void App::Impl::closeContextMenu() {
-    if (!menuOpen_) return;
-    menuOpen_ = false;
-    menuHover_ = -1;
-    dirty_ = true;
+    if (input_.closeContextMenu()) dirty_ = true;
 }
 
-int App::Impl::menuItemAt(float x, float y) const {
-    if (!menuOpen_) return -1;
-    if (x < static_cast<float>(menuX_) ||
-        x >= static_cast<float>(menuX_ + menuW_) ||
-        y < static_cast<float>(menuY_) ||
-        y >= static_cast<float>(menuY_ + menuH_)) {
-        return -1;
+void App::Impl::runActions(const InputActions& actions) {
+    for (const InputAction& action : actions) {
+        switch (action.type) {
+            case InputActionType::None:
+                break;
+            case InputActionType::Consume:
+                break;
+            case InputActionType::MarkDirty:
+                dirty_ = true;
+                break;
+            case InputActionType::ScrollTabs:
+                if (action.delta != 0) {
+                    // The router already clamped against the current row; the
+                    // next buildTabBar() re-clamps after any width change.
+                    tabBarScroll_ =
+                        std::clamp(tabBarScroll_ + action.delta, 0,
+                                   tabBarMaxScroll_);
+                    // The tab under the pointer has moved; clear the hover so
+                    // it cannot stick to a tab that is now off-screen.
+                    clearTabBarHover();
+                    dirty_ = true;
+                }
+                break;
+            case InputActionType::ActivateTab: {
+                if (action.tabId == 0) break;
+                const int index = tabIndexById(action.tabId);
+                if (index >= 0) activateTab(static_cast<size_t>(index));
+                break;
+            }
+            case InputActionType::CloseTab:
+                if (action.tabId != 0) {
+                    const int index = tabIndexById(action.tabId);
+                    if (index >= 0) closeTab(static_cast<size_t>(index));
+                } else if (!tabs_.empty()) {
+                    closeTab(active_);
+                }
+                break;
+            case InputActionType::NewTab:
+                addTab();
+                break;
+            case InputActionType::OpenSettings:
+                openSettings();
+                break;
+            case InputActionType::OpenSearch:
+                openSearch();
+                break;
+            case InputActionType::SearchNext:
+                searchStep(1);
+                break;
+            case InputActionType::SearchPrev:
+                searchStep(-1);
+                break;
+            case InputActionType::SearchBackspace:
+                searchBackspace();
+                break;
+            case InputActionType::SearchClose:
+                closeSearch();
+                break;
+            case InputActionType::OpenContextMenu:
+                // The menu owns the pointer now; the grid link decoration (and
+                // its hand cursor) must not stay stuck underneath it.
+                clearHoverLink();
+                dirty_ = true;
+                break;
+            case InputActionType::CloseContextMenu:
+            case InputActionType::MenuHoverChanged:
+                // The router already owns the menu state; the next frame
+                // draws it from menuGeometry()/menuHover().
+                dirty_ = true;
+                break;
+            case InputActionType::MenuCopy:
+                copySelection();
+                break;
+            case InputActionType::MenuPaste:
+                pasteClipboard();
+                break;
+            case InputActionType::MenuSettings:
+                openSettings();
+                break;
+            case InputActionType::OpenUrl: {
+                // UrlDetect keeps the displayed text; a bare www. address
+                // gets its https:// prefix here, at the point of opening.
+                const std::string target = linkifiableUrl(action.url);
+                if (!target.empty() && !SDL_OpenURL(target.c_str())) {
+                    logWarn("SDL_OpenURL failed for %s: %s", target.c_str(),
+                            SDL_GetError());
+                }
+                break;
+            }
+            case InputActionType::SelectionStart:
+                selectAt(action.x, action.y, action.clicks);
+                break;
+            case InputActionType::SelectionUpdate:
+                // A drag may end in the strip; cellY() clamped it to the top
+                // row already.
+                selEndX_ = action.x;
+                selEndY_ = action.y;
+                dirty_ = true;
+                break;
+            case InputActionType::SelectionFinish:
+                if (action.updateEnd) {
+                    selEndX_ = action.x;
+                    selEndY_ = action.y;
+                }
+                dirty_ = true;
+                break;
+            case InputActionType::ClearSelection:
+                clearSelection();
+                break;
+            case InputActionType::Copy:
+                copySelection();
+                break;
+            case InputActionType::Paste:
+                pasteClipboard();
+                break;
+            case InputActionType::NextTab:
+                if (tabs_.size() > 1) {
+                    activateTab((active_ + 1) % tabs_.size());
+                }
+                break;
+            case InputActionType::PrevTab:
+                if (tabs_.size() > 1) {
+                    activateTab(
+                        (active_ + tabs_.size() - 1) % tabs_.size());
+                }
+                break;
+            case InputActionType::ForwardMouseMove:
+                engine().mouseMove(action.x, action.y, action.mods);
+                break;
+            case InputActionType::ForwardMouseButton:
+                engine().mouseButton(action.button, action.down, action.mods);
+                break;
+            case InputActionType::ForwardMouseWheel:
+                engine().mouseWheel(action.steps, action.mods);
+                break;
+            case InputActionType::AlternateScroll: {
+                const uint32_t key = action.steps > 0 ? SDLK_UP : SDLK_DOWN;
+                const int count =
+                    std::min(action.steps > 0 ? action.steps : -action.steps,
+                             10);
+                for (int i = 0; i < count; ++i) {
+                    engine().keyEvent(key, 0, true);
+                }
+                resetCursorBlink();
+                break;
+            }
+            case InputActionType::ForwardKey:
+                // Everything the shell sees brings the live screen back.
+                engine().scrollToBottom();
+                clearSelection();
+                clearHoverLink();
+                resetCursorBlink();
+                engine().keyEvent(action.key, action.mods, true);
+                break;
+            case InputActionType::ScrollLines:
+                scrollByLines(action.lines);
+                break;
+            case InputActionType::ScrollbarDrag:
+                // The router already mapped the pointer to a scroll offset;
+                // setScrollOffset clamps against the current history.
+                setScrollOffset(action.offset);
+                break;
+            case InputActionType::ScrollUp:
+                scrollByLines(1);
+                break;
+            case InputActionType::ScrollDown:
+                scrollByLines(-1);
+                break;
+            case InputActionType::ScrollTop:
+                scrollByLines(engine().historyLines());
+                break;
+            case InputActionType::ScrollBottom:
+                engine().scrollToBottom();
+                clearHoverLink();
+                dirty_ = true;
+                break;
+            case InputActionType::PageUp:
+                scrollByLines(std::max(1, rows_ - 1));
+                break;
+            case InputActionType::PageDown:
+                scrollByLines(-std::max(1, rows_ - 1));
+                break;
+        }
     }
-    const int local = static_cast<int>(y) - (menuY_ + kMenuPadding);
-    if (local < 0) return -1;
-    const int index = local / std::max(1, menuItemH_);
-    if (index < 0 || index >= 3) return -1;
-    // Rows cut off by a height-clamped panel are not drawn, so they must not
-    // be clickable either.
-    if ((index + 1) * menuItemH_ + kMenuPadding > menuH_) return -1;
-    return index;
 }
 
 void App::Impl::handleEvent(const SDL_Event& event) {
@@ -1770,7 +2204,8 @@ void App::Impl::handleEvent(const SDL_Event& event) {
                 break;
             case SDL_EVENT_WINDOW_FOCUS_GAINED:
                 focused_ = true;
-                if (Tab* tab = activeTab()) {
+                wc_.focusGained();
+                if (TerminalSession* tab = activeTab()) {
                     tab->engine().focusEvent(true);
                 }
                 if (!SDL_TextInputActive(window_) &&
@@ -1781,16 +2216,15 @@ void App::Impl::handleEvent(const SDL_Event& event) {
                 break;
             case SDL_EVENT_WINDOW_FOCUS_LOST:
                 focused_ = false;
-                if (Tab* tab = activeTab()) {
+                if (TerminalSession* tab = activeTab()) {
                     tab->engine().focusEvent(false);
                 }
                 clearPreedit();
+                clearHoverLink();
                 dirty_ = true;
                 if (cfg_.hideOnFocusLoss) {
                     if (cfg_.hideDelayMs > 0) {
-                        hideDeadlineMs_ =
-                            SDL_GetTicks() +
-                            static_cast<uint64_t>(cfg_.hideDelayMs);
+                        wc_.focusLost(SDL_GetTicks(), cfg_.hideDelayMs);
                     } else {
                         closeSettings();
                         hideWindow();
@@ -1850,13 +2284,33 @@ void App::Impl::handleEvent(const SDL_Event& event) {
             dirty_ = true;
             break;
 
-        case SDL_EVENT_KEY_UP:
-            engine().keyEvent(event.key.key,
-                             static_cast<uint16_t>(event.key.mod), false);
+        case SDL_EVENT_KEY_UP: {
+            // A release whose press the search field owned is swallowed even
+            // if the field has closed since (Escape closes it on key-down), so
+            // the shell never receives an orphan key-up. The field staying
+            // open keeps owning every release.
+            const SDL_Keycode key = event.key.key;
+            const auto owned =
+                std::find(searchConsumedKeys_.begin(),
+                          searchConsumedKeys_.end(), key);
+            const bool pressOwned = owned != searchConsumedKeys_.end();
+            if (keyUpOwnedBySearch(searchOpen_, pressOwned)) {
+                if (pressOwned) searchConsumedKeys_.erase(owned);
+                break;
+            }
+            engine().keyEvent(key, static_cast<uint16_t>(event.key.mod),
+                              false);
             break;
+        }
 
         case SDL_EVENT_TEXT_INPUT:
             clearPreedit();
+            if (searchOpen_) {
+                // The search field owns committed text; the PTY never sees it.
+                if (event.text.text) searchAppend(event.text.text);
+                dirty_ = true;
+                break;
+            }
             if (event.text.text) {
                 engine().scrollToBottom();
                 engine().textInput(event.text.text);
@@ -1866,6 +2320,14 @@ void App::Impl::handleEvent(const SDL_Event& event) {
             break;
 
         case SDL_EVENT_TEXT_EDITING:
+            // The search bar shows committed text only; swallowing preedit
+            // here keeps the terminal's IME overlay from appearing while the
+            // search field owns the keyboard. Composition still commits
+            // through SDL_EVENT_TEXT_INPUT.
+            if (searchOpen_) {
+                clearPreedit();
+                break;
+            }
             handleTextEditing(event);
             break;
 
@@ -1894,6 +2356,7 @@ void App::Impl::handleEvent(const SDL_Event& event) {
             } else {
                 clearPreedit();
                 closeContextMenu();
+                clearHoverLink();
                 SDL_ClearComposition(window_);
                 SDL_StopTextInput(window_);
                 SDL_SetTextInputArea(window_, nullptr, 0);
@@ -1901,12 +2364,10 @@ void App::Impl::handleEvent(const SDL_Event& event) {
             }
             dirty_ = true;
             if (focused_) {
-                hideDeadlineMs_ = 0;
+                wc_.focusGained();
             } else if (cfg_.hideOnFocusLoss) {
                 if (cfg_.hideDelayMs > 0) {
-                    hideDeadlineMs_ =
-                        SDL_GetTicks() +
-                        static_cast<uint64_t>(cfg_.hideDelayMs);
+                    wc_.focusLost(SDL_GetTicks(), cfg_.hideDelayMs);
                 } else {
                     hideWindow();
                 }
@@ -1922,6 +2383,13 @@ void App::Impl::handleEvent(const SDL_Event& event) {
             dirty_ = true;
             break;
 
+        case SDL_EVENT_WINDOW_MOUSE_LEAVE:
+            // No motion event follows a leave, so the underline would stay
+            // painted until the pointer came back.
+            clearHoverLink();
+            if (input_.clearScrollbarHover()) dirty_ = true;
+            break;
+
         default:
             break;
     }
@@ -1929,45 +2397,47 @@ void App::Impl::handleEvent(const SDL_Event& event) {
 
 void App::Impl::loadBindings() {
     auto parse = [](const std::string& text, const char* name,
-                    const char* fallback, HotkeySpec* out) {
-        if (text.empty()) {
-            *out = HotkeySpec{};  // explicitly disabled
-            return;
-        }
+                    const std::string& fallback, HotkeySpec* out) {
         std::string err;
-        HotkeySpec spec;
-        if (parseHotkey(text, &spec, &err)) {
-            *out = spec;
-            return;
+        if (!parseBindingOrFallback(text, fallback, out, &err)) {
+            logWarn("keys.%s: invalid '%s' (%s); using %s", name, text.c_str(),
+                    err.c_str(), fallback.c_str());
         }
-        logWarn("keys.%s: invalid '%s' (%s); using %s", name, text.c_str(),
-                err.c_str(), fallback);
-        err.clear();
-        if (!parseHotkey(fallback, &spec, &err)) *out = HotkeySpec{};
     };
 
-    parse(cfg_.keyScrollUp, "scroll_up", "ctrl+shift+up", &bindings_.scrollUp);
-    parse(cfg_.keyScrollDown, "scroll_down", "ctrl+shift+down",
-          &bindings_.scrollDown);
-    parse(cfg_.keyPageUp, "page_up", "shift+pageup", &bindings_.pageUp);
-    parse(cfg_.keyPageDown, "page_down", "shift+pagedown", &bindings_.pageDown);
-    parse(cfg_.keyScrollTop, "scroll_top", "ctrl+shift+home",
-          &bindings_.scrollTop);
-    parse(cfg_.keyScrollBottom, "scroll_bottom", "ctrl+shift+end",
-          &bindings_.scrollBottom);
-    parse(cfg_.keyCopy, "copy", kDefaultCopyKey, &bindings_.copy);
-    parse(cfg_.keyPaste, "paste", kDefaultPasteKey, &bindings_.paste);
-    parse(cfg_.keySettings, "settings", kDefaultSettingsKey,
-          &bindings_.settings);
-    parse(cfg_.keyNewTab, "new_tab", kDefaultNewTabKey, &bindings_.newTab);
-    parse(cfg_.keyCloseTab, "close_tab", kDefaultCloseTabKey,
-          &bindings_.closeTab);
-    parse(cfg_.keyNextTab, "next_tab", kDefaultNextTabKey, &bindings_.nextTab);
-    parse(cfg_.keyPrevTab, "prev_tab", kDefaultPrevTabKey, &bindings_.prevTab);
+    // One row per [keys] binding: the config member, the schema key (used in
+    // the warning) and the parsed target. Defaults come from Config{}; there
+    // is no second copy of the platform-dependent chords here.
+    struct Binding {
+        std::string Config::*setting;
+        const char* name;
+        HotkeySpec InputBindings::*target;
+    };
+    static constexpr Binding kBindings[] = {
+        {&Config::keyScrollUp, "scroll_up", &InputBindings::scrollUp},
+        {&Config::keyScrollDown, "scroll_down", &InputBindings::scrollDown},
+        {&Config::keyPageUp, "page_up", &InputBindings::pageUp},
+        {&Config::keyPageDown, "page_down", &InputBindings::pageDown},
+        {&Config::keyScrollTop, "scroll_top", &InputBindings::scrollTop},
+        {&Config::keyScrollBottom, "scroll_bottom", &InputBindings::scrollBottom},
+        {&Config::keyCopy, "copy", &InputBindings::copy},
+        {&Config::keyPaste, "paste", &InputBindings::paste},
+        {&Config::keySettings, "settings", &InputBindings::settings},
+        {&Config::keySearch, "search", &InputBindings::search},
+        {&Config::keyNewTab, "new_tab", &InputBindings::newTab},
+        {&Config::keyCloseTab, "close_tab", &InputBindings::closeTab},
+        {&Config::keyNextTab, "next_tab", &InputBindings::nextTab},
+        {&Config::keyPrevTab, "prev_tab", &InputBindings::prevTab},
+    };
+    const Config& defaults = defaultConfig();
+    for (const Binding& binding : kBindings) {
+        parse(cfg_.*(binding.setting), binding.name,
+              defaults.*(binding.setting), &(bindings_.*(binding.target)));
+    }
 }
 
 void App::Impl::applyWindowChrome() {
-    if (!window_ || !platform_ || !platform_->applyWindowChrome) return;
+    if (!window_ || !platform_) return;
     platform_->applyWindowChrome(window_, cfg_.window.cornerRadiusPx,
                                  cfg_.window.shadow);
     dirty_ = true;
@@ -1981,9 +2451,8 @@ void App::Impl::openSettings() {
     if (settingsOpen_ || !window_ || !sdlRenderer_) return;
 
     const int64_t start = benchEnabled_ ? steadyNs() : 0;
-    std::string err;
-    if (!settings_.init(window_, sdlRenderer_, cfg_, &err)) {
-        logWarn("settings: %s", err.c_str());
+    if (auto init = settings_.init(window_, sdlRenderer_, cfg_); !init) {
+        logWarn("settings: %s", init.error().message.c_str());
         return;
     }
     if (benchEnabled_ && start != 0) {
@@ -1995,15 +2464,16 @@ void App::Impl::openSettings() {
     settingsDraft_ = cfg_;
     settings_.open(cfg_);
     settingsOpen_ = true;
-    // The panel owns the window now; a queued prompt-show must not fight it.
-    pendingShow_ = false;
-    tabBarPressConsumed_ = false;
+    input_.clearTabBarPress();
     logInfo("settings panel opened");
     clearPreedit();
     clearTabBarHover();
+    clearHoverLink();
     resetClickState();
     closeContextMenu();
+    closeSearch();
     noteShowRequest();
+    // The panel owns the window now; show() also cancels a queued prompt-show.
     wc_.show();
     dirty_ = true;
 }
@@ -2011,7 +2481,7 @@ void App::Impl::openSettings() {
 void App::Impl::closeSettings() {
     // The press state refers to UI that is no longer on screen; never let it
     // swallow the next terminal release.
-    tabBarPressConsumed_ = false;
+    input_.clearTabBarPress();
     clearTabBarHover();
     if (!settingsOpen_) return;
     settingsOpen_ = false;
@@ -2028,15 +2498,14 @@ void App::Impl::applySettings() {
     const std::string path = configPath();
     const auto updates = settingsDraft_.diff(settingsSnapshot_);
     if (!updates.empty()) {
-        std::string err;
-        if (!Config::patchFile(path, updates, &err)) {
+        if (auto patched = Config::patchFile(path, updates); !patched) {
             // Use the language the user is editing in, not the still-active
             // one: switching to Chinese and failing the save must say so in
             // Chinese.
             settings_.setStatus(
                 std::string(tr(resolveUiLanguage(settingsDraft_.language),
                                "Save failed: ", "保存失败：")) +
-                err);
+                patched.error().message);
             dirty_ = true;
             return;
         }
@@ -2053,27 +2522,27 @@ void App::Impl::applyConfig(Config next) {
     const UiLanguage newLanguage = resolveUiLanguage(cfg_.language);
     uiLanguage_ = newLanguage;
 
-    for (const std::unique_ptr<Tab>& tab : tabs_) {
+    for (const std::unique_ptr<TerminalSession>& tab : tabs_) {
         tab->engine().setScrollbackLimit(
             static_cast<size_t>(std::max(0, cfg_.scrollbackBytes)));
         tab->engine().setCursorDefaults(cfg_.cursorShape, cfg_.cursorBlink);
     }
     loadBindings();
     clearSelection();
+    clearHoverLink();
     // Menu labels are localized: recomputing happens every frame, but a
     // language switch also invalidates the position the user opened it at.
     if (oldLanguage != newLanguage) closeContextMenu();
     // Font metrics / padding / tab-bar height may have moved every tab rect.
     clearTabBarHover();
     resetClickState();
-    tabBarPressConsumed_ = false;
+    input_.clearTabBarPress();
     inputAreaX_ = inputAreaY_ = inputAreaW_ = inputAreaH_ = -1;
 
     renderer_.setTheme(cfg_.theme);
 
-    std::string fontErr;
-    if (!renderer_.setFont(displayFont(), &fontErr)) {
-        logWarn("font reload failed: %s", fontErr.c_str());
+    if (auto font = renderer_.setFont(displayFont()); !font) {
+        logWarn("font reload failed: %s", font.error().message.c_str());
     }
 
     wc_.setSpec(cfg_.window);
@@ -2098,7 +2567,13 @@ void App::Impl::applyConfig(Config next) {
         }
     }
 
-    for (const std::unique_ptr<Tab>& tab : tabs_) {
+    // Font metrics, the tab-bar height, or the strip visibility can change
+    // every tab's width; drop the old offset and keep the active tab in view.
+    tabBarScroll_ = 0;
+    tabBarMaxScroll_ = 0;
+    if (!tabs_.empty()) revealTabInBar(tabs_[active_]->id());
+
+    for (const std::unique_ptr<TerminalSession>& tab : tabs_) {
         tab->engine().markAllDirty();
     }
     dirty_ = true;
@@ -2109,40 +2584,72 @@ void App::Impl::showWindow() {
         // No shell could be created: stay hidden rather than presenting an
         // empty window. The hotkey/IPC command can retry.
         logError("no terminal session available; popup stays hidden");
-        pendingShow_ = false;
+        wc_.cancelPendingShow();
         return;
     }
 
     // A popup that opens empty and fills in a moment later looks broken. The
-    // shell paints its prompt a few hundred ms after spawn (prompt frameworks
-    // re-source their config), so wait for that first output, capped so a
-    // silent command cannot keep the window hidden.
-    const Tab* tab = activeTab();
+    // controller waits for the shell's first output, capped so a silent
+    // command cannot keep the window hidden.
+    const TerminalSession* tab = activeTab();
     if (!tab) {
-        pendingShow_ = false;
+        wc_.cancelPendingShow();
         return;
     }
-    if (!tab->gotOutput()) {
-        pendingShow_ = true;
-        pendingShowDeadlineMs_ = SDL_GetTicks() + kPromptWaitMs;
-        return;
-    }
-    pendingShow_ = false;
-    wc_.show();
+    wc_.requestShow(tab->gotOutput());
 }
 
 void App::Impl::toggleWindow() {
-    if (pendingShow_) {
-        // Second press while waiting: show now instead of toggling twice.
-        pendingShow_ = false;
-        wc_.show();
-        return;
+    // The popup may outlive its last shell, so a summon from a hidden/hiding
+    // window creates a fresh session first, exactly like showWindow().
+    TerminalSession* tab = activeTab();
+    if (!tab) {
+        if (!ensureTab()) {
+            logError("no terminal session available; popup stays hidden");
+            wc_.cancelPendingShow();
+            return;
+        }
+        tab = activeTab();
     }
-    if (wc_.isVisible() || wc_.isAnimating()) {
-        hideWindow();
-        return;
+    // The controller upgrades a queued prompt-show to an immediate show and
+    // decides show vs hide from the state it just applied. A returning true
+    // means it started the hide, so the same bookkeeping as hideWindow() runs
+    // here: no search bar, hover link or live selection drag may survive it.
+    if (wc_.toggle(tab && tab->gotOutput())) {
+        clearWindowUiState();
     }
-    showWindow();
+}
+
+// The tray menu lives in the platform layer, but the actions it offers are
+// application policy. Install them once the window, renderer and window
+// controller exist; run() calls this after the first presented frame (or on
+// the first idle turn of a hidden start), because nothing about the tray is
+// needed to paint. cleanup() clears the actions again before the platform
+// dies.
+void App::Impl::setupTray() {
+    ITray* tray = platform_ ? platform_->tray() : nullptr;
+    if (!tray) return;
+
+    TrayActions actions;
+    actions.toggle = [this]() {
+        noteShowRequest();
+        toggleWindow();
+    };
+    actions.settings = [this]() {
+        // Same sequence as the IPC `settings` command: the panel is drawn
+        // inside the window, so a hidden popup must be shown first.
+        noteShowRequest();
+        showWindow();
+        openSettings();
+    };
+    actions.quit = [this]() { running_ = false; };
+
+    tray->setActions(std::move(actions));
+    tray->setTitle("popterm");
+    tray->setTooltip(tr(uiLanguage_, "popterm - click to show or hide",
+                        "popterm - 点击显示或隐藏"));
+    tray->setVisible(true);
+    logInfo("tray: menu actions installed (Show/Hide, Settings, Quit)");
 }
 
 void App::Impl::noteShowRequest() {
@@ -2180,17 +2687,18 @@ void App::Impl::handleCommand(std::string_view command) {
 
 void App::Impl::reloadConfig() {
     const std::string path = configPath();
-    std::string err;
-    Config next = Config::load(path, &err);
-    if (!err.empty()) {
-        logWarn("config reload: %s", err.c_str());
-    }
+    Config next = loadConfigOrDefaults(path, "config reload");
     applyConfig(std::move(next));
     logInfo("config reloaded from %s", path.c_str());
 }
 
 void App::Impl::renderFrame() {
     syncLogicalPresentation();
+
+    // Output may have arrived since the last query run while the search bar
+    // is open. Refresh (throttled) before the match list is translated to
+    // display rows below, so highlights never point at stale scrollback.
+    refreshSearchForOutput();
 
     // Draw in the renderer's logical space (the grid-fitted content size), not
     // the window size: during the show/hide animation the window is mid-resize
@@ -2216,7 +2724,7 @@ void App::Impl::renderFrame() {
     // The last tab may be gone (hide animation) or settings may be open with
     // no session at all: draw the background first, then the settings panel,
     // instead of returning before it.
-    Tab* active = activeTab();
+    TerminalSession* active = activeTab();
     VTermEngine* term = active ? &active->engine() : nullptr;
 
     if (term) {
@@ -2236,14 +2744,17 @@ void App::Impl::renderFrame() {
 
         MenuOverlay menuOverlay;
         const MenuOverlay* menu = nullptr;
-        if (menuOpen_) {
-            refreshContextMenuLayout();
-            menuOverlay.x = menuX_;
-            menuOverlay.y = menuY_;
-            menuOverlay.w = menuW_;
-            menuOverlay.h = menuH_;
-            menuOverlay.itemHeight = menuItemH_;
-            menuOverlay.hovered = menuHover_;
+        if (input_.menuOpen()) {
+            // Fit the panel to the current labels/font before drawing; the
+            // router owns the rectangle and the hovered row.
+            input_.layoutContextMenu(menuMetrics());
+            const MenuGeometry geometry = input_.menuGeometry();
+            menuOverlay.x = geometry.x;
+            menuOverlay.y = geometry.y;
+            menuOverlay.w = geometry.w;
+            menuOverlay.h = geometry.h;
+            menuOverlay.itemHeight = geometry.itemHeight;
+            menuOverlay.hovered = input_.menuHover();
             menuOverlay.copyEnabled = hasSelection();
             const UiLanguage lang = uiLanguage_;
             menuOverlay.copyLabel = tr(lang, "Copy", "复制");
@@ -2253,10 +2764,81 @@ void App::Impl::renderFrame() {
         }
 
         const TabBarOverlay tabBar = buildTabBar(w);
-        renderer_.draw(*term, w, h, std::max(0, cfg_.paddingPx), focused_,
-                       hasSelection() ? &selRange : nullptr, cursorOn_,
-                       preedit, menu,
-                       tabBar.height > 0 ? &tabBar : nullptr);
+
+        // Search layer: the bar is only shown while the field is open. Match
+        // rows are absolute and translated here, once per frame, so the
+        // painter only sees display coordinates.
+        SearchOverlay searchOverlay;
+        const SearchOverlay* search = nullptr;
+        std::vector<SearchHighlight> searchHighlights;
+        if (searchOpen_) {
+            searchOverlay.rect = grid_.searchBarRect(kSearchBarCells);
+            searchOverlay.query = searchQuery_;
+            searchOverlay.hint = tr(uiLanguage_, "Search", "搜索");
+            searchOverlay.current = searchCurrent_;
+            searchOverlay.total =
+                static_cast<int>(searchMatches_.size());
+            searchOverlay.focused = focused_;
+            search = &searchOverlay;
+            searchHighlights = buildSearchHighlights();
+        }
+
+        // Hover decoration. The row is a display row and every path that moves
+        // the viewport clears it; the range check is a final guard for a frame
+        // racing a resize.
+        LinkHighlight linkOverlay;
+        const LinkHighlight* link = nullptr;
+        if (hoverLink_ && hoverLinkRow_ >= 0 && hoverLinkRow_ < term->rows()) {
+            linkOverlay.row = hoverLinkRow_;
+            linkOverlay.startCol = hoverLink_->startCol;
+            linkOverlay.endCol = hoverLink_->endCol;
+            link = &linkOverlay;
+        }
+
+        // Scrollbar overlay. It is drawn last over the grid and the search
+        // panel, and hidden while the window animates or the alternate screen
+        // has no scrollback view.
+        ScrollbarOverlay scrollbarOverlay;
+        const ScrollbarOverlay* scrollbar = nullptr;
+        if (!term->modes().altScreen && term->historyLines() > 0 &&
+            !wc_.isAnimating()) {
+            const ScrollbarMetrics metrics = computeScrollbar(
+                grid_.scrollbarRect(), term->rows(), term->historyLines(),
+                term->scrollOffset());
+            if (metrics.visible()) {
+                scrollbarOverlay.track = metrics.track;
+                scrollbarOverlay.thumb = metrics.thumb;
+                scrollbarOverlay.hovered = input_.scrollbarHovered();
+                scrollbarOverlay.dragging = input_.scrollbarDragging();
+                scrollbar = &scrollbarOverlay;
+            }
+        }
+
+        // One struct instead of ten positional arguments: the painters read
+        // the same scene, so a new layer cannot shift another layer's inputs.
+        FrameScene scene;
+        scene.screen = term;
+        scene.windowW = w;
+        scene.windowH = h;
+        scene.padding = std::max(0, cfg_.paddingPx);
+        scene.focused = focused_;
+        scene.selection = hasSelection() ? &selRange : nullptr;
+        scene.cursorVisible = cursorOn_;
+        scene.preedit = preedit;
+        scene.menu = menu;
+        scene.tabBar = tabBar.height > 0 ? &tabBar : nullptr;
+        scene.search = search;
+        scene.searchHighlights =
+            std::span<const SearchHighlight>(searchHighlights);
+        scene.link = link;
+        scene.scrollbar = scrollbar;
+        // Placements are live-grid coordinates, so they are only shown on the
+        // live view. While the user is scrolled into history the images stay
+        // in the engine and reappear at the bottom.
+        if (term->scrollOffset() == 0) {
+            scene.graphics = term->graphics();
+        }
+        renderer_.draw(scene);
     }
 
     SettingsWindow::Action settingsAction = SettingsWindow::Action::None;
@@ -2272,6 +2854,7 @@ void App::Impl::renderFrame() {
     dirty_ = false;
     checkSdl(SDL_RenderPresent(sdlRenderer_), warnedPresent_,
              "SDL_RenderPresent");
+    renderedFirstFrame_ = true;
 
     // Apply after presenting so the frame the user clicked stays intact even
     // when applying changes the font atlas or window geometry.
@@ -2287,6 +2870,16 @@ void App::Impl::renderFrame() {
             benchFirstFrameLogged_ = true;
             logInfo("bench: first frame after %.1f ms",
                     static_cast<double>(now - runStartNs_) / 1e6);
+            // Process entry -> first frame. Shown separately so the pre-run
+            // part (loader, argument parsing, child-reaper startup) is visible
+            // instead of only implied.
+            if (const int64_t processStart = benchProcessStartNs();
+                processStart != 0) {
+                logInfo("bench: process -> run %.1f ms",
+                        static_cast<double>(runStartNs_ - processStart) / 1e6);
+                logInfo("bench: process -> first frame %.1f ms",
+                        static_cast<double>(now - processStart) / 1e6);
+            }
         }
         if (showRequestNs_ != 0 && !benchShowFrameLogged_) {
             benchShowFrameLogged_ = true;

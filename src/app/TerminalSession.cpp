@@ -1,11 +1,13 @@
 #include "app/TerminalSession.h"
 
 #include <algorithm>
+#include <chrono>
 #include <memory>
 #include <string>
 #include <string_view>
 #include <utility>
 
+#include "core/Log.h"
 #include "term/IoThread.h"
 #include "term/VTermEngine.h"
 
@@ -30,7 +32,7 @@ Result<std::unique_ptr<TerminalSession>> TerminalSession::create(
     std::string err;
     if (!session->engine_->init(
             options.cols, options.rows,
-            [self](std::string_view bytes) { self->pty_.write(bytes); },
+            [self](std::string_view bytes) { self->writeInput(bytes); },
             &err)) {
         session->close();
         return fail("terminal engine init failed: " + err);
@@ -52,6 +54,7 @@ Result<std::unique_ptr<TerminalSession>> TerminalSession::create(
         session->close();
         return std::unexpected(std::move(added.error()));
     }
+    session->channel_ = std::move(*added);
     return session;
 }
 
@@ -62,7 +65,8 @@ void TerminalSession::close() {
     // bytes, then detach, then hang up the shell. pty_.terminate() hands the
     // child to the reaper, so no zombie is left behind.
     if (engine_) engine_->shutdown();
-    if (io_) io_->removeSession(id_);
+    if (io_ && channel_) io_->removeSession(channel_);
+    channel_.reset();
     pty_.terminate();
 }
 
@@ -73,6 +77,23 @@ const VTermEngine& TerminalSession::engine() const { return *engine_; }
 void TerminalSession::feed(std::string_view bytes) {
     if (engine_) engine_->feed(bytes);
 }
+
+void TerminalSession::writeInput(std::string_view bytes) {
+    if (pty_.write(bytes)) return;
+    // Pty logs the low-level reason (queue overflow or a hard error); this is
+    // the session-level view, rate-limited so a dead pty cannot flood the log
+    // from every key event.
+    const auto now = std::chrono::steady_clock::now();
+    if (writeWarned_ && now - lastWriteWarn_ < std::chrono::seconds(5)) {
+        return;
+    }
+    writeWarned_ = true;
+    lastWriteWarn_ = now;
+    logWarn("terminal %d: pty rejected input (%zu bytes); input may be lost",
+            id_, bytes.size());
+}
+
+bool TerminalSession::flushWrites() { return pty_.flushPending(); }
 
 bool TerminalSession::resize(int cols, int rows) {
     if (!engine_) return false;

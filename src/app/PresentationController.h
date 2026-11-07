@@ -1,0 +1,125 @@
+// Popup visibility state machine, independent of SDL.
+//
+// Every time-dependent entry point takes the current clock value; this module
+// never reads a clock itself. That is what makes the whole visibility policy
+// (prompt wait, toggle reversal, focus-loss deadline) testable with a mock
+// clock. WindowController is the SDL adapter: it supplies the clock and
+// applies the returned PresentationFrame to the real window.
+#pragma once
+
+#include <cstdint>
+
+#include "core/Transition.h"
+#include "core/Types.h"
+#include "core/WindowSpec.h"
+
+namespace pt {
+
+enum class Visibility { Hidden, Showing, Visible, Hiding };
+
+// How long a requested show waits for the shell's first output before opening
+// the popup anyway. Prompt frameworks repaint a few hundred ms after spawn; an
+// empty flash before that looks broken, but a silent command must not keep the
+// window hidden forever.
+inline constexpr uint64_t kPromptWaitMs = 1200;
+
+// Everything the adapter must apply after a state-machine call. The flags are
+// edges: they are true only in the frame that produced them, so the adapter can
+// map them 1:1 onto SDL calls and App callbacks.
+struct PresentationFrame {
+    Rect rect{};                 // window geometry (SDL coordinates)
+    float opacity = 0.0f;        // window opacity
+    bool mapped = false;         // window belongs on screen now
+    bool apply = false;          // rect/opacity changed and must be pushed
+    bool becameVisible = false;  // show settled -> fire onShown
+    bool becameHidden = false;   // hide settled -> hide window, fire onHidden
+    bool hideDue = false;        // focus-loss delay elapsed; the adapter closes
+                                 // settings before hiding
+};
+
+class PresentationController {
+public:
+    // Start from Hidden. Screen bounds and content size are kept, so a reuse
+    // does not need to repeat them.
+    void reset(const WindowSpec& spec);
+    void shutdown();
+
+    // Retargets an in-flight transition from its current interpolated state;
+    // snaps while Visible (a resize must not look like a slide).
+    PresentationFrame setSpec(const WindowSpec& spec, uint64_t nowMs);
+    const WindowSpec& spec() const { return spec_; }
+
+    // The active screen's usable area (menu bar / dock / taskbar excluded).
+    // Ignored while it is degenerate; a hidden window's resting rect follows
+    // the new area immediately.
+    void setScreenBounds(const Rect& screen);
+
+    PresentationFrame setContentSize(int w, int h, uint64_t nowMs);
+    int contentWidth() const { return contentW_; }
+    int contentHeight() const { return contentH_; }
+
+    // Immediate show: no-op while Showing/Visible, reverses from the current
+    // interpolated frame while Hiding. An explicit show disarms any pending
+    // focus-loss auto-hide.
+    PresentationFrame show(uint64_t nowMs);
+
+    // User-requested show. When contentReady is false the show is deferred for
+    // up to kPromptWaitMs or until tick() sees contentReady, whichever comes
+    // first. A request while already Showing/Visible is a no-op, but every
+    // explicit request disarms a pending focus-loss auto-hide.
+    PresentationFrame requestShow(uint64_t nowMs, bool contentReady);
+
+    // Hidden/Hiding -> show, Showing/Visible -> hide. A queued prompt-wait
+    // show is upgraded to an immediate show: the second press means "now".
+    PresentationFrame toggle(uint64_t nowMs, bool contentReady);
+
+    // no-op while Hidden/Hiding; also cancels a queued prompt-wait show.
+    PresentationFrame hide(uint64_t nowMs);
+
+    // Drop a queued prompt-wait show without touching the current animation
+    // (used when there is no session to show).
+    void cancelPendingShow();
+
+    // Advance the animation and both deadlines. contentReady is the active
+    // tab's first-output flag; it is only consulted while a show is queued.
+    PresentationFrame tick(uint64_t nowMs, bool contentReady);
+
+    // Focus-loss auto-hide. delayMs > 0 arms a deadline; expiry only reports
+    // hideDue so the adapter can close settings before hiding. The deadline is
+    // measured from nowMs, not from the first tick.
+    void focusLost(uint64_t nowMs, int delayMs);
+    void focusGained();
+
+    Visibility visibility() const { return state_; }
+    bool isVisible() const { return state_ == Visibility::Visible; }
+    bool isAnimating() const {
+        return state_ == Visibility::Showing || state_ == Visibility::Hiding;
+    }
+    bool isPendingShow() const { return pendingShow_; }
+
+    Rect rect() const { return current_.rect; }
+    float opacity() const { return current_.opacity; }
+
+private:
+    Rect targetRect() const;
+    TransitionEnds hiddenState(const Rect& target) const;
+    void startShow(uint64_t nowMs);
+    void startHide(uint64_t nowMs);
+    PresentationFrame frame(bool apply) const;
+
+    WindowSpec spec_{};
+    Rect screen_{0, 0, 1920, 1080};
+    int contentW_ = 960;
+    int contentH_ = 480;
+    Visibility state_ = Visibility::Hidden;
+    Transition transition_{};
+    TransitionEnds current_{};
+    bool pendingShow_ = false;
+    uint64_t pendingShowDeadlineMs_ = 0;
+    // A separate flag keeps nowMs == 0 a valid deadline (tests start their
+    // mock clock at zero).
+    bool hideDeadlineSet_ = false;
+    uint64_t hideDeadlineMs_ = 0;
+};
+
+}  // namespace pt

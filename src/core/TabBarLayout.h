@@ -1,7 +1,8 @@
 // Geometry for the thin tab strip above the terminal grid.
 //
 // The strip is pure layout: the app decides which tab is active and hovered,
-// the renderer only paints the rectangles produced here. Keeping the maths
+// the painters only paint the rectangles produced here. It lives in core/ (not
+// ui/) so render/ never has to depend on the UI shell; keeping the maths
 // separate makes it testable without SDL or a window.
 #pragma once
 
@@ -40,6 +41,19 @@ struct TabBarOverlay {
     Rect gearRect;
     bool plusHovered = false;
     bool gearHovered = false;
+    // Horizontal scrolling for the tab row. The viewport is the part of the
+    // strip the tabs may occupy; the gear and plus stay fixed outside it.
+    // Item rects are in window coordinates and may extend past either edge
+    // when the row does not fit: painters and hit-testing clip to
+    // [viewLeft, viewRight). With scrollOffset 0 and everything fitting, the
+    // rects are exactly the unscrolled layout.
+    int viewLeft = 0;
+    int viewRight = 0;
+    // Total width of the tab row in content coordinates, and the offset of
+    // the viewport into it. The offset is always clamped to
+    // [0, max(0, contentWidth - viewportWidth)].
+    int contentWidth = 0;
+    int scrollOffset = 0;
 };
 
 enum class TabBarHit { None, Gear, Plus, Tab, Close };
@@ -67,11 +81,23 @@ size_t tabTextFit(const std::string& utf8, int cellWidth, int maxWidth);
 int tabBarHeightFor(int cellHeight, int configuredHeight);
 
 // windowW is the logical width of the window. Hover arguments are ids (0 =
-// none) so the caller can drive hover state from the mouse.
+// none) so the caller can drive hover state from the mouse. scrollOffset is
+// the horizontal offset into the tab row; it is clamped, so a stale value
+// after a resize or a tab close cannot expose empty space. Tabs never shrink
+// below kTabBarTabMinWidth while the viewport can hold one: a row that does
+// not fit keeps its preferred widths and scrolls instead.
 TabBarOverlay layoutTabBar(int windowW, int barHeight, int cellWidth,
                            int cellHeight, const std::vector<TabInfo>& tabs,
                            int hoveredTabId, int hoveredCloseId,
-                           bool hoveredPlus, bool hoveredGear);
+                           bool hoveredPlus, bool hoveredGear,
+                           int scrollOffset = 0);
+
+// Scroll offset that brings `tabId` fully into the viewport with the least
+// movement from `currentScroll` (left when the tab is left of the view, right
+// when it is right of it). Returns the clamped currentScroll when the id is
+// unknown or the tab is already visible. Callers keep the offset; this helper
+// only computes it.
+int tabBarScrollToTab(const TabBarOverlay& bar, int tabId, int currentScroll);
 
 TabBarHitResult hitTestTabBar(const TabBarOverlay& bar, float x, float y);
 

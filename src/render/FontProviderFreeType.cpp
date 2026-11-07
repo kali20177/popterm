@@ -3,13 +3,21 @@
 #include <ft2build.h>
 #include FT_FREETYPE_H
 
+#if defined(POPTERM_HAVE_HARFBUZZ)
+#include <hb-ft.h>
+#include <hb.h>
+#endif
+
 #include <algorithm>
 #include <cctype>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <map>
+#include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "core/Log.h"
@@ -265,9 +273,24 @@ struct FontProvider::Impl {
     float asc = 0.0f;
     int px = 0;
 
+#if defined(POPTERM_HAVE_HARFBUZZ)
+    // One hb_font_t per FT face, created on first shape. The hb font keeps a
+    // reference on the FT face (and derives its 26.6 pixel scale from the
+    // face's current size), so these must be dropped before the faces.
+    mutable std::map<FT_Face, hb_font_t*> hbFonts;
+#endif
+
     ~Impl() { release(); }
 
+    void dropShapingFonts() {
+#if defined(POPTERM_HAVE_HARFBUZZ)
+        for (auto& entry : hbFonts) hb_font_destroy(entry.second);
+        hbFonts.clear();
+#endif
+    }
+
     void release() {
+        dropShapingFonts();
         for (FaceEntry& entry : faces) {
             if (entry.face) FT_Done_Face(entry.face);
         }
@@ -283,6 +306,26 @@ struct FontProvider::Impl {
         asc = 0.0f;
         px = 0;
     }
+
+#if defined(POPTERM_HAVE_HARFBUZZ)
+    // The hb font for `entry`, created lazily. Its scale is pinned to the
+    // face's current pixel size, so hb_shape() positions come back in 26.6
+    // device pixels; the caller divides by 64 * scale to reach logical pixels.
+    hb_font_t* hbFontFor(const FaceEntry& entry) {
+        if (!entry.face) return nullptr;
+        const auto it = hbFonts.find(entry.face);
+        if (it != hbFonts.end()) return it->second;
+
+        hb_font_t* font = hb_ft_font_create_referenced(entry.face);
+        if (!font) return nullptr;
+        int emPx = static_cast<int>(entry.face->size->metrics.y_ppem);
+        if (emPx <= 0) emPx = px;
+        if (emPx <= 0) emPx = 16;
+        hb_font_set_scale(font, emPx * 64, emPx * 64);
+        hbFonts[entry.face] = font;
+        return font;
+    }
+#endif
 
     // Pixel sizes work for scalable faces; bitmap-only faces (Apple Color
     // Emoji, CBDT) expose fixed strikes and must be selected instead.
@@ -459,13 +502,14 @@ struct FontProvider::Impl {
         for (size_t i = 1; i < faces.size(); ++i) {
             faces[i].sized = configureSize(faces[i].face, devicePx);
         }
+        // The hb fonts cache advances derived from the old pixel size.
+        dropShapingFonts();
         return true;
     }
 
-bool rasterizeFace(FT_Face face, uint32_t cp, int maxWidthPx,
-                       int maxHeightPx, bool synthesizeBold,
-                       GlyphBitmap* out) const {
-    const FT_UInt index = FT_Get_Char_Index(face, static_cast<FT_ULong>(cp));
+bool rasterizeIndex(FT_Face face, FT_UInt index, int maxWidthPx,
+                    int maxHeightPx, bool synthesizeBold,
+                    GlyphBitmap* out) const {
     if (index == 0) return false;
 
     if (FT_Load_Glyph(face, index, FT_LOAD_RENDER | FT_LOAD_COLOR) != 0) {
@@ -537,6 +581,11 @@ bool rasterizeFace(FT_Face face, uint32_t cp, int maxWidthPx,
     return true;
 }
 
+bool rasterizeFace(FT_Face face, uint32_t cp, int maxWidthPx, int maxHeightPx,
+                   bool synthesizeBold, GlyphBitmap* out) const {
+    return rasterizeIndex(face, FT_Get_Char_Index(face, static_cast<FT_ULong>(cp)),
+                          maxWidthPx, maxHeightPx, synthesizeBold, out);
+}
 
     const FaceEntry* faceFor(uint32_t cp) const {
         for (const FaceEntry& entry : faces) {
@@ -546,13 +595,30 @@ bool rasterizeFace(FT_Face face, uint32_t cp, int maxWidthPx,
         }
         return nullptr;
     }
+
+    // The face rasterize() resolves `cp` to with `style`: an exact style match
+    // first, otherwise any face that has the glyph (drawn emboldened by hand
+    // when bold was requested). Shaping and glyph-index rasterisation both go
+    // through this, so a glyph id always lands on the face that shaped it.
+    const FaceEntry* styleFace(uint32_t cp, uint32_t style) const {
+        const FaceEntry* fallback = nullptr;
+        for (const FaceEntry& entry : faces) {
+            if (!entry.face) continue;
+            if (FT_Get_Char_Index(entry.face, static_cast<FT_ULong>(cp)) == 0) {
+                continue;
+            }
+            if ((entry.style & 3u) == (style & 3u)) return &entry;
+            if (!fallback) fallback = &entry;
+        }
+        return fallback;
+    }
 };
 
 FontProvider::FontProvider() : impl_(std::make_unique<Impl>()) {}
 
 FontProvider::~FontProvider() = default;
 
-bool FontProvider::init(const FontSpec& spec, std::string* err) {
+Result<void> FontProvider::init(const FontSpec& spec) {
     if (!impl_) impl_ = std::make_unique<Impl>();
     shutdown();
     impl_->spec = spec;
@@ -562,8 +628,9 @@ bool FontProvider::init(const FontSpec& spec, std::string* err) {
 
     FT_Error e = FT_Init_FreeType(&impl_->library);
     if (e) {
-        setFtError(err, "FT_Init_FreeType", e);
-        return false;
+        std::string error;
+        setFtError(&error, "FT_Init_FreeType", e);
+        return fail(std::move(error));
     }
 
     bool opened = false;
@@ -579,15 +646,11 @@ bool FontProvider::init(const FontSpec& spec, std::string* err) {
     }
 
     if (!opened) {
-        if (err) {
-            if (!spec.path.empty()) {
-                *err = "cannot open font: " + spec.path;
-            } else {
-                *err = "no usable system monospace font found";
-            }
-        }
         impl_->release();
-        return false;
+        if (!spec.path.empty()) {
+            return fail("cannot open font: " + spec.path);
+        }
+        return fail("no usable system monospace font found");
     }
 
     // Fallback chain: explicit paths win, otherwise Nerd Fonts (for the icons
@@ -611,9 +674,10 @@ bool FontProvider::init(const FontSpec& spec, std::string* err) {
         }
     }
 
-    if (!impl_->applySize(impl_->spec.px, err)) {
+    std::string error;
+    if (!impl_->applySize(impl_->spec.px, &error)) {
         impl_->release();
-        return false;
+        return fail(std::move(error));
     }
 
     const char* faceName = nullptr;
@@ -631,19 +695,20 @@ bool FontProvider::init(const FontSpec& spec, std::string* err) {
             faceName ? faceName : "unknown", impl_->px, impl_->cw, impl_->ch,
             static_cast<double>(impl_->asc), impl_->scale, impl_->faces.size(),
             boldFaces, italicFaces);
-    return true;
+    return {};
 }
 
 void FontProvider::shutdown() {
     if (impl_) impl_->release();
 }
 
-bool FontProvider::setSize(int px, std::string* err) {
+Result<void> FontProvider::setSize(int px) {
     if (!impl_ || impl_->faces.empty()) {
-        if (err) *err = "font provider is not initialised";
-        return false;
+        return fail("font provider is not initialised");
     }
-    return impl_->applySize(px, err);
+    std::string error;
+    if (!impl_->applySize(px, &error)) return fail(std::move(error));
+    return {};
 }
 
 int FontProvider::cellWidth() const { return impl_ ? impl_->cw : 0; }
@@ -688,6 +753,92 @@ bool FontProvider::rasterize(uint32_t cp, uint32_t style, int maxWidthPx,
     }
     *out = GlyphBitmap{};
     return false;
+}
+
+bool FontProvider::rasterizeGlyphIndex(uint32_t baseCp, uint32_t glyph,
+                                       uint32_t style, int maxWidthPx,
+                                       int maxHeightPx, GlyphBitmap* out) const {
+    if (!out) return false;
+    *out = GlyphBitmap{};
+    if (!impl_ || impl_->faces.empty() || glyph == 0) return false;
+
+    const Impl::FaceEntry* entry = impl_->styleFace(baseCp, style);
+    if (!entry || !entry->face) return false;
+    const bool synthesizeBold = (style & 1u) && !(entry->style & 1u);
+    return impl_->rasterizeIndex(entry->face, static_cast<FT_UInt>(glyph),
+                                 maxWidthPx, maxHeightPx, synthesizeBold, out);
+}
+
+bool FontProvider::shapeCluster(std::span<const uint32_t> cps, uint32_t style,
+                                std::vector<ShapedGlyph>* out) const {
+    if (!out) return false;
+    out->clear();
+#if !defined(POPTERM_HAVE_HARFBUZZ)
+    (void)cps;
+    (void)style;
+    return false;
+#else
+    if (!impl_ || impl_->faces.empty() || cps.empty()) return false;
+    Impl& d = *impl_;
+    const Impl::FaceEntry* entry = d.styleFace(cps[0], style);
+    if (!entry) return false;
+    hb_font_t* font = d.hbFontFor(*entry);
+    if (!font) return false;
+
+    hb_buffer_t* buffer = hb_buffer_create();
+    if (!buffer) return false;
+    hb_buffer_add_codepoints(buffer, cps.data(), static_cast<int>(cps.size()),
+                             0, -1);
+    // Script, language and direction from the codepoints: a cluster cell has
+    // no run context to inherit, and guessing is what a single-cell shaper
+    // can do without bidi/run-level information.
+    hb_buffer_guess_segment_properties(buffer);
+    hb_shape(font, buffer, nullptr, 0);
+
+    unsigned int count = 0;
+    const hb_glyph_info_t* info = hb_buffer_get_glyph_infos(buffer, &count);
+    const hb_glyph_position_t* pos =
+        hb_buffer_get_glyph_positions(buffer, &count);
+    if (!info || !pos) {
+        hb_buffer_destroy(buffer);
+        return false;
+    }
+
+    // hb-ft reports positions in 26.6 device pixels (the hb font scale is
+    // pinned to the FT face's pixel size); divide out the raster scale to
+    // reach the logical-pixel space every draw call works in.
+    const float toLogical =
+        1.0f / (64.0f * static_cast<float>(d.scale > 0.0 ? d.scale : 1.0));
+    bool anyGlyph = false;
+    out->reserve(count);
+    for (unsigned int i = 0; i < count; ++i) {
+        ShapedGlyph shaped;
+        shaped.glyph = info[i].codepoint;
+        shaped.xOffset = static_cast<float>(pos[i].x_offset) * toLogical;
+        shaped.yOffset = static_cast<float>(pos[i].y_offset) * toLogical;
+        shaped.xAdvance = static_cast<float>(pos[i].x_advance) * toLogical;
+        shaped.yAdvance = static_cast<float>(pos[i].y_advance) * toLogical;
+        if (shaped.glyph != 0) anyGlyph = true;
+        out->push_back(shaped);
+    }
+    hb_buffer_destroy(buffer);
+
+    // An all-notdef result (the face simply has none of the codepoints) is a
+    // failed shape: layering through the fallback chain draws something.
+    if (!anyGlyph) {
+        out->clear();
+        return false;
+    }
+    return true;
+#endif
+}
+
+bool FontProvider::shapingAvailable() {
+#if defined(POPTERM_HAVE_HARFBUZZ)
+    return true;
+#else
+    return false;
+#endif
 }
 
 }  // namespace pt

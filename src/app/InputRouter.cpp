@@ -1,0 +1,771 @@
+#include "app/InputRouter.h"
+
+#include <SDL3/SDL_keycode.h>
+
+#include <algorithm>
+#include <cmath>
+#include <utility>
+
+#include "app/AppInput.h"
+#include "core/Types.h"
+
+namespace pt {
+namespace {
+
+InputAction& push(InputActions& actions, InputActionType type) {
+    actions.push_back(InputAction{});
+    actions.back().type = type;
+    return actions.back();
+}
+
+// The bar is visible only when the thumb exists; the track is the full hit
+// area so the 2 px visual inset does not shrink the click target.
+bool scrollbarHit(const ScrollbarMetrics& metrics, float x, float y) {
+    return metrics.visible() && metrics.track.w > 0 && metrics.track.h > 0 &&
+           metrics.track.contains(static_cast<int>(x), static_cast<int>(y));
+}
+
+}  // namespace
+
+uint16_t openLinkModifierMask() {
+#if defined(__APPLE__)
+    return SDL_KMOD_GUI;  // Cmd+click
+#else
+    return SDL_KMOD_CTRL;  // Ctrl+click
+#endif
+}
+
+bool openLinkModifier(uint16_t mods) {
+    return (mods & openLinkModifierMask()) != 0;
+}
+
+bool InputRouter::clearTabBarHover() {
+    const bool changed = hoveredTabId_ != 0 || hoveredCloseId_ != 0 ||
+                         hoverPlus_ || hoverGear_;
+    hoveredTabId_ = 0;
+    hoveredCloseId_ = 0;
+    hoverPlus_ = false;
+    hoverGear_ = false;
+    return changed;
+}
+
+bool InputRouter::clearScrollbarHover() {
+    const bool changed = scrollbarHovered_;
+    scrollbarHovered_ = false;
+    return changed;
+}
+
+bool InputRouter::updateTabBarHover(const TabBarOverlay& bar, float x, float y,
+                                    bool windowVisible) {
+    // During the show/hide animation the strip is drawn in the logical
+    // coordinate space and scaled to the window, so raw window points do not
+    // map onto it. No hover feedback (and no clickable targets) until settled.
+    if (!windowVisible || bar.height <= 0 || y < 0.0f ||
+        y >= static_cast<float>(bar.height)) {
+        return clearTabBarHover();
+    }
+
+    const TabBarHitResult hit = hitTestTabBar(bar, x, y);
+    int tabId = 0;
+    int closeId = 0;
+    const bool plus = hit.kind == TabBarHit::Plus;
+    const bool gear = hit.kind == TabBarHit::Gear;
+    if (hit.kind == TabBarHit::Tab) tabId = hit.tabId;
+    if (hit.kind == TabBarHit::Close) {
+        tabId = hit.tabId;
+        closeId = hit.tabId;
+    }
+    if (tabId == hoveredTabId_ && closeId == hoveredCloseId_ &&
+        plus == hoverPlus_ && gear == hoverGear_) {
+        return false;
+    }
+    hoveredTabId_ = tabId;
+    hoveredCloseId_ = closeId;
+    hoverPlus_ = plus;
+    hoverGear_ = gear;
+    return true;
+}
+
+bool InputRouter::tabBarDown(const PointerButtonInput& in,
+                             const PointerScene& scene,
+                             InputActions& actions) {
+    const TabBarOverlay& bar = *scene.tabBar;
+    if (bar.height <= 0) {
+        // No strip to own the release: a flag left by an earlier press must
+        // not swallow the next terminal mouse-up.
+        tabBarPressConsumed_ = false;
+        return false;
+    }
+    const bool inBar =
+        in.y >= 0.0f && in.y < static_cast<float>(bar.height);
+    // During the show/hide animation drawing and hit-testing use different
+    // coordinate spaces (logical vs. window points). Swallow bar-area input so
+    // a click cannot type into the grid or mutate a tab, and never leave a
+    // press flag behind.
+    if (!scene.windowVisible) return inBar;
+    if (!inBar) {
+        // A press outside the bar starts a terminal interaction; clear any
+        // stale swallow left over from a press whose release was eaten (e.g.
+        // by the settings panel).
+        tabBarPressConsumed_ = false;
+        return false;
+    }
+
+    tabBarPressConsumed_ = true;
+    // Remember the hover state the user could see *before* the click: an idle
+    // tab's cross only counts when it was already hovered, while the active
+    // tab always paints its cross.
+    const int closeIdBefore = hoveredCloseId_;
+    if (updateTabBarHover(bar, in.x, in.y, true)) {
+        push(actions, InputActionType::MarkDirty);
+    }
+    if (in.button != kMouseLeft) return true;
+
+    const TabBarHitResult hit = hitTestTabBar(bar, in.x, in.y);
+    switch (hit.kind) {
+        case TabBarHit::Gear:
+            push(actions, InputActionType::OpenSettings);
+            return true;
+        case TabBarHit::Plus:
+            push(actions, InputActionType::NewTab);
+            return true;
+        case TabBarHit::Close: {
+            int activeId = 0;
+            for (const TabBarItem& item : bar.items) {
+                if (item.active) activeId = item.id;
+            }
+            if (tabBarClickCloses(hit.tabId, closeIdBefore, activeId)) {
+                push(actions, InputActionType::CloseTab).tabId = hit.tabId;
+            } else {
+                // The cross was never painted (idle tab, no hover): the click
+                // means "switch to this tab".
+                push(actions, InputActionType::ActivateTab).tabId = hit.tabId;
+            }
+            return true;
+        }
+        case TabBarHit::Tab:
+            push(actions, InputActionType::ActivateTab).tabId = hit.tabId;
+            return true;
+        case TabBarHit::None:
+            return true;  // empty strip: swallow, never type into the shell
+    }
+    std::unreachable();
+}
+
+bool InputRouter::tabBarUp(const PointerButtonInput& in,
+                           const PointerScene& scene) {
+    const TabBarOverlay& bar = *scene.tabBar;
+    if (bar.height <= 0) {
+        tabBarPressConsumed_ = false;
+        return false;
+    }
+    const bool inBar =
+        in.y >= 0.0f && in.y < static_cast<float>(bar.height);
+    if (!scene.windowVisible) {
+        const bool swallow = tabBarPressConsumed_ || inBar;
+        tabBarPressConsumed_ = false;
+        return swallow;
+    }
+    // Release: swallow the up that belongs to a bar press even if the pointer
+    // has wandered off the bar in the meantime.
+    if (tabBarPressConsumed_) {
+        tabBarPressConsumed_ = false;
+        return true;
+    }
+    return inBar;
+}
+
+bool InputRouter::scrollbarDown(const PointerButtonInput& in,
+                                const PointerScene& scene,
+                                InputActions& actions) {
+    if (!scene.scrollbar || !scrollbarHit(*scene.scrollbar, in.x, in.y)) {
+        return false;
+    }
+    if (in.button != kMouseLeft) {
+        // Chrome, not terminal input: a middle/extra press on the bar must not
+        // reach a mouse-reporting application either.
+        push(actions, InputActionType::Consume);
+        return true;
+    }
+
+    const ScrollbarMetrics& metrics = *scene.scrollbar;
+    const int py = static_cast<int>(in.y);
+    const bool onThumb =
+        metrics.thumb.contains(static_cast<int>(in.x), py);
+    // Clicking the thumb keeps the grab point; clicking the track centres the
+    // thumb on the pointer, so a track click jumps to that part of history.
+    scrollbarGrab_ = onThumb ? py - metrics.thumb.y : metrics.thumb.h / 2;
+    scrollbarDragging_ = true;
+    scrollbarHovered_ = true;
+    scrollbarDragOffset_ =
+        scrollOffsetForThumbY(metrics, py - scrollbarGrab_);
+    push(actions, InputActionType::ScrollbarDrag).offset =
+        scrollbarDragOffset_;
+    push(actions, InputActionType::Consume);
+    push(actions, InputActionType::MarkDirty);
+    return true;
+}
+
+bool InputRouter::scrollbarMove(const PointerMove& in,
+                                const PointerScene& scene,
+                                InputActions& actions) {
+    if (!scrollbarDragging_) {
+        if (!scene.scrollbar) {
+            if (scrollbarHovered_) {
+                scrollbarHovered_ = false;
+                push(actions, InputActionType::MarkDirty);
+            }
+            return false;
+        }
+        const bool over = scrollbarHit(*scene.scrollbar, in.x, in.y);
+        if (over != scrollbarHovered_) {
+            scrollbarHovered_ = over;
+            push(actions, InputActionType::MarkDirty);
+        }
+        // The bar is chrome: motion over it is not forwarded to the terminal.
+        return over;
+    }
+
+    if (!scene.scrollbar) {
+        // The bar vanished mid-drag (history cleared, alternate screen
+        // entered): release the pointer so the next event routes normally.
+        scrollbarDragging_ = false;
+        scrollbarGrab_ = 0;
+        if (scrollbarHovered_) {
+            scrollbarHovered_ = false;
+            push(actions, InputActionType::MarkDirty);
+        }
+        return true;
+    }
+
+    const int target = scrollOffsetForThumbY(
+        *scene.scrollbar, static_cast<int>(in.y) - scrollbarGrab_);
+    if (target != scrollbarDragOffset_) {
+        scrollbarDragOffset_ = target;
+        push(actions, InputActionType::ScrollbarDrag).offset = target;
+        push(actions, InputActionType::MarkDirty);
+    }
+    return true;
+}
+
+InputActions InputRouter::pointerMove(const PointerMove& in,
+                                      const PointerScene& scene) {
+    InputActions actions;
+    if (scene.tabBar != nullptr &&
+        updateTabBarHover(*scene.tabBar, in.x, in.y, scene.windowVisible)) {
+        push(actions, InputActionType::MarkDirty);
+    }
+    if (scene.tabBar != nullptr && scene.tabBar->height > 0 &&
+        in.y < static_cast<float>(scene.tabBar->height)) {
+        return actions;
+    }
+    if (!scene.hasTabs) return actions;
+    if (menuOpen_) {
+        layoutContextMenu(scene.menu);
+        const int item = menuItemAt(in.x, in.y);
+        if (item != menuHover_) {
+            menuHover_ = item;
+            push(actions, InputActionType::MenuHoverChanged).item = item;
+            push(actions, InputActionType::MarkDirty);
+        }
+        return actions;
+    }
+    if (selDragging_) {
+        const int x = in.cellX;
+        const int y = in.cellY;
+        if (x != dragCellX_ || y != dragCellY_) {
+            dragCellX_ = x;
+            dragCellY_ = y;
+            InputAction& action = push(actions, InputActionType::SelectionUpdate);
+            action.x = x;
+            action.y = y;
+            push(actions, InputActionType::MarkDirty);
+        }
+        return actions;
+    }
+    // Hover/drag ownership for the scrollbar comes after the menu and the
+    // selection drag, and before the terminal: the bar is chrome, so motion
+    // over it is never forwarded.
+    if (scrollbarMove(in, scene, actions)) return actions;
+    InputAction& action = push(actions, InputActionType::ForwardMouseMove);
+    action.x = in.cellX;
+    action.y = in.cellY;
+    action.mods = in.mods;
+    return actions;
+}
+
+InputActions InputRouter::pointerDown(const PointerButtonInput& in,
+                                      const PointerScene& scene) {
+    InputActions actions;
+    if (scene.tabBar != nullptr && !menuOpen_ && !selDragging_ &&
+        tabBarDown(in, scene, actions)) {
+        push(actions, InputActionType::Consume);
+        return actions;
+    }
+    if (!scene.hasTabs) return actions;
+    if (menuOpen_) layoutContextMenu(scene.menu);
+
+    const bool reportMouse = scene.mouseReporting;
+    if (in.button == kMouseRight) {
+        // Right button: open the inline menu, unless the application owns the
+        // mouse (then shift+right-click still opens it).
+        if (reportMouse && !in.shift) {
+            if (scene.scrollbar &&
+                scrollbarHit(*scene.scrollbar, in.x, in.y)) {
+                // The bar is chrome: never forward its press to the app. The
+                // matching release is swallowed below even if it lands off
+                // the bar.
+                scrollbarPressButton_ = kMouseRight;
+                push(actions, InputActionType::Consume);
+                return actions;
+            }
+            InputAction& action =
+                push(actions, InputActionType::ForwardMouseButton);
+            action.button = kMouseRight;
+            action.down = true;
+            action.mods = in.mods;
+            return actions;
+        }
+        if (menuOpen_) {
+            closeContextMenu();
+            push(actions, InputActionType::CloseContextMenu);
+            push(actions, InputActionType::Consume);
+            push(actions, InputActionType::MarkDirty);
+            return actions;
+        }
+        openContextMenuAt(in.x, in.y, scene.menu);
+        InputAction& action = push(actions, InputActionType::OpenContextMenu);
+        action.x = static_cast<int>(in.x);
+        action.y = static_cast<int>(in.y);
+        push(actions, InputActionType::Consume);
+        push(actions, InputActionType::MarkDirty);
+        return actions;
+    }
+
+    if (in.button == kMouseLeft) {
+        // The context menu may overlap the strip; while it is open it owns the
+        // click, otherwise a menu item drawn near the top would activate a tab.
+        if (menuOpen_) {
+            const int item = menuItemAt(in.x, in.y);
+            closeContextMenu();
+            push(actions, InputActionType::CloseContextMenu);
+            if (item == 0) {
+                push(actions, InputActionType::MenuCopy);
+            } else if (item == 1) {
+                push(actions, InputActionType::MenuPaste);
+            } else if (item == 2) {
+                push(actions, InputActionType::MenuSettings);
+            }
+            menuClickConsumed_ = true;
+            push(actions, InputActionType::Consume);
+            push(actions, InputActionType::MarkDirty);
+            return actions;
+        }
+        // The bar overlays the grid's right edge; a press there owns the
+        // pointer before the link/mouse/selection branches below.
+        if (scrollbarDown(in, scene, actions)) return actions;
+        if (scene.link != nullptr && !scene.link->url.empty() &&
+            !in.shift && openLinkModifier(in.mods)) {
+            // Cmd+click (macOS) / Ctrl+click elsewhere opens the URL instead
+            // of selecting or forwarding it. Shift keeps the old routing, and
+            // the matching release is consumed below even if the pointer
+            // wanders off the link.
+            InputAction& action = push(actions, InputActionType::OpenUrl);
+            action.url = scene.link->url;
+            linkPressConsumed_ = true;
+            push(actions, InputActionType::Consume);
+            return actions;
+        }
+        if (reportMouse && !in.shift) {
+            InputAction& action =
+                push(actions, InputActionType::ForwardMouseButton);
+            action.button = kMouseLeft;
+            action.down = true;
+            action.mods = in.mods;
+            return actions;
+        }
+
+        const uint64_t now = in.timeMs;
+        if (now - lastClickMs_ < 400 && in.cellX == lastClickX_ &&
+            in.cellY == lastClickY_) {
+            ++clickCount_;
+            if (clickCount_ > 3) clickCount_ = 1;
+        } else {
+            clickCount_ = 1;
+        }
+        lastClickMs_ = now;
+        lastClickX_ = in.cellX;
+        lastClickY_ = in.cellY;
+        // Only a single click drags. A word/line selection stays fixed at the
+        // press, so its release must not extend it.
+        selDragging_ = clickCount_ == 1;
+        dragCellX_ = in.cellX;
+        dragCellY_ = in.cellY;
+        pressCellX_ = in.cellX;
+        pressCellY_ = in.cellY;
+        InputAction& action = push(actions, InputActionType::SelectionStart);
+        action.x = in.cellX;
+        action.y = in.cellY;
+        action.clicks = clickCount_;
+        push(actions, InputActionType::MarkDirty);
+        return actions;
+    }
+
+    if (reportMouse) {
+        if (scene.scrollbar && scrollbarHit(*scene.scrollbar, in.x, in.y)) {
+            // Middle/extra press on the bar: chrome, never terminal input.
+            scrollbarPressButton_ = in.button;
+            push(actions, InputActionType::Consume);
+            return actions;
+        }
+        InputAction& action =
+            push(actions, InputActionType::ForwardMouseButton);
+        action.button = in.button;
+        action.down = true;
+        action.mods = in.mods;
+    } else {
+        push(actions, InputActionType::Consume);
+    }
+    return actions;
+}
+
+InputActions InputRouter::pointerUp(const PointerButtonInput& in,
+                                    const PointerScene& scene) {
+    InputActions actions;
+    // The release that belongs to a Cmd/Ctrl+click on a link is consumed even
+    // if the pointer left the link (or the grid) before letting go.
+    if (in.button == kMouseLeft && linkPressConsumed_) {
+        linkPressConsumed_ = false;
+        push(actions, InputActionType::Consume);
+        return actions;
+    }
+    // A scrollbar drag owns its release even when the pointer left the bar or
+    // landed on the tab strip; otherwise the drag would stay stuck.
+    if (in.button == kMouseLeft && scrollbarDragging_) {
+        scrollbarDragging_ = false;
+        scrollbarGrab_ = 0;
+        scrollbarHovered_ =
+            scene.scrollbar && scrollbarHit(*scene.scrollbar, in.x, in.y);
+        push(actions, InputActionType::Consume);
+        // Repaint unconditionally: the thumb's dragging style must not survive
+        // the release while cursor_blink is off (no other timer forces a
+        // frame). This is cheap and also covers a hover that did not change.
+        push(actions, InputActionType::MarkDirty);
+        return actions;
+    }
+    // A non-left press consumed on the bar owns its release even off the bar,
+    // so a mouse-reporting application never receives a lone mouse-up.
+    if (scrollbarPressButton_ != 0 && in.button == scrollbarPressButton_) {
+        scrollbarPressButton_ = 0;
+        push(actions, InputActionType::Consume);
+        return actions;
+    }
+    // An active selection drag owns its release even over the strip: letting
+    // the strip swallow it would leave the drag stuck.
+    if (scene.tabBar != nullptr && !menuOpen_ && !selDragging_ &&
+        tabBarUp(in, scene)) {
+        push(actions, InputActionType::Consume);
+        return actions;
+    }
+    if (!scene.hasTabs) return actions;
+    if (menuOpen_) layoutContextMenu(scene.menu);
+
+    const bool reportMouse = scene.mouseReporting;
+    if (in.button == kMouseRight) {
+        if (reportMouse && !in.shift) {
+            InputAction& action =
+                push(actions, InputActionType::ForwardMouseButton);
+            action.button = kMouseRight;
+            action.down = false;
+            action.mods = in.mods;
+        } else {
+            push(actions, InputActionType::Consume);
+        }
+        return actions;
+    }
+
+    if (in.button == kMouseLeft) {
+        if (menuClickConsumed_) {
+            menuClickConsumed_ = false;
+            push(actions, InputActionType::Consume);
+            return actions;
+        }
+        if (reportMouse && !in.shift) {
+            InputAction& action =
+                push(actions, InputActionType::ForwardMouseButton);
+            action.button = kMouseLeft;
+            action.down = false;
+            action.mods = in.mods;
+            return actions;
+        }
+
+        const bool wasDragging = selDragging_;
+        selDragging_ = false;
+        InputAction& action = push(actions, InputActionType::SelectionFinish);
+        action.x = in.cellX;
+        action.y = in.cellY;
+        action.clicks = clickCount_;
+        action.updateEnd = wasDragging;
+        if (wasDragging && clickCount_ == 1 && in.cellX == pressCellX_ &&
+            in.cellY == pressCellY_) {
+            // A plain click on a single cell selects nothing.
+            push(actions, InputActionType::ClearSelection);
+        }
+        push(actions, InputActionType::MarkDirty);
+        return actions;
+    }
+
+    if (reportMouse) {
+        InputAction& action =
+            push(actions, InputActionType::ForwardMouseButton);
+        action.button = in.button;
+        action.down = false;
+        action.mods = in.mods;
+    } else {
+        push(actions, InputActionType::Consume);
+    }
+    return actions;
+}
+
+InputActions InputRouter::wheel(const WheelInput& in,
+                                const PointerScene& scene) {
+    InputActions actions;
+    if (scene.tabBar != nullptr && scene.tabBar->height > 0 &&
+        in.y < static_cast<float>(scene.tabBar->height)) {
+        const TabBarOverlay& bar = *scene.tabBar;
+        push(actions, InputActionType::Consume);
+        // A row that fits has nothing to scroll: keep the old consume-only
+        // behaviour. Otherwise the wheel scrolls the row horizontally.
+        const int viewportWidth = std::max(0, bar.viewRight - bar.viewLeft);
+        const int maxScroll = std::max(0, bar.contentWidth - viewportWidth);
+        if (maxScroll <= 0 || in.deltaY == 0.0f) return actions;
+
+        int steps = static_cast<int>(std::lround(in.deltaY));
+        if (steps == 0) steps = in.deltaY > 0.0f ? 1 : -1;
+        // One notch moves a few columns: enough to reach the next tab without
+        // overshooting a short row.
+        const int step = std::max(48, 3 * std::max(1, scene.menu.cellWidth));
+        const int target =
+            std::clamp(bar.scrollOffset + steps * step, 0, maxScroll);
+        if (target != bar.scrollOffset) {
+            InputAction& action = push(actions, InputActionType::ScrollTabs);
+            action.delta = target - bar.scrollOffset;
+        }
+        return actions;
+    }
+    if (!scene.hasTabs) return actions;
+    if (menuOpen_) {
+        closeContextMenu();
+        push(actions, InputActionType::CloseContextMenu);
+        push(actions, InputActionType::MarkDirty);
+    }
+    if (in.deltaY == 0.0f) return actions;
+
+    int steps = static_cast<int>(std::lround(in.deltaY));
+    if (steps == 0) steps = in.deltaY > 0.0f ? 1 : -1;
+
+    if (scene.mouseReporting && !in.shift) {
+        InputAction& action =
+            push(actions, InputActionType::ForwardMouseWheel);
+        action.steps = steps;
+        action.mods = in.mods;
+        return actions;
+    }
+    // Full-screen applications own the alternate screen: with no mouse
+    // reporting, the wheel becomes Up/Down, like xterm's alternate scroll.
+    if (scene.alternateScreen && !in.shift) {
+        push(actions, InputActionType::AlternateScroll).steps = steps;
+        return actions;
+    }
+    push(actions, InputActionType::ScrollLines).lines = steps * 3;
+    return actions;
+}
+
+InputActions InputRouter::keyDown(const KeyInput& in,
+                                  const InputBindings& bindings, bool hasTabs,
+                                  bool searchOpen) {
+    InputActions actions;
+    // The search field owns the keyboard while it is open: it must never leak
+    // a key to the shell. Text itself arrives through SDL_EVENT_TEXT_INPUT,
+    // which App appends to the query; here only the editing chords matter.
+    if (searchOpen) {
+        const bool chord = hotkeyMatches(bindings.search, in.key, in.mods);
+        if (chord || in.key == SDLK_ESCAPE) {
+            push(actions, InputActionType::Consume);
+            if (bindingAllowed(in.repeat)) {
+                push(actions, InputActionType::SearchClose);
+            }
+            return actions;
+        }
+        if (in.key == SDLK_RETURN || in.key == SDLK_RETURN2 ||
+            in.key == SDLK_KP_ENTER) {
+            push(actions, InputActionType::Consume);
+            if (bindingAllowed(in.repeat)) {
+                push(actions,
+                     (in.mods & SDL_KMOD_SHIFT) ? InputActionType::SearchPrev
+                                                : InputActionType::SearchNext);
+            }
+            return actions;
+        }
+        if (in.key == SDLK_BACKSPACE || in.key == SDLK_KP_BACKSPACE) {
+            push(actions, InputActionType::Consume);
+            // Auto-repeat deletes one codepoint per event, like a text field.
+            push(actions, InputActionType::SearchBackspace);
+            return actions;
+        }
+        push(actions, InputActionType::Consume);
+        return actions;
+    }
+
+    // Any key dismisses the menu first; Escape is swallowed, everything else
+    // continues to the terminal.
+    if (menuOpen_) {
+        closeContextMenu();
+        push(actions, InputActionType::CloseContextMenu);
+        push(actions, InputActionType::MarkDirty);
+        if (in.escape) {
+            push(actions, InputActionType::Consume);
+            return actions;
+        }
+    }
+
+    // Bindings are edge-triggered, decided by the two helpers in AppInput.h:
+    // bindingConsumed() swallows every matched chord (press and auto-repeat)
+    // while bindingAllowed() fires the action on the physical press only.
+    // A repeat is therefore consumed but does not re-run the action, so
+    // holding copy or Ctrl-Tab cannot send control bytes to the shell. Keys
+    // that match no binding keep their normal terminal repeat.
+    auto tryBinding = [&](const HotkeySpec& spec, InputActionType type) {
+        const bool matched = hotkeyMatches(spec, in.key, in.mods);
+        if (!bindingConsumed(matched, in.repeat)) return false;
+        push(actions, InputActionType::Consume);
+        if (bindingAllowed(in.repeat)) push(actions, type);
+        return true;
+    };
+
+    if (tryBinding(bindings.settings, InputActionType::OpenSettings)) {
+        return actions;
+    }
+    if (tryBinding(bindings.newTab, InputActionType::NewTab)) return actions;
+    if (tryBinding(bindings.closeTab, InputActionType::CloseTab)) {
+        return actions;
+    }
+    if (tryBinding(bindings.nextTab, InputActionType::NextTab)) {
+        return actions;
+    }
+    if (tryBinding(bindings.prevTab, InputActionType::PrevTab)) {
+        return actions;
+    }
+    if (!hasTabs) return actions;
+    if (tryBinding(bindings.search, InputActionType::OpenSearch)) {
+        return actions;
+    }
+    if (tryBinding(bindings.copy, InputActionType::Copy)) return actions;
+    if (tryBinding(bindings.paste, InputActionType::Paste)) return actions;
+    if (tryBinding(bindings.scrollUp, InputActionType::ScrollUp)) {
+        return actions;
+    }
+    if (tryBinding(bindings.scrollDown, InputActionType::ScrollDown)) {
+        return actions;
+    }
+    if (tryBinding(bindings.scrollTop, InputActionType::ScrollTop)) {
+        return actions;
+    }
+    if (tryBinding(bindings.scrollBottom, InputActionType::ScrollBottom)) {
+        return actions;
+    }
+    if (tryBinding(bindings.pageUp, InputActionType::PageUp)) {
+        return actions;
+    }
+    if (tryBinding(bindings.pageDown, InputActionType::PageDown)) {
+        return actions;
+    }
+
+    // Everything else belongs to the application and brings the live screen
+    // back into view.
+    InputAction& action = push(actions, InputActionType::ForwardKey);
+    action.key = in.key;
+    action.mods = in.mods;
+    return actions;
+}
+
+void InputRouter::layoutContextMenu(const MenuMetrics& metrics) {
+    if (!menuOpen_) return;
+    const int cw = std::max(1, metrics.cellWidth);
+    const int ch = std::max(1, metrics.cellHeight);
+    menuItemH_ = contextMenuItemHeight(ch);
+    menuW_ = contextMenuWidth(cw, metrics.widestLabelPx);
+    menuH_ = menuItemH_ * 3 + 2 * kMenuPadding;
+
+    const int ww = metrics.viewportWidth;
+    const int wh = metrics.viewportHeight;
+    // Never let the panel (and therefore its text) leave the window.
+    menuW_ = std::clamp(menuW_, 1, std::max(1, ww - 4));
+    menuH_ = std::clamp(menuH_, 1, std::max(1, wh - 4));
+    menuX_ = std::clamp(menuX_, 2, std::max(2, ww - menuW_ - 2));
+    menuY_ = std::clamp(menuY_, 2, std::max(2, wh - menuH_ - 2));
+}
+
+MenuGeometry InputRouter::menuGeometry() const {
+    MenuGeometry geometry;
+    geometry.x = menuX_;
+    geometry.y = menuY_;
+    geometry.w = menuW_;
+    geometry.h = menuH_;
+    geometry.itemHeight = menuItemH_;
+    return geometry;
+}
+
+void InputRouter::openContextMenuAt(float x, float y,
+                                    const MenuMetrics& metrics) {
+    menuX_ = static_cast<int>(x);
+    menuY_ = static_cast<int>(y);
+    menuOpen_ = true;
+    layoutContextMenu(metrics);
+    menuHover_ = menuItemAt(x, y);
+    // The panel owns the pointer now; a bar hover underneath must not stay
+    // painted.
+    scrollbarHovered_ = false;
+}
+
+bool InputRouter::closeContextMenu() {
+    if (!menuOpen_) return false;
+    menuOpen_ = false;
+    menuHover_ = -1;
+    return true;
+}
+
+int InputRouter::menuItemAt(float x, float y) const {
+    if (!menuOpen_) return -1;
+    if (x < static_cast<float>(menuX_) ||
+        x >= static_cast<float>(menuX_ + menuW_) ||
+        y < static_cast<float>(menuY_) ||
+        y >= static_cast<float>(menuY_ + menuH_)) {
+        return -1;
+    }
+    const int local = static_cast<int>(y) - (menuY_ + kMenuPadding);
+    if (local < 0) return -1;
+    const int index = local / std::max(1, menuItemH_);
+    if (index < 0 || index >= 3) return -1;
+    // Rows cut off by a height-clamped panel are not drawn, so they must not
+    // be clickable either.
+    if ((index + 1) * menuItemH_ + kMenuPadding > menuH_) return -1;
+    return index;
+}
+
+void InputRouter::resetClickState() {
+    clickCount_ = 0;
+    lastClickX_ = -1;
+    lastClickY_ = -1;
+    lastClickMs_ = 0;
+    linkPressConsumed_ = false;
+    // The bar geometry/visibility may have changed under the pointer; never
+    // leave a drag or hover bound to the old layout.
+    scrollbarDragging_ = false;
+    scrollbarHovered_ = false;
+    scrollbarPressButton_ = 0;
+    scrollbarGrab_ = 0;
+    scrollbarDragOffset_ = 0;
+}
+
+}  // namespace pt

@@ -42,9 +42,9 @@ int main() {
     spec.px = 14;
 
     FontProvider font;
-    std::string err;
-    if (!font.init(spec, &err)) {
-        std::fprintf(stderr, "font init failed: %s\n", err.c_str());
+    if (auto init = font.init(spec); !init) {
+        std::fprintf(stderr, "font init failed: %s\n",
+                     init.error().message.c_str());
         return EXIT_FAILURE;
     }
 
@@ -99,7 +99,7 @@ int main() {
 
     // Resizing keeps the metrics and the fallback chain usable.
     const int oldHeight = latin.h;
-    CHECK(font.setSize(20, &err));
+    CHECK(font.setSize(20));
     CHECK(font.pxSize() == 20);
     GlyphBitmap bigger;
     CHECK(font.rasterize('M', 0, font.cellWidth(), font.cellHeight(), &bigger));
@@ -124,7 +124,9 @@ int main() {
 
         FontProvider base;
         FontProvider hdpi;
-        if (base.init(baseSpec, &err) && hdpi.init(hdpiSpec, &err)) {
+        auto baseInit = base.init(baseSpec);
+        auto hdpiInit = hdpi.init(hdpiSpec);
+        if (baseInit && hdpiInit) {
             CHECK(hdpi.pxSize() == base.pxSize());
             // Rounded cell metrics may drift by one logical pixel.
             const int dw = hdpi.cellWidth() - base.cellWidth();
@@ -145,7 +147,9 @@ int main() {
             CHECK(hdpiM.h <= hdpi.cellHeight() * 2);
             CHECK(hasVisiblePixel(hdpiM));
         } else {
-            std::fprintf(stderr, "2x font init failed: %s\n", err.c_str());
+            const std::string& error =
+                baseInit ? hdpiInit.error().message : baseInit.error().message;
+            std::fprintf(stderr, "2x font init failed: %s\n", error.c_str());
             ++gFailures;
         }
     }
@@ -157,7 +161,7 @@ int main() {
         FontSpec spec;
         spec.px = 14;
         FontProvider face;
-        if (face.init(spec, &err)) {
+        if (auto init = face.init(spec); init) {
             GlyphBitmap plain;
             GlyphBitmap bold;
             CHECK(face.rasterize('M', 0, face.cellWidth(), face.cellHeight(),
@@ -173,7 +177,8 @@ int main() {
             CHECK(ink(bold) > ink(plain));
             CHECK(bold.h <= face.cellHeight() * 5 / 4);
         } else {
-            std::fprintf(stderr, "bold test font init failed: %s\n", err.c_str());
+            std::fprintf(stderr, "bold test font init failed: %s\n",
+                         init.error().message.c_str());
             ++gFailures;
         }
     }

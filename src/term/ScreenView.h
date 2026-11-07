@@ -5,11 +5,35 @@
 // depend on this interface, so the swap is a one-file change.
 #pragma once
 
+#include <cstddef>
+#include <cstdint>
+#include <span>
 #include <string>
+#include <string_view>
+#include <vector>
 
 #include "core/Types.h"
+#include "term/Graphics.h"
 
 namespace pt {
+
+// Upper bound on the matches one search may return. A pathological query on a
+// huge scrollback must not allocate without limit; the scan stops when the
+// bound is reached.
+inline constexpr std::size_t kMaxSearchMatches = 10000;
+
+// One match found by ScreenView::search().
+//
+// `row` is an absolute row: 0 is the oldest scrollback line and
+// historyLines()..historyLines()+rows()-1 are the live grid rows. The columns
+// are inclusive cell columns inside that row; a match covering a wide (CJK)
+// cell includes both of its halves, so `endCol` is startCol + width - 1 for the
+// last matched codepoint.
+struct SearchMatch {
+    int row = 0;
+    int startCol = 0;
+    int endCol = 0;
+};
 
 class ScreenView {
 public:
@@ -23,6 +47,57 @@ public:
     // the live screen. Out-of-range returns a blank valid cell.
     virtual Cell cell(int x, int y) const = 0;
 
+    // Grapheme cluster of the displayed cell at (x, y): the base codepoint
+    // followed by the combining marks / ZWJ codepoints the backend stored with
+    // it, exactly as libvterm's VTermScreenCell::chars[] holds them. Empty for
+    // the common case (a cell that carries only its base codepoint), for a
+    // wide-cell right half and out of range.
+    //
+    // cell().cp stays the base codepoint, so search, selection and URL
+    // detection keep working unchanged; only the renderer needs the full
+    // cluster. The span points into backend storage and is valid until the
+    // next engine mutation.
+    //
+    // The default returns {} so a backend without cluster storage stays valid;
+    // the renderer then draws the base codepoint alone.
+    virtual std::span<const uint32_t> cellCluster(int /*x*/, int /*y*/) const {
+        return {};
+    }
+
+    // Returns the displayed row y as a contiguous span of exactly cols()
+    // cells. Out-of-range rows return an empty span. The span is valid until
+    // the next row()/cell() call or engine mutation (feed, resize, scroll);
+    // callers consume it immediately and must not retain it.
+    //
+    // The default returns {} so a backend without row storage stays valid;
+    // callers must then fall back to per-cell cell(). A backend that returns a
+    // non-empty span is declaring its size is exactly cols().
+    //
+    // Note: std::mdspan is deliberately not used here. libvterm exposes cells
+    // only through vterm_screen_get_cell() and has no contiguous 2D cell
+    // storage, so a 2D view could only be produced by materialising the whole
+    // screen on every call -- more copying, not fewer checks. The row span is
+    // the narrowest view that actually removes the per-cell bounds checks.
+    virtual std::span<const Cell> row(int /*y*/) const { return {}; }
+
+    // Kitty/sixel graphics. Placements are in viewport cell coordinates (see
+    // GraphicPlacement) and `graphic()` returns the RGBA pixels for an image
+    // id, or nullptr once it has been deleted. Both default to empty so a
+    // backend without graphics support stays valid; the renderer simply draws
+    // nothing.
+    virtual std::span<const GraphicPlacement> graphics() const { return {}; }
+    virtual const GraphicImage* graphic(uint32_t /*id*/) const {
+        return nullptr;
+    }
+
+    // Identifies the engine instance that owns this screen's graphics. Engines
+    // assign a fresh process-wide unique value on construction, so a cache
+    // keyed on the screen pointer can tell "the same engine" from "a new engine
+    // allocated at a reused address": a closed tab's ids and image serials
+    // restart, and stale pixels must not survive the address reuse. The
+    // default 0 is a stable value for backends without graphics lifetime.
+    virtual uint64_t graphicsEpoch() const { return 0; }
+
     virtual CursorState cursor() const = 0;
 
     // Scrollback viewport. scrollOffset() counts lines scrolled up from the
@@ -33,6 +108,20 @@ public:
     virtual void scrollDown(int lines) = 0;
     virtual void scrollToBottom() = 0;
 
+    // Sets the viewport directly. Implementations clamp to
+    // [0, historyLines()] (the alternate screen has no scrollback view) and
+    // keep their damage/generation bookkeeping for the scroll. The default
+    // expresses the jump as scrollUp/scrollDown deltas, so a backend only
+    // needs to override it when it can move the viewport in one step.
+    virtual void setScrollOffset(int offset) {
+        const int current = scrollOffset();
+        if (offset > current) {
+            scrollUp(offset - current);
+        } else if (offset < current) {
+            scrollDown(current - offset);
+        }
+    }
+
     // True when displayed row y is a soft-wrap continuation of row y - 1.
     virtual bool rowWrapped(int y) const = 0;
 
@@ -40,6 +129,28 @@ public:
     // concatenated without a newline; trailing blanks are trimmed per logical
     // line. Wide-cell right halves are skipped.
     virtual std::string toUtf8(int x0, int y0, int x1, int y1) const = 0;
+
+    // Finds `query` in the scrollback and the live grid. Matching is
+    // single-row only (a match never spans a line break or a soft wrap), and
+    // ASCII letters compare case-insensitively; every other codepoint compares
+    // exactly. Matches are returned top-to-bottom, left-to-right, capped at
+    // kMaxSearchMatches. An empty query (or a backend without cell storage)
+    // returns no matches.
+    //
+    // Rows use the same absolute coordinate space as SearchMatch::row, so a
+    // caller can map a result to a display row with
+    // displayRow = match.row - (historyLines() - scrollOffset()).
+    virtual std::vector<SearchMatch> search(std::string_view /*query*/) const {
+        return {};
+    }
+
+    // Scrolls so `absoluteRow` is visible, centred when the scrollback can
+    // supply enough lines above it. Out-of-range rows are clamped to
+    // [0, historyLines() + rows() - 1]; the resulting scroll offset is clamped
+    // to [0, historyLines()]. Implementations keep their damage/generation
+    // bookkeeping for the scroll. The alternate screen has no scrollback view,
+    // so it ignores the request.
+    virtual void revealRow(int /*absoluteRow*/) {}
 
     // Row-level damage. A row is dirty when its contents changed since the last
     // clearDamage(). Implementations may be conservative (whole row).

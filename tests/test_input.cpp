@@ -1,0 +1,961 @@
+// InputRouter: one pointer event has exactly one owner (strip, menu, drag or
+// terminal), key repeats are swallowed, and click counting is stable. No SDL
+// window is created; SDL is used only for its keycode/modifier constants.
+#include <SDL3/SDL_keycode.h>
+
+#include <cstdio>
+#include <string>
+#include <vector>
+
+#include "app/InputRouter.h"
+
+using namespace pt;
+
+namespace {
+
+int gFailures = 0;
+
+#define CHECK(cond)                                                       \
+    do {                                                                  \
+        if (!(cond)) {                                                    \
+            std::fprintf(stderr, "%s:%d: CHECK failed: %s\n", __FILE__,   \
+                         __LINE__, #cond);                                \
+            ++gFailures;                                                  \
+        }                                                                 \
+    } while (0)
+
+bool has(const InputActions& actions, InputActionType type) {
+    for (const InputAction& action : actions) {
+        if (action.type == type) return true;
+    }
+    return false;
+}
+
+const InputAction* find(const InputActions& actions, InputActionType type) {
+    for (const InputAction& action : actions) {
+        if (action.type == type) return &action;
+    }
+    return nullptr;
+}
+
+std::vector<TabInfo> makeTabs(int count) {
+    std::vector<TabInfo> tabs;
+    for (int i = 0; i < count; ++i) {
+        TabInfo info;
+        info.id = i + 1;
+        info.title = "Shell " + std::to_string(i + 1);
+        info.active = i == 0;
+        tabs.push_back(std::move(info));
+    }
+    return tabs;
+}
+
+TabBarOverlay makeBar(int windowW, int hoveredTab = 0, int hoveredClose = 0,
+                      int count = 2) {
+    return layoutTabBar(windowW, 30, 8, 18, makeTabs(count), hoveredTab,
+                        hoveredClose, false, false);
+}
+
+PointerScene makeScene(const TabBarOverlay& bar, bool hasTabs = true,
+                       bool windowVisible = true) {
+    PointerScene scene;
+    scene.tabBar = &bar;
+    scene.menu = MenuMetrics{8, 18, 48, 900, 600};
+    scene.hasTabs = hasTabs;
+    scene.windowVisible = windowVisible;
+    return scene;
+}
+
+PointerButtonInput pressAt(float x, float y, int button = kMouseLeft,
+                           uint64_t timeMs = 0) {
+    PointerButtonInput in;
+    in.x = x;
+    in.y = y;
+    in.button = button;
+    in.down = true;
+    in.timeMs = timeMs;
+    return in;
+}
+
+PointerButtonInput releaseAt(float x, float y, int button = kMouseLeft) {
+    PointerButtonInput in;
+    in.x = x;
+    in.y = y;
+    in.button = button;
+    in.down = false;
+    return in;
+}
+
+PointerMove moveTo(float x, float y, int cellX = 0, int cellY = 0) {
+    PointerMove in;
+    in.x = x;
+    in.y = y;
+    in.cellX = cellX;
+    in.cellY = cellY;
+    return in;
+}
+
+void testKeyRepeatAndFallthrough() {
+    InputBindings bindings;
+    bindings.newTab = HotkeySpec{"super+t", SDLK_T, kModSuper};
+    bindings.copy = HotkeySpec{"super+c", SDLK_C, kModSuper};
+    InputRouter router;
+
+    KeyInput key;
+    key.key = SDLK_T;
+    key.mods = SDL_KMOD_GUI;
+
+    InputActions actions = router.keyDown(key, bindings, true);
+    CHECK(has(actions, InputActionType::NewTab));
+    CHECK(has(actions, InputActionType::Consume));
+    CHECK(!has(actions, InputActionType::ForwardKey));
+    CHECK(actions.size() == 2u);  // Consume + the action
+
+    // Auto-repeat is swallowed but must not fire the action again, and it
+    // must not leak the chord (Ctrl-Tab etc.) into the terminal.
+    key.repeat = true;
+    actions = router.keyDown(key, bindings, true);
+    CHECK(!has(actions, InputActionType::NewTab));
+    CHECK(has(actions, InputActionType::Consume));
+    CHECK(!has(actions, InputActionType::ForwardKey));
+    CHECK(actions.size() == 1u);  // swallow only
+
+    // The same edge-trigger contract holds for later bindings in the router's
+    // match order, not just the first one.
+    key.key = SDLK_C;
+    key.repeat = false;
+    actions = router.keyDown(key, bindings, true);
+    CHECK(has(actions, InputActionType::Copy));
+    CHECK(has(actions, InputActionType::Consume));
+    key.repeat = true;
+    actions = router.keyDown(key, bindings, true);
+    CHECK(!has(actions, InputActionType::Copy));
+    CHECK(has(actions, InputActionType::Consume));
+    CHECK(!has(actions, InputActionType::ForwardKey));
+    CHECK(actions.size() == 1u);
+
+    // An unbound key keeps its normal terminal press and repeat.
+    KeyInput plain;
+    plain.key = SDLK_X;
+    actions = router.keyDown(plain, bindings, true);
+    CHECK(has(actions, InputActionType::ForwardKey));
+    CHECK(!has(actions, InputActionType::Consume));
+    CHECK(actions.size() == 1u);
+    plain.repeat = true;
+    actions = router.keyDown(plain, bindings, true);
+    CHECK(has(actions, InputActionType::ForwardKey));
+    CHECK(!has(actions, InputActionType::Consume));
+
+    // No live session: settings/new-tab still fire, terminal bindings do not.
+    key.key = SDLK_T;
+    key.repeat = false;
+    actions = router.keyDown(key, bindings, false);
+    CHECK(has(actions, InputActionType::NewTab));
+    key.key = SDLK_C;
+    actions = router.keyDown(key, bindings, false);
+    CHECK(!has(actions, InputActionType::Copy));
+    CHECK(!has(actions, InputActionType::ForwardKey));
+}
+
+void testMenuOwnershipAndSwallow() {
+    const TabBarOverlay bar = makeBar(900);
+    const PointerScene scene = makeScene(bar);
+    InputRouter router;
+
+    // Right-click opens the panel at the pointer.
+    InputActions actions =
+        router.pointerDown(pressAt(300.0f, 200.0f, kMouseRight), scene);
+    CHECK(has(actions, InputActionType::OpenContextMenu));
+    CHECK(router.menuOpen());
+    const MenuGeometry geometry = router.menuGeometry();
+    CHECK(geometry.x == 300);
+    CHECK(geometry.y == 200);
+    CHECK(geometry.w > 0 && geometry.h > 0);
+    CHECK(geometry.itemHeight > 0);
+
+    // Choosing "Paste" closes the menu and consumes the press; the matching
+    // release is still the menu's, not the grid's.
+    PointerButtonInput click;
+    click.x = static_cast<float>(geometry.x + 4);
+    click.y = static_cast<float>(geometry.y + kMenuPadding +
+                                 geometry.itemHeight + 2);
+    click.button = kMouseLeft;
+    click.down = true;
+    actions = router.pointerDown(click, scene);
+    CHECK(has(actions, InputActionType::MenuPaste));
+    CHECK(has(actions, InputActionType::CloseContextMenu));
+    CHECK(has(actions, InputActionType::Consume));
+    CHECK(!router.menuOpen());
+
+    click.down = false;
+    actions = router.pointerUp(click, scene);
+    CHECK(has(actions, InputActionType::Consume));
+    CHECK(!has(actions, InputActionType::SelectionFinish));
+    CHECK(!has(actions, InputActionType::ForwardMouseButton));
+
+    // All three rows map to their action.
+    const InputActionType expected[] = {
+        InputActionType::MenuCopy, InputActionType::MenuPaste,
+        InputActionType::MenuSettings};
+    for (int item = 0; item < 3; ++item) {
+        router.pointerDown(pressAt(300.0f, 200.0f, kMouseRight), scene);
+        PointerButtonInput row = pressAt(
+            static_cast<float>(geometry.x + 4),
+            static_cast<float>(geometry.y + kMenuPadding +
+                               geometry.itemHeight * item + 2));
+        actions = router.pointerDown(row, scene);
+        CHECK(has(actions, expected[item]));
+        CHECK(has(actions, InputActionType::Consume));
+        CHECK(!router.menuOpen());
+        row.down = false;
+        actions = router.pointerUp(row, scene);
+        CHECK(has(actions, InputActionType::Consume));
+    }
+
+    // While the menu is open it owns a click that lands where a tab is drawn:
+    // the strip must not activate or close it underneath.
+    router.pointerDown(pressAt(300.0f, 200.0f, kMouseRight), scene);
+    CHECK(router.menuOpen());
+    PointerButtonInput tabClick =
+        pressAt(static_cast<float>(bar.items[1].rect.x + 2),
+                static_cast<float>(bar.items[1].rect.y + 2));
+    actions = router.pointerDown(tabClick, scene);
+    CHECK(!has(actions, InputActionType::ActivateTab));
+    CHECK(!has(actions, InputActionType::CloseTab));
+    CHECK(has(actions, InputActionType::CloseContextMenu));
+    CHECK(has(actions, InputActionType::Consume));
+    CHECK(!router.menuOpen());
+}
+
+void testTabBarPressRelease() {
+    const TabBarOverlay bar = makeBar(900);
+    const PointerScene scene = makeScene(bar);
+    InputRouter router;
+
+    const TabBarItem& second = bar.items[1];
+    PointerButtonInput down = pressAt(
+        static_cast<float>(second.rect.x + 2),
+        static_cast<float>(second.rect.y + 2));
+    down.cellX = 5;
+    down.cellY = 5;
+    InputActions actions = router.pointerDown(down, scene);
+    CHECK(has(actions, InputActionType::ActivateTab));
+    CHECK(has(actions, InputActionType::Consume));
+
+    // The release belongs to the strip even though it lands on the grid.
+    PointerButtonInput up = releaseAt(400.0f, 300.0f);
+    up.cellX = 40;
+    up.cellY = 12;
+    actions = router.pointerUp(up, scene);
+    CHECK(has(actions, InputActionType::Consume));
+    CHECK(!has(actions, InputActionType::SelectionFinish));
+    CHECK(!has(actions, InputActionType::ForwardMouseButton));
+
+    // During the show/hide animation bar-area input is swallowed and never
+    // leaves a press flag behind.
+    const PointerScene animating = makeScene(bar, true, false);
+    down.down = true;
+    down.x = 5.0f;
+    down.y = 5.0f;
+    actions = router.pointerDown(down, animating);
+    CHECK(has(actions, InputActionType::Consume));
+    CHECK(!has(actions, InputActionType::ActivateTab));
+    actions = router.pointerUp(releaseAt(5.0f, 5.0f), animating);
+    CHECK(has(actions, InputActionType::Consume));
+
+    // A press outside the strip clears a stale swallow: the next release must
+    // not be eaten by an old bar press.
+    InputRouter stale;
+    (void)stale.pointerDown(down, scene);
+    PointerButtonInput outside = pressAt(400.0f, 300.0f);
+    outside.cellX = 3;
+    outside.cellY = 4;
+    actions = stale.pointerDown(outside, scene);
+    CHECK(has(actions, InputActionType::SelectionStart));
+    CHECK(!has(actions, InputActionType::Consume));
+
+    PointerButtonInput outsideUp = releaseAt(400.0f, 300.0f);
+    outsideUp.cellX = 3;
+    outsideUp.cellY = 4;
+    actions = stale.pointerUp(outsideUp, scene);
+    CHECK(has(actions, InputActionType::SelectionFinish));
+    CHECK(!has(actions, InputActionType::Consume));
+}
+
+void testDragOwnsReleaseOverStrip() {
+    const TabBarOverlay bar = makeBar(900);
+    const PointerScene scene = makeScene(bar);
+    InputRouter router;
+
+    PointerButtonInput down = pressAt(400.0f, 200.0f);
+    down.cellX = 3;
+    down.cellY = 4;
+    down.timeMs = 1000;
+    InputActions actions = router.pointerDown(down, scene);
+    CHECK(has(actions, InputActionType::SelectionStart));
+
+    // Dragging upwards over the strip must not hand the release to the bar:
+    // the selection drag started first and owns it.
+    PointerButtonInput up = releaseAt(20.0f, 5.0f);
+    up.cellX = 1;
+    up.cellY = 0;
+    actions = router.pointerUp(up, scene);
+    const InputAction* finish = find(actions, InputActionType::SelectionFinish);
+    CHECK(finish != nullptr);
+    CHECK(finish != nullptr && finish->updateEnd);
+    CHECK(finish != nullptr && finish->x == 1 && finish->y == 0);
+    CHECK(has(actions, InputActionType::MarkDirty));
+    CHECK(!has(actions, InputActionType::Consume));
+}
+
+// Hiding the window cancels the live drag but keeps the selection. The router
+// must stop extending it and the release must not claim an update.
+void testCancelSelectionDrag() {
+    const TabBarOverlay bar = makeBar(900);
+    const PointerScene scene = makeScene(bar);
+    InputRouter router;
+
+    PointerButtonInput down = pressAt(400.0f, 200.0f, kMouseLeft, 1000);
+    down.cellX = 3;
+    down.cellY = 4;
+    InputActions actions = router.pointerDown(down, scene);
+    CHECK(has(actions, InputActionType::SelectionStart));
+
+    (void)router.cancelSelectionDrag();
+
+    // Motion is terminal input again, not a selection update.
+    actions = router.pointerMove(moveTo(420.0f, 260.0f, 5, 8), scene);
+    CHECK(!has(actions, InputActionType::SelectionUpdate));
+    CHECK(has(actions, InputActionType::ForwardMouseMove));
+
+    // The release finishes without extending; no stray drag remains.
+    actions = router.pointerUp(releaseAt(420.0f, 260.0f), scene);
+    const InputAction* finish = find(actions, InputActionType::SelectionFinish);
+    CHECK(finish != nullptr);
+    CHECK(finish != nullptr && !finish->updateEnd);
+}
+
+void testTabCrossRules() {
+    const TabBarOverlay bar = makeBar(900);
+    const PointerScene scene = makeScene(bar);
+
+    // The active tab always paints its cross, so a click closes it.
+    InputRouter active;
+    const TabBarItem& activeItem = bar.items[0];
+    CHECK(activeItem.showClose);
+    PointerButtonInput click;
+    click.x = static_cast<float>(activeItem.closeRect.x + 2);
+    click.y = static_cast<float>(activeItem.closeRect.y + 2);
+    click.button = kMouseLeft;
+    click.down = true;
+    InputActions actions = active.pointerDown(click, scene);
+    const InputAction* close = find(actions, InputActionType::CloseTab);
+    CHECK(close != nullptr);
+    CHECK(close != nullptr && close->tabId == activeItem.id);
+    CHECK(has(actions, InputActionType::Consume));
+
+    // An idle, unhovered tab has no painted cross: the same area activates.
+    InputRouter idle;
+    const TabBarItem& idleItem = bar.items[1];
+    CHECK(!idleItem.showClose);
+    click.x = static_cast<float>(idleItem.closeRect.x + 2);
+    click.y = static_cast<float>(idleItem.closeRect.y + 2);
+    actions = idle.pointerDown(click, scene);
+    const InputAction* activate = find(actions, InputActionType::ActivateTab);
+    CHECK(activate != nullptr);
+    CHECK(activate != nullptr && activate->tabId == idleItem.id);
+    CHECK(!has(actions, InputActionType::CloseTab));
+
+    // Hover first (the cross becomes visible), then the click closes.
+    InputRouter hovered;
+    actions = hovered.pointerMove(
+        moveTo(static_cast<float>(idleItem.rect.x + 2),
+               static_cast<float>(idleItem.rect.y + 2)),
+        scene);
+    CHECK(hovered.hoveredTabId() == idleItem.id);
+    CHECK(hovered.hoveredCloseId() == 0);
+
+    const TabBarOverlay hoverBar = makeBar(900, idleItem.id, 0);
+    actions = hovered.pointerMove(
+        moveTo(static_cast<float>(idleItem.closeRect.x + 2),
+               static_cast<float>(idleItem.closeRect.y + 2)),
+        makeScene(hoverBar));
+    CHECK(hovered.hoveredCloseId() == idleItem.id);
+
+    const TabBarOverlay closeBar = makeBar(900, idleItem.id, idleItem.id);
+    click.x = static_cast<float>(idleItem.closeRect.x + 2);
+    click.y = static_cast<float>(idleItem.closeRect.y + 2);
+    actions = hovered.pointerDown(click, makeScene(closeBar));
+    close = find(actions, InputActionType::CloseTab);
+    CHECK(close != nullptr);
+    CHECK(close != nullptr && close->tabId == idleItem.id);
+}
+
+void testHoverTransitions() {
+    const TabBarOverlay bar = makeBar(900);
+    const PointerScene scene = makeScene(bar);
+    InputRouter router;
+
+    InputActions actions = router.pointerMove(
+        moveTo(static_cast<float>(bar.items[1].rect.x + 3),
+               static_cast<float>(bar.items[1].rect.y + 3)),
+        scene);
+    CHECK(router.hoveredTabId() == bar.items[1].id);
+    CHECK(has(actions, InputActionType::MarkDirty));
+    CHECK(!has(actions, InputActionType::ForwardMouseMove));
+
+    actions = router.pointerMove(
+        moveTo(static_cast<float>(bar.plusRect.x + 2),
+               static_cast<float>(bar.plusRect.y + 2)),
+        scene);
+    CHECK(router.hoverPlus());
+    CHECK(router.hoveredTabId() == 0);
+    CHECK(has(actions, InputActionType::MarkDirty));
+
+    // Leaving the strip clears the hover and forwards the position.
+    actions = router.pointerMove(moveTo(200.0f, 200.0f, 5, 6), scene);
+    CHECK(!router.hoverPlus());
+    CHECK(router.hoveredTabId() == 0);
+    CHECK(has(actions, InputActionType::MarkDirty));
+    const InputAction* forwarded =
+        find(actions, InputActionType::ForwardMouseMove);
+    CHECK(forwarded != nullptr);
+    CHECK(forwarded != nullptr && forwarded->x == 5 && forwarded->y == 6);
+
+    // While animating the strip has no hover targets and eats bar-area motion.
+    InputRouter animating;
+    const PointerScene animScene = makeScene(bar, true, false);
+    actions = animating.pointerMove(
+        moveTo(static_cast<float>(bar.items[0].rect.x + 3),
+               static_cast<float>(bar.items[0].rect.y + 3)),
+        animScene);
+    CHECK(animating.hoveredTabId() == 0);
+    CHECK(!has(actions, InputActionType::ForwardMouseMove));
+}
+
+void testDoubleClickCounting() {
+    const TabBarOverlay bar = makeBar(900);
+    const PointerScene scene = makeScene(bar);
+    InputRouter router;
+
+    PointerButtonInput down = pressAt(10.0f, 100.0f, kMouseLeft, 1000);
+    down.cellX = 3;
+    down.cellY = 4;
+    InputActions actions = router.pointerDown(down, scene);
+    const InputAction* start = find(actions, InputActionType::SelectionStart);
+    CHECK(start != nullptr);
+    CHECK(start != nullptr && start->clicks == 1);
+    CHECK(has(actions, InputActionType::MarkDirty));
+
+    PointerButtonInput up = releaseAt(10.0f, 100.0f);
+    up.cellX = 3;
+    up.cellY = 4;
+    actions = router.pointerUp(up, scene);
+    const InputAction* finish = find(actions, InputActionType::SelectionFinish);
+    CHECK(finish != nullptr);
+    CHECK(finish != nullptr && finish->updateEnd);
+    CHECK(finish != nullptr && finish->clicks == 1);
+    // A plain click on one cell selects nothing.
+    CHECK(has(actions, InputActionType::ClearSelection));
+
+    // Same cell inside the double-click window counts up.
+    down = pressAt(10.0f, 100.0f, kMouseLeft, 1200);
+    down.cellX = 3;
+    down.cellY = 4;
+    actions = router.pointerDown(down, scene);
+    start = find(actions, InputActionType::SelectionStart);
+    CHECK(start != nullptr && start->clicks == 2);
+
+    // A word selection is fixed at the press: moving must reach the terminal
+    // and the release must not extend it.
+    actions = router.pointerMove(moveTo(40.0f, 100.0f, 7, 4), scene);
+    CHECK(has(actions, InputActionType::ForwardMouseMove));
+    CHECK(!has(actions, InputActionType::SelectionUpdate));
+    up.cellX = 7;
+    up.cellY = 4;
+    actions = router.pointerUp(up, scene);
+    finish = find(actions, InputActionType::SelectionFinish);
+    CHECK(finish != nullptr);
+    CHECK(finish != nullptr && !finish->updateEnd);
+    CHECK(finish != nullptr && finish->clicks == 2);
+    CHECK(!has(actions, InputActionType::ClearSelection));
+
+    // Triple click, then the counter wraps back to one.
+    down = pressAt(10.0f, 100.0f, kMouseLeft, 1300);
+    down.cellX = 3;
+    down.cellY = 4;
+    actions = router.pointerDown(down, scene);
+    start = find(actions, InputActionType::SelectionStart);
+    CHECK(start != nullptr && start->clicks == 3);
+    (void)router.pointerUp(up, scene);
+
+    down = pressAt(10.0f, 100.0f, kMouseLeft, 1350);
+    down.cellX = 3;
+    down.cellY = 4;
+    actions = router.pointerDown(down, scene);
+    start = find(actions, InputActionType::SelectionStart);
+    CHECK(start != nullptr && start->clicks == 1);
+
+    // A different cell restarts the count.
+    down = pressAt(10.0f, 100.0f, kMouseLeft, 1400);
+    down.cellX = 8;
+    down.cellY = 4;
+    actions = router.pointerDown(down, scene);
+    start = find(actions, InputActionType::SelectionStart);
+    CHECK(start != nullptr && start->clicks == 1);
+
+    // So does a slow second click.
+    down = pressAt(10.0f, 100.0f, kMouseLeft, 3000);
+    down.cellX = 3;
+    down.cellY = 4;
+    actions = router.pointerDown(down, scene);
+    start = find(actions, InputActionType::SelectionStart);
+    CHECK(start != nullptr && start->clicks == 1);
+}
+
+void testWheelOwnership() {
+    const TabBarOverlay bar = makeBar(900);
+    PointerScene scene = makeScene(bar);
+    InputRouter router;
+
+    WheelInput wheel;
+    wheel.y = 10.0f;
+    wheel.deltaY = 1.0f;
+    InputActions actions = router.wheel(wheel, scene);
+    CHECK(has(actions, InputActionType::Consume));
+    CHECK(!has(actions, InputActionType::ScrollLines));
+    // Two tabs fit: the strip keeps its old consume-only behaviour.
+    CHECK(!has(actions, InputActionType::ScrollTabs));
+
+    wheel.y = 200.0f;
+    actions = router.wheel(wheel, scene);
+    const InputAction* scroll = find(actions, InputActionType::ScrollLines);
+    CHECK(scroll != nullptr);
+    CHECK(scroll != nullptr && scroll->lines == 3);
+
+    scene.mouseReporting = true;
+    actions = router.wheel(wheel, scene);
+    CHECK(has(actions, InputActionType::ForwardMouseWheel));
+
+    scene.mouseReporting = false;
+    scene.alternateScreen = true;
+    actions = router.wheel(wheel, scene);
+    CHECK(has(actions, InputActionType::AlternateScroll));
+
+    // The wheel closes an open menu before it scrolls.
+    InputRouter menuRouter;
+    (void)menuRouter.pointerDown(pressAt(300.0f, 200.0f, kMouseRight), scene);
+    CHECK(menuRouter.menuOpen());
+    actions = menuRouter.wheel(wheel, scene);
+    CHECK(has(actions, InputActionType::CloseContextMenu));
+    CHECK(!menuRouter.menuOpen());
+}
+
+void testWheelScrollsTabs() {
+    const std::vector<TabInfo> tabs = makeTabs(20);
+    const TabBarOverlay bar =
+        layoutTabBar(600, 30, 8, 18, tabs, 0, 0, false, false);
+    PointerScene scene = makeScene(bar);
+    InputRouter router;
+
+    WheelInput wheel;
+    wheel.y = 10.0f;
+    wheel.deltaY = 1.0f;
+    InputActions actions = router.wheel(wheel, scene);
+    const InputAction* scroll = find(actions, InputActionType::ScrollTabs);
+    CHECK(scroll != nullptr);
+    // max(48, 3 columns of the 8 px cell) per notch.
+    CHECK(scroll != nullptr && scroll->delta == 48);
+    CHECK(has(actions, InputActionType::Consume));
+    CHECK(!has(actions, InputActionType::ScrollLines));
+
+    // Mid-row, the opposite notch moves the row back by the same step.
+    const TabBarOverlay mid =
+        layoutTabBar(600, 30, 8, 18, tabs, 0, 0, false, false, 100);
+    CHECK(mid.scrollOffset == 100);
+    scene.tabBar = &mid;
+    wheel.deltaY = -1.0f;
+    actions = router.wheel(wheel, scene);
+    scroll = find(actions, InputActionType::ScrollTabs);
+    CHECK(scroll != nullptr && scroll->delta == -48);
+
+    // At the right end there is nothing left to scroll: consume only.
+    const int viewportWidth = mid.viewRight - mid.viewLeft;
+    const int maxScroll = mid.contentWidth - viewportWidth;
+    const TabBarOverlay end = layoutTabBar(600, 30, 8, 18, tabs, 0, 0,
+                                            false, false, maxScroll + 500);
+    CHECK(end.scrollOffset == maxScroll);
+    scene.tabBar = &end;
+    wheel.deltaY = 1.0f;
+    actions = router.wheel(wheel, scene);
+    CHECK(has(actions, InputActionType::Consume));
+    CHECK(!has(actions, InputActionType::ScrollTabs));
+
+    // Outside the strip the wheel still scrolls the terminal.
+    wheel.y = static_cast<float>(bar.height + 10);
+    actions = router.wheel(wheel, scene);
+    CHECK(has(actions, InputActionType::ScrollLines));
+    CHECK(!has(actions, InputActionType::ScrollTabs));
+}
+
+void testMenuKeyDismiss() {
+    const TabBarOverlay bar = makeBar(900);
+    const PointerScene scene = makeScene(bar);
+    InputBindings bindings;
+    InputRouter router;
+
+    (void)router.pointerDown(pressAt(300.0f, 200.0f, kMouseRight), scene);
+    CHECK(router.menuOpen());
+
+    KeyInput key;
+    key.key = SDLK_A;
+    InputActions actions = router.keyDown(key, bindings, true);
+    CHECK(has(actions, InputActionType::CloseContextMenu));
+    CHECK(has(actions, InputActionType::ForwardKey));
+    CHECK(!router.menuOpen());
+
+    (void)router.pointerDown(pressAt(300.0f, 200.0f, kMouseRight), scene);
+    key.key = SDLK_ESCAPE;
+    key.escape = true;
+    actions = router.keyDown(key, bindings, true);
+    CHECK(has(actions, InputActionType::CloseContextMenu));
+    CHECK(has(actions, InputActionType::Consume));
+    CHECK(!has(actions, InputActionType::ForwardKey));
+    CHECK(!router.menuOpen());
+}
+
+void testSearchRouting() {
+    InputBindings bindings;
+    bindings.search = HotkeySpec{"super+f", SDLK_F, kModSuper};
+    InputRouter router;
+
+    KeyInput chord;
+    chord.key = SDLK_F;
+    chord.mods = SDL_KMOD_GUI;
+    InputActions actions = router.keyDown(chord, bindings, true);
+    CHECK(has(actions, InputActionType::OpenSearch));
+    CHECK(has(actions, InputActionType::Consume));
+    CHECK(!has(actions, InputActionType::ForwardKey));
+    CHECK(actions.size() == 2u);
+
+    // Auto-repeat is swallowed but does not reopen the field.
+    chord.repeat = true;
+    actions = router.keyDown(chord, bindings, true);
+    CHECK(!has(actions, InputActionType::OpenSearch));
+    CHECK(has(actions, InputActionType::Consume));
+    CHECK(!has(actions, InputActionType::ForwardKey));
+    CHECK(actions.size() == 1u);
+
+    // No live session: there is nothing to search, and the chord must not
+    // leak to a shell either.
+    chord.repeat = false;
+    actions = router.keyDown(chord, bindings, false);
+    CHECK(!has(actions, InputActionType::OpenSearch));
+    CHECK(!has(actions, InputActionType::ForwardKey));
+
+    // While the field is open it owns editing keys and nothing reaches the
+    // terminal.
+    KeyInput enter;
+    enter.key = SDLK_RETURN;
+    actions = router.keyDown(enter, bindings, true, true);
+    CHECK(has(actions, InputActionType::SearchNext));
+    CHECK(has(actions, InputActionType::Consume));
+    CHECK(!has(actions, InputActionType::ForwardKey));
+
+    enter.mods = SDL_KMOD_SHIFT;
+    actions = router.keyDown(enter, bindings, true, true);
+    CHECK(has(actions, InputActionType::SearchPrev));
+    CHECK(!has(actions, InputActionType::ForwardKey));
+
+    KeyInput backspace;
+    backspace.key = SDLK_BACKSPACE;
+    actions = router.keyDown(backspace, bindings, true, true);
+    CHECK(has(actions, InputActionType::SearchBackspace));
+    CHECK(!has(actions, InputActionType::ForwardKey));
+    // Held Backspace keeps deleting, like a text field.
+    backspace.repeat = true;
+    actions = router.keyDown(backspace, bindings, true, true);
+    CHECK(has(actions, InputActionType::SearchBackspace));
+
+    KeyInput escape;
+    escape.key = SDLK_ESCAPE;
+    escape.escape = true;
+    actions = router.keyDown(escape, bindings, true, true);
+    CHECK(has(actions, InputActionType::SearchClose));
+    CHECK(has(actions, InputActionType::Consume));
+    CHECK(!has(actions, InputActionType::ForwardKey));
+    CHECK(actions.size() == 2u);
+
+    // Unbound printable keys are consumed by the field, never forwarded.
+    KeyInput letter;
+    letter.key = SDLK_X;
+    actions = router.keyDown(letter, bindings, true, true);
+    CHECK(has(actions, InputActionType::Consume));
+    CHECK(!has(actions, InputActionType::ForwardKey));
+    CHECK(actions.size() == 1u);
+
+    // The search chord toggles the field closed instead of reopening it.
+    chord.mods = SDL_KMOD_GUI;
+    actions = router.keyDown(chord, bindings, true, true);
+    CHECK(has(actions, InputActionType::SearchClose));
+    CHECK(!has(actions, InputActionType::OpenSearch));
+    CHECK(!has(actions, InputActionType::ForwardKey));
+}
+
+void testLinkOpenRouting() {
+    const TabBarOverlay bar = makeBar(900);
+    PointerScene scene = makeScene(bar);
+    UrlSpan link;
+    link.startCol = 2;
+    link.endCol = 20;
+    link.url = "https://example.com";
+    scene.link = &link;
+
+    PointerButtonInput down = pressAt(100.0f, 200.0f, kMouseLeft, 1000);
+    down.cellX = 2;
+    down.cellY = 3;
+    down.mods = openLinkModifierMask();
+
+    InputRouter router;
+    InputActions actions = router.pointerDown(down, scene);
+    const InputAction* open = find(actions, InputActionType::OpenUrl);
+    CHECK(open != nullptr);
+    CHECK(open != nullptr && open->url == "https://example.com");
+    CHECK(has(actions, InputActionType::Consume));
+    CHECK(!has(actions, InputActionType::SelectionStart));
+    CHECK(!has(actions, InputActionType::ForwardMouseButton));
+
+    // The matching release is consumed even after the pointer leaves the
+    // link: no selection finish and no mouse-up for the application.
+    PointerButtonInput up = releaseAt(400.0f, 300.0f);
+    up.cellX = 40;
+    up.cellY = 15;
+    up.mods = openLinkModifierMask();
+    actions = router.pointerUp(up, scene);
+    CHECK(has(actions, InputActionType::Consume));
+    CHECK(!has(actions, InputActionType::SelectionFinish));
+    CHECK(!has(actions, InputActionType::ForwardMouseButton));
+
+    // A later release is routed normally: the link flag did not stick.
+    up.mods = 0;
+    actions = router.pointerUp(up, scene);
+    CHECK(!has(actions, InputActionType::Consume));
+    CHECK(has(actions, InputActionType::SelectionFinish));
+
+    // A mouse-reporting application does not steal the open: neither the
+    // modified press nor its release is forwarded.
+    PointerScene reporting = makeScene(bar);
+    reporting.mouseReporting = true;
+    reporting.link = &link;
+    InputRouter reported;
+    actions = reported.pointerDown(down, reporting);
+    open = find(actions, InputActionType::OpenUrl);
+    CHECK(open != nullptr);
+    CHECK(!has(actions, InputActionType::ForwardMouseButton));
+    actions = reported.pointerUp(up, reporting);
+    CHECK(has(actions, InputActionType::Consume));
+    CHECK(!has(actions, InputActionType::ForwardMouseButton));
+
+    // A plain click on a link still starts a selection.
+    InputRouter plain;
+    down.mods = 0;
+    actions = plain.pointerDown(down, scene);
+    CHECK(!has(actions, InputActionType::OpenUrl));
+    CHECK(has(actions, InputActionType::SelectionStart));
+    up.mods = 0;
+    actions = plain.pointerUp(up, scene);
+    CHECK(has(actions, InputActionType::SelectionFinish));
+
+    // Shift+click keeps the routing it had before link opening existed: with
+    // mouse reporting on, Shift bypasses the application and selects.
+    InputRouter shifted;
+    down.mods = SDL_KMOD_SHIFT;
+    down.shift = true;
+    actions = shifted.pointerDown(down, reporting);
+    CHECK(!has(actions, InputActionType::OpenUrl));
+    CHECK(!has(actions, InputActionType::ForwardMouseButton));
+    CHECK(has(actions, InputActionType::SelectionStart));
+    up.mods = SDL_KMOD_SHIFT;
+    up.shift = true;
+    actions = shifted.pointerUp(up, reporting);
+    CHECK(!has(actions, InputActionType::ForwardMouseButton));
+
+    // Shift also wins over Cmd/Ctrl: a shifted click never opens a link.
+    InputRouter combined;
+    down.mods = static_cast<uint16_t>(openLinkModifierMask() | SDL_KMOD_SHIFT);
+    actions = combined.pointerDown(down, scene);
+    CHECK(!has(actions, InputActionType::OpenUrl));
+    CHECK(has(actions, InputActionType::SelectionStart));
+    up.mods = down.mods;
+    actions = combined.pointerUp(up, scene);
+    CHECK(!has(actions, InputActionType::OpenUrl));
+
+    // A modified click outside a link (or on an empty URL) is not an open.
+    InputRouter outside;
+    down.shift = false;
+    down.mods = openLinkModifierMask();
+    PointerScene noLink = makeScene(bar);
+    actions = outside.pointerDown(down, noLink);
+    CHECK(!has(actions, InputActionType::OpenUrl));
+    CHECK(has(actions, InputActionType::SelectionStart));
+
+    UrlSpan emptyLink;
+    PointerScene emptyScene = makeScene(bar);
+    emptyScene.link = &emptyLink;
+    InputRouter emptyRouter;
+    actions = emptyRouter.pointerDown(down, emptyScene);
+    CHECK(!has(actions, InputActionType::OpenUrl));
+    CHECK(has(actions, InputActionType::SelectionStart));
+}
+
+void testScrollbarOwnership() {
+    const TabBarOverlay bar = makeBar(900);
+    const ScrollbarMetrics metrics =
+        computeScrollbar(Rect{880, 40, 8, 400}, 20, 100, 0);
+    CHECK(metrics.visible());
+    CHECK(metrics.maxOffset == 100);
+
+    PointerScene scene = makeScene(bar);
+    scene.scrollbar = metrics;
+    InputRouter router;
+
+    // A left press on the track starts a drag, jumps to the target offset and
+    // consumes the press instead of starting a selection or reaching the app.
+    PointerButtonInput down = pressAt(884.0f, 50.0f);
+    down.cellX = 110;
+    down.cellY = 0;
+    InputActions actions = router.pointerDown(down, scene);
+    const InputAction* drag = find(actions, InputActionType::ScrollbarDrag);
+    CHECK(drag != nullptr);
+    CHECK(has(actions, InputActionType::Consume));
+    CHECK(has(actions, InputActionType::MarkDirty));
+    CHECK(!has(actions, InputActionType::SelectionStart));
+    CHECK(!has(actions, InputActionType::ForwardMouseButton));
+    CHECK(router.scrollbarDragging());
+    CHECK(drag != nullptr && drag->offset ==
+          scrollOffsetForThumbY(metrics, 50 - metrics.thumb.h / 2));
+
+    // Moving while dragging emits a new target offset and is never forwarded.
+    PointerMove move = moveTo(884.0f, 300.0f, 110, 14);
+    actions = router.pointerMove(move, scene);
+    drag = find(actions, InputActionType::ScrollbarDrag);
+    CHECK(drag != nullptr);
+    CHECK(drag != nullptr && drag->offset ==
+          scrollOffsetForThumbY(metrics, 300 - metrics.thumb.h / 2));
+    CHECK(!has(actions, InputActionType::ForwardMouseMove));
+
+    // Repeating the same position does not emit a duplicate drag action.
+    actions = router.pointerMove(move, scene);
+    CHECK(!has(actions, InputActionType::ScrollbarDrag));
+
+    // The release is swallowed even far away from the bar (here: the strip).
+    PointerButtonInput up = releaseAt(20.0f, 5.0f);
+    up.cellX = 1;
+    up.cellY = 0;
+    actions = router.pointerUp(up, scene);
+    CHECK(has(actions, InputActionType::Consume));
+    CHECK(!has(actions, InputActionType::SelectionFinish));
+    CHECK(!has(actions, InputActionType::ForwardMouseButton));
+    CHECK(!router.scrollbarDragging());
+
+    // Pressing the thumb keeps the grab point: the live view does not jump.
+    InputRouter thumbRouter;
+    PointerButtonInput thumbDown =
+        pressAt(884.0f, static_cast<float>(metrics.thumb.y + 10));
+    actions = thumbRouter.pointerDown(thumbDown, scene);
+    drag = find(actions, InputActionType::ScrollbarDrag);
+    CHECK(drag != nullptr && drag->offset == 0);
+    CHECK(thumbRouter.scrollbarDragging());
+    // Releasing over the bar leaves the hover unchanged; the repaint must
+    // still be requested so the thumb does not keep its dragging style until
+    // an unrelated frame (cursor_blink may be off).
+    actions = thumbRouter.pointerUp(releaseAt(884.0f, 383.0f), scene);
+    CHECK(has(actions, InputActionType::Consume));
+    CHECK(has(actions, InputActionType::MarkDirty));
+    CHECK(!thumbRouter.scrollbarDragging());
+
+    // Hover over the bar is UI feedback; leaving clears it and resumes motion
+    // forwarding.
+    InputRouter hover;
+    actions = hover.pointerMove(moveTo(884.0f, 200.0f, 110, 9), scene);
+    CHECK(hover.scrollbarHovered());
+    CHECK(has(actions, InputActionType::MarkDirty));
+    CHECK(!has(actions, InputActionType::ForwardMouseMove));
+    actions = hover.pointerMove(moveTo(400.0f, 300.0f, 40, 14), scene);
+    CHECK(!hover.scrollbarHovered());
+    CHECK(has(actions, InputActionType::MarkDirty));
+    CHECK(has(actions, InputActionType::ForwardMouseMove));
+
+    // An external layout/state change drops a stale hover.
+    (void)hover.pointerMove(moveTo(884.0f, 200.0f, 110, 9), scene);
+    CHECK(hover.scrollbarHovered());
+    hover.resetClickState();
+    CHECK(!hover.scrollbarHovered());
+
+    // A mouse-reporting application never receives a press or release on the
+    // bar, left or right.
+    PointerScene reporting = makeScene(bar);
+    reporting.scrollbar = metrics;
+    reporting.mouseReporting = true;
+    InputRouter reported;
+    actions = reported.pointerDown(pressAt(884.0f, 200.0f), reporting);
+    CHECK(has(actions, InputActionType::ScrollbarDrag));
+    CHECK(has(actions, InputActionType::Consume));
+    CHECK(!has(actions, InputActionType::ForwardMouseButton));
+    actions = reported.pointerUp(releaseAt(884.0f, 200.0f), reporting);
+    CHECK(has(actions, InputActionType::Consume));
+    CHECK(!has(actions, InputActionType::ForwardMouseButton));
+    actions = reported.pointerDown(
+        pressAt(884.0f, 200.0f, kMouseRight), reporting);
+    CHECK(has(actions, InputActionType::Consume));
+    CHECK(!has(actions, InputActionType::ForwardMouseButton));
+    CHECK(!reported.menuOpen());
+    // Its release is swallowed even after the pointer left the bar.
+    actions = reported.pointerUp(
+        releaseAt(400.0f, 300.0f, kMouseRight), reporting);
+    CHECK(has(actions, InputActionType::Consume));
+    CHECK(!has(actions, InputActionType::ForwardMouseButton));
+
+    // A plain grid click still selects even with the bar present.
+    InputRouter grid;
+    PointerButtonInput gridDown = pressAt(400.0f, 300.0f);
+    gridDown.cellX = 40;
+    gridDown.cellY = 14;
+    actions = grid.pointerDown(gridDown, scene);
+    CHECK(has(actions, InputActionType::SelectionStart));
+    CHECK(!has(actions, InputActionType::ScrollbarDrag));
+
+    // Without metrics (no history / alternate screen / animation) the same
+    // point is ordinary terminal input again.
+    PointerScene hidden = makeScene(bar);
+    hidden.mouseReporting = true;
+    InputRouter hiddenRouter;
+    actions = hiddenRouter.pointerDown(pressAt(884.0f, 200.0f), hidden);
+    CHECK(!has(actions, InputActionType::ScrollbarDrag));
+    CHECK(has(actions, InputActionType::ForwardMouseButton));
+}
+
+}  // namespace
+
+int main() {
+    testKeyRepeatAndFallthrough();
+    testMenuOwnershipAndSwallow();
+    testTabBarPressRelease();
+    testDragOwnsReleaseOverStrip();
+    testCancelSelectionDrag();
+    testTabCrossRules();
+    testHoverTransitions();
+    testDoubleClickCounting();
+    testWheelOwnership();
+    testWheelScrollsTabs();
+    testMenuKeyDismiss();
+    testSearchRouting();
+    testLinkOpenRouting();
+    testScrollbarOwnership();
+    if (gFailures != 0) {
+        std::fprintf(stderr, "%d input check(s) failed\n", gFailures);
+        return 1;
+    }
+    std::printf("input: all checks passed\n");
+    return 0;
+}

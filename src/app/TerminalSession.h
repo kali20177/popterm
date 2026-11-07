@@ -6,17 +6,18 @@
 // its parts are wired.
 #pragma once
 
+#include <chrono>
 #include <memory>
 #include <string>
 #include <string_view>
 #include <utility>
 
 #include "core/Result.h"
+#include "term/IoThread.h"
 #include "term/Pty.h"
 
 namespace pt {
 
-class IoThread;
 class VTermEngine;
 
 struct TerminalSessionOptions {
@@ -51,6 +52,10 @@ public:
     int id() const { return id_; }
     int number() const { return number_; }
 
+    // Registration handle for this session's master fd. Identity-based: the
+    // app matches I/O events against it instead of the numeric id.
+    const IoThread::ChannelPtr& channel() const { return channel_; }
+
     Pty& pty() { return pty_; }
     const Pty& pty() const { return pty_; }
 
@@ -65,6 +70,11 @@ public:
 
     void feed(std::string_view bytes);
 
+    // Retries input queued by a write() that hit EAGAIN. Returns true when
+    // nothing is pending. Called once per UI loop turn; an empty queue is one
+    // comparison and no syscall.
+    bool flushWrites();
+
     // Resizes the screen engine and the PTY together; the order is part of the
     // session invariant. Returns false if the PTY resize failed (the engine is
     // still resized so the grid and the renderer stay consistent).
@@ -73,14 +83,24 @@ public:
 private:
     TerminalSession(int id, int number);
 
+    // Engine output callback: never silently ignores a rejected write.
+    void writeInput(std::string_view bytes);
+
     int id_ = 0;
     int number_ = 1;
     Pty pty_;
     std::unique_ptr<VTermEngine> engine_;
     IoThread* io_ = nullptr;  // non-owning; outlives the session
+    // Set by create(); cleared by close() after detaching from the I/O thread.
+    // Routing uses this handle, never id_.
+    IoThread::ChannelPtr channel_;
     std::string title_;       // last OSC 0/2 title, empty until the shell sets one
     bool gotOutput_ = false;
     bool closed_ = false;
+    // Rate limit for the "pty rejected input" warning. A dead or overfull pty
+    // would otherwise log once per key event.
+    bool writeWarned_ = false;
+    std::chrono::steady_clock::time_point lastWriteWarn_{};
 };
 
 }  // namespace pt

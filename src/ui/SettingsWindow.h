@@ -13,6 +13,7 @@
 #include <SDL3/SDL_events.h>
 
 #include "app/Config.h"
+#include "core/Result.h"
 
 struct SDL_Window;
 struct SDL_Renderer;
@@ -30,8 +31,8 @@ public:
     SettingsWindow& operator=(const SettingsWindow&) = delete;
 
     // Lazily creates the ImGui context. Safe to call repeatedly.
-    bool init(SDL_Window* window, SDL_Renderer* renderer, const Config& cfg,
-              std::string* err);
+    Result<void> init(SDL_Window* window, SDL_Renderer* renderer,
+                      const Config& cfg);
     void shutdown();
     bool ready() const;
 

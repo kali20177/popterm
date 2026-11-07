@@ -11,6 +11,7 @@
 #include "app/App.h"
 #include "app/Config.h"
 #include "app/SingleInstance.h"
+#include "core/Bench.h"
 #include "core/Log.h"
 #include "core/ThemeIO.h"
 #include "term/ChildReaper.h"
@@ -42,7 +43,9 @@ void printUsage() {
         "\n"
         "Environment:\n"
         "  POPTERM_CONFIG   config file path override\n"
-        "  POPTERM_LOG      log level: 0=error 1=warn 2=info 3=debug\n");
+        "  POPTERM_LOG      log level: 0=error 1=warn 2=info 3=debug\n"
+        "  POPTERM_XWAYLAND  Linux only: set to 1 to force the X11\n"
+        "                   (XWayland) driver for placement + hotkeys\n");
 }
 
 std::string hexColor(const pt::Color& color, const pt::Theme& theme) {
@@ -58,12 +61,13 @@ std::string hexColor(const pt::Color& color, const pt::Theme& theme) {
 // Writes a self-contained [theme] block (four base colours + 16-colour
 // palette) so the imported scheme no longer depends on the source file.
 int importTheme(const std::string& themePath, const std::string& schemeName) {
-    pt::ThemeScheme scheme;
-    std::string err;
-    if (!pt::loadThemeFile(themePath, schemeName, &scheme, &err)) {
-        std::fprintf(stderr, "popterm: %s\n", err.c_str());
+    auto loaded = pt::loadThemeFile(themePath, schemeName);
+    if (!loaded) {
+        std::fprintf(stderr, "popterm: %s\n",
+                     loaded.error().message.c_str());
         return 1;
     }
+    const pt::ThemeScheme& scheme = *loaded;
 
     std::string palette = "[";
     for (int i = 0; i < 16; ++i) {
@@ -82,31 +86,87 @@ int importTheme(const std::string& themePath, const std::string& schemeName) {
         {"theme.selection", hexColor(scheme.theme.selection, scheme.theme)},
         {"theme.palette", palette},
     };
-    if (!pt::Config::patchFile(configPath, updates, &err)) {
+    if (auto patched = pt::Config::patchFile(configPath, updates); !patched) {
         std::fprintf(stderr, "popterm: cannot update %s: %s\n",
-                     configPath.c_str(), err.c_str());
+                     configPath.c_str(), patched.error().message.c_str());
         return 1;
     }
 
     const std::string socket = pt::SingleInstance::defaultPath();
-    const bool reloadAccepted =
-        pt::SingleInstance::probe(socket) &&
-        pt::SingleInstance::sendCommand(socket, "reload");
     const std::string label = scheme.name.empty() ? themePath : scheme.name;
-    // A resident launched with a different --config cannot see this file; the
-    // message names the patched path so that mismatch is visible.
-    std::printf("popterm: imported '%s' into %s%s\n", label.c_str(),
-                configPath.c_str(),
-                reloadAccepted
-                    ? " (reloaded)"
-                    : " (not reloaded; a running instance must use the same "
-                      "--config to see it)");
+
+    // Decide before sending anything. A resident started with a different
+    // --config would reload its own file and silently discard this import, so
+    // the pre-flight names both paths instead of sending a pointless reload.
+    const pt::ImportReloadDecision decision =
+        pt::SingleInstance::importReloadDecision(socket, configPath);
+    switch (decision.action) {
+    case pt::ImportReload::ConfigMismatch:
+        std::printf("popterm: imported '%s' into %s; running instance uses "
+                    "%s; run popterm --restart --config %s (or patch the "
+                    "daemon's file) to load it\n",
+                    label.c_str(), configPath.c_str(),
+                    decision.daemonConfigPath.c_str(), configPath.c_str());
+        return 0;
+    case pt::ImportReload::Incompatible:
+        // The import succeeded; only the live reload is impossible. The
+        // protocol number is the daemon's, not this binary's.
+        std::printf("popterm: imported '%s' into %s; running instance is %s "
+                    "(protocol %d); run popterm --restart to load it\n",
+                    label.c_str(), configPath.c_str(),
+                    decision.version.empty() ? "unknown"
+                                             : decision.version.c_str(),
+                    decision.protocol);
+        return 0;
+    case pt::ImportReload::NoInstance:
+        std::printf("popterm: imported '%s' into %s (not reloaded; a running "
+                    "instance must use the same --config to see it)\n",
+                    label.c_str(), configPath.c_str());
+        return 0;
+    case pt::ImportReload::Reload:
+        break;
+    }
+
+    std::string version;
+    int protocol = 0;
+    const pt::SendOutcome outcome = pt::SingleInstance::sendCompatibleCommand(
+        socket, "reload", &version, &protocol);
+    switch (outcome) {
+    case pt::SendOutcome::Sent:
+        std::printf("popterm: imported '%s' into %s (reloaded)\n",
+                    label.c_str(), configPath.c_str());
+        break;
+    case pt::SendOutcome::Incompatible:
+        // The import succeeded; only the live reload is impossible. The
+        // protocol number is the daemon's, not this binary's.
+        std::printf("popterm: imported '%s' into %s; running instance is %s "
+                    "(protocol %d); run popterm --restart to load it\n",
+                    label.c_str(), configPath.c_str(),
+                    version.empty() ? "unknown" : version.c_str(), protocol);
+        break;
+    case pt::SendOutcome::Failed:
+        std::printf("popterm: imported '%s' into %s (not reloaded; sending "
+                    "the reload command failed)\n",
+                    label.c_str(), configPath.c_str());
+        break;
+    case pt::SendOutcome::NoInstance:
+        std::printf("popterm: imported '%s' into %s (not reloaded; a running "
+                    "instance must use the same --config to see it)\n",
+                    label.c_str(), configPath.c_str());
+        break;
+    }
     return 0;
 }
 
 }  // namespace
 
 int main(int argc, char** argv) {
+    // First statement in main(): the cold-start benchmark measures from here,
+    // so the dynamic loader and early libc work have already happened and are
+    // excluded. It only reads the environment when POPTERM_BENCH is set; the
+    // PTY helper records the timestamp too but never logs it.
+    pt::benchMarkProcessStart();
+
     // Must run before anything else (argument parsing, logging, SDL): this is
     // a fresh process spawned by a running popterm to acquire a controlling
     // terminal for one shell.
@@ -214,27 +274,36 @@ int main(int argc, char** argv) {
     // new process (e.g. --restart --settings must still open the panel).
     if (!restart && !command.empty()) {
         // A newly built binary must never push new commands into a daemon that
-        // speaks an older protocol: ask `hello` first and refuse on a missing
-        // or different version. `quit` and `hide` stay ungated so an old
-        // daemon can still be shut down or hidden.
-        const bool handshake = command == "show" || command == "toggle" ||
-                               command == "settings" || command == "reload";
-        if (handshake && pt::SingleInstance::probe(socketPath)) {
+        // speaks an older protocol: sendCompatibleCommand() asks `hello` first
+        // and refuses on a missing or different version. `quit` and `hide`
+        // stay ungated so an old daemon can still be shut down or hidden.
+        const bool gated = command == "show" || command == "toggle" ||
+                           command == "settings" || command == "reload";
+        if (gated) {
             std::string version;
             int protocol = 0;
-            if (!pt::SingleInstance::queryProtocol(socketPath, &version,
-                                                   &protocol) ||
-                protocol != pt::SingleInstance::kProtocolVersion) {
+            switch (pt::SingleInstance::sendCompatibleCommand(
+                socketPath, command, &version, &protocol)) {
+            case pt::SendOutcome::Sent:
+                return 0;
+            case pt::SendOutcome::Incompatible:
                 std::fprintf(stderr,
                              "popterm: running instance is %s (protocol %d); "
                              "run popterm --restart\n",
                              version.empty() ? "unknown" : version.c_str(),
                              protocol);
                 return 1;
+            case pt::SendOutcome::NoInstance:
+            case pt::SendOutcome::Failed:
+                // Nothing accepted the command. `reload` has no local work to
+                // do; show/toggle/settings fall through and start a new
+                // instance exactly as before.
+                if (command == "reload") return 0;
+                break;
             }
-        }
-        if (pt::SingleInstance::sendCommand(socketPath, command)) return 0;
-        if (command == "hide" || command == "reload" || command == "quit") {
+        } else if (pt::SingleInstance::sendCommand(socketPath, command)) {
+            return 0;
+        } else if (command == "hide" || command == "quit") {
             // Nothing running: nothing to do.
             return 0;
         }

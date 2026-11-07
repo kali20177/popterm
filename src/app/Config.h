@@ -1,18 +1,48 @@
 #pragma once
 
+#include <span>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
-#include "app/WindowController.h"
+#include "core/Result.h"
 #include "core/Types.h"
-#include "render/Renderer.h"
+#include "core/WindowSpec.h"
+#include "render/FontSpec.h"
 
 namespace pt {
 
+// On-disk config schema version. Bump it when a key is renamed or deprecated,
+// and add the matching step to migrateConfig(). A key is never repurposed: a
+// new meaning always gets a new name.
+inline constexpr int kConfigVersion = 1;
+
 enum class BellMode { Visual, Audible, Off };
 
+// Extra deprecation metadata for Config::load. Production deprecations live on
+// the schema row (ConfigKey::deprecatedSince); this list lets tests exercise
+// the warning path while no production key is deprecated, and lets a caller
+// annotate a key without editing the shared table.
+struct ConfigDeprecation {
+    std::string_view section;
+    std::string_view key;
+    int since = 0;             // config version that deprecated the key
+    std::string_view message;  // optional extra context; "{name}" expands
+};
+
+// Successful load output: the config plus the warnings the loader collected.
+// Defined after Config (it holds one by value); the forward declaration keeps
+// the static load() declarations inside Config readable.
+struct ConfigLoadResult;
+
 struct Config {
+    // Schema version this Config is written with. A file without the key is
+    // treated as version 0 (pre-versioning) and migrated on load; a malformed
+    // value is warned about and treated as current; a file from a newer build
+    // is loaded best-effort with a warning.
+    int configVersion = kConfigVersion;
+
     WindowSpec window{};
     FontSpec font{};
     Theme theme{};
@@ -22,8 +52,10 @@ struct Config {
 
     // Theme base. `themeName` is the preset backing the current colours (kept
     // when colours are customised so the 16-colour palette survives reloads);
-    // `themeFile` optionally loads a whole scheme from an external file. Both
-    // are applied before explicit [theme]/[colors.*] values, which override.
+    // it is always stored as the canonical preset slug, because load() resolves
+    // aliases and display names. `themeFile` optionally loads a whole scheme
+    // from an external file. Both are applied before explicit [theme]/[colors.*]
+    // values, which override.
     // A successfully loaded file clears `themeName` and is the only way
     // `themeFile` becomes non-empty; a failed file leaves it empty.
     std::string themeName = "catppuccin-mocha";
@@ -63,12 +95,14 @@ struct Config {
     std::string keySettings = "super+comma";
     std::string keyNewTab = "super+t";
     std::string keyCloseTab = "super+w";
+    std::string keySearch = "super+f";
 #else
     std::string keyCopy = "ctrl+shift+c";
     std::string keyPaste = "ctrl+shift+v";
     std::string keySettings = "ctrl+comma";
     std::string keyNewTab = "ctrl+shift+t";
     std::string keyCloseTab = "ctrl+shift+w";
+    std::string keySearch = "ctrl+shift+f";
 #endif
     std::string keyNextTab = "ctrl+tab";
     std::string keyPrevTab = "ctrl+shift+tab";
@@ -80,25 +114,71 @@ struct Config {
     // ~/Library/Application Support/popterm/config.toml (macOS).
     static std::string defaultPath();
 
-    // Missing file is not an error: returns defaults and leaves err empty.
-    // Invalid entries are recorded in err (line-prefixed, maybe several) and
-    // skipped; every valid entry still applies. A bad value is never applied
-    // partially.
-    static Config load(const std::string& path, std::string* err);
+    // Missing file is not an error: returns defaults with empty warnings.
+    // Invalid entries and compatibility warnings (deprecated keys, a file
+    // version newer than kConfigVersion) are collected in `warnings`
+    // (line-prefixed, joined with "; ", maybe several) and skipped; every valid
+    // entry still applies. A bad value is never applied partially.
+    //
+    // The only failure is an I/O failure on a path that exists but cannot be
+    // read (a directory, permission denied): the caller still starts with
+    // defaults, it just gets a message to log.
+    //
+    // A file whose version is older than kConfigVersion (or that has no
+    // version at all) is backed up to `<path>.bak` and then migrated; after a
+    // successful migration the new version is patched back into the file
+    // (comments and unknown keys preserved) so the next load does not migrate
+    // again. Neither a failed backup nor a failed migration/patch is fatal.
+    // A config_version that is present but malformed keeps its parse warning
+    // and is treated as current, so a typo never overwrites a good backup.
+    static Result<ConfigLoadResult> load(const std::string& path);
+
+    // Same as load(), plus deprecation entries for keys that have no metadata
+    // on their schema row. Matching keys still load; the loader records one
+    // warning per key per load.
+    static Result<ConfigLoadResult> load(
+        const std::string& path,
+        std::span<const ConfigDeprecation> extraDeprecated);
 
     // Rewrites only the given "section.key" entries in an existing TOML file,
     // preserving comments (including inline comments), ordering, line endings
     // and unknown keys. Missing keys/sections are appended; values must already
     // be TOML-rendered. Used by the settings panel and --import-theme.
-    static bool patchFile(
+    static Result<void> patchFile(
         const std::string& path,
-        const std::vector<std::pair<std::string, std::string>>& updates,
-        std::string* err);
+        const std::vector<std::pair<std::string, std::string>>& updates);
 
     // "section.key" -> TOML-rendered value for every supported key that
     // differs from `base`. Feed this to patchFile().
     std::vector<std::pair<std::string, std::string>> diff(
         const Config& base) const;
 };
+
+// A successful load: `warnings` is the same "; "-joined, line-prefixed text
+// the old `std::string* err` out-param carried (empty when the file was clean
+// or absent). Keeping it next to the Config makes "loaded with warnings" a
+// value instead of a side channel.
+struct ConfigLoadResult {
+    Config config;
+    std::string warnings;
+};
+
+// Runs the version chain from `from` to `to` and stamps the result with the
+// target version. Both bounds are clamped to [0, kConfigVersion], so a target
+// newer than this binary is not stamped with an unknown version. A backwards
+// request (from > to after clamping) fails: there is no downgrade step, and
+// stamping an older version would make the next load migrate again. A step
+// may rename or deprecate a key but must never change what an existing key
+// means; old spellings keep loading (marked deprecated in the schema) so old
+// files stay interpretable. Every step must be idempotent: running the same
+// migration twice yields the same Config.
+Result<Config> migrateConfig(Config cfg, int from, int to);
+
+// Resolves a path-valued setting the way load() resolves [theme] file: a
+// leading "~" ("~" or "~user") is expanded, and a still-relative path is
+// taken relative to `configPath`'s directory when that is non-empty. The
+// settings panel uses this to validate the exact file load() would open.
+std::string resolveConfigRelativePath(const std::string& path,
+                                      const std::string& configPath);
 
 }  // namespace pt

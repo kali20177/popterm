@@ -10,9 +10,12 @@
 #include <cerrno>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <system_error>
+#include <utility>
 
 #include "core/Log.h"
 
@@ -83,33 +86,33 @@ bool sendAll(int fd, std::string_view data) {
     return true;
 }
 
-// Connects a client socket to `path`. Returns -1 when the connection fails;
-// "nobody listening" is an ordinary answer, so it is not logged as an error.
-int connectClient(const std::string& path) {
+// Connects a client socket to `path`. Returns an invalid UniqueFd when the
+// connection fails; "nobody listening" is an ordinary answer, so it is not
+// logged as an error.
+UniqueFd connectClient(const std::string& path) {
     sockaddr_un addr{};
     std::string err;
     if (!fillAddress(path, &addr, &err)) {
         logWarn("ipc: %s", err.c_str());
-        return -1;
+        return UniqueFd{};
     }
 
-    const int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
-    if (fd < 0) {
+    UniqueFd fd(::socket(AF_UNIX, SOCK_STREAM, 0));
+    if (!fd) {
         logWarn("ipc: socket(): %s", std::strerror(errno));
-        return -1;
+        return UniqueFd{};
     }
-    (void)setCloexec(fd);
-    suppressSigPipe(fd);
+    (void)setCloexec(fd.get());
+    suppressSigPipe(fd.get());
 
-    if (::connect(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) !=
-        0) {
+    if (::connect(fd.get(), reinterpret_cast<const sockaddr*>(&addr),
+                  sizeof(addr)) != 0) {
         const int e = errno;
-        ::close(fd);
         // Nobody listening: normal "not running" answer.
         if (e != ECONNREFUSED && e != ENOENT && e != ENOTSOCK) {
             logWarn("ipc: connect(%s): %s", path.c_str(), std::strerror(e));
         }
-        return -1;
+        return UniqueFd{};
     }
     return fd;
 }
@@ -172,51 +175,53 @@ std::string SingleInstance::defaultPath() {
     return base + "popterm-" + uid + ".sock";
 }
 
-std::string SingleInstance::helloResponse() {
-    return std::string("popterm ") + POPTERM_VERSION + " protocol " +
-           std::to_string(kProtocolVersion);
+std::string SingleInstance::helloResponse(const std::string& configPath) {
+    std::string reply = std::string("popterm ") + POPTERM_VERSION +
+                        " protocol " + std::to_string(kProtocolVersion);
+    if (!configPath.empty()) {
+        // Everything after " config " is the path; clients must not tokenise
+        // it, because a POSIX path may contain spaces.
+        reply += " config ";
+        reply += configPath;
+    }
+    return reply;
 }
 
 bool SingleInstance::sendCommand(const std::string& path,
                                  std::string_view command) {
-    const int fd = connectClient(path);
-    if (fd < 0) return false;
+    UniqueFd fd = connectClient(path);
+    if (!fd) return false;
 
     std::string line(command);
     line.push_back('\n');
-    if (!sendAll(fd, line)) {
-        ::close(fd);
-        return false;
-    }
+    if (!sendAll(fd.get(), line)) return false;
 
-    setRecvTimeout(fd, 500 * 1000);  // 500 ms
+    setRecvTimeout(fd.get(), 500 * 1000);  // 500 ms
 
     char reply[16];
-    const ssize_t n = ::recv(fd, reply, sizeof(reply), 0);
-    ::close(fd);
+    const ssize_t n = ::recv(fd.get(), reply, sizeof(reply), 0);
     if (n <= 0) return false;
     return std::string_view(reply, static_cast<size_t>(n)).starts_with("ok");
 }
 
 bool SingleInstance::queryProtocol(const std::string& path, std::string* version,
-                                   int* protocol) {
+                                   int* protocol, std::string* configPath) {
     if (version) version->clear();
     if (protocol) *protocol = 0;
+    if (configPath) configPath->clear();
 
-    const int fd = connectClient(path);
-    if (fd < 0) return false;
+    UniqueFd fd = connectClient(path);
+    if (!fd) return false;
 
-    if (!sendAll(fd, "hello\n")) {
-        ::close(fd);
-        return false;
-    }
+    if (!sendAll(fd.get(), "hello\n")) return false;
 
     // A healthy daemon answers immediately; the short timeout keeps a hung or
     // pre-handshake server from stalling every CLI invocation.
-    setRecvTimeout(fd, 500 * 1000);  // 500 ms
+    setRecvTimeout(fd.get(), 500 * 1000);  // 500 ms
     std::string line;
-    const bool gotLine = readLine(fd, 256, &line);
-    ::close(fd);
+    // The protocol 2 trailer carries a filesystem path, so allow the platform
+    // maximum instead of the tiny command-line size.
+    const bool gotLine = readLine(fd.get(), 4096, &line);
     if (!gotLine) return false;
 
     // "popterm <version> protocol <n>". An old daemon answered "ok" to every
@@ -236,23 +241,122 @@ bool SingleInstance::queryProtocol(const std::string& path, std::string* version
 
     if (version) *version = reportedVersion;
     if (protocol) *protocol = reportedProtocol;
+
+    // Optional trailer from protocol 2 onwards: " config <path>". The path is
+    // the rest of the line, so it is read raw instead of as one more token.
+    // Unknown trailers are ignored; a daemon that predates them simply leaves
+    // configPath empty.
+    if (configPath) {
+        std::string configTag;
+        if (in >> configTag; configTag == "config") {
+            std::string daemonConfig;
+            std::getline(in, daemonConfig);
+            if (!daemonConfig.empty() && daemonConfig.front() == ' ') {
+                daemonConfig.erase(0, 1);
+            }
+            *configPath = std::move(daemonConfig);
+        }
+    }
     return true;
+}
+
+SendOutcome SingleInstance::sendCompatibleCommand(
+    const std::string& path, std::string_view command, std::string* version,
+    int* protocol, std::string* configPath) {
+    if (version) version->clear();
+    if (protocol) *protocol = 0;
+    if (configPath) configPath->clear();
+
+    // Nobody listening: an ordinary "not running" answer, never a send.
+    if (!probe(path)) return SendOutcome::NoInstance;
+
+    std::string reportedVersion;
+    int reportedProtocol = 0;
+    std::string reportedConfigPath;
+    if (!queryProtocol(path, &reportedVersion, &reportedProtocol,
+                       &reportedConfigPath)) {
+        // A legacy daemon answers "ok" to every line instead of naming a
+        // protocol; treat that as incompatible rather than delivering blindly.
+        return SendOutcome::Incompatible;
+    }
+
+    if (version) *version = reportedVersion;
+    if (protocol) *protocol = reportedProtocol;
+    if (configPath) *configPath = reportedConfigPath;
+    if (reportedProtocol != kProtocolVersion) return SendOutcome::Incompatible;
+
+    return sendCommand(path, command) ? SendOutcome::Sent : SendOutcome::Failed;
+}
+
+namespace {
+
+// Canonical form for comparing config file paths. weakly_canonical() resolves
+// the existing prefix (including symlinks) and normalises the rest lexically,
+// so it also works for a config file that does not exist yet.
+std::filesystem::path normalizedConfigPath(const std::string& path) {
+    std::error_code ec;
+    std::filesystem::path normalized =
+        std::filesystem::weakly_canonical(path, ec);
+    if (ec) {
+        ec.clear();
+        normalized = std::filesystem::path(path).lexically_normal();
+    }
+    return normalized;
+}
+
+}  // namespace
+
+bool SingleInstance::configPathsMatch(const std::string& a,
+                                      const std::string& b) {
+    if (a.empty() || b.empty()) return a.empty() && b.empty();
+    return normalizedConfigPath(a) == normalizedConfigPath(b);
+}
+
+ImportReloadDecision SingleInstance::importReloadDecision(
+    const std::string& path, const std::string& patchedConfigPath) {
+    ImportReloadDecision decision;
+    if (!probe(path)) return decision;  // NoInstance
+
+    std::string version;
+    int protocol = 0;
+    std::string daemonConfigPath;
+    if (!queryProtocol(path, &version, &protocol, &daemonConfigPath)) {
+        decision.action = ImportReload::Incompatible;
+        return decision;
+    }
+
+    decision.version = std::move(version);
+    decision.protocol = protocol;
+    decision.daemonConfigPath = std::move(daemonConfigPath);
+    if (decision.protocol != kProtocolVersion) {
+        decision.action = ImportReload::Incompatible;
+        return decision;
+    }
+
+    // Protocol 2 daemons advertise the file they loaded. When it is a
+    // different file, `reload` would re-read that file and silently discard
+    // this import, so the caller must not send it.
+    if (!decision.daemonConfigPath.empty() &&
+        !configPathsMatch(patchedConfigPath, decision.daemonConfigPath)) {
+        decision.action = ImportReload::ConfigMismatch;
+        return decision;
+    }
+
+    decision.action = ImportReload::Reload;
+    return decision;
 }
 
 bool SingleInstance::probe(const std::string& path) {
     sockaddr_un addr{};
     if (!fillAddress(path, &addr, nullptr)) return false;
 
-    const int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
-    if (fd < 0) return false;
-    (void)setCloexec(fd);
-    suppressSigPipe(fd);
+    UniqueFd fd(::socket(AF_UNIX, SOCK_STREAM, 0));
+    if (!fd) return false;
+    (void)setCloexec(fd.get());
+    suppressSigPipe(fd.get());
 
-    const bool alive =
-        ::connect(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) ==
-        0;
-    ::close(fd);
-    return alive;
+    return ::connect(fd.get(), reinterpret_cast<const sockaddr*>(&addr),
+                     sizeof(addr)) == 0;
 }
 
 bool SingleInstance::listen(const std::string& path, std::string* err) {
@@ -270,52 +374,50 @@ bool SingleInstance::listen(const std::string& path, std::string* err) {
     }
     ::unlink(path.c_str());
 
-    const int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
-    if (fd < 0) {
+    UniqueFd fd(::socket(AF_UNIX, SOCK_STREAM, 0));
+    if (!fd) {
         if (err) *err = std::string("socket(): ") + std::strerror(errno);
         return false;
     }
     // Set before bind/listen so a failed later step cannot leak the socket.
-    (void)setCloexec(fd);
-    suppressSigPipe(fd);
+    (void)setCloexec(fd.get());
+    suppressSigPipe(fd.get());
 
-    if (::bind(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) !=
-        0) {
+    if (::bind(fd.get(), reinterpret_cast<const sockaddr*>(&addr),
+               sizeof(addr)) != 0) {
         if (err) {
             *err = "bind(" + path + "): " + std::strerror(errno);
         }
-        ::close(fd);
         return false;
     }
 
-    if (::listen(fd, 8) != 0) {
+    if (::listen(fd.get(), 8) != 0) {
         if (err) *err = std::string("listen(): ") + std::strerror(errno);
-        ::close(fd);
         return false;
     }
 
-    const int flags = ::fcntl(fd, F_GETFL, 0);
-    if (flags < 0 || ::fcntl(fd, F_SETFL, flags | O_NONBLOCK) != 0) {
+    const int flags = ::fcntl(fd.get(), F_GETFL, 0);
+    if (flags < 0 || ::fcntl(fd.get(), F_SETFL, flags | O_NONBLOCK) != 0) {
         if (err) {
             *err = std::string("fcntl(O_NONBLOCK): ") + std::strerror(errno);
         }
-        ::close(fd);
         return false;
     }
 
-    fd_ = fd;
+    fd_ = std::move(fd);
     path_ = path;
     logInfo("ipc: listening on %s", path_.c_str());
     return true;
 }
 
-int SingleInstance::fd() const { return fd_; }
+void SingleInstance::setConfigPath(std::string path) {
+    configPath_ = std::move(path);
+}
+
+int SingleInstance::fd() const { return fd_.get(); }
 
 void SingleInstance::close() {
-    if (fd_ >= 0) {
-        ::close(fd_);
-        fd_ = -1;
-    }
+    fd_.reset();
     if (!path_.empty()) {
         ::unlink(path_.c_str());
         path_.clear();
@@ -323,14 +425,14 @@ void SingleInstance::close() {
 }
 
 void SingleInstance::poll(const std::function<void(std::string_view)>& cb) {
-    if (fd_ < 0) return;
+    if (!fd_) return;
 
     for (;;) {
         sockaddr_storage peer{};
         socklen_t peerLen = sizeof(peer);
-        const int client = ::accept(fd_, reinterpret_cast<sockaddr*>(&peer),
-                                    &peerLen);
-        if (client < 0) {
+        UniqueFd client(::accept(fd_.get(),
+                                 reinterpret_cast<sockaddr*>(&peer), &peerLen));
+        if (!client) {
             if (errno == EINTR) continue;
             if (errno != EAGAIN && errno != EWOULDBLOCK &&
                 errno != ECONNABORTED) {
@@ -339,19 +441,27 @@ void SingleInstance::poll(const std::function<void(std::string_view)>& cb) {
             return;
         }
 
-        suppressSigPipe(client);
-        (void)setCloexec(client);
+        suppressSigPipe(client.get());
+        (void)setCloexec(client.get());
+        // On macOS/BSD an accepted socket inherits O_NONBLOCK from the
+        // non-blocking listener. The SO_RCVTIMEO below then has no effect and
+        // a client that connects just before sending its line (a hello, for
+        // example) is misread as an empty command. Blocking recv() makes the
+        // timeout the one bounded wait this loop promises.
+        const int clientFlags = ::fcntl(client.get(), F_GETFL, 0);
+        if (clientFlags >= 0) {
+            (void)::fcntl(client.get(), F_SETFL, clientFlags & ~O_NONBLOCK);
+        }
         timeval timeout{};
         timeout.tv_sec = 0;
         timeout.tv_usec = 100 * 1000;
-        (void)::setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &timeout,
+        (void)::setsockopt(client.get(), SOL_SOCKET, SO_RCVTIMEO, &timeout,
                            sizeof(timeout));
 
         // Commands are a few bytes; one read is enough. A partial line is still
         // accepted as a command (clients send one short line).
         char buffer[256];
-        const ssize_t n = ::recv(client, buffer, sizeof(buffer), 0);
-        bool sawHello = false;
+        const ssize_t n = ::recv(client.get(), buffer, sizeof(buffer), 0);
         bool sawCommand = false;
         if (n > 0) {
             std::string_view data(buffer, static_cast<size_t>(n));
@@ -369,9 +479,9 @@ void SingleInstance::poll(const std::function<void(std::string_view)>& cb) {
                     if (line == "hello") {
                         // Read-only handshake: it must never reach the app, so
                         // a probing client cannot trigger a command.
-                        const std::string reply = helloResponse() + "\n";
-                        (void)sendAll(client, reply);
-                        sawHello = true;
+                        const std::string reply =
+                            helloResponse(configPath_) + "\n";
+                        (void)sendAll(client.get(), reply);
                     } else {
                         if (cb) cb(line);
                         sawCommand = true;
@@ -382,10 +492,11 @@ void SingleInstance::poll(const std::function<void(std::string_view)>& cb) {
             }
         }
 
-        // Ordinary commands keep the legacy acknowledgement; a pure handshake
-        // gets only its hello line.
-        if (sawCommand || !sawHello) (void)sendAll(client, "ok\n");
-        ::close(client);
+        // Only a real command gets the legacy acknowledgement. A pure
+        // handshake gets only its hello line, and a client that connects and
+        // sends nothing (recv timeout) must not receive a false "ok": that
+        // would look like a command was accepted and run.
+        if (sawCommand) (void)sendAll(client.get(), "ok\n");
     }
 }
 

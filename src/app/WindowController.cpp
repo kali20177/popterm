@@ -21,18 +21,6 @@ Rect resolveScreen(const std::function<Rect()>& provider) {
     return kFallbackScreen;
 }
 
-Rect targetFor(const WindowSpec& spec, const Rect& screen, int contentW,
-               int contentH) {
-    return computeTargetRect(spec.placement, screen, contentW, contentH,
-                             spec.marginPx, spec.screenPaddingPx);
-}
-
-TransitionEnds hiddenFor(const WindowSpec& spec, const Rect& target,
-                         const Rect& screen) {
-    return computeHiddenState(spec.placement, target, screen, spec.marginPx,
-                              spec.animation.slideFraction);
-}
-
 }  // namespace
 
 WindowController::WindowController() = default;
@@ -45,13 +33,14 @@ bool WindowController::init(SDL_Window* window, const WindowSpec& spec) {
         return false;
     }
     window_ = window;
-    spec_ = spec;
-    state_ = Visibility::Hidden;
     appliedVisible_ = false;
-
-    const Rect screen = resolveScreen(screenBounds_);
-    const Rect target = targetFor(spec_, screen, contentW_, contentH_);
-    current_ = hiddenFor(spec_, target, screen);
+    hideDue_ = false;
+    // A new window may belong to a platform or compositor that does support
+    // these, so the capability latches start clean for every session.
+    alwaysOnTopUnsupported_ = false;
+    opacityUnsupported_ = false;
+    pc_.setScreenBounds(resolveScreen(screenBounds_));
+    pc_.reset(spec);
     return true;
 }
 
@@ -60,52 +49,22 @@ void WindowController::shutdown() {
     screenBounds_ = nullptr;
     onShown = nullptr;
     onHidden = nullptr;
-    state_ = Visibility::Hidden;
-    current_ = TransitionEnds{};
     appliedVisible_ = false;
+    hideDue_ = false;
+    alwaysOnTopUnsupported_ = false;
+    opacityUnsupported_ = false;
+    pc_.shutdown();
 }
 
 void WindowController::setSpec(const WindowSpec& spec) {
-    spec_ = spec;
-    if (!window_) return;
-
-    const Rect screen = resolveScreen(screenBounds_);
-    const Rect target = targetFor(spec_, screen, contentW_, contentH_);
-    const TransitionEnds hidden = hiddenFor(spec_, target, screen);
-    const uint64_t now = SDL_GetTicks();
-
-    switch (state_) {
-        case Visibility::Visible:
-            current_ = TransitionEnds{target, spec_.opacity};
-            applyWindowState();
-            break;
-        case Visibility::Hidden:
-            current_ = hidden;
-            break;
-        case Visibility::Showing: {
-            // Keep the in-flight direction but retarget it from the current
-            // interpolated state.
-            transition_.update(now);
-            const TransitionEnds from{transition_.rect(),
-                                     transition_.opacity()};
-            current_ = from;
-            transition_.begin(from.rect, from.opacity, target, spec_.opacity,
-                              now, spec_.animation);
-            break;
-        }
-        case Visibility::Hiding: {
-            transition_.update(now);
-            const TransitionEnds from{transition_.rect(),
-                                     transition_.opacity()};
-            current_ = from;
-            transition_.begin(from.rect, from.opacity, hidden.rect,
-                              hidden.opacity, now, spec_.animation);
-            break;
-        }
-    }
+    // Deliberately no capability latch reset: a failed raise/opacity call is
+    // a property of the window and its platform, not of the specification, so
+    // changing settings must not re-trigger the same warning every time.
+    syncScreenBounds();
+    apply(pc_.setSpec(spec, SDL_GetTicks()));
 }
 
-const WindowSpec& WindowController::spec() const { return spec_; }
+const WindowSpec& WindowController::spec() const { return pc_.spec(); }
 
 void WindowController::setScreenBoundsProvider(
     std::function<Rect()> provider) {
@@ -113,191 +72,121 @@ void WindowController::setScreenBoundsProvider(
 }
 
 void WindowController::setContentSize(int w, int h) {
-    contentW_ = std::max(1, w);
-    contentH_ = std::max(1, h);
-    if (!window_) return;
-
-    const Rect screen = resolveScreen(screenBounds_);
-    const Rect target = targetFor(spec_, screen, contentW_, contentH_);
-    const TransitionEnds hidden = hiddenFor(spec_, target, screen);
-    const uint64_t now = SDL_GetTicks();
-
-    switch (state_) {
-        case Visibility::Visible:
-            // Resize with no animation: the content changed, the frame must not
-            // appear to slide.
-            current_ = TransitionEnds{target, spec_.opacity};
-            applyWindowState();
-            break;
-        case Visibility::Hidden:
-            current_ = hidden;
-            break;
-        case Visibility::Showing: {
-            transition_.update(now);
-            const TransitionEnds from{transition_.rect(),
-                                     transition_.opacity()};
-            current_ = from;
-            transition_.begin(from.rect, from.opacity, target, spec_.opacity,
-                              now, spec_.animation);
-            break;
-        }
-        case Visibility::Hiding: {
-            transition_.update(now);
-            const TransitionEnds from{transition_.rect(),
-                                     transition_.opacity()};
-            current_ = from;
-            transition_.begin(from.rect, from.opacity, hidden.rect,
-                              hidden.opacity, now, spec_.animation);
-            break;
-        }
-    }
+    syncScreenBounds();
+    apply(pc_.setContentSize(std::max(1, w), std::max(1, h),
+                             SDL_GetTicks()));
 }
 
-int WindowController::contentWidth() const { return contentW_; }
+int WindowController::contentWidth() const { return pc_.contentWidth(); }
 
-int WindowController::contentHeight() const { return contentH_; }
+int WindowController::contentHeight() const { return pc_.contentHeight(); }
 
-void WindowController::toggle() {
-    if (state_ == Visibility::Hidden || state_ == Visibility::Hiding) {
-        show();
-    } else {
-        hide();
-    }
+bool WindowController::toggle(bool contentReady) {
+    if (!window_) return false;
+    syncScreenBounds();
+    const Visibility before = pc_.visibility();
+    apply(pc_.toggle(SDL_GetTicks(), contentReady));
+    // A toggle hides only from Showing/Visible. From Hiding it reverses back to
+    // showing, possibly queued behind the prompt wait, and must not be reported
+    // as a hide.
+    return before != Visibility::Hiding &&
+           pc_.visibility() == Visibility::Hiding;
 }
 
 void WindowController::show() {
     if (!window_) return;
-    if (state_ == Visibility::Showing || state_ == Visibility::Visible) return;
-    startShow(SDL_GetTicks());
+    syncScreenBounds();
+    apply(pc_.show(SDL_GetTicks()));
+}
+
+void WindowController::requestShow(bool contentReady) {
+    if (!window_) return;
+    syncScreenBounds();
+    apply(pc_.requestShow(SDL_GetTicks(), contentReady));
 }
 
 void WindowController::hide() {
     if (!window_) return;
-    if (state_ == Visibility::Hidden || state_ == Visibility::Hiding) return;
-    startHide(SDL_GetTicks());
+    syncScreenBounds();
+    apply(pc_.hide(SDL_GetTicks()));
 }
 
-void WindowController::startShow(uint64_t nowMs) {
+void WindowController::cancelPendingShow() { pc_.cancelPendingShow(); }
+
+void WindowController::tick(uint64_t nowMs, bool contentReady) {
+    if (!window_) return;
+    // The provider walks the display list, so consult it only when the state
+    // machine can use the area: a queued show may start, or an animation may
+    // settle. An idle hidden window costs one branch per frame.
+    if (pc_.isAnimating() || pc_.isPendingShow()) syncScreenBounds();
+    const PresentationFrame frame = pc_.tick(nowMs, contentReady);
+    apply(frame);
+    if (frame.becameVisible && onShown) onShown();
+    if (frame.becameHidden && onHidden) onHidden();
+    if (frame.hideDue) hideDue_ = true;
+}
+
+void WindowController::focusLost(uint64_t nowMs, int delayMs) {
+    pc_.focusLost(nowMs, delayMs);
+}
+
+void WindowController::focusGained() { pc_.focusGained(); }
+
+bool WindowController::takeHideDue() {
+    const bool due = hideDue_;
+    hideDue_ = false;
+    return due;
+}
+
+void WindowController::syncScreenBounds() {
+    pc_.setScreenBounds(resolveScreen(screenBounds_));
+}
+
+void WindowController::apply(const PresentationFrame& frame) {
     if (!window_) return;
 
-    const Rect screen = resolveScreen(screenBounds_);
-    const Rect target = targetFor(spec_, screen, contentW_, contentH_);
-    const TransitionEnds hidden = hiddenFor(spec_, target, screen);
-
-    TransitionEnds from = current_;
-    if (state_ == Visibility::Hiding) {
-        // Reverse from the exact interpolated state so a quick toggle does not
-        // jump. current_ tracks the last tick; ask the Transition once more for
-        // the state at this instant.
-        transition_.update(nowMs);
-        from.rect = transition_.rect();
-        from.opacity = transition_.opacity();
-    } else if (state_ == Visibility::Hidden) {
-        from = hidden;
-    }
-
-    state_ = Visibility::Showing;
-    current_ = from;
-    transition_.begin(from.rect, from.opacity, target, spec_.opacity, nowMs,
-                      spec_.animation);
-    applyWindowState();
-}
-
-void WindowController::startHide(uint64_t nowMs) {
-    if (!window_) return;
-
-    const Rect screen = resolveScreen(screenBounds_);
-    const Rect target = targetFor(spec_, screen, contentW_, contentH_);
-    const TransitionEnds hidden = hiddenFor(spec_, target, screen);
-
-    TransitionEnds from = current_;
-    if (state_ == Visibility::Showing) {
-        transition_.update(nowMs);
-        from.rect = transition_.rect();
-        from.opacity = transition_.opacity();
-    }
-
-    state_ = Visibility::Hiding;
-    current_ = from;
-    transition_.begin(from.rect, from.opacity, hidden.rect, hidden.opacity,
-                      nowMs, spec_.animation);
-}
-
-void WindowController::tick(uint64_t nowMs) {
-    // Steady states cost one predictable branch per frame.
-    if (state_ != Visibility::Showing && state_ != Visibility::Hiding) return;
-
-    nowMs_ = nowMs;
-    transition_.update(nowMs);
-    current_.rect = transition_.rect();
-    current_.opacity = transition_.opacity();
-
-    if (state_ == Visibility::Showing) {
-        if (transition_.running()) {
-            applyWindowState();
-            return;
+    if (frame.mapped) {
+        if (!appliedVisible_) {
+            if (!SDL_ShowWindow(window_)) {
+                logError("WindowController: SDL_ShowWindow failed: %s",
+                         SDL_GetError());
+            } else {
+                appliedVisible_ = true;
+            }
         }
-        // Settle exactly on the target; rounding can leave a pixel or two.
-        const Rect screen = resolveScreen(screenBounds_);
-        current_ = TransitionEnds{
-            targetFor(spec_, screen, contentW_, contentH_), spec_.opacity};
-        state_ = Visibility::Visible;
-        applyWindowState();
-        if (onShown) onShown();
+        if (frame.apply) applyGeometry(frame.rect, frame.opacity);
         return;
     }
 
-    if (transition_.running()) {
-        applyWindowState();
-        return;
+    if (appliedVisible_) {
+        if (!SDL_HideWindow(window_)) {
+            logWarn("WindowController: SDL_HideWindow failed: %s",
+                    SDL_GetError());
+        }
+        appliedVisible_ = false;
     }
-
-    if (!SDL_HideWindow(window_)) {
-        logWarn("WindowController: SDL_HideWindow failed: %s", SDL_GetError());
-    }
-    appliedVisible_ = false;
-    state_ = Visibility::Hidden;
-
-    const Rect screen = resolveScreen(screenBounds_);
-    const Rect target = targetFor(spec_, screen, contentW_, contentH_);
-    current_ = hiddenFor(spec_, target, screen);
-    if (onHidden) onHidden();
 }
 
-void WindowController::applyWindowState() {
-    if (!window_) return;
-
-    if (!appliedVisible_) {
-        if (!SDL_ShowWindow(window_)) {
-            logError("WindowController: SDL_ShowWindow failed: %s",
-                     SDL_GetError());
-        } else {
-            appliedVisible_ = true;
-        }
-    }
-
+void WindowController::applyGeometry(const Rect& rect, float opacity) {
     const bool onTop =
         (SDL_GetWindowFlags(window_) & SDL_WINDOW_ALWAYS_ON_TOP) != 0;
-    if (onTop != spec_.alwaysOnTop) {
+    if (onTop != pc_.spec().alwaysOnTop) {
         // Platforms that cannot raise a window would fail on every frame;
         // report that once instead of flooding the log.
-        static bool warned = false;
-        if (!warned) {
-            if (!SDL_SetWindowAlwaysOnTop(window_, spec_.alwaysOnTop)) {
-                warned = true;
+        if (!alwaysOnTopUnsupported_) {
+            if (!SDL_SetWindowAlwaysOnTop(window_, pc_.spec().alwaysOnTop)) {
+                alwaysOnTopUnsupported_ = true;
                 logWarn("WindowController: SDL_SetWindowAlwaysOnTop failed: %s",
                         SDL_GetError());
             }
         }
     }
 
-    const Rect target = current_.rect;
-
     int w = 0;
     int h = 0;
     if (SDL_GetWindowSize(window_, &w, &h)) {
-        if (w != target.w || h != target.h) {
-            if (!SDL_SetWindowSize(window_, target.w, target.h)) {
+        if (w != rect.w || h != rect.h) {
+            if (!SDL_SetWindowSize(window_, rect.w, rect.h)) {
                 logWarn("WindowController: SDL_SetWindowSize failed: %s",
                         SDL_GetError());
             }
@@ -310,8 +199,8 @@ void WindowController::applyWindowState() {
     int x = 0;
     int y = 0;
     if (SDL_GetWindowPosition(window_, &x, &y)) {
-        if (x != target.x || y != target.y) {
-            if (!SDL_SetWindowPosition(window_, target.x, target.y)) {
+        if (x != rect.x || y != rect.y) {
+            if (!SDL_SetWindowPosition(window_, rect.x, rect.y)) {
                 logWarn("WindowController: SDL_SetWindowPosition failed: %s",
                         SDL_GetError());
             }
@@ -321,14 +210,13 @@ void WindowController::applyWindowState() {
                 SDL_GetError());
     }
 
-    const float opacity = std::clamp(current_.opacity, 0.0f, 1.0f);
+    const float clamped = std::clamp(opacity, 0.0f, 1.0f);
     const float applied = SDL_GetWindowOpacity(window_);
     // Compositors without per-window alpha fail every frame; stop trying and
     // warn once instead.
-    static bool opacityUnsupported = false;
-    if (!opacityUnsupported && std::fabs(applied - opacity) > 0.001f) {
-        if (!SDL_SetWindowOpacity(window_, opacity)) {
-            opacityUnsupported = true;
+    if (!opacityUnsupported_ && std::fabs(applied - clamped) > 0.001f) {
+        if (!SDL_SetWindowOpacity(window_, clamped)) {
+            opacityUnsupported_ = true;
             logWarn("WindowController: SDL_SetWindowOpacity failed: %s",
                     SDL_GetError());
         }

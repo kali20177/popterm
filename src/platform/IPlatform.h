@@ -3,6 +3,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <string_view>
 
 #include "core/Hotkey.h"
 #include "core/Types.h"
@@ -23,30 +24,109 @@ public:
     virtual void unregister() = 0;
 };
 
-struct Platform {
-    std::unique_ptr<IHotkey> hotkey;
+// What the tray menu can ask the application to do. The app installs these
+// once the window, renderer and window controller exist; a backend invokes
+// them on the main thread (from run-loop callbacks or from pollEvents()).
+struct TrayActions {
+    std::function<void()> toggle;    // Show/hide the popup
+    std::function<void()> settings;  // Show the popup and open settings
+    std::function<void()> quit;      // Stop the resident process
+};
+
+// Tray/status-item seam (M3). The surface is deliberately small: the app sets
+// a title/tooltip and the actions above, shows/hides the icon and drains
+// backend events once per frame. All methods default to no-ops, so a backend
+// only overrides what it can actually do.
+//
+// Callbacks must not outlive the App: cleanup() calls setActions({}) before
+// the platform (and with it the tray) is destroyed.
+class ITray {
+public:
+    virtual ~ITray() = default;
+
+    // Installs (or, with empty functions, clears) the menu actions. Passing
+    // an empty TrayActions makes every menu entry a no-op.
+    virtual void setActions(TrayActions /*actions*/) {}
+    // Text shown when the pointer rests on the tray icon.
+    virtual void setTooltip(std::string_view /*text*/) {}
+    // Short text label next to the tray icon (macOS menu bar).
+    virtual void setTitle(std::string_view /*text*/) {}
+    // Shows or hides the tray icon.
+    virtual void setVisible(bool /*visible*/) {}
+    // Drains tray events that are queued rather than delivered through the
+    // platform's normal run loop (Linux D-Bus). Called once per frame.
+    virtual void pollEvents() {}
+};
+
+// Reports which IPlatform methods have a real implementation. Defaults are
+// false so a backend can set only the flags it supports. A false flag never
+// makes the corresponding method unsafe to call: every method has a no-op
+// default, and the flag lets the caller skip work or log the limitation.
+//
+// The display-server flags (nativePlacement/layerShell/globalShortcutsPortal/
+// xdgActivation) describe the gap rather than an IPlatform method: on a plain
+// Wayland toplevel the app cannot position its own window or grab a global
+// hotkey, so animated drop-down/slide placements degrade to whatever the
+// compositor chooses. They are reported separately so the UI and logs can tell
+// the user exactly which fallback is active.
+struct PlatformCapabilities {
+    bool hotkey = false;
+    bool screenBounds = false;
+    bool activateApp = false;
+    bool pollEvents = false;
+    bool windowChrome = false;
+    bool audibleBell = false;
+    bool tray = false;
+
+    // The app can position the window itself (macOS, X11). False on a Wayland
+    // toplevel, where only the compositor decides placement.
+    bool nativePlacement = false;
+    // wlr-layer-shell is available for overlay placement (Wayland). False
+    // until a layer-shell backend exists; never true on X11/macOS.
+    bool layerShell = false;
+    // org.freedesktop.portal.GlobalShortcuts can register system-wide hotkeys
+    // (Wayland). False until the portal backend exists.
+    bool globalShortcutsPortal = false;
+    // Window activation/raising can use the Wayland xdg-activation protocol
+    // (SDL's Wayland backend uses it for SDL_RaiseWindow).
+    bool xdgActivation = false;
+};
+
+// Platform abstraction: one interface with safe no-op defaults. Callers may
+// invoke every method unconditionally; capabilities() tells them which calls
+// have a visible effect.
+class IPlatform {
+public:
+    virtual ~IPlatform() = default;
+
+    virtual PlatformCapabilities capabilities() const = 0;
+
+    // Global hotkey backend, or nullptr when the platform has none.
+    virtual IHotkey* hotkey() { return nullptr; }
 
     // Usable area (excludes menu bar / Dock / taskbar) of the screen under the
     // pointer, falling back to the primary screen.
-    std::function<Rect()> activeScreenUsableBounds;
+    virtual Rect activeScreenUsableBounds() { return {}; }
 
     // Brings the application/window to the front.
-    std::function<void()> activateApp;
+    virtual void activateApp() {}
 
-    // Optional per-frame pump for platform event sources (e.g. the dedicated
-    // X11 connection used by the hotkey grab). Called from the main loop.
-    std::function<void()> pollEvents;
+    // Per-frame pump for platform event sources (e.g. the dedicated X11
+    // connection used by the hotkey grab). Called from the main loop.
+    virtual void pollEvents() {}
 
     // Applies native window chrome that SDL does not expose: rounded corners
-    // and a drop shadow. Linux compositors handle this themselves, so the hook
-    // is null there.
-    std::function<void(SDL_Window*, int cornerRadiusPx, bool shadow)>
-        applyWindowChrome;
+    // and a drop shadow.
+    virtual void applyWindowChrome(SDL_Window* /*window*/,
+                                   int /*cornerRadiusPx*/, bool /*shadow*/) {}
 
     // Audible bell (terminal BEL when [term] bell = "audible").
-    std::function<void()> beep;
+    virtual void beep() {}
+
+    // Tray seam for M3, or nullptr until a backend implements one.
+    virtual ITray* tray() { return nullptr; }
 };
 
-std::unique_ptr<Platform> createPlatform();
+std::unique_ptr<IPlatform> createPlatform();
 
 }  // namespace pt

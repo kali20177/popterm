@@ -3,8 +3,11 @@
 // clipboard rely on.
 #include <cstdio>
 #include <cstdlib>
+#include <initializer_list>
+#include <span>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "term/VTermEngine.h"
 
@@ -58,6 +61,44 @@ struct Engine {
         return engine.toUtf8(0, y, engine.cols() - 1, y);
     }
 };
+
+bool sameCell(const Cell& a, const Cell& b) {
+    return a.cp == b.cp && a.fg == b.fg && a.bg == b.bg &&
+           a.flags == b.flags;
+}
+
+// ScreenView::row() is ephemeral, so snapshot it before touching cell().
+void checkRowMatchesCells(const Engine& t, int y) {
+    const std::span<const Cell> span = t.engine.row(y);
+    CHECK(span.size() == static_cast<size_t>(t.engine.cols()));
+    const std::vector<Cell> snapshot(span.begin(), span.end());
+    for (int x = 0; x < t.engine.cols(); ++x) {
+        CHECK(sameCell(snapshot[static_cast<size_t>(x)],
+                       t.engine.cell(x, y)));
+    }
+}
+
+// Compares cellCluster() with the codepoints libvterm stored for the cell.
+void checkCluster(const Engine& t, int x, int y,
+                  std::initializer_list<uint32_t> expected) {
+    const std::span<const uint32_t> cluster = t.engine.cellCluster(x, y);
+    if (cluster.size() != expected.size()) {
+        std::fprintf(stderr,
+                     "cellCluster(%d,%d): expected %zu codepoint(s), got %zu:",
+                     x, y, expected.size(), cluster.size());
+        for (uint32_t cp : cluster) std::fprintf(stderr, " U+%04X", cp);
+        std::fprintf(stderr, " (wanted");
+        for (uint32_t cp : expected) std::fprintf(stderr, " U+%04X", cp);
+        std::fprintf(stderr, ")\n");
+        ++gFailures;
+        return;
+    }
+    size_t i = 0;
+    for (uint32_t cp : expected) {
+        CHECK(cluster[i] == cp);
+        ++i;
+    }
+}
 
 void testScrollbackViewport() {
     Engine t;
@@ -246,6 +287,733 @@ void testPasteUsesPtyOutput() {
     CHECK_EQ_STR(t.output, "\x1b[200~hi\x1b[201~");
 }
 
+void testRowSpanLiveRows() {
+    Engine t;
+    CHECK(t.init(6, 2));
+    t.feed("abc\r\ndef");
+
+    for (int y = 0; y < t.engine.rows(); ++y) {
+        checkRowMatchesCells(t, y);
+    }
+
+    // Both rows are materialised at exactly cols(), with unused cells blank.
+    const std::span<const Cell> first = t.engine.row(0);
+    CHECK(first.size() == 6);
+    CHECK(first[0].cp == 'a');
+    CHECK(first[2].cp == 'c');
+    CHECK(sameCell(first[5], Cell{}));
+}
+
+void testRowSpanHistoryAndWide() {
+    Engine t;
+    CHECK(t.init(8, 2));
+    t.feed("ab\r\n你好\r\nx");
+    CHECK(t.engine.historyLines() == 1);
+    t.engine.scrollUp(99);
+    CHECK(t.engine.scrollOffset() == 1);
+
+    // Display row 0 is the history line "ab". History trims trailing blanks,
+    // so row() pads it back to exactly cols().
+    const std::span<const Cell> hist = t.engine.row(0);
+    CHECK(hist.size() == 8);
+    const std::vector<Cell> histCopy(hist.begin(), hist.end());
+    CHECK(histCopy[0].cp == 'a');
+    CHECK(histCopy[1].cp == 'b');
+    for (size_t x = 2; x < histCopy.size(); ++x) {
+        CHECK(sameCell(histCopy[x], Cell{}));
+    }
+    checkRowMatchesCells(t, 0);
+
+    // Display row 1 is the live grid row holding the wide characters.
+    const std::span<const Cell> live = t.engine.row(1);
+    CHECK(live.size() == 8);
+    const std::vector<Cell> liveCopy(live.begin(), live.end());
+    CHECK(liveCopy[0].cp == 0x4F60);
+    CHECK(liveCopy[0].width() == 2);
+    CHECK(liveCopy[1].isWideRight());
+    CHECK(liveCopy[2].cp == 0x597D);
+    CHECK(liveCopy[2].width() == 2);
+    CHECK(liveCopy[3].isWideRight());
+    CHECK(sameCell(liveCopy[4], Cell{}));
+    checkRowMatchesCells(t, 1);
+
+    // Scrolling back to the live view refreshes the same display rows.
+    t.engine.scrollDown(99);
+    CHECK(t.engine.scrollOffset() == 0);
+    checkRowMatchesCells(t, 0);
+    checkRowMatchesCells(t, 1);
+}
+
+void testRowSpanOutOfRangeAndRefresh() {    Engine t;
+    CHECK(t.init(5, 2));
+    CHECK(t.engine.row(-1).empty());
+    CHECK(t.engine.row(t.engine.rows()).empty());
+    CHECK(t.engine.row(t.engine.rows() + 100).empty());
+
+    // An engine that never initialised has no rows to expose.
+    VTermEngine empty;
+    CHECK(empty.row(0).empty());
+
+    t.feed("abc");
+    const std::span<const Cell> before = t.engine.row(0);
+    CHECK(before.size() == 5);
+    CHECK(before[0].cp == 'a');
+    CHECK(sameCell(before[4], Cell{}));
+
+    // The span is valid for immediate use; the next row() call yields the
+    // updated contents after engine mutation.
+    t.feed("\rZ");
+    const std::span<const Cell> after = t.engine.row(0);
+    CHECK(after.size() == 5);
+    CHECK(after[0].cp == 'Z');
+    CHECK(after[1].cp == 'b');
+    CHECK(after[2].cp == 'c');
+    CHECK(sameCell(after[3], Cell{}));
+}
+
+void testSearchAsciiCaseInsensitive() {
+    Engine t;
+    CHECK(t.init(20, 3));
+    t.feed("Foo foo FOO");
+
+    const std::vector<SearchMatch> upper = t.engine.search("FOO");
+    CHECK(upper.size() == 3);
+    if (upper.size() == 3) {
+        CHECK(upper[0].row == 0 && upper[0].startCol == 0 &&
+              upper[0].endCol == 2);
+        CHECK(upper[1].row == 0 && upper[1].startCol == 4 &&
+              upper[1].endCol == 6);
+        CHECK(upper[2].row == 0 && upper[2].startCol == 8 &&
+              upper[2].endCol == 10);
+    }
+    const std::vector<SearchMatch> lower = t.engine.search("foo");
+    CHECK(lower.size() == 3);
+    CHECK(lower.size() == 3 && lower[1].startCol == 4);
+
+    // Non-ASCII compares exactly: uppercase and lowercase umlauts differ.
+    t.feed("\r\n\xC3\x84");  // Ä
+    CHECK(t.engine.search("\xC3\xA4").empty());  // ä
+    const std::vector<SearchMatch> umlaut = t.engine.search("\xC3\x84");
+    CHECK(umlaut.size() == 1);
+
+    // Empty query (and an engine that never initialised) has no matches.
+    CHECK(t.engine.search("").empty());
+    VTermEngine empty;
+    CHECK(empty.search("a").empty());
+}
+
+void testSearchWideCells() {
+    Engine t;
+    CHECK(t.init(10, 2));
+    t.feed("\xE4\xBD\xA0" "a" "\xE5\xA5\xBD");  // 你a好: wide, narrow, wide
+    CHECK(t.engine.cell(0, 0).width() == 2);
+    CHECK(t.engine.cell(1, 0).isWideRight());
+    CHECK(t.engine.cell(2, 0).cp == 'a');
+    CHECK(t.engine.cell(3, 0).cp == 0x597D);
+
+    // 你 covers columns 0..1, 好 covers 3..4. A match never starts on the
+    // wide right half (column 1 or 4).
+    const std::vector<SearchMatch> wide = t.engine.search("\xE4\xBD\xA0");
+    CHECK(wide.size() == 1);
+    if (wide.size() == 1) {
+        CHECK(wide[0].startCol == 0 && wide[0].endCol == 1);
+    }
+    const std::vector<SearchMatch> pair =
+        t.engine.search("a" "\xE5\xA5\xBD");
+    CHECK(pair.size() == 1);
+    if (pair.size() == 1) {
+        CHECK(pair[0].startCol == 2 && pair[0].endCol == 4);
+    }
+    const std::vector<SearchMatch> last = t.engine.search("\xE5\xA5\xBD");
+    CHECK(last.size() == 1);
+    if (last.size() == 1) {
+        CHECK(last[0].startCol == 3 && last[0].endCol == 4);
+    }
+}
+
+void testSearchDoesNotCrossLines() {
+    Engine t;
+    CHECK(t.init(10, 3));
+    t.feed("ab\r\ncd");
+    // Single-row matching: the tail of one row never joins the next row's
+    // head, not even for a soft wrap.
+    CHECK(t.engine.search("bc").empty());
+    CHECK(t.engine.search("b").size() == 1);
+    CHECK(t.engine.search("c").size() == 1);
+
+    Engine wrapped;
+    CHECK(wrapped.init(4, 3));
+    wrapped.feed("abcde");
+    CHECK(wrapped.engine.rowWrapped(1));
+    CHECK(wrapped.engine.search("de").empty());
+}
+
+void testSearchHistoryAndLiveRows() {
+    Engine t;
+    CHECK(t.init(10, 3));
+    t.feed("one\r\ntwo\r\nthree\r\nfour");
+    CHECK(t.engine.historyLines() == 1);
+
+    // Absolute rows: 0 = oldest history line, historyLines() = first live row.
+    const std::vector<SearchMatch> two = t.engine.search("two");
+    CHECK(two.size() == 1);
+    if (two.size() == 1) CHECK(two[0].row == 1);
+
+    const std::vector<SearchMatch> three = t.engine.search("three");
+    CHECK(three.size() == 1);
+    if (three.size() == 1) {
+        CHECK(three[0].row == 2);
+        CHECK(three[0].startCol == 0 && three[0].endCol == 4);
+    }
+
+    const std::vector<SearchMatch> four = t.engine.search("four");
+    CHECK(four.size() == 1);
+    if (four.size() == 1) CHECK(four[0].row == 3);
+
+    // Results are top-to-bottom, left-to-right and independent of the current
+    // scroll offset.
+    t.engine.scrollUp(2);
+    const std::vector<SearchMatch> all = t.engine.search("o");
+    CHECK(all.size() == 3);
+    if (all.size() == 3) {
+        CHECK(all[0].row == 0 && all[0].startCol == 0);  // one
+        CHECK(all[1].row == 1 && all[1].startCol == 2);  // two
+        CHECK(all[2].row == 3 && all[2].startCol == 1);  // four
+    }
+}
+
+void testSearchRevealRow() {
+    Engine t;
+    CHECK(t.init(10, 3));
+    for (int i = 0; i <= 20; ++i) {
+        t.feed(std::to_string(i));
+        if (i < 20) t.feed("\r\n");
+    }
+    CHECK(t.engine.historyLines() == 18);
+
+    // Oldest line: the viewport cannot scroll further up.
+    t.engine.revealRow(0);
+    CHECK(t.engine.scrollOffset() == 18);
+    CHECK_EQ_STR(t.row(0), "0");
+
+    // A history row in the middle is centred: rows/2 == 1 line above it.
+    t.engine.revealRow(9);
+    CHECK(t.engine.scrollOffset() == 10);
+    CHECK_EQ_STR(t.row(1), "9");
+
+    // The first live row is reachable and leaves one line above it.
+    t.engine.revealRow(18);
+    CHECK(t.engine.scrollOffset() == 1);
+    CHECK_EQ_STR(t.row(1), "18");
+
+    // The newest live row anchors the live screen at the bottom.
+    t.engine.revealRow(20);
+    CHECK(t.engine.scrollOffset() == 0);
+    CHECK_EQ_STR(t.row(2), "20");
+
+    // Out-of-range rows clamp instead of under/overflowing.
+    t.engine.revealRow(-100);
+    CHECK(t.engine.scrollOffset() == 18);
+    t.engine.revealRow(1000);
+    CHECK(t.engine.scrollOffset() == 0);
+
+    // Revealing through history refreshes damage exactly like a user scroll;
+    // a reveal that changes nothing leaves both damage and generation alone.
+    t.engine.clearDamage();
+    const uint64_t gen = t.engine.damageGeneration();
+    t.engine.revealRow(0);
+    CHECK(t.engine.scrollOffset() == 18);
+    CHECK(t.engine.anyDirty());
+    CHECK(t.engine.damageGeneration() > gen);
+
+    t.engine.scrollToBottom();
+    t.engine.clearDamage();
+    const uint64_t gen2 = t.engine.damageGeneration();
+    t.engine.revealRow(20);
+    CHECK(t.engine.scrollOffset() == 0);
+    CHECK(!t.engine.anyDirty());
+    CHECK(t.engine.damageGeneration() == gen2);
+}
+
+void testSetScrollOffset() {
+    Engine t;
+    CHECK(t.init(10, 3));
+    t.feed("1\r\n2\r\n3\r\n4\r\n5");
+    CHECK(t.engine.historyLines() == 2);
+
+    t.engine.clearDamage();
+    const uint64_t gen = t.engine.damageGeneration();
+    t.engine.setScrollOffset(1);
+    CHECK(t.engine.scrollOffset() == 1);
+    CHECK_EQ_STR(t.row(0), "2");
+    CHECK(t.engine.anyDirty());
+    CHECK(t.engine.damageGeneration() > gen);
+
+    // Setting the same offset is a no-op: no damage, no generation bump.
+    t.engine.clearDamage();
+    const uint64_t gen2 = t.engine.damageGeneration();
+    t.engine.setScrollOffset(1);
+    CHECK(t.engine.scrollOffset() == 1);
+    CHECK(!t.engine.anyDirty());
+    CHECK(t.engine.damageGeneration() == gen2);
+
+    // Clamped to [0, historyLines()].
+    t.engine.setScrollOffset(99);
+    CHECK(t.engine.scrollOffset() == 2);
+    CHECK_EQ_STR(t.row(0), "1");
+    t.engine.setScrollOffset(-99);
+    CHECK(t.engine.scrollOffset() == 0);
+    CHECK_EQ_STR(t.row(0), "3");
+
+    // The alternate screen has no scrollback view: the offset is forced to 0
+    // and stays there.
+    t.feed("\x1b[?1049h");
+    CHECK(t.engine.modes().altScreen);
+    t.engine.clearDamage();
+    const uint64_t altGen = t.engine.damageGeneration();
+    t.engine.setScrollOffset(2);
+    CHECK(t.engine.scrollOffset() == 0);
+    CHECK(!t.engine.anyDirty());
+    CHECK(t.engine.damageGeneration() == altGen);
+
+    // Leaving the alternate screen restores the scrollback view.
+    t.feed("\x1b[?1049l");
+    t.engine.setScrollOffset(2);
+    CHECK(t.engine.scrollOffset() == 2);
+    CHECK(t.engine.anyDirty());
+}
+
+void testSearchResultLimit() {
+    Engine t;
+    CHECK(t.init(4, 2, 4u << 20));
+    // Four "a" codepoints per row -> four overlapping matches per row. Far
+    // more than the cap, so the scan must stop at kMaxSearchMatches.
+    for (int i = 0; i < 3000; ++i) t.feed("aaaa\r\n");
+    const std::vector<SearchMatch> matches = t.engine.search("a");
+    CHECK(matches.size() == kMaxSearchMatches);
+}
+
+void testGraphemeClusterLive() {
+    Engine t;
+    CHECK(t.init(10, 3));
+    // "e" + U+0301 in one write: libvterm merges the mark into the base cell.
+    t.feed("e\xCC\x81X");
+
+    // The base codepoint is unchanged, so search/selection/URL keep working.
+    CHECK(t.engine.cell(0, 0).cp == 'e');
+    checkCluster(t, 0, 0, {'e', 0x0301});
+    CHECK(t.engine.cell(1, 0).cp == 'X');
+    CHECK(t.engine.cellCluster(1, 0).empty());  // plain cell
+    CHECK(t.engine.cellCluster(9, 0).empty());  // blank cell
+    CHECK(t.engine.cellCluster(0, 2).empty());  // blank row
+
+    // Nothing is reported out of range.
+    CHECK(t.engine.cellCluster(-1, 0).empty());
+    CHECK(t.engine.cellCluster(10, 0).empty());
+    CHECK(t.engine.cellCluster(0, -1).empty());
+    CHECK(t.engine.cellCluster(0, 3).empty());
+
+    // Copying the line keeps the mark with its base.
+    CHECK_EQ_STR(t.engine.toUtf8(0, 0, 2, 0), "e\xCC\x81X");
+
+    // A row()/cell() call must neither drop the entry nor corrupt it.
+    CHECK(t.engine.row(0).size() == 10);
+    checkCluster(t, 0, 0, {'e', 0x0301});
+    CHECK(t.engine.cell(0, 0).cp == 'e');
+    checkCluster(t, 0, 0, {'e', 0x0301});
+
+    // Multiple marks stay in order.
+    t.feed("\r\n" "a\xCC\x88\xCC\x81");
+    checkCluster(t, 0, 1, {'a', 0x0308, 0x0301});
+}
+
+void testGraphemeClusterWideCells() {
+    Engine t;
+    CHECK(t.init(10, 2));
+    t.feed("\xE4\xBD\xA0\xCC\x81");  // wide 你 + combining acute
+
+    CHECK(t.engine.cell(0, 0).width() == 2);
+    CHECK(t.engine.cell(0, 0).cp == 0x4F60);
+    CHECK(t.engine.cell(1, 0).isWideRight());
+    // The cluster belongs to the base cell; the right half never reports one.
+    checkCluster(t, 0, 0, {0x4F60, 0x0301});
+    CHECK(t.engine.cellCluster(1, 0).empty());
+
+    // Same answer after the row has been materialised through row().
+    CHECK(t.engine.row(0).size() == 10);
+    checkCluster(t, 0, 0, {0x4F60, 0x0301});
+    CHECK(t.engine.cellCluster(1, 0).empty());
+}
+
+void testGraphemeClusterZwj() {
+    Engine t;
+    CHECK(t.init(10, 2));
+    // 👩 (U+1F469) + ZWJ + 💻 (U+1F4BB). libvterm groups a cell's codepoints up
+    // to the first non-combining one, and a ZWJ counts as combining, so the
+    // joiner stays with the first emoji while the second emoji starts its own
+    // wide cell. cellCluster() therefore reports [👩, ZWJ] for the base cell.
+    t.feed("\xF0\x9F\x91\xA9\xE2\x80\x8D\xF0\x9F\x92\xBB");
+
+    checkCluster(t, 0, 0, {0x1F469, 0x200D});
+    CHECK(t.engine.cell(0, 0).width() == 2);
+    CHECK(t.engine.cellCluster(1, 0).empty());
+    CHECK(t.engine.cell(2, 0).cp == 0x1F4BB);
+    CHECK(t.engine.cellCluster(2, 0).empty());
+    CHECK(t.engine.cellCluster(3, 0).empty());
+}
+
+void testGraphemeClusterInvalidation() {
+    Engine t;
+    CHECK(t.init(10, 3));
+    t.feed("e\xCC\x81");
+    checkCluster(t, 0, 0, {'e', 0x0301});
+
+    // A resize drops the side cache; the cluster is read back from libvterm
+    // and must still be there.
+    t.engine.row(0);  // warm the row scan state
+    t.engine.resize(10, 4);
+    CHECK(t.engine.rows() == 4);
+    checkCluster(t, 0, 0, {'e', 0x0301});
+
+    // A feed invalidates: the old entry must not be attributed to the new cell.
+    t.feed("\rZ");
+    CHECK(t.engine.cell(0, 0).cp == 'Z');
+    CHECK(t.engine.cellCluster(0, 0).empty());
+
+    // Scrolling moves the viewport, not the text: after the absolute-row keys
+    // are dropped the cluster is rebuilt from the pushed history line.
+    Engine s;
+    CHECK(s.init(6, 2));
+    s.feed("e\xCC\x81\r\nb\r\nc");
+    CHECK(s.engine.historyLines() == 1);
+    s.engine.scrollUp(1);
+    checkCluster(s, 0, 0, {'e', 0x0301});
+    s.engine.scrollToBottom();
+    CHECK(s.engine.cell(0, 0).cp == 'b');  // the cluster line is above
+    CHECK(s.engine.cellCluster(0, 0).empty());
+    s.engine.scrollUp(1);
+    checkCluster(s, 0, 0, {'e', 0x0301});
+
+    // The alternate screen has its own (blank) buffer: no primary clusters.
+    Engine alt;
+    CHECK(alt.init(10, 2));
+    alt.feed("e\xCC\x81");
+    checkCluster(alt, 0, 0, {'e', 0x0301});
+    alt.feed("\x1b[?1049h");
+    CHECK(alt.engine.modes().altScreen);
+    CHECK(alt.engine.cellCluster(0, 0).empty());
+    alt.feed("\x1b[?1049l");
+    CHECK(!alt.engine.modes().altScreen);
+    checkCluster(alt, 0, 0, {'e', 0x0301});
+}
+
+void testGraphemeClusterHistory() {
+    Engine t;
+    CHECK(t.init(6, 2));
+    t.feed("e\xCC\x81\r\nb\r\nc");
+    CHECK(t.engine.historyLines() == 1);
+
+    // The line scrolled out of the grid; the cluster travelled with it.
+    t.engine.scrollUp(1);
+    CHECK(t.engine.scrollOffset() == 1);
+    checkCluster(t, 0, 0, {'e', 0x0301});
+    CHECK_EQ_STR(t.engine.toUtf8(0, 0, 0, 0), "e\xCC\x81");
+    CHECK(t.engine.row(0)[0].cp == 'e');
+
+    // Back on the live screen the cluster line is above; scrolling up again
+    // rebuilds the same answer from the stored history line.
+    t.engine.scrollToBottom();
+    CHECK(t.engine.cell(0, 0).cp == 'b');
+    CHECK(t.engine.cellCluster(0, 0).empty());
+    t.engine.scrollUp(1);
+    checkCluster(t, 0, 0, {'e', 0x0301});
+}
+
+// The live cluster cache is capped (4096 entries). Taking the cellCluster()
+// path first fills the cache and marks the row as clustered; a later row()
+// materialisation inserts nothing because the cap is already reached. It must
+// still keep the row's "has clusters" bit, otherwise the entries the first
+// scan stored become unreachable even though they are still in the map.
+void testGraphemeClusterCacheCap() {
+    constexpr int kCols = 4200;  // > 4096 cached clusters in one row
+    Engine t;
+    CHECK(t.init(kCols, 2));
+
+    std::string line;
+    line.reserve(static_cast<size_t>(kCols) * 3);
+    for (int i = 0; i < kCols; ++i) line += "e\xCC\x81";
+    t.feed(line);
+
+    // The first touch scans until the cap is hit and stores columns 0..4095.
+    checkCluster(t, 0, 0, {'e', 0x0301});
+
+    // Materialising the same row cannot add entries, but the earlier ones
+    // must stay visible through cellCluster().
+    CHECK(t.engine.row(0).size() == static_cast<size_t>(kCols));
+    checkCluster(t, 0, 0, {'e', 0x0301});
+    checkCluster(t, 4095, 0, {'e', 0x0301});
+
+    // A column past the cap still renders as its base codepoint alone.
+    CHECK(t.engine.cell(kCols - 1, 0).cp == 'e');
+    CHECK(t.engine.cellCluster(kCols - 1, 0).empty());
+}
+
+std::string base64Encode(const std::vector<uint8_t>& bytes) {
+    static constexpr char kTable[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    out.reserve((bytes.size() + 2) / 3 * 4);
+    size_t i = 0;
+    for (; i + 2 < bytes.size(); i += 3) {
+        const uint32_t group = (static_cast<uint32_t>(bytes[i]) << 16) |
+                               (static_cast<uint32_t>(bytes[i + 1]) << 8) |
+                               static_cast<uint32_t>(bytes[i + 2]);
+        out.push_back(kTable[(group >> 18) & 0x3F]);
+        out.push_back(kTable[(group >> 12) & 0x3F]);
+        out.push_back(kTable[(group >> 6) & 0x3F]);
+        out.push_back(kTable[group & 0x3F]);
+    }
+    const size_t remaining = bytes.size() - i;
+    if (remaining == 1) {
+        const uint32_t group = static_cast<uint32_t>(bytes[i]) << 16;
+        out.push_back(kTable[(group >> 18) & 0x3F]);
+        out.push_back(kTable[(group >> 12) & 0x3F]);
+        out += "==";
+    } else if (remaining == 2) {
+        const uint32_t group = (static_cast<uint32_t>(bytes[i]) << 16) |
+                               (static_cast<uint32_t>(bytes[i + 1]) << 8);
+        out.push_back(kTable[(group >> 18) & 0x3F]);
+        out.push_back(kTable[(group >> 12) & 0x3F]);
+        out.push_back(kTable[(group >> 6) & 0x3F]);
+        out.push_back('=');
+    }
+    return out;
+}
+
+void feedKittyImage(Engine& t, std::string_view control,
+                    const std::vector<uint8_t>& pixels) {
+    std::string sequence = "\x1b_G";
+    sequence += control;
+    sequence += ';';
+    sequence += base64Encode(pixels);
+    sequence += "\x1b\\";
+    t.feed(sequence);
+}
+
+void testKittyGraphics() {
+    Engine t;
+    CHECK(t.init(20, 6));
+    t.engine.setCellPixelSize(8, 16);
+    t.feed("ab");
+
+    const std::vector<uint8_t> pixels = {255, 0, 0, 0, 255, 0};
+    feedKittyImage(t, "f=24,s=2,v=1,i=42,a=T", pixels);
+
+    const std::span<const GraphicPlacement> placements = t.engine.graphics();
+    CHECK(placements.size() == 1);
+    if (!placements.empty()) {
+        const GraphicPlacement& placement = placements[0];
+        CHECK(placement.valid);
+        CHECK(placement.imageId == 42);
+        // The cursor was at column 2 when the APC ended.
+        CHECK(placement.x == 2);
+        CHECK(placement.y == 0);
+        CHECK(placement.cols == 1);
+        CHECK(placement.rows == 1);
+    }
+
+    const GraphicImage* image = t.engine.graphic(42);
+    CHECK(image != nullptr);
+    if (image) {
+        CHECK(image->width == 2);
+        CHECK(image->height == 1);
+        CHECK(image->rgba.size() == 8);
+        CHECK(image->rgba[0] == 255 && image->rgba[1] == 0 &&
+              image->rgba[2] == 0 && image->rgba[3] == 255);
+        CHECK(image->rgba[7] == 255);
+    }
+    CHECK(t.engine.graphic(999) == nullptr);
+
+    // ED clears placements but keeps the image addressable for a re-display.
+    t.feed("\x1b[2J");
+    CHECK(t.engine.graphics().empty());
+    CHECK(t.engine.graphic(42) != nullptr);
+
+    // Deleting the image removes it from the view too.
+    t.feed("\x1b_Ga=d,d=i,i=42\x1b\\");
+    CHECK(t.engine.graphic(42) == nullptr);
+    CHECK(t.engine.graphics().empty());
+}
+
+// An APC aborted by CAN/SUB ends without a final fragment. The engine must
+// forward libvterm's initial flag so the next kitty sequence starts clean
+// instead of being decoded as stale-prefix + new payload.
+void testKittyGraphicsAbortedApc() {
+    Engine t;
+    CHECK(t.init(20, 6));
+    t.engine.setCellPixelSize(8, 16);
+
+    t.feed("\x1b_Gf=32,s=1,v=1,i=70;AAAA");  // truncated APC
+    t.feed("\x18");                          // CAN aborts the string
+
+    const std::vector<uint8_t> pixel = {9, 8, 7, 255};
+    feedKittyImage(t, "a=T,f=32,s=1,v=1,i=71", pixel);
+
+    CHECK(t.engine.graphic(70) == nullptr);
+    CHECK(t.engine.graphic(71) != nullptr);
+    CHECK(t.engine.graphics().size() == 1);
+    if (!t.engine.graphics().empty()) {
+        CHECK(t.engine.graphics()[0].imageId == 71);
+    }
+}
+
+// ScreenView::graphicsEpoch() identifies the engine instance, not its address:
+// every construction takes a fresh process-wide value. The painter keys its
+// texture cache on it, so a closed tab's restarted image ids/serials cannot
+// alias textures cached for a new engine that happens to land at the same
+// address.
+void testGraphicsEpochIdentity() {
+    Engine first;
+    Engine second;
+    CHECK(first.engine.graphicsEpoch() != 0);
+    CHECK(second.engine.graphicsEpoch() != 0);
+    CHECK(first.engine.graphicsEpoch() != second.engine.graphicsEpoch());
+
+    // The epoch belongs to the engine instance: initialising or resizing the
+    // same engine must not change it.
+    const uint64_t epoch = first.engine.graphicsEpoch();
+    CHECK(first.init(10, 2));
+    CHECK(first.engine.graphicsEpoch() == epoch);
+    first.engine.resize(20, 4);
+    CHECK(first.engine.graphicsEpoch() == epoch);
+}
+
+void testSixelGraphics() {
+    Engine t;
+    CHECK(t.init(20, 6));
+    t.engine.setCellPixelSize(8, 16);
+    t.feed("xy");
+
+    t.feed("\x1bPq#1;2;100;0;0#1~\x1b\\");
+
+    const std::span<const GraphicPlacement> placements = t.engine.graphics();
+    CHECK(placements.size() == 1);
+    uint32_t id = 0;
+    if (!placements.empty()) {
+        id = placements[0].imageId;
+        CHECK(placements[0].x == 2);
+        CHECK(placements[0].y == 0);
+        CHECK(placements[0].cols == 1);
+        CHECK(placements[0].rows == 1);
+    }
+    const GraphicImage* image = t.engine.graphic(id);
+    CHECK(image != nullptr);
+    if (image) {
+        CHECK(image->width == 1);
+        CHECK(image->height == 6);
+        CHECK(image->rgba.size() == 24);
+        CHECK(image->rgba[0] == 255 && image->rgba[1] == 0 &&
+              image->rgba[2] == 0 && image->rgba[3] == 255);
+        CHECK(image->rgba[23] == 255);
+    }
+}
+
+void testGraphicsClearing() {
+    Engine t;
+    CHECK(t.init(20, 6));
+    t.engine.setCellPixelSize(8, 16);
+    const std::vector<uint8_t> pixel = {1, 2, 3, 255};
+
+    feedKittyImage(t, "f=32,s=1,v=1,i=1,a=T", pixel);
+    feedKittyImage(t, "f=32,s=1,v=1,i=2,a=T", pixel);
+    CHECK(t.engine.graphics().size() == 2);
+
+    // Alternate screen: placements belong to the buffer that created them.
+    t.feed("\x1b[?1049h");
+    CHECK(t.engine.graphics().empty());
+    t.feed("\x1b[?1049l");
+    CHECK(t.engine.graphics().empty());
+
+    feedKittyImage(t, "f=32,s=1,v=1,i=3,a=T", pixel);
+    CHECK(t.engine.graphics().size() == 1);
+
+    // RIS.
+    t.feed("\x1b" "c");
+    CHECK(t.engine.graphics().empty());
+
+    feedKittyImage(t, "f=32,s=1,v=1,i=4,a=T", pixel);
+    CHECK(t.engine.graphics().size() == 1);
+
+    // Resize: the old cell coordinates no longer describe the grid.
+    t.engine.resize(21, 7);
+    CHECK(t.engine.graphics().empty());
+    CHECK(t.engine.graphic(4) != nullptr);
+}
+
+// ED/EL in every form must drop placements: v1 clears all of them rather than
+// tracking which rectangle was erased, so no image is painted over cleared
+// cells.
+void testGraphicsPartialEraseClears() {
+    const std::string_view sequences[] = {
+        "\x1b[J", "\x1b[0J", "\x1b[1J", "\x1b[2J",
+        "\x1b[K", "\x1b[0K", "\x1b[1K", "\x1b[2K",
+    };
+    const std::vector<uint8_t> pixel = {1, 2, 3, 255};
+
+    size_t index = 0;
+    for (const std::string_view sequence : sequences) {
+        Engine t;
+        CHECK(t.init(20, 6));
+        t.engine.setCellPixelSize(8, 16);
+        feedKittyImage(t, "f=32,s=1,v=1,i=1,a=T", pixel);
+        CHECK(t.engine.graphics().size() == 1);
+
+        t.feed(sequence);
+        if (!t.engine.graphics().empty()) {
+            std::fprintf(stderr,
+                         "erase sequence #%zu left %zu placement(s)\n", index,
+                         t.engine.graphics().size());
+            ++gFailures;
+        }
+        // The image itself remains addressable for a re-transmit.
+        CHECK(t.engine.graphic(1) != nullptr);
+        ++index;
+    }
+
+    // The same detection survives a sequence split across two writes.
+    Engine split;
+    CHECK(split.init(20, 6));
+    split.engine.setCellPixelSize(8, 16);
+    feedKittyImage(split, "f=32,s=1,v=1,i=1,a=T", pixel);
+    CHECK(split.engine.graphics().size() == 1);
+    split.feed("\x1b");
+    split.feed("[1K");
+    CHECK(split.engine.graphics().empty());
+}
+
+void testGraphicsPlacementCap() {
+    Engine t;
+    CHECK(t.init(20, 6));
+    t.engine.setCellPixelSize(8, 16);
+    const std::vector<uint8_t> pixel = {1, 2, 3, 255};
+
+    // 300 placements against the 256-placement cap: the oldest are evicted,
+    // but their image data stays addressable.
+    for (uint32_t id = 1; id <= 300; ++id) {
+        feedKittyImage(t, "f=32,s=1,v=1,i=" + std::to_string(id) + ",a=T",
+                       pixel);
+    }
+    const std::span<const GraphicPlacement> placements = t.engine.graphics();
+    CHECK(placements.size() == 256);
+    if (!placements.empty()) {
+        CHECK(placements.front().imageId == 45);
+        CHECK(placements.back().imageId == 300);
+    }
+    CHECK(t.engine.graphic(1) != nullptr);
+    CHECK(t.engine.graphic(44) != nullptr);
+    CHECK(t.engine.graphic(45) != nullptr);
+}
+
 }  // namespace
 
 int main() {
@@ -261,6 +1029,29 @@ int main() {
     testResizeKeepsHistorySane();
     testTitleAndBell();
     testPasteUsesPtyOutput();
+    testRowSpanLiveRows();
+    testRowSpanHistoryAndWide();
+    testRowSpanOutOfRangeAndRefresh();
+    testSearchAsciiCaseInsensitive();
+    testSearchWideCells();
+    testSearchDoesNotCrossLines();
+    testSearchHistoryAndLiveRows();
+    testSearchRevealRow();
+    testSearchResultLimit();
+    testSetScrollOffset();
+    testGraphemeClusterLive();
+    testGraphemeClusterWideCells();
+    testGraphemeClusterZwj();
+    testGraphemeClusterInvalidation();
+    testGraphemeClusterHistory();
+    testGraphemeClusterCacheCap();
+    testKittyGraphics();
+    testKittyGraphicsAbortedApc();
+    testGraphicsEpochIdentity();
+    testSixelGraphics();
+    testGraphicsClearing();
+    testGraphicsPartialEraseClears();
+    testGraphicsPlacementCap();
 
     if (gFailures) {
         std::fprintf(stderr, "%d test(s) failed\n", gFailures);

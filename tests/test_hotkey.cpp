@@ -96,11 +96,44 @@ void testMatching() {
     CHECK(!hotkeyMatches(disabled, SDLK_C, SDL_KMOD_GUI));
 }
 
+// Config bindings fall back to the default chord when the configured one does
+// not parse. The fallback must actually be assigned to the output: parsing it
+// and dropping the result silently disabled the binding.
+void testBindingFallback() {
+    HotkeySpec out;
+    std::string err;
+
+    CHECK(parseBindingOrFallback("ctrl+shift+up", "super+c", &out, &err));
+    CHECK(out.key == SDLK_UP);
+    CHECK((out.mods & kModCtrl) != 0);
+    CHECK((out.mods & kModShift) != 0);
+    CHECK(err.empty());
+
+    CHECK(!parseBindingOrFallback("ctrl+nosuchkey", "super+c", &out, &err));
+    CHECK(!err.empty());
+    CHECK(out.key == SDLK_C);
+    CHECK((out.mods & kModSuper) != 0);
+    CHECK(out.text == "super+c");
+
+    // An empty configured value disables the binding silently.
+    CHECK(parseBindingOrFallback("", "super+c", &out, &err));
+    CHECK(out.key == 0);
+    CHECK(err.empty());
+
+    // A broken fallback also disables rather than keeping a stale chord.
+    out = mustParse("ctrl+shift+up");
+    CHECK(!parseBindingOrFallback("ctrl+nosuchkey", "also+nosuchkey", &out,
+                                  &err));
+    CHECK(out.key == 0);
+    CHECK(!err.empty());
+}
+
 }  // namespace
 
 int main() {
     testParsing();
     testMatching();
+    testBindingFallback();
 
     if (gFailures) {
         std::fprintf(stderr, "%d test(s) failed\n", gFailures);

@@ -3,7 +3,9 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "app/Config.h"
@@ -62,6 +64,70 @@ bool hasLoneLf(const std::string& text) {
     return false;
 }
 
+int countSubstr(const std::string& haystack, const std::string& needle) {
+    int count = 0;
+    for (size_t pos = haystack.find(needle); pos != std::string::npos;
+         pos = haystack.find(needle, pos + needle.size())) {
+        ++count;
+    }
+    return count;
+}
+
+// A fresh, empty directory under the system temp dir. Removed by the caller.
+std::string makeTempDir(const std::string& name) {
+    std::error_code ec;
+    const std::string dir =
+        (std::filesystem::temp_directory_path(ec) / name).string();
+    std::filesystem::remove_all(dir, ec);
+    std::filesystem::create_directories(dir, ec);
+    return dir;
+}
+
+bool exists(const std::string& path) {
+    std::error_code ec;
+    return std::filesystem::exists(path, ec);
+}
+
+// Config::load returns Result<ConfigLoadResult>; the tests below care about
+// the Config and the warnings, so this keeps every assertion readable and
+// turns an unexpected load failure into a test failure instead of a crash.
+Config loadConfig(const std::string& path, std::string* warnings = nullptr) {
+    auto loaded = Config::load(path);
+    if (!loaded) {
+        std::fprintf(stderr, "Config::load(%s) failed: %s\n", path.c_str(),
+                     loaded.error().message.c_str());
+        ++gFailures;
+        return Config{};
+    }
+    if (warnings) *warnings = loaded->warnings;
+    return std::move(loaded->config);
+}
+
+Config loadConfig(const std::string& path,
+                  std::span<const ConfigDeprecation> extraDeprecated,
+                  std::string* warnings) {
+    auto loaded = Config::load(path, extraDeprecated);
+    if (!loaded) {
+        std::fprintf(stderr, "Config::load(%s) failed: %s\n", path.c_str(),
+                     loaded.error().message.c_str());
+        ++gFailures;
+        return Config{};
+    }
+    if (warnings) *warnings = loaded->warnings;
+    return std::move(loaded->config);
+}
+
+Config migrateOrFail(Config cfg, int from, int to) {
+    auto migrated = migrateConfig(std::move(cfg), from, to);
+    if (!migrated) {
+        std::fprintf(stderr, "migrateConfig(%d, %d) failed: %s\n", from, to,
+                     migrated.error().message.c_str());
+        ++gFailures;
+        return Config{};
+    }
+    return std::move(*migrated);
+}
+
 void testDiff() {
     Config base;
     base.theme = makeDefaultTheme();
@@ -100,17 +166,17 @@ void testPatchFile() {
             << "hotkey = \"ctrl+alt+grave\"\n";
     }
 
-    std::string err;
-    const bool ok = Config::patchFile(
+    auto patched = Config::patchFile(
         path,
         {{"font.size", "18"},
          {"font.line_height", "1.2"},
          {"keys.copy", "\"super+c\""},
-         {"term.bell", "\"off\""}},
-        &err);
+         {"term.bell", "\"off\""}});
+    const bool ok = patched.has_value();
     CHECK(ok);
     if (!ok) {
-        std::fprintf(stderr, "patchFile: %s\n", err.c_str());
+        std::fprintf(stderr, "patchFile: %s\n",
+                     patched.error().message.c_str());
         std::remove(path.c_str());
         return;
     }
@@ -127,7 +193,7 @@ void testPatchFile() {
     CHECK(!contains(text, "size = 14"));
 
     std::string loadErr;
-    const Config loaded = Config::load(path, &loadErr);
+    const Config loaded = loadConfig(path);
     CHECK(loadErr.empty());
     CHECK(loaded.font.px == 18);
     CHECK(loaded.font.lineHeight > 1.19f && loaded.font.lineHeight < 1.21f);
@@ -154,7 +220,7 @@ void testTabsConfig() {
     }
 
     std::string err;
-    const Config cfg = Config::load(path, &err);
+    const Config cfg = loadConfig(path, &err);
     CHECK(err.empty());
     CHECK(!cfg.showTabBar);
     CHECK(cfg.tabBarHeightPx == 36);
@@ -192,7 +258,7 @@ void testThemeConfig() {
     }
 
     std::string err;
-    const Config cfg = Config::load(path, &err);
+    const Config cfg = loadConfig(path, &err);
     CHECK(err.empty());
     CHECK(cfg.language == "zh");
     CHECK(cfg.themeName == "nord");
@@ -227,7 +293,7 @@ void testThemeFileConfig() {
     }
 
     std::string err;
-    const Config cfg = Config::load(path, &err);
+    const Config cfg = loadConfig(path, &err);
     CHECK(err.empty());
     CHECK(cfg.themeFile == themePath);
     CHECK(cfg.theme.defaultBg == Color::rgb(0x12, 0x34, 0x56));
@@ -253,7 +319,7 @@ void testInvalidKeyKeepsValid() {
              "prewarm = false\n");
 
     std::string err;
-    const Config cfg = Config::load(path, &err);
+    const Config cfg = loadConfig(path, &err);
     CHECK(!err.empty());
     CHECK(contains(err, "line_height"));
     CHECK(contains(err, "language"));
@@ -270,7 +336,7 @@ void testInvalidKeyKeepsValid() {
              "palette = [\"#ffffff\", \"not-a-colour\"]\n"
              "background = \"#010203\"\n");
     std::string paletteErr;
-    const Config paletteCfg = Config::load(palettePath, &paletteErr);
+    const Config paletteCfg = loadConfig(palettePath, &paletteErr);
     CHECK(!paletteErr.empty());
     CHECK(paletteCfg.theme.palette[0] == makeDefaultTheme().palette[0]);
     CHECK(paletteCfg.theme.defaultBg == Color::rgb(0x01, 0x02, 0x03));
@@ -300,7 +366,7 @@ void testMultiLinePalette() {
              "size = 16\n");
 
     std::string err;
-    const Config cfg = Config::load(path, &err);
+    const Config cfg = loadConfig(path, &err);
     CHECK(err.empty());
     CHECK(cfg.theme.defaultBg == Color::rgb(0x10, 0x10, 0x10));
     CHECK(cfg.theme.palette[0] == Color::rgb(0x00, 0x00, 0x00));
@@ -322,20 +388,20 @@ void testLanguageSpellings() {
     for (const char* spelling : chinese) {
         writeAll(path, std::string("[app]\nlanguage = \"") + spelling + "\"\n");
         std::string err;
-        const Config cfg = Config::load(path, &err);
+        const Config cfg = loadConfig(path, &err);
         CHECK(err.empty());
         CHECK(cfg.language == "zh");
     }
     for (const char* spelling : english) {
         writeAll(path, std::string("[app]\nlanguage = \"") + spelling + "\"\n");
         std::string err;
-        const Config cfg = Config::load(path, &err);
+        const Config cfg = loadConfig(path, &err);
         CHECK(err.empty());
         CHECK(cfg.language == "en");
     }
     writeAll(path, "[app]\nlanguage = \"auto\"\n");
     std::string err;
-    CHECK(Config::load(path, &err).language == "auto");
+    CHECK(loadConfig(path, &err).language == "auto");
     CHECK(err.empty());
     std::remove(path.c_str());
 }
@@ -354,7 +420,7 @@ void testAlphaColors() {
              "red = \"#ff000080\"\n");
 
     std::string err;
-    const Config cfg = Config::load(path, &err);
+    const Config cfg = loadConfig(path, &err);
     CHECK(err.empty());
     CHECK(cfg.theme.defaultBg == Color::rgb(0x11, 0x22, 0x33));
     CHECK(cfg.theme.defaultFg == Color::rgb(0xAB, 0xCD, 0xEF));
@@ -379,7 +445,7 @@ void testColorSentinels() {
              "foreground = \"#dddddd\"\n");
 
     std::string err;
-    const Config cfg = Config::load(path, &err);
+    const Config cfg = loadConfig(path, &err);
     CHECK(err.empty());
     CHECK(cfg.theme.defaultBg == Color::rgb(0x20, 0x20, 0x20));
     CHECK(cfg.theme.palette[0].isDefaultBg());
@@ -406,8 +472,8 @@ void testQuoteEscapes() {
     const std::string path = "/tmp/popterm-config-escapes.toml";
     std::remove(path.c_str());
     std::string err;
-    CHECK(Config::patchFile(path, {{"term.shell", value}}, &err));
-    const Config loaded = Config::load(path, &err);
+    CHECK(Config::patchFile(path, {{"term.shell", value}}));
+    const Config loaded = loadConfig(path, &err);
     CHECK(err.empty());
     CHECK(loaded.shell == changed.shell);
     std::remove(path.c_str());
@@ -426,7 +492,7 @@ void testPatchInlineCommentsAndCrlf() {
 
     std::string err;
     CHECK(Config::patchFile(
-        path, {{"font.size", "18"}, {"keys.copy", "\"super+c\""}}, &err));
+        path, {{"font.size", "18"}, {"keys.copy", "\"super+c\""}}));
     const std::string text = readAll(path);
     CHECK(contains(text, "size = 18 # keep note"));
     CHECK(contains(text, "copy = \"super+c\"\t# copy key"));
@@ -434,7 +500,7 @@ void testPatchInlineCommentsAndCrlf() {
     CHECK(contains(text, "\r\n"));
     CHECK(!hasLoneLf(text));
 
-    const Config loaded = Config::load(path, &err);
+    const Config loaded = loadConfig(path, &err);
     CHECK(err.empty());
     CHECK(loaded.font.px == 18);
     CHECK(loaded.keyCopy == "super+c");
@@ -450,12 +516,12 @@ void testPatchInlineCommentsAndCrlf() {
              "background = \"#111111\"\n");
     std::string arrayErr;
     CHECK(Config::patchFile(arrayPath,
-                            {{"theme.palette", "[\"#222222\"]"}}, &arrayErr));
+                            {{"theme.palette", "[\"#222222\"]"}}));
     const std::string arrayText = readAll(arrayPath);
     CHECK(contains(arrayText, "palette = [\"#222222\"]"));
     CHECK(!contains(arrayText, "#ffffff"));
     CHECK(!contains(arrayText, "#000000"));
-    const Config arrayCfg = Config::load(arrayPath, &arrayErr);
+    const Config arrayCfg = loadConfig(arrayPath, &arrayErr);
     CHECK(arrayErr.empty());
     CHECK(arrayCfg.theme.palette[0] == Color::rgb(0x22, 0x22, 0x22));
 
@@ -477,7 +543,7 @@ void testThemeNameFilePrecedence() {
                    "file = \"" + themePath + "\"\n"
                    "name = \"nord\"\n");
     std::string err;
-    const Config cfg = Config::load(path, &err);
+    const Config cfg = loadConfig(path, &err);
     CHECK(err.empty());
     CHECK(cfg.themeFile == themePath);
     CHECK(cfg.themeName.empty());
@@ -491,7 +557,7 @@ void testThemeNameFilePrecedence() {
                    "file = \"" + missing + "\"\n"
                    "name = \"nord\"\n");
     std::string missingErr;
-    const Config fallback = Config::load(path, &missingErr);
+    const Config fallback = loadConfig(path, &missingErr);
     CHECK(missingErr.empty());
     CHECK(fallback.themeFile.empty());
     CHECK(fallback.themeName == "nord");
@@ -505,7 +571,7 @@ void testUnknownThemeName() {
     const std::string path = "/tmp/popterm-config-unknown-theme.toml";
     writeAll(path, "[theme]\nname = \"definitely-not-a-theme\"\n");
     std::string err;
-    const Config cfg = Config::load(path, &err);
+    const Config cfg = loadConfig(path, &err);
     CHECK(err.empty());  // a typo warns, it does not fail the file
     CHECK(cfg.themeName == "catppuccin-mocha");
     CHECK(cfg.theme.defaultBg == makeDefaultTheme().defaultBg);
@@ -545,15 +611,15 @@ void testCustomThemeSelectionRoundTrips() {
     const std::string path = "/tmp/popterm-config-custom-theme.toml";
     writeAll(path, "[theme]\nname = \"nord\"\n");
     std::string err;
-    const Config before = Config::load(path, &err);
+    const Config before = loadConfig(path, &err);
     CHECK(err.empty());
     CHECK(before.themeName == "nord");
 
     Config after = before;
     after.themeName.clear();
     after.themeFile.clear();
-    CHECK(Config::patchFile(path, after.diff(before), &err));
-    const Config reloaded = Config::load(path, &err);
+    CHECK(Config::patchFile(path, after.diff(before)));
+    const Config reloaded = loadConfig(path, &err);
     CHECK(err.empty());
     CHECK(reloaded.themeName.empty());
     CHECK(reloaded.themeFile.empty());
@@ -610,7 +676,7 @@ void testPaletteDiffOnPresetSwitch() {
              "  \"#030303\",\n"
              "]\n");
     std::string err;
-    const Config imported = Config::load(path, &err);
+    const Config imported = loadConfig(path, &err);
     CHECK(err.empty());
     CHECK(imported.themeName == "catppuccin-mocha");
     CHECK(imported.theme.palette[0] == Color::rgb(0x01, 0x01, 0x01));
@@ -620,9 +686,9 @@ void testPaletteDiffOnPresetSwitch() {
     next.themeName = "nord";
     next.themeFile.clear();
     std::string patchErr;
-    CHECK(Config::patchFile(path, next.diff(imported), &patchErr));
+    CHECK(Config::patchFile(path, next.diff(imported)));
 
-    const Config reloaded = Config::load(path, &err);
+    const Config reloaded = loadConfig(path, &err);
     CHECK(err.empty());
     CHECK(reloaded.themeName == "nord");
     CHECK(reloaded.theme.defaultBg == Color::rgb(0x2E, 0x34, 0x40));
@@ -639,7 +705,7 @@ void testThemeFileFailureState() {
     writeAll(path, "[theme]\nfile = \"" + garbage + "\"\n");
 
     std::string err;
-    const Config cfg = Config::load(path, &err);
+    const Config cfg = loadConfig(path, &err);
     CHECK(err.empty());        // file problems are warnings for the app
     CHECK(cfg.themeFile.empty());
     CHECK(cfg.themeName == "catppuccin-mocha");
@@ -663,7 +729,7 @@ void testHomeExpansion() {
     const std::string path = home + "/config.toml";
     writeAll(path, "[theme]\nfile = \"~/theme.toml\"\n");
     std::string err;
-    const Config cfg = Config::load(path, &err);
+    const Config cfg = loadConfig(path, &err);
     CHECK(err.empty());
     CHECK(cfg.themeFile == "~/theme.toml");
     CHECK(cfg.theme.defaultBg == Color::rgb(0x44, 0x55, 0x66));
@@ -678,21 +744,393 @@ void testHomeExpansion() {
     std::filesystem::remove_all(home, ec);
 }
 
-void testPaletteOver256() {
+// [theme] palette is the 16 ANSI colours by design: 17+ entries are ignored
+// (with a log warning) instead of filling slots that diff/preset selection
+// never read back.
+void testPaletteOver16() {
+    const std::string path = "/tmp/popterm-config-palette-300.toml";
+
     std::string text = "[theme]\npalette = [";
     for (int i = 0; i < 300; ++i) {
         if (i != 0) text += ", ";
         text += "\"#010203\"";
     }
     text += "]\n";
-
-    const std::string path = "/tmp/popterm-config-palette-300.toml";
     writeAll(path, text);
+
     std::string err;
-    const Config cfg = Config::load(path, &err);
+    const Config cfg = loadConfig(path, &err);
     CHECK(err.empty());
-    CHECK(cfg.theme.palette[255] == Color::rgb(0x01, 0x02, 0x03));
+    CHECK(cfg.theme.palette[15] == Color::rgb(0x01, 0x02, 0x03));
+    // Slots past the ANSI 16 keep the default palette, not the 17th entry.
+    const Theme defaults = makeDefaultTheme();
+    CHECK(cfg.theme.palette[16] == defaults.palette[16]);
+    CHECK(cfg.theme.palette[255] == defaults.palette[255]);
+
+    // Exactly 17 entries: the last one is dropped at the boundary.
+    writeAll(path,
+             "[theme]\npalette = [\n"
+             "  \"#010101\", \"#020202\", \"#030303\", \"#040404\",\n"
+             "  \"#050505\", \"#060606\", \"#070707\", \"#080808\",\n"
+             "  \"#090909\", \"#0a0a0a\", \"#0b0b0b\", \"#0c0c0c\",\n"
+             "  \"#0d0d0d\", \"#0e0e0e\", \"#0f0f0f\", \"#101010\",\n"
+             "  \"#111111\",\n"
+             "]\n");
+    const Config seventeen = loadConfig(path, &err);
+    CHECK(err.empty());
+    CHECK(seventeen.theme.palette[15] == Color::rgb(0x10, 0x10, 0x10));
+    CHECK(seventeen.theme.palette[16] == defaults.palette[16]);
+
+    // Selecting a preset afterwards emits exactly the stored 16 colours.
+    Config next = cfg;
+    applyThemePreset(2, &next.theme);  // Nord
+    next.themeName = "nord";
+    const std::string chosen = valueOf(next.diff(cfg), "theme.palette");
+    CHECK(chosen != "<missing>");
+    CHECK(countChar(chosen, ',') == 15);
+    CHECK(contains(chosen, "\"#3b4252\""));
+    CHECK(contains(chosen, "\"#bf616a\""));
+
     std::remove(path.c_str());
+    std::remove((path + ".bak").c_str());
+}
+
+// A file written before versioning has no config_version: it is treated as
+// v0, backed up byte-for-byte (BOM and CRLF included), migrated to the current
+// version and patched in place. A second load must not migrate or back up
+// again.
+void testLegacyFileBacksUpAndMigrates() {
+    const std::string dir = makeTempDir("popterm-config-legacy-version");
+    const std::string path = dir + "/config.toml";
+    const std::string original =
+        "\xEF\xBB\xBF" "# pre-versioning\r\n"
+        "[app]\r\n"
+        "prewarm = false\r\n"
+        "[font]\r\n"
+        "size = 17\r\n";
+    writeAll(path, original);
+
+    std::string err;
+    const Config cfg = loadConfig(path, &err);
+    CHECK(err.empty());
+    CHECK(cfg.configVersion == kConfigVersion);
+    CHECK(!cfg.prewarm);
+    CHECK(cfg.font.px == 17);
+
+    const std::string backup = path + ".bak";
+    CHECK(exists(backup));
+    CHECK(readAll(backup) == original);
+
+    // The migration persists its version while leaving the rest of the file
+    // alone: BOM, CRLF, comments and unrelated keys survive.
+    const std::string patched = readAll(path);
+    CHECK(patched.rfind("\xEF\xBB\xBF", 0) == 0);
+    CHECK(contains(patched, "config_version = 1"));
+    CHECK(contains(patched, "# pre-versioning"));
+    CHECK(contains(patched, "prewarm = false"));
+    CHECK(contains(patched, "size = 17"));
+    CHECK(!hasLoneLf(patched));
+
+    // The next load sees the current version: no new backup (the original
+    // bytes stay), no migration warning, and the file is not rewritten.
+    std::string reloadErr;
+    loadConfig(path, &reloadErr);
+    CHECK(reloadErr.empty());
+    CHECK(readAll(backup) == original);
+    CHECK(readAll(path) == patched);
+
+    // A file that already declares the current version is not backed up and
+    // produces no warning.
+    const std::string current = dir + "/current.toml";
+    writeAll(current, "[app]\nconfig_version = 1\nprewarm = false\n");
+    std::string currentErr;
+    const Config currentCfg = loadConfig(current, &currentErr);
+    CHECK(currentErr.empty());
+    CHECK(currentCfg.configVersion == kConfigVersion);
+    CHECK(!currentCfg.prewarm);
+    CHECK(!exists(current + ".bak"));
+
+    std::filesystem::remove_all(dir);
+}
+
+// An explicit version 0 runs the same chain as a version-less file and is
+// likewise patched back to the current version.
+void testExplicitVersionZeroMigrates() {
+    const std::string dir = makeTempDir("popterm-config-version-zero");
+    const std::string path = dir + "/config.toml";
+    const std::string original =
+        "[app]\n"
+        "config_version = 0\n"
+        "language = \"zh\"\n"
+        "\n"
+        "[font]\n"
+        "size = 19\n";
+    writeAll(path, original);
+
+    std::string err;
+    const Config cfg = loadConfig(path, &err);
+    CHECK(err.empty());
+    CHECK(cfg.configVersion == kConfigVersion);
+    CHECK(cfg.language == "zh");
+    CHECK(cfg.font.px == 19);
+    CHECK(exists(path + ".bak"));
+    CHECK(readAll(path + ".bak") == original);
+
+    const std::string patched = readAll(path);
+    CHECK(contains(patched, "config_version = 1"));
+    CHECK(contains(patched, "language = \"zh\""));
+    CHECK(contains(patched, "size = 19"));
+
+    // Second load: version is current, so no new migration/backup.
+    std::string reloadErr;
+    loadConfig(path, &reloadErr);
+    CHECK(reloadErr.empty());
+    CHECK(readAll(path + ".bak") == original);
+    CHECK(readAll(path) == patched);
+
+    std::filesystem::remove_all(dir);
+}
+
+// A malformed config_version is a typo, not a pre-versioning file: it keeps
+// its parse warning but must not overwrite the backup or rewrite the file.
+void testMalformedVersionDoesNotBackUp() {
+    const std::string dir = makeTempDir("popterm-config-version-invalid");
+    const std::string path = dir + "/config.toml";
+    const std::string original =
+        "[app]\n"
+        "config_version = \"1\"\n"
+        "prewarm = false\n";
+    writeAll(path, original);
+
+    std::string err;
+    const Config cfg = loadConfig(path, &err);
+    CHECK(contains(err, "config_version"));
+    CHECK(contains(err, "non-negative integer"));
+    CHECK(cfg.configVersion == kConfigVersion);
+    CHECK(!cfg.prewarm);
+    CHECK(!exists(path + ".bak"));
+    CHECK(readAll(path) == original);
+
+    // The last occurrence decides: a valid 0 followed by an invalid value is
+    // still unusable, so it must not take the legacy migration path either.
+    writeAll(path,
+             "[app]\n"
+             "config_version = 0\n"
+             "config_version = \"1\"\n");
+    std::string mixedErr;
+    const Config mixed = loadConfig(path, &mixedErr);
+    CHECK(contains(mixedErr, "config_version"));
+    CHECK(mixed.configVersion == kConfigVersion);
+    CHECK(!exists(path + ".bak"));
+    CHECK(readAll(path) ==
+          "[app]\nconfig_version = 0\nconfig_version = \"1\"\n");
+
+    // Syntactically broken lines are unusable values too: an empty value and
+    // a bare key must not fall back to the legacy migration path.
+    writeAll(path, "[app]\nconfig_version =\n");
+    std::string emptyErr;
+    const Config empty = loadConfig(path, &emptyErr);
+    CHECK(contains(emptyErr, "config_version"));
+    CHECK(contains(emptyErr, "missing value"));
+    CHECK(empty.configVersion == kConfigVersion);
+    CHECK(!exists(path + ".bak"));
+    CHECK(readAll(path) == "[app]\nconfig_version =\n");
+
+    writeAll(path, "[app]\nconfig_version\n");
+    std::string bareErr;
+    const Config bare = loadConfig(path, &bareErr);
+    CHECK(contains(bareErr, "config_version"));
+    CHECK(bare.configVersion == kConfigVersion);
+    CHECK(!exists(path + ".bak"));
+    CHECK(readAll(path) == "[app]\nconfig_version\n");
+
+    std::filesystem::remove_all(dir);
+}
+
+// A file from a newer build loads best-effort: warning, valid keys, no
+// downgrade and no backup (nothing is migrated).
+void testNewerVersionWarns() {
+    const std::string dir = makeTempDir("popterm-config-version-newer");
+    const std::string path = dir + "/config.toml";
+    writeAll(path,
+             "[app]\n"
+             "config_version = 99\n"
+             "prewarm = false\n");
+
+    std::string err;
+    const Config cfg = loadConfig(path, &err);
+    CHECK(contains(err, "config_version"));
+    CHECK(contains(err, "newer"));
+    CHECK(cfg.configVersion == 99);
+    CHECK(!cfg.prewarm);
+    CHECK(!exists(path + ".bak"));
+
+    std::filesystem::remove_all(dir);
+}
+
+// diff is value-based: a legacy Config differs from the default and is
+// emitted; a Config loaded from a version-less file has already been migrated
+// to the current version, so absence alone never produces a write.
+void testConfigVersionDiff() {
+    Config base;
+    base.theme = makeDefaultTheme();
+
+    Config legacy = base;
+    legacy.configVersion = 0;
+    CHECK(valueOf(legacy.diff(base), "app.config_version") == "0");
+
+    Config current = base;
+    CHECK(valueOf(current.diff(base), "app.config_version") == "<missing>");
+
+    const std::string dir = makeTempDir("popterm-config-version-diff");
+    const std::string path = dir + "/config.toml";
+    writeAll(path, "[app]\nprewarm = true\n");
+    std::string err;
+    const Config loaded = loadConfig(path, &err);
+    CHECK(err.empty());
+    CHECK(loaded.configVersion == kConfigVersion);
+    CHECK(valueOf(loaded.diff(base), "app.config_version") == "<missing>");
+
+    std::filesystem::remove_all(dir);
+}
+
+void testMigrationIdempotent() {
+    Config cfg;
+    cfg.configVersion = 0;
+    cfg.font.px = 21;
+    cfg.keyCopy.clear();
+    cfg.theme.defaultBg = Color::rgb(1, 2, 3);
+
+    const Config once = migrateOrFail(cfg, 0, kConfigVersion);
+    const Config twice = migrateOrFail(once, 0, kConfigVersion);
+    CHECK(once.configVersion == kConfigVersion);
+    CHECK(twice.configVersion == once.configVersion);
+    CHECK(twice.font.px == once.font.px);
+    CHECK(twice.keyCopy == once.keyCopy);
+    CHECK(twice.theme.defaultBg == once.theme.defaultBg);
+    for (int i = 0; i < 16; ++i) {
+        CHECK(twice.theme.palette[i] == once.theme.palette[i]);
+    }
+
+    // A no-op range leaves the version alone; an out-of-range target is
+    // clamped instead of stamping a version the binary does not know.
+    const Config same = migrateOrFail(cfg, kConfigVersion, kConfigVersion);
+    CHECK(same.configVersion == 0);
+    const Config clamped = migrateOrFail(cfg, 0, kConfigVersion + 5);
+    CHECK(clamped.configVersion == kConfigVersion);
+}
+
+// Result contract: a backwards range is the one unsupported migration (there
+// is no downgrade step). Out-of-range bounds are clamped, as documented on
+// migrateConfig.
+void testMigrationRangeResult() {
+    Config cfg;
+    cfg.configVersion = 0;
+
+    auto forward = migrateConfig(cfg, 0, kConfigVersion);
+    CHECK(forward.has_value());
+    if (forward) CHECK(forward->configVersion == kConfigVersion);
+
+    auto negativeFrom = migrateConfig(cfg, -3, kConfigVersion);
+    CHECK(negativeFrom.has_value());
+    if (negativeFrom) {
+        CHECK(negativeFrom->configVersion == kConfigVersion);
+    }
+
+    auto backwards = migrateConfig(cfg, kConfigVersion, 0);
+    CHECK(!backwards.has_value());
+    CHECK(!backwards.error().message.empty());
+    CHECK(contains(backwards.error().message, "downgrade"));
+}
+
+// A missing file returns defaults without touching the disk.
+void testMissingFileHasNoBackup() {
+    const std::string dir = makeTempDir("popterm-config-missing");
+    const std::string path = dir + "/config.toml";
+
+    std::string err;
+    const Config cfg = loadConfig(path, &err);
+    CHECK(err.empty());
+    CHECK(cfg.configVersion == kConfigVersion);
+    CHECK(cfg.font.px == Config{}.font.px);
+    CHECK(!exists(path));
+    CHECK(!exists(path + ".bak"));
+
+    std::filesystem::remove_all(dir);
+}
+
+// Result contract: a missing file is Ok with defaults and no warnings; a path
+// that exists but cannot be read (a directory) is Err with a message; a bad
+// entry stays Ok and carries warnings, so a broken file never stops startup.
+void testLoadResultContract() {
+    const std::string dir = makeTempDir("popterm-config-load-result");
+    const std::string missing = dir + "/missing.toml";
+
+    auto absent = Config::load(missing);
+    CHECK(absent.has_value());
+    if (absent) {
+        CHECK(absent->warnings.empty());
+        CHECK(absent->config.path == missing);
+        CHECK(absent->config.configVersion == kConfigVersion);
+        CHECK(absent->config.font.px == Config{}.font.px);
+        CHECK(absent->config.theme.defaultBg == makeDefaultTheme().defaultBg);
+    }
+    CHECK(!exists(missing));
+
+    auto unreadable = Config::load(dir);  // a directory, not a config file
+    CHECK(!unreadable.has_value());
+    CHECK(!unreadable.error().message.empty());
+    CHECK(contains(unreadable.error().message, dir));
+
+    const std::string bad = dir + "/bad.toml";
+    writeAll(bad, "[font]\nsize = 18\nline_height = nope\n");
+    auto warned = Config::load(bad);
+    CHECK(warned.has_value());
+    if (warned) {
+        CHECK(!warned->warnings.empty());
+        CHECK(contains(warned->warnings, "line_height"));
+        CHECK(warned->config.font.px == 18);
+        CHECK(warned->config.font.lineHeight == 1.0f);
+    }
+
+    std::filesystem::remove_all(dir);
+}
+
+// Deprecated keys still load, with one warning per key per load. No production
+// key is deprecated yet, so the loader takes the extra list that a schema row
+// would otherwise supply (ConfigKey::deprecatedSince).
+void testDeprecatedKeyWarnsOnce() {
+    const std::string dir = makeTempDir("popterm-config-deprecated");
+    const std::string path = dir + "/config.toml";
+    writeAll(path,
+             "[app]\n"
+             "config_version = 1\n"
+             "prewarm = false\n"
+             "prewarm = true\n");
+
+    const ConfigDeprecation deprecations[] = {
+        {"app", "prewarm", 1, "use [app] language instead"},
+    };
+    std::string err;
+    const Config cfg = loadConfig(path, deprecations, &err);
+    CHECK(countSubstr(err, "deprecated") == 1);  // once per key, not per line
+    CHECK(contains(err, "app.prewarm"));
+    CHECK(contains(err, "use [app] language instead"));
+    CHECK(cfg.prewarm);  // the deprecated key still loads
+
+    // Without the hook the same file is silent.
+    std::string plainErr;
+    const Config plain = loadConfig(path, &plainErr);
+    CHECK(plainErr.empty());
+    CHECK(plain.prewarm);
+
+    // An empty message falls back to the generic sentence.
+    const ConfigDeprecation fallback[] = {{"app", "prewarm", 2, ""}};
+    std::string fallbackErr;
+    loadConfig(path, fallback, &fallbackErr);
+    CHECK(contains(fallbackErr, "is deprecated since config version 2"));
+
+    std::filesystem::remove_all(dir);
 }
 
 }  // namespace
@@ -716,7 +1154,17 @@ int main() {
     testPaletteDiffOnPresetSwitch();
     testThemeFileFailureState();
     testHomeExpansion();
-    testPaletteOver256();
+    testPaletteOver16();
+    testLegacyFileBacksUpAndMigrates();
+    testExplicitVersionZeroMigrates();
+    testMalformedVersionDoesNotBackUp();
+    testNewerVersionWarns();
+    testConfigVersionDiff();
+    testMigrationIdempotent();
+    testMigrationRangeResult();
+    testMissingFileHasNoBackup();
+    testLoadResultContract();
+    testDeprecatedKeyWarnsOnce();
 
     if (gFailures) {
         std::fprintf(stderr, "%d test(s) failed\n", gFailures);

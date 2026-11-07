@@ -1,0 +1,297 @@
+// Interaction state machine for the popup: which layer owns a pointer event.
+//
+// App owns SDL and turns events into the normalized structs below, together
+// with the current tab-strip layout. The router applies the ownership rules
+// once (strip -> menu -> scrollbar/selection drag -> terminal) and returns
+// actions for App to execute. Keeping the state here makes "one click, one
+// owner" rules testable without a window, and keeps App from re-deriving them
+// per branch.
+#pragma once
+
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <vector>
+
+#include "core/Hotkey.h"
+#include "core/Scrollbar.h"
+#include "core/TabBarLayout.h"
+#include "core/UrlDetect.h"
+
+namespace pt {
+
+// Button numbers match the terminal mouse protocol: 1 left, 2 middle, 3
+// right. Higher values are extra buttons and are only forwarded.
+inline constexpr int kMouseLeft = 1;
+inline constexpr int kMouseMiddle = 2;
+inline constexpr int kMouseRight = 3;
+
+// Key bindings App parsed from the config. The router matches them in a fixed
+// order so one chord can only ever trigger one action.
+struct InputBindings {
+    HotkeySpec scrollUp;
+    HotkeySpec scrollDown;
+    HotkeySpec pageUp;
+    HotkeySpec pageDown;
+    HotkeySpec scrollTop;
+    HotkeySpec scrollBottom;
+    HotkeySpec copy;
+    HotkeySpec paste;
+    HotkeySpec settings;
+    HotkeySpec search;
+    HotkeySpec newTab;
+    HotkeySpec closeTab;
+    HotkeySpec nextTab;
+    HotkeySpec prevTab;
+};
+
+// Everything App knows about the context-menu panel. Width and height depend
+// on the localized labels and the font, so App computes the inputs; the router
+// fits the panel to the viewport and hit-tests it.
+struct MenuMetrics {
+    int cellWidth = 1;
+    int cellHeight = 1;
+    int widestLabelPx = 0;
+    int viewportWidth = 0;
+    int viewportHeight = 0;
+};
+
+struct MenuGeometry {
+    int x = 0;
+    int y = 0;
+    int w = 0;
+    int h = 0;
+    int itemHeight = 0;
+};
+
+struct PointerMove {
+    float x = 0.0f;
+    float y = 0.0f;
+    int cellX = 0;
+    int cellY = 0;
+    uint16_t mods = 0;  // forwarded to the terminal verbatim
+};
+
+struct PointerButtonInput {
+    float x = 0.0f;
+    float y = 0.0f;
+    int cellX = 0;
+    int cellY = 0;
+    int button = kMouseLeft;
+    bool down = false;
+    bool shift = false;
+    uint16_t mods = 0;  // forwarded to the terminal verbatim
+    uint64_t timeMs = 0;
+};
+
+struct WheelInput {
+    float x = 0.0f;
+    float y = 0.0f;
+    float deltaY = 0.0f;
+    bool shift = false;
+    uint16_t mods = 0;
+};
+
+struct KeyInput {
+    uint32_t key = 0;   // SDL_Keycode
+    uint16_t mods = 0;  // SDL_KMOD_* bits
+    bool repeat = false;
+    bool escape = false;
+};
+
+// The world an event lands in. The tab strip is laid out by App (it owns the
+// tab list and the font metrics) and passed in for hit-testing.
+struct PointerScene {
+    const TabBarOverlay* tabBar = nullptr;
+    MenuMetrics menu;
+    bool windowVisible = true;  // false while the show/hide animation runs
+    bool hasTabs = false;
+    bool mouseReporting = false;
+    bool alternateScreen = false;
+    // URL under the pointer, or nullptr when the pointer is over UI chrome or
+    // not over a link. App computes it because the grid layout and the row
+    // contents belong to it; the router only decides whether a modified click
+    // opens it.
+    const UrlSpan* link = nullptr;
+    // Scrollback scrollbar, or nullopt when the bar is hidden (no history, the
+    // alternate screen, or the show/hide animation). App builds the metrics
+    // from the engine and the grid; the router hit-tests the track/thumb and
+    // owns the drag.
+    std::optional<ScrollbarMetrics> scrollbar;
+};
+
+enum class InputActionType {
+    None,
+    Consume,             // event swallowed; no other effect
+    MarkDirty,           // visible state changed; repaint
+    ScrollTabs,          // delta (pixels, positive scrolls the row right)
+    ActivateTab,         // tabId
+    CloseTab,            // tabId (0 = active tab)
+    NewTab,
+    OpenSettings,
+    OpenSearch,
+    SearchNext,       // Enter while the search field owns the keyboard
+    SearchPrev,       // Shift+Enter
+    SearchBackspace,  // delete one UTF-8 codepoint from the query
+    SearchClose,      // Escape (or the search chord) closes the field
+    OpenContextMenu,  // x, y (logical points)
+    CloseContextMenu,
+    MenuCopy,
+    MenuPaste,
+    MenuSettings,
+    MenuHoverChanged,    // item
+    OpenUrl,             // url: Cmd/Ctrl+click on a hovered link
+    SelectionStart,      // x, y (cells), clicks
+    SelectionUpdate,     // x, y (cells)
+    SelectionFinish,     // x, y (cells), clicks, updateEnd
+    ClearSelection,
+    Copy,
+    Paste,
+    NextTab,
+    PrevTab,
+    ForwardMouseMove,    // x, y (cells), mods
+    ForwardMouseButton,  // button, down, mods
+    ForwardMouseWheel,   // steps, mods
+    AlternateScroll,     // steps (Up/Down keys to the application)
+    ForwardKey,          // key, mods
+    ScrollLines,         // lines (positive scrolls up/back)
+    ScrollbarDrag,       // offset: target scroll offset (lines above live)
+    ScrollUp,
+    ScrollDown,
+    ScrollTop,
+    ScrollBottom,
+    PageUp,
+    PageDown,
+};
+
+struct InputAction {
+    InputActionType type = InputActionType::None;
+    int tabId = 0;
+    int item = -1;
+    int x = 0;  // logical points for the menu, cells for selection/mouse
+    int y = 0;
+    int clicks = 0;
+    int lines = 0;
+    int offset = 0;  // ScrollbarDrag: target scroll offset
+    int steps = 0;
+    int delta = 0;  // ScrollTabs: horizontal pixels
+    int button = 0;
+    uint32_t key = 0;
+    uint16_t mods = 0;
+    bool down = false;
+    bool updateEnd = false;
+    std::string url;  // OpenUrl: detected URL text (normalise at open time)
+};
+
+using InputActions = std::vector<InputAction>;
+
+// The platform's link-opening modifier: Cmd+click on macOS, Ctrl+click
+// elsewhere. App feeds the SDL_KMOD_* bits from the event; tests build the
+// same bits through openLinkModifierMask().
+uint16_t openLinkModifierMask();
+bool openLinkModifier(uint16_t mods);
+
+class InputRouter {
+public:
+    InputActions pointerMove(const PointerMove& in, const PointerScene& scene);
+    InputActions pointerDown(const PointerButtonInput& in,
+                             const PointerScene& scene);
+    InputActions pointerUp(const PointerButtonInput& in,
+                           const PointerScene& scene);
+    InputActions wheel(const WheelInput& in, const PointerScene& scene);
+    // hasTabs mirrors App's "no live session" state: settings/new-tab/close
+    // chords still work there, terminal bindings and key forwarding do not.
+    // searchOpen makes the search field own the keyboard: Enter/Shift+Enter,
+    // Backspace and Escape become search actions and every other key is
+    // swallowed instead of reaching the shell.
+    InputActions keyDown(const KeyInput& in, const InputBindings& bindings,
+                         bool hasTabs, bool searchOpen = false);
+
+    // Layout/render queries. App calls layoutContextMenu() before drawing so
+    // a language or font change cannot leave the panel's hit area stale.
+    void layoutContextMenu(const MenuMetrics& metrics);
+    MenuGeometry menuGeometry() const;
+    bool menuOpen() const { return menuOpen_; }
+    int menuHover() const { return menuHover_; }
+
+    int hoveredTabId() const { return hoveredTabId_; }
+    int hoveredCloseId() const { return hoveredCloseId_; }
+    bool hoverPlus() const { return hoverPlus_; }
+    bool hoverGear() const { return hoverGear_; }
+    bool scrollbarHovered() const { return scrollbarHovered_; }
+    bool scrollbarDragging() const { return scrollbarDragging_; }
+    int clickCount() const { return clickCount_; }
+
+    // External state changes (tab switched/closed, window hidden, config
+    // applied). Each returns true when visible state changed, so the caller
+    // knows to repaint.
+    bool clearTabBarHover();
+    // The bar can disappear under a stationary pointer (history cleared, alt
+    // screen entered, window hidden); drop the hover so it cannot stick.
+    bool clearScrollbarHover();
+    bool closeContextMenu();
+    void clearTabBarPress() { tabBarPressConsumed_ = false; }
+    void resetClickState();
+    void cancelSelectionDrag() { selDragging_ = false; }
+
+private:
+    bool updateTabBarHover(const TabBarOverlay& bar, float x, float y,
+                           bool windowVisible);
+    bool tabBarDown(const PointerButtonInput& in, const PointerScene& scene,
+                    InputActions& actions);
+    bool tabBarUp(const PointerButtonInput& in, const PointerScene& scene);
+    // Scrollbar press/drag helpers. A press on the track/thumb owns the
+    // pointer until release, like a selection drag.
+    bool scrollbarDown(const PointerButtonInput& in,
+                       const PointerScene& scene, InputActions& actions);
+    bool scrollbarMove(const PointerMove& in, const PointerScene& scene,
+                       InputActions& actions);
+    int menuItemAt(float x, float y) const;
+    void openContextMenuAt(float x, float y, const MenuMetrics& metrics);
+
+    // Tab strip. Ids are 0 = none so layoutTabBar can take them directly.
+    int hoveredTabId_ = 0;
+    int hoveredCloseId_ = 0;
+    bool hoverPlus_ = false;
+    bool hoverGear_ = false;
+    // A press on the strip owns its release even if the pointer wanders off.
+    bool tabBarPressConsumed_ = false;
+
+    // Inline context menu. Geometry is in window points.
+    bool menuOpen_ = false;
+    int menuX_ = 0;
+    int menuY_ = 0;
+    int menuW_ = 0;
+    int menuH_ = 0;
+    int menuItemH_ = 0;
+    int menuHover_ = -1;
+    // The up that follows a menu click belongs to the menu, not the grid.
+    bool menuClickConsumed_ = false;
+    // The up that follows a Cmd/Ctrl+click on a link belongs to the link.
+    bool linkPressConsumed_ = false;
+
+    // Click counting and drag ownership. Only a single click drags; a word or
+    // line selection (clicks >= 2) is fixed at the press.
+    int clickCount_ = 0;
+    int lastClickX_ = -1;
+    int lastClickY_ = -1;
+    uint64_t lastClickMs_ = 0;
+    bool selDragging_ = false;
+    int dragCellX_ = 0;
+    int dragCellY_ = 0;
+    int pressCellX_ = 0;
+    int pressCellY_ = 0;
+
+    // Scrollbar. The grab point is the press y minus the thumb top (or half
+    // the thumb for a track click), so dragging keeps the handle under the
+    // pointer instead of snapping it to the cursor.
+    bool scrollbarHovered_ = false;
+    bool scrollbarDragging_ = false;
+    // A non-left press consumed on the bar owns its release too, so a
+    // mouse-reporting application never sees a half click. 0 = none.
+    int scrollbarPressButton_ = 0;
+    int scrollbarGrab_ = 0;
+    int scrollbarDragOffset_ = 0;  // last target emitted for this drag
+};
+
+}  // namespace pt

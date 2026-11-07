@@ -8,8 +8,10 @@
 #include <cstddef>
 #include <functional>
 #include <memory>
+#include <span>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "core/Types.h"
 #include "term/ScreenView.h"
@@ -53,6 +55,11 @@ public:
     // Bracketed-paste aware paste.
     void sendPaste(std::string_view text);
 
+    // Cell metrics used to size kitty/sixel images in cells. The application
+    // calls this after the renderer knows the font metrics; the defaults
+    // (8x16) keep the engine usable before that.
+    void setCellPixelSize(int width, int height);
+
     const TermModes& modes() const;
 
     // Window title set through OSC 0/2; empty until the application sets one.
@@ -65,14 +72,22 @@ public:
     int cols() const override;
     int rows() const override;
     Cell cell(int x, int y) const override;
+    std::span<const uint32_t> cellCluster(int x, int y) const override;
+    std::span<const Cell> row(int y) const override;
+    std::span<const GraphicPlacement> graphics() const override;
+    const GraphicImage* graphic(uint32_t id) const override;
+    uint64_t graphicsEpoch() const override;
     CursorState cursor() const override;
     int historyLines() const override;
     int scrollOffset() const override;
     void scrollUp(int lines) override;
     void scrollDown(int lines) override;
     void scrollToBottom() override;
+    void setScrollOffset(int offset) override;
     bool rowWrapped(int y) const override;
     std::string toUtf8(int x0, int y0, int x1, int y1) const override;
+    std::vector<SearchMatch> search(std::string_view query) const override;
+    void revealRow(int absoluteRow) override;
     bool rowDirty(int y) const override;
     bool anyDirty() const override;
     void clearDamage() override;

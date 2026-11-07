@@ -1,0 +1,577 @@
+// Config schema + shared TOML scanner.
+//
+// These checks are table-driven: adding a key to ConfigSchema.h must make the
+// round-trip, invalid-value and defaults tests cover it without editing this
+// file.
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <fstream>
+#include <iterator>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+#include "app/Config.h"
+#include "app/ConfigSchema.h"
+#include "core/Toml.h"
+
+using namespace pt;
+
+namespace {
+
+int gFailures = 0;
+
+#define CHECK(cond)                                                     \
+    do {                                                                \
+        if (!(cond)) {                                                  \
+            std::fprintf(stderr, "%s:%d: CHECK failed: %s\n", __FILE__, \
+                         __LINE__, #cond);                              \
+            ++gFailures;                                                \
+        }                                                               \
+    } while (0)
+
+void writeAll(const std::string& path, const std::string& text) {
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    out << text;
+}
+
+bool contains(const std::string& haystack, const std::string& needle) {
+    return haystack.find(needle) != std::string::npos;
+}
+
+// Config::load returns Result<ConfigLoadResult>; this keeps the table-driven
+// tests reading a Config and turns an unexpected failure into a test failure.
+Config loadConfig(const std::string& path, std::string* warnings = nullptr) {
+    auto loaded = Config::load(path);
+    if (!loaded) {
+        std::fprintf(stderr, "Config::load(%s) failed: %s\n", path.c_str(),
+                     loaded.error().message.c_str());
+        ++gFailures;
+        return Config{};
+    }
+    if (warnings) *warnings = loaded->warnings;
+    return std::move(loaded->config);
+}
+
+bool hasKey(const std::vector<std::pair<std::string, std::string>>& updates,
+            const std::string& key) {
+    for (const auto& [name, value] : updates) {
+        if (name == key) return true;
+    }
+    return false;
+}
+
+std::string quote(const std::string& text) {
+    std::string out = "\"";
+    for (char c : text) {
+        if (c == '"' || c == '\\') out.push_back('\\');
+        out.push_back(c);
+    }
+    out.push_back('"');
+    return out;
+}
+
+// A valid, non-default TOML value for one descriptor. Used to perturb exactly
+// one field before the diff -> patch -> load round-trip.
+std::string validRaw(const ConfigKey& key) {
+    switch (key.kind) {
+        case ConfigValueKind::String:
+            if (key.special == ConfigSpecial::ThemeName) return "\"nord\"";
+            if (key.special == ConfigSpecial::Language) return "\"zh\"";
+            return "\"schema-test\"";
+        case ConfigValueKind::Int: {
+            const long long value = static_cast<long long>(
+                (key.minValue + key.maxValue) / 2.0);
+            return std::to_string(value);
+        }
+        case ConfigValueKind::Float: {
+            char buf[32];
+            std::snprintf(buf, sizeof(buf), "%g",
+                          (key.minValue + key.maxValue) / 2.0);
+            return buf;
+        }
+        case ConfigValueKind::Bool:
+            return key.defaultValueText() == "true" ? "false" : "true";
+        case ConfigValueKind::Enum: {
+            const int current = key.enumGet(defaultConfig());
+            for (int i = 0; i < key.enumCount; ++i) {
+                if (key.enumValues[i].value != current) {
+                    return quote(key.enumValues[i].name);
+                }
+            }
+            return quote(key.enumValues[0].name);
+        }
+        case ConfigValueKind::Color:
+            return "\"#123456\"";
+        case ConfigValueKind::ColorArray: {
+            std::string out = "[";
+            for (int i = 0; i < 16; ++i) {
+                if (i != 0) out += ", ";
+                char color[16];
+                std::snprintf(color, sizeof(color), "\"#%02x2030\"",
+                              static_cast<unsigned>(0x10 + i));
+                out += color;
+            }
+            out += "]";
+            return out;
+        }
+    }
+    std::unreachable();
+}
+
+std::string invalidRaw(const ConfigKey& key) {
+    switch (key.kind) {
+        case ConfigValueKind::String:
+            return "123";  // not quoted
+        case ConfigValueKind::Int:
+            return "not-an-int";
+        case ConfigValueKind::Float:
+            return "not-a-number";
+        case ConfigValueKind::Bool:
+            return "maybe";
+        case ConfigValueKind::Enum:
+            return "\"not-a-choice\"";
+        case ConfigValueKind::Color:
+            return "\"#zzzzzz\"";
+        case ConfigValueKind::ColorArray:
+            return "[\"#ffffff\", \"not-a-colour\"]";
+    }
+    std::unreachable();
+}
+
+Config changedFor(const Config& base, const ConfigKey& key,
+                  const std::string& themePath) {
+    Config changed = base;
+    if (key.special == ConfigSpecial::ThemeFile) {
+        changed.themeFile = themePath;
+        return changed;
+    }
+    std::string err;
+    if (!applyConfigValue(changed, key, validRaw(key), false, &err)) {
+        std::fprintf(stderr, "applyConfigValue(%s): %s\n",
+                     configKeyName(key).c_str(), err.c_str());
+        ++gFailures;
+    }
+    return changed;
+}
+
+void testTableShape() {
+    const auto keys = configKeys();
+    CHECK(std::size(keys) == 71);
+    for (std::size_t i = 0; i < keys.size(); ++i) {
+        CHECK(keys[i].section != nullptr && *keys[i].section != '\0');
+        CHECK(keys[i].key != nullptr && *keys[i].key != '\0');
+        const std::string name = configKeyName(keys[i]);
+        CHECK(findConfigKey(name) == &keys[i]);
+        CHECK(findConfigKey(keys[i].section, keys[i].key) == &keys[i]);
+        CHECK(!keys[i].defaultValueText().empty());
+
+        // Names are unique: patchFile/section lookup depends on it.
+        for (std::size_t j = 0; j < i; ++j) {
+            if (configKeyName(keys[j]) == name) {
+                std::fprintf(stderr, "duplicate config key %s\n",
+                             name.c_str());
+                ++gFailures;
+            }
+        }
+    }
+
+    // The schema version is a real, loadable key, but compatibility metadata
+    // rather than a setting: hidden from the panel and defaulting to the
+    // current version.
+    const ConfigKey* version = findConfigKey("app", "config_version");
+    CHECK(version != nullptr);
+    if (version) {
+        CHECK(version->kind == ConfigValueKind::Int);
+        CHECK(version->defaultValueText() == "1");
+        CHECK(version->widget == SettingsWidget::None);
+        CHECK(version->tab == SettingsTab::None);
+        CHECK(version->emitInDiff);
+        CHECK(version->deprecatedSince == 0);
+    }
+}
+
+// Every descriptor round-trips through diff -> patchFile -> load.
+void testRoundTrips() {
+    const std::string themePath = "/tmp/popterm-schema-theme.toml";
+    writeAll(themePath,
+             "[colors.primary]\n"
+             "background = \"#123456\"\n"
+             "foreground = \"#abcdef\"\n");
+    const std::string path = "/tmp/popterm-schema-roundtrip.toml";
+    const ConfigKey* const versionKey = findConfigKey("app", "config_version");
+    CHECK(versionKey != nullptr);
+
+    for (const ConfigKey& key : configKeys()) {
+        // app.config_version is compatibility metadata, not a setting: a value
+        // above kConfigVersion warns and a legacy 0 is migrated on load, so it
+        // has no plain diff/patch round-trip. test_config.cpp covers it.
+        if (&key == versionKey) continue;
+
+        Config base;
+        base.theme = makeDefaultTheme();
+        const Config changed = changedFor(base, key, themePath);
+        const std::string name = configKeyName(key);
+
+        if (!key.emitInDiff) {
+            // Load-only alias: [colors.*] blocks are not emitted by diff, so
+            // exercise the descriptor's own spelling instead.
+            writeAll(path, "[" + std::string(key.section) + "]\n" + key.key +
+                               " = " + validRaw(key) + "\n");
+            std::string err;
+            const Config loaded = loadConfig(path, &err);
+            if (!err.empty()) {
+                std::fprintf(stderr, "%s: alias load: %s\n", name.c_str(),
+                             err.c_str());
+                ++gFailures;
+            }
+            CHECK(configValueEquals(loaded, changed, key));
+            continue;
+        }
+
+        const auto updates = changed.diff(base);
+        if (!hasKey(updates, name)) {
+            std::fprintf(stderr, "%s: missing from diff\n", name.c_str());
+            ++gFailures;
+            continue;
+        }
+
+        std::remove(path.c_str());
+        std::string err;
+        auto patchResult = Config::patchFile(path, updates);
+        const bool patched = patchResult.has_value();
+        CHECK(patched);
+        if (!patched) {
+            std::fprintf(stderr, "%s: patch: %s\n", name.c_str(),
+                         patchResult.error().message.c_str());
+            continue;
+        }
+        const Config loaded = loadConfig(path, &err);
+        if (!err.empty()) {
+            std::fprintf(stderr, "%s: reload: %s\n", name.c_str(),
+                         err.c_str());
+            ++gFailures;
+        }
+        CHECK(configValueEquals(loaded, changed, key));
+    }
+
+    std::remove(path.c_str());
+    std::remove((path + ".bak").c_str());
+    std::remove(themePath.c_str());
+}
+
+// Defaults are one object (Config{}), never a second list of literals.
+void testDefaults() {
+    const Config& defaults = defaultConfig();
+    const Config blank{};
+    for (const ConfigKey& key : configKeys()) {
+        CHECK(configValueEquals(defaults, blank, key));
+    }
+
+    // The default of every key is itself loadable and reproduces the value.
+    for (const ConfigKey& key : configKeys()) {
+        if (key.kind == ConfigValueKind::ColorArray || !key.emitInDiff) {
+            // Config{} has no cube and its palette slots are symbolic zeroes;
+            // load() derives the real palette from makeDefaultTheme(). The
+            // [colors.*] aliases target those symbolic slots, so their text
+            // form is not a lossless default either.
+            continue;
+        }
+        Config cfg = defaultConfig();
+        std::string err;
+        const bool ok =
+            applyConfigValue(cfg, key, key.defaultValueText(), false, &err);
+        CHECK(ok);
+        if (!ok) {
+            std::fprintf(stderr, "%s default load: %s\n",
+                         configKeyName(key).c_str(), err.c_str());
+        }
+        CHECK(configValueEquals(cfg, defaultConfig(), key));
+    }
+
+    CHECK(defaultConfig().font.px == Config{}.font.px);
+    CHECK(defaultConfig().window.widthPx == Config{}.window.widthPx);
+    CHECK(defaultConfig().keyCopy == Config{}.keyCopy);
+#if defined(__APPLE__)
+    CHECK(defaultConfig().keySearch == "super+f");
+#else
+    CHECK(defaultConfig().keySearch == "ctrl+shift+f");
+#endif
+    CHECK(defaultConfig().themeName == "catppuccin-mocha");
+    CHECK(findConfigKey("font.size")->defaultValueText() == "14");
+    CHECK(findConfigKey("window.width")->defaultValueText() == "960");
+    CHECK(findConfigKey("term.bell")->defaultValueText() == "\"visual\"");
+}
+
+// An invalid value for each kind reports an error and leaves the default.
+void testInvalidValues() {
+    const std::string path = "/tmp/popterm-schema-invalid.toml";
+    const Config baseline = loadConfig("", nullptr);
+
+    for (const ConfigKey& key : configKeys()) {
+        const std::string name = configKeyName(key);
+        writeAll(path, "[" + std::string(key.section) + "]\n" + key.key +
+                           " = " + invalidRaw(key) + "\n");
+        std::string err;
+        const Config loaded = loadConfig(path, &err);
+        if (err.empty()) {
+            std::fprintf(stderr, "%s: expected an error\n", name.c_str());
+            ++gFailures;
+        }
+        if (!contains(err, name)) {
+            std::fprintf(stderr, "%s: error lacks key name: %s\n",
+                         name.c_str(), err.c_str());
+            ++gFailures;
+        }
+        CHECK(configValueEquals(loaded, baseline, key));
+    }
+
+    std::remove(path.c_str());
+    std::remove((path + ".bak").c_str());
+}
+
+// Every editable member must be reachable by a descriptor. The simple member
+// pointers are checked at compile time in ConfigSchema.cpp; enum hooks,
+// colours and the palette need runtime checks.
+void testCompleteness() {
+    Config base;
+    base.theme = makeDefaultTheme();
+
+    auto diffHas = [&base](const char* name, auto mutate) {
+        Config changed = base;
+        mutate(changed);
+        const auto diff = changed.diff(base);
+        if (!hasKey(diff, name)) {
+            std::fprintf(stderr, "member not reachable: %s\n", name);
+            ++gFailures;
+        }
+    };
+
+    diffHas("window.placement",
+            [](Config& c) { c.window.placement = PlacementMode::Center; });
+    diffHas("window.ease",
+            [](Config& c) { c.window.animation.ease = Ease::OutBack; });
+    diffHas("term.cursor_style", [](Config& c) { c.cursorShape = 3; });
+    diffHas("term.bell", [](Config& c) { c.bell = BellMode::Audible; });
+    diffHas("theme.background",
+            [](Config& c) { c.theme.defaultBg = Color::rgb(1, 2, 3); });
+    diffHas("theme.foreground",
+            [](Config& c) { c.theme.defaultFg = Color::rgb(1, 2, 3); });
+    diffHas("theme.cursor",
+            [](Config& c) { c.theme.cursor = Color::rgb(1, 2, 3); });
+    diffHas("theme.selection",
+            [](Config& c) { c.theme.selection = Color::rgb(1, 2, 3); });
+    diffHas("theme.palette",
+            [](Config& c) { c.theme.palette[0] = Color::rgb(1, 2, 3); });
+    diffHas("theme.name", [](Config& c) { c.themeName = "nord"; });
+    diffHas("theme.file", [](Config& c) { c.themeFile = "/tmp/x.toml"; });
+
+    // A settings row exists for every panel key, and its labels are present.
+    for (const ConfigKey& key : configKeys()) {
+        if (key.widget == SettingsWidget::None) continue;
+        CHECK(key.tab != SettingsTab::None);
+        CHECK(key.panelOrder >= 0);
+        CHECK(key.labelEn != nullptr);
+        CHECK(key.labelZh != nullptr);
+    }
+    CHECK(settingsKeys(SettingsTab::Appearance).size() == 6);
+    CHECK(settingsKeys(SettingsTab::Window).size() == 11);
+    CHECK(settingsKeys(SettingsTab::Terminal).size() == 4);
+    CHECK(settingsKeys(SettingsTab::Behavior).size() == 3);
+    CHECK(settingsKeys(SettingsTab::Shortcuts).size() == 15);
+}
+
+// The scanner cases Config and ThemeIO used to cover only indirectly.
+void testTomlScanner() {
+    using namespace pt::toml;
+
+    CHECK(trim("  a b \t") == "a b");
+    CHECK(trim("") == "");
+
+    // '#' inside quotes is not a comment; an unquoted one is.
+    CHECK(stripComment("a = \"x # y\" # tail") == "a = \"x # y\" ");
+    CHECK(stripComment("a = 'x # y'") == "a = 'x # y'");
+    CHECK(stripComment("a = \"x\\\"# y\"") == "a = \"x\\\"# y\"");
+    CHECK(stripComment("# whole line") == "");
+    CHECK(commentIndex("a = \"x # y\"") == std::string::npos);
+    CHECK(commentIndex("a = 1 # tail") == 6);
+
+    CHECK(findEquals("a = \"x=y\"") == 2);
+    CHECK(findEquals("no equals") == std::string::npos);
+    std::string key;
+    std::string value;
+    CHECK(splitKeyValue("  name = \"nord\"  ", &key, &value));
+    CHECK(key == "name");
+    CHECK(value == "\"nord\"");
+
+    std::string text;
+    CHECK(parseQuoted("\"a\\\"b\\n\\t\\\\c\"", &text) == true);
+    CHECK(text == "a\"b\n\t\\c");
+    CHECK(parseQuoted("'literal \\n'", &text));
+    CHECK(text == "literal \\n");  // single quotes do not process escapes
+    CHECK(parseQuoted("\"\\u4e2d\"", &text));
+    CHECK(text == "\xE4\xB8\xAD");
+    CHECK(!parseQuoted("\"unterminated", &text));
+    CHECK(!parseQuoted("\"a\" trailing", &text));
+
+    long long iv = 0;
+    CHECK(parseInt("42", &iv) && iv == 42);
+    CHECK(!parseInt("42x", &iv));
+    CHECK(!parseInt("", &iv));
+    float fv = 0.0f;
+    CHECK(parseFloat("1.5", &fv) && fv > 1.49f && fv < 1.51f);
+    CHECK(!parseFloat("nan", &fv));
+    CHECK(!parseFloat("1.5x", &fv));
+    bool bv = false;
+    CHECK(parseBool("true", &bv) && bv);
+    CHECK(parseBool("false", &bv) && !bv);
+    CHECK(!parseBool("TRUE", &bv));
+
+    std::vector<std::string> items;
+    CHECK(parseStringArray("[\"a\", 'b',]", &items));
+    CHECK(items.size() == 2 && items[0] == "a" && items[1] == "b");
+    // "[]" has never been accepted by the config loader; keep that behaviour
+    // even though a general TOML parser would allow it.
+    CHECK(!parseStringArray("[]", &items));
+    CHECK(!parseStringArray("[a]", &items));
+    CHECK(!parseStringArray("[\"a\"", &items));
+
+    uint32_t rgb = 0;
+    CHECK(parseHexColor("#A1b2C3", &rgb) && rgb == 0xA1B2C3u);
+    CHECK(parseHexColor("#11223380", &rgb) && rgb == 0x112233u);
+    CHECK(!parseHexColor("#12345", &rgb));
+    CHECK(!parseHexColor("#gggggg", &rgb));
+
+    CHECK(bracketBalance("a = [\"[x]\", ']']") == 0);
+    CHECK(bracketBalance("a = [") == 1);
+    CHECK(bracketBalance("a = 1 # [") == 0);
+
+    // Multi-line arrays fold into one logical line; the line number is the
+    // first physical line.
+    const auto lines = logicalLines(
+        "palette = [\n"
+        "  \"#000000\",  # black\n"
+        "  '#ffffff',\n"
+        "]\n"
+        "font = 1\n");
+    CHECK(lines.size() == 2);
+    CHECK(lines[0].number == 1);
+    CHECK(contains(lines[0].text, "\"#000000\""));
+    CHECK(contains(lines[0].text, "'#ffffff'"));
+    CHECK(lines[1].number == 5);
+    CHECK(lines[1].text == "font = 1");
+
+    std::string section;
+    bool unterminated = false;
+    CHECK(parseSectionHeader("[theme]", &section, &unterminated));
+    CHECK(section == "theme" && !unterminated);
+    CHECK(parseSectionHeader("[colors.normal]", &section, &unterminated));
+    CHECK(section == "colors.normal");
+    CHECK(!parseSectionHeader("[broken", &section, &unterminated));
+    CHECK(unterminated);
+    CHECK(!parseSectionHeader("key = 1", &section, &unterminated));
+    CHECK(!unterminated);
+}
+
+// The shared scanner is also on Config's and ThemeIO's real paths.
+void testScannerIntegration() {
+    const std::string path = "/tmp/popterm-schema-scanner.toml";
+    writeAll(path,
+             "[term]\n"
+             "shell = \"a#b\" # the '#' in the value is not a comment\n"
+             "\n"
+             "[theme]\n"
+             "palette = [\n"
+             "  \"#010101\", # folded line\n"
+             "  \"#020202\",\n"
+             "]\n");
+
+    std::string err;
+    const Config cfg = loadConfig(path, &err);
+    CHECK(err.empty());
+    CHECK(cfg.shell == "a#b");
+    CHECK(cfg.theme.palette[0] == Color::rgb(0x01, 0x01, 0x01));
+    CHECK(cfg.theme.palette[1] == Color::rgb(0x02, 0x02, 0x02));
+    std::remove(path.c_str());
+    std::remove((path + ".bak").c_str());
+}
+
+// The settings panel order and ranges were migrated from hand-written rows;
+// these checks pin them so a table edit cannot silently move a control.
+void testPanelMetadata() {
+    auto names = [](SettingsTab tab) {
+        std::vector<std::string> out;
+        for (const ConfigKey* key : settingsKeys(tab)) {
+            out.push_back(configKeyName(*key));
+        }
+        return out;
+    };
+
+    const std::vector<std::string> window{
+        "window.placement",  "window.width",      "window.height",
+        "window.animate",    "window.duration_ms", "window.corner_radius",
+        "window.shadow",     "window.always_on_top", "window.opacity",
+        "tabs.show",         "tabs.height"};
+    CHECK(names(SettingsTab::Window) == window);
+
+    const std::vector<std::string> shortcuts{
+        "keys.hotkey",      "keys.settings",  "keys.search",
+        "keys.scroll_up",   "keys.scroll_down", "keys.page_up",
+        "keys.page_down",   "keys.scroll_top", "keys.scroll_bottom",
+        "keys.copy",        "keys.paste",     "keys.new_tab",
+        "keys.close_tab",   "keys.next_tab",  "keys.prev_tab"};
+    CHECK(names(SettingsTab::Shortcuts) == shortcuts);
+
+    struct Range {
+        const char* key;
+        double uiMin;
+        double uiMax;
+        double loadMin;
+        double loadMax;
+    };
+    const Range ranges[] = {
+        {"font.size", 8, 40, 1, 1024},
+        {"font.line_height", 0.8, 2.0, 0.0, 10.0},
+        {"misc.padding", 0, 40, 0, 10000},
+        {"window.width", 400, 3000, 1, 100000},
+        {"window.height", 200, 2000, 1, 100000},
+        {"window.duration_ms", 0, 1000, 0, 10000},
+        {"window.corner_radius", 0, 32, 0, 64},
+        {"window.opacity", 0.30, 1.0, 0.0, 1.0},
+        {"tabs.height", 0, 60, 0, 200},
+        {"app.hide_delay_ms", 0, 2000, 0, 10000},
+        {"term.scrollback_bytes", 0, 64, 0, 0x7FFFFFFF},
+    };
+    for (const Range& range : ranges) {
+        const ConfigKey* key = findConfigKey(range.key);
+        CHECK(key != nullptr);
+        if (!key) continue;
+        CHECK(key->uiMin == range.uiMin);
+        CHECK(key->uiMax == range.uiMax);
+        CHECK(key->minValue == range.loadMin);
+        CHECK(key->maxValue == range.loadMax);
+    }
+    CHECK(findConfigKey("font.line_height")->minInclusive == false);
+}
+
+}  // namespace
+
+int main() {
+    testTableShape();
+    testRoundTrips();
+    testDefaults();
+    testInvalidValues();
+    testCompleteness();
+    testPanelMetadata();
+    testTomlScanner();
+    testScannerIntegration();
+
+    if (gFailures) {
+        std::fprintf(stderr, "%d schema test(s) failed\n", gFailures);
+        return EXIT_FAILURE;
+    }
+    std::printf("all schema tests passed\n");
+    return EXIT_SUCCESS;
+}

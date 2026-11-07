@@ -1,0 +1,129 @@
+#include "platform/PlatformStartup.h"
+
+#include <algorithm>
+#include <cctype>
+
+#if defined(__linux__)
+#include <SDL3/SDL.h>
+#include <cstdlib>
+
+#include "core/Log.h"
+#endif
+
+namespace pt {
+namespace {
+
+char lowerAscii(char c) {
+    return static_cast<char>(
+        std::tolower(static_cast<unsigned char>(c)));
+}
+
+bool equalsIgnoreCase(std::string_view a, std::string_view b) {
+    return a.size() == b.size() &&
+           std::equal(a.begin(), a.end(), b.begin(), b.end(),
+                      [](char x, char y) {
+                          return lowerAscii(x) == lowerAscii(y);
+                      });
+}
+
+}  // namespace
+
+VideoDriverKind classifyVideoDriver(std::string_view driver) {
+    if (driver.empty()) return VideoDriverKind::Unknown;
+    if (equalsIgnoreCase(driver, "x11")) return VideoDriverKind::X11;
+    if (equalsIgnoreCase(driver, "wayland")) return VideoDriverKind::Wayland;
+    return VideoDriverKind::Other;
+}
+
+bool envFlagEnabled(std::string_view value) {
+    return equalsIgnoreCase(value, "1") || equalsIgnoreCase(value, "true") ||
+           equalsIgnoreCase(value, "yes") || equalsIgnoreCase(value, "on");
+}
+
+StartupDecision decideStartup(std::string_view sdlVideoDriver,
+                              std::string_view waylandDisplay,
+                              std::string_view xwaylandValue) {
+    StartupDecision decision;
+    decision.driver = classifyVideoDriver(sdlVideoDriver);
+    decision.xwaylandRequested = envFlagEnabled(xwaylandValue);
+
+    if (decision.driver == VideoDriverKind::Unknown &&
+        decision.xwaylandRequested) {
+        // applyPlatformStartupHints() forces the x11 driver before SDL_Init.
+        // Until SDL reports a driver, keep the X11 capability report instead
+        // of prematurely downgrading it to the Wayland one.
+        decision.waylandSession = false;
+        decision.guidance = StartupGuidance::XWaylandActive;
+    } else {
+        decision.waylandSession =
+            decision.driver == VideoDriverKind::Wayland ||
+            (decision.driver == VideoDriverKind::Unknown &&
+             !waylandDisplay.empty());
+
+        if (decision.driver == VideoDriverKind::X11 &&
+            decision.xwaylandRequested) {
+            decision.guidance = StartupGuidance::XWaylandActive;
+        } else if (decision.driver == VideoDriverKind::Wayland) {
+            decision.guidance = decision.xwaylandRequested
+                                    ? StartupGuidance::XWaylandUnavailable
+                                    : StartupGuidance::WaylandFallback;
+        } else if (decision.driver == VideoDriverKind::Unknown &&
+                   !waylandDisplay.empty()) {
+            // SDL has not selected a driver yet; the Wayland hint is the
+            // useful one (the fallback cannot be confirmed before SDL_Init).
+            decision.guidance = StartupGuidance::WaylandFallback;
+        }
+    }
+    return decision;
+}
+
+bool isX11Backend(const StartupDecision& decision) {
+    return decision.driver == VideoDriverKind::X11 ||
+           (decision.driver == VideoDriverKind::Unknown &&
+            !decision.waylandSession);
+}
+
+std::string startupGuidanceMessage(const StartupDecision& decision) {
+    switch (decision.guidance) {
+        case StartupGuidance::WaylandFallback:
+            return "wayland: wlr-layer-shell placement unavailable; hotkeys "
+                   "require the GlobalShortcuts portal or a desktop shortcut "
+                   "bound to `popterm --toggle`; set POPTERM_XWAYLAND=1 to "
+                   "force the XWayland fallback";
+        case StartupGuidance::XWaylandUnavailable:
+            return "wayland: POPTERM_XWAYLAND=1 was requested but SDL selected "
+                   "the wayland driver (is XWayland running?); hotkeys require "
+                   "the GlobalShortcuts portal or a desktop shortcut bound to "
+                   "`popterm --toggle`";
+        case StartupGuidance::XWaylandActive:
+            return "x11: POPTERM_XWAYLAND=1 requested; the x11 (XWayland) "
+                   "driver is selected, so native placement and XGrabKey "
+                   "hotkeys are enabled; IME uses XIM";
+        case StartupGuidance::None:
+            break;
+    }
+    return {};
+}
+
+void applyPlatformStartupHints() {
+#if defined(__linux__)
+    const char* const value = std::getenv("POPTERM_XWAYLAND");
+    if (!envFlagEnabled(value ? value : "")) return;
+
+    // Must be in place before SDL_Init. Override priority beats a value the
+    // user may already have in SDL_VIDEO_DRIVER: POPTERM_XWAYLAND is the
+    // explicit popterm-level request.
+    if (SDL_SetHintWithPriority(SDL_HINT_VIDEO_DRIVER, "x11",
+                                SDL_HINT_OVERRIDE)) {
+        logInfo("startup: POPTERM_XWAYLAND=1 -> requesting the x11 (XWayland) "
+                "SDL video driver");
+    } else {
+        logWarn("startup: POPTERM_XWAYLAND=1 could not set "
+                "SDL_HINT_VIDEO_DRIVER; set SDL_VIDEO_DRIVER=x11 manually");
+    }
+#else
+    // No-op outside Linux: macOS always uses Cocoa and has no XWayland.
+#endif
+}
+
+}  // namespace pt

@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <cctype>
 #include <string>
+#include <string_view>
+#include <utility>
 
 namespace pt {
 
@@ -74,10 +76,32 @@ const Preset kPresets[] = {
      {0x15161E, 0xF7768E, 0x9ECE6A, 0xE0AF68, 0x7AA2F7, 0xBB9AF7, 0x7DCFFF,
       0xA9B1D6, 0x414868, 0xF7768E, 0x9ECE6A, 0xE0AF68, 0x7AA2F7, 0xBB9AF7,
       0x7DCFFF, 0xC0CAF5}},
+};  // kPresets
+
+// Compatibility spellings for the preset slugs. Slugs never change; renaming
+// or removing a preset must add the old slug here first, with deprecated=true
+// so Config::load canonicalises it and warns. Every target must be an existing
+// preset slug (tests/test_theme.cpp pins that invariant).
+constexpr ThemePresetAlias kThemePresetAliases[] = {
+    {"catppuccin", "catppuccin-mocha", false},
+    {"latte", "catppuccin-latte", false},
+    {"mocha", "catppuccin-mocha", false},
+    {"gruvbox", "gruvbox-dark", false},
+    {"solarized", "solarized-dark", false},
+    {"tokyo", "tokyo-night", false},
+    {"tokyonight", "tokyo-night", false},
 };
 
+int presetIndexForSlug(std::string_view slug) {
+    for (int i = 0; i < static_cast<int>(sizeof(kPresets) / sizeof(kPresets[0]));
+         ++i) {
+        if (slug == kPresets[i].slug) return i;
+    }
+    return -1;
+}
+
 Color fromPacked(uint32_t v) {
-    return Color{(uint32_t(Color::kRgb) << 30) | (v & 0xFFFFFFu)};
+    return Color{(std::to_underlying(Color::kRgb) << 30) | (v & 0xFFFFFFu)};
 }
 
 std::string trimSpaces(const std::string& text) {
@@ -186,16 +210,50 @@ const char* themePresetSlug(int index) {
     return kPresets[index].slug;
 }
 
-int findThemePreset(const std::string& name) {
-    const std::string wanted = normalized(name);
-    if (wanted.empty()) return -1;
+std::span<const ThemePresetAlias> themePresetAliases() {
+    return kThemePresetAliases;
+}
+
+std::string canonicalThemePresetSlug(
+    const std::string& slug, std::span<const ThemePresetAlias> aliases,
+    bool* wasAlias, bool* deprecated) {
+    if (wasAlias) *wasAlias = false;
+    if (deprecated) *deprecated = false;
+
+    const std::string wanted = normalized(slug);
+    if (wanted.empty()) return {};
+
+    // Canonical slugs and display names always win over an alias.
     for (int i = 0; i < themePresetCount(); ++i) {
         if (wanted == kPresets[i].slug ||
             wanted == normalized(kPresets[i].name)) {
-            return i;
+            return kPresets[i].slug;
         }
     }
-    return -1;
+
+    for (const ThemePresetAlias& alias : aliases) {
+        if (wanted != normalized(alias.alias)) continue;
+        // An alias whose target is not a preset is not canonical: report it as
+        // unknown instead of handing back a slug no preset owns.
+        const int target = presetIndexForSlug(alias.target);
+        if (target < 0) return {};
+        if (wasAlias) *wasAlias = true;
+        if (deprecated) *deprecated = alias.deprecated;
+        return themePresetSlug(target);
+    }
+    return {};
+}
+
+std::string canonicalThemePresetSlug(const std::string& slug, bool* wasAlias,
+                                     bool* deprecated) {
+    return canonicalThemePresetSlug(slug, themePresetAliases(), wasAlias,
+                                    deprecated);
+}
+
+int findThemePreset(const std::string& name) {
+    const std::string canonical = canonicalThemePresetSlug(name);
+    if (canonical.empty()) return -1;
+    return presetIndexForSlug(canonical);
 }
 
 void applyThemePreset(int index, Theme* theme) {

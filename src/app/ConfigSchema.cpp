@@ -1,0 +1,1534 @@
+#include "app/ConfigSchema.h"
+
+#include <algorithm>
+#include <array>
+#include <cstdint>
+#include <cstdio>
+#include <iterator>
+#include <string>
+#include <string_view>
+#include <type_traits>
+#include <utility>
+#include <vector>
+
+#include "core/Locale.h"
+#include "core/Log.h"
+#include "core/Toml.h"
+
+namespace pt {
+namespace {
+
+// ---------------------------------------------------------------------------
+// Enum hooks. The C++ enums and the config spellings do not share numeric
+// values, so each enum key provides a getter/setter plus a spelling table.
+// ---------------------------------------------------------------------------
+
+int placementGet(const Config& cfg) {
+    return std::to_underlying(cfg.window.placement);
+}
+
+void placementSet(Config& cfg, int value) {
+    cfg.window.placement = static_cast<PlacementMode>(value);
+}
+
+int easeGet(const Config& cfg) {
+    return std::to_underlying(cfg.window.animation.ease);
+}
+
+void easeSet(Config& cfg, int value) {
+    cfg.window.animation.ease = static_cast<Ease>(value);
+}
+
+int cursorStyleGet(const Config& cfg) { return cfg.cursorShape; }
+
+void cursorStyleSet(Config& cfg, int value) { cfg.cursorShape = value; }
+
+int bellGet(const Config& cfg) { return std::to_underlying(cfg.bell); }
+
+void bellSet(Config& cfg, int value) {
+    cfg.bell = static_cast<BellMode>(value);
+}
+
+int languageGet(const Config& cfg) {
+    if (cfg.language == "zh") return 1;
+    if (cfg.language == "en") return 2;
+    return 0;
+}
+
+void languageSet(Config& cfg, int value) {
+    static const char* const kValues[] = {"auto", "zh", "en"};
+    if (value >= 0 && value < 3) cfg.language = kValues[value];
+}
+
+constexpr ConfigEnumValue kPlacementValues[] = {
+    {"center", 0, "center", "居中"},
+    {"cursor-screen", 1, "cursor-screen", "跟随光标屏幕"},
+    {"dropdown-top", 2, "dropdown-top", "顶部下拉"},
+    {"bottom", 3, "bottom", "底部"},
+    {"left", 4, "left", "左侧"},
+    {"right", 5, "right", "右侧"},
+};
+
+constexpr ConfigEnumValue kEaseValues[] = {
+    {"linear", 0, "linear", "linear"},
+    {"outcubic", 1, "outcubic", "outcubic"},
+    {"outquint", 2, "outquint", "outquint"},
+    {"inoutcubic", 3, "inoutcubic", "inoutcubic"},
+    {"outback", 4, "outback", "outback"},
+};
+
+constexpr ConfigEnumValue kCursorValues[] = {
+    {"block", 1, "block", "方块"},
+    {"underline", 2, "underline", "下划线"},
+    {"bar", 3, "bar", "竖线"},
+};
+
+constexpr ConfigEnumValue kBellValues[] = {
+    {"visual", 0, "visual", "视觉"},
+    {"audible", 1, "audible", "声音"},
+    {"off", 2, "off", "关闭"},
+};
+
+constexpr ConfigEnumValue kLanguageValues[] = {
+    {"auto", 0, "Auto", "Auto"},
+    {"zh", 1, "中文", "中文"},
+    {"en", 2, "English", "English"},
+};
+
+template <class T, std::size_t N>
+constexpr int countOf(const T (&)[N]) {
+    return static_cast<int>(N);
+}
+
+// ---------------------------------------------------------------------------
+// Field access. Nested structs need their own pointer type, so these helpers
+// are the single place that knows how a descriptor points into Config.
+// ---------------------------------------------------------------------------
+
+int* intTarget(Config& cfg, const ConfigKey& key) {
+    if (key.intField) return &(cfg.*(key.intField));
+    if (key.windowIntField) return &(cfg.window.*(key.windowIntField));
+    if (key.animationIntField) {
+        return &(cfg.window.animation.*(key.animationIntField));
+    }
+    if (key.fontIntField) return &(cfg.font.*(key.fontIntField));
+    return nullptr;
+}
+
+const int* intTarget(const Config& cfg, const ConfigKey& key) {
+    return intTarget(const_cast<Config&>(cfg), key);
+}
+
+float* floatTarget(Config& cfg, const ConfigKey& key) {
+    if (key.floatField) return &(cfg.*(key.floatField));
+    if (key.windowFloatField) return &(cfg.window.*(key.windowFloatField));
+    if (key.fontFloatField) return &(cfg.font.*(key.fontFloatField));
+    return nullptr;
+}
+
+const float* floatTarget(const Config& cfg, const ConfigKey& key) {
+    return floatTarget(const_cast<Config&>(cfg), key);
+}
+
+bool* boolTarget(Config& cfg, const ConfigKey& key) {
+    if (key.boolField) return &(cfg.*(key.boolField));
+    if (key.windowBoolField) return &(cfg.window.*(key.windowBoolField));
+    if (key.animationBoolField) {
+        return &(cfg.window.animation.*(key.animationBoolField));
+    }
+    return nullptr;
+}
+
+const bool* boolTarget(const Config& cfg, const ConfigKey& key) {
+    return boolTarget(const_cast<Config&>(cfg), key);
+}
+
+std::string* stringTarget(Config& cfg, const ConfigKey& key) {
+    if (key.stringField) return &(cfg.*(key.stringField));
+    if (key.fontStringField) return &(cfg.font.*(key.fontStringField));
+    return nullptr;
+}
+
+const std::string* stringTarget(const Config& cfg, const ConfigKey& key) {
+    return stringTarget(const_cast<Config&>(cfg), key);
+}
+
+Color* colorTarget(Config& cfg, const ConfigKey& key) {
+    if (key.colorField) return &(cfg.theme.*(key.colorField));
+    if (key.paletteIndex >= 0) return &cfg.theme.palette[key.paletteIndex];
+    return nullptr;
+}
+
+const Color* colorTarget(const Config& cfg, const ConfigKey& key) {
+    return colorTarget(const_cast<Config&>(cfg), key);
+}
+
+// ---------------------------------------------------------------------------
+// Rendering (same output format as the old hand-written diff).
+// ---------------------------------------------------------------------------
+
+std::string quoteStr(const std::string& s) {
+    std::string out = "\"";
+    for (const unsigned char c : s) {
+        switch (c) {
+            case '"': out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            case '\b': out += "\\b"; break;
+            case '\f': out += "\\f"; break;
+            default:
+                if (c < 0x20 || c == 0x7F) {
+                    char escape[8];
+                    std::snprintf(escape, sizeof(escape), "\\u%04X",
+                                  static_cast<unsigned>(c));
+                    out += escape;
+                } else {
+                    out.push_back(static_cast<char>(c));
+                }
+                break;
+        }
+    }
+    out.push_back('"');
+    return out;
+}
+
+std::string colorStr(const Color& color, const Theme& theme) {
+    const uint32_t rgb = theme.resolve(color, 0);
+    char buf[16];
+    std::snprintf(buf, sizeof(buf), "\"#%02x%02x%02x\"",
+                  static_cast<unsigned>((rgb >> 16) & 0xFFu),
+                  static_cast<unsigned>((rgb >> 8) & 0xFFu),
+                  static_cast<unsigned>(rgb & 0xFFu));
+    return buf;
+}
+
+std::string paletteStr(const Theme& theme) {
+    std::string out = "[";
+    for (int i = 0; i < kThemePaletteSize; ++i) {
+        if (i != 0) out += ", ";
+        out += colorStr(theme.palette[i], theme);
+    }
+    out += "]";
+    return out;
+}
+
+const ConfigEnumValue* enumEntry(const ConfigKey& key, int value) {
+    if (!key.enumValues) return nullptr;
+    for (int i = 0; i < key.enumCount; ++i) {
+        if (key.enumValues[i].value == value) return &key.enumValues[i];
+    }
+    return key.enumCount > 0 ? &key.enumValues[0] : nullptr;
+}
+
+// ---------------------------------------------------------------------------
+// Error text.
+// ---------------------------------------------------------------------------
+
+std::string formatError(const ConfigKey&, const char* pattern,
+                        const std::string& name) {
+    if (!pattern) return {};
+    std::string out = pattern;
+    constexpr std::string_view kPlaceholder = "{name}";
+    std::size_t pos = 0;
+    while ((pos = out.find(kPlaceholder, pos)) != std::string::npos) {
+        out.replace(pos, kPlaceholder.size(), name);
+        pos += name.size();
+    }
+    return out;
+}
+
+bool inRange(const ConfigKey& key, double value) {
+    const bool aboveMin =
+        key.minInclusive ? value >= key.minValue : value > key.minValue;
+    return aboveMin && value <= key.maxValue;
+}
+
+// ---------------------------------------------------------------------------
+// Special loaders: the two theme selectors and the language spelling list.
+// Keeping them out of the generic switch is what lets theme.file stay
+// "pre-scan only" and theme.name keep its warn-instead-of-fail behaviour.
+// ---------------------------------------------------------------------------
+
+bool applyThemeName(Config& cfg, const ConfigKey& key, const std::string& name,
+                    const std::string& raw, bool themeFromFile,
+                    std::string* error) {
+    std::string value;
+    if (!toml::parseQuoted(raw, &value)) {
+        *error = formatError(key, "expected a quoted string for {name}", name);
+        return false;
+    }
+    if (value.empty()) {
+        if (!themeFromFile) cfg.themeName.clear();
+        return true;
+    }
+    const int index = findThemePreset(value);
+    if (index >= 0) {
+        // Aliases and display names resolve to the preset index, so the
+        // stored name is always the canonical slug: a later diff rewrites an
+        // old spelling. Config::load warns about deprecated aliases.
+        if (!themeFromFile) cfg.themeName = themePresetSlug(index);
+        return true;
+    }
+    // A typo must not discard the whole file; the base theme applied by the
+    // pre-scan (or the default) stays and no unknown slug is stored.
+    logWarn("config: unknown theme '%s'%s", value.c_str(),
+            themeFromFile ? " (ignored; theme.file is active)"
+                          : "; keeping the current theme");
+    return true;
+}
+
+bool applyLanguage(Config& cfg, const ConfigKey& key, const std::string& name,
+                   const std::string& raw, std::string* error) {
+    std::string value;
+    if (!toml::parseQuoted(raw, &value)) {
+        *error = formatError(key, "expected a quoted string for {name}", name);
+        return false;
+    }
+    // Accept the same spellings as Locale::resolveUiLanguage and store the
+    // canonical "auto"/"zh"/"en" value.
+    const std::string canonical = canonicalUiLanguageSetting(value);
+    if (canonical.empty()) {
+        *error = formatError(
+            key,
+            "expected auto|zh|en (or a Chinese/English locale name) for {name}",
+            name);
+        return false;
+    }
+    cfg.language = canonical;
+    return true;
+}
+
+bool applyColorArray(Config& cfg, const ConfigKey& key,
+                     const std::string& name, const std::string& raw,
+                     std::string* error) {
+    std::vector<std::string> items;
+    if (!toml::parseStringArray(raw, &items)) {
+        *error = formatError(key, key.valueError, name);
+        return false;
+    }
+    // The saved/edited palette is the 16 ANSI colours by design. Extra entries
+    // are ignored with a warning instead of being stored in slots the diff,
+    // preset selection and save path never read back.
+    const std::size_t count =
+        std::min<std::size_t>(items.size(), kThemePaletteSize);
+    if (items.size() > static_cast<std::size_t>(kThemePaletteSize)) {
+        logWarn("config: theme.palette has %zu entries; using the first %d",
+                items.size(), kThemePaletteSize);
+    }
+
+    // Parse everything before committing so a bad entry does not leave the
+    // first half of the palette applied.
+    Color parsed[kThemePaletteSize];
+    for (std::size_t i = 0; i < count; ++i) {
+        uint32_t rgb = 0;
+        if (!toml::parseHexColor(items[i], &rgb)) {
+            *error = "invalid colour in " + name + " at index " +
+                     std::to_string(i);
+            return false;
+        }
+        parsed[i] = Color::rgb(static_cast<uint8_t>((rgb >> 16) & 0xFFu),
+                               static_cast<uint8_t>((rgb >> 8) & 0xFFu),
+                               static_cast<uint8_t>(rgb & 0xFFu));
+    }
+    for (std::size_t i = 0; i < count; ++i) cfg.theme.palette[i] = parsed[i];
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// The table
+// ---------------------------------------------------------------------------
+// Rows are in diff() emission order so patch output keeps the historical key
+// order. Panel order is a separate field because the settings tabs group
+// related rows differently (e.g. tab-bar controls sit in the Window tab).
+// uiStep documents the widget granularity; ImGui sliders have no step.
+
+constexpr ConfigKey kConfigKeys[] = {
+    // ----- [app] -----------------------------------------------------------
+    // Schema version of the file. Loaded before anything else is migrated;
+    // after a successful load-time migration Config::load patches the new
+    // value back into the file (comments/unknown keys preserved), so the next
+    // launch does not migrate again. A malformed value warns and is treated as
+    // current. Hidden from the panel.
+    {.section = "app",
+     .key = "config_version",
+     .kind = ConfigValueKind::Int,
+     .intField = &Config::configVersion,
+     .minValue = 0,
+     .maxValue = 0x7FFFFFFF,
+     .valueError = "expected a non-negative integer for {name}"},
+    {.section = "app",
+     .key = "prewarm",
+     .kind = ConfigValueKind::Bool,
+     .boolField = &Config::prewarm,
+     .valueError = "expected true/false for {name}"},
+    {.section = "app",
+     .key = "language",
+     .kind = ConfigValueKind::String,
+     .special = ConfigSpecial::Language,
+     .stringField = &Config::language,
+     .enumGet = languageGet,
+     .enumSet = languageSet,
+     .enumValues = kLanguageValues,
+     .enumCount = countOf(kLanguageValues),
+     .valueError =
+         "expected auto|zh|en (or a Chinese/English locale name) for {name}",
+     .tab = SettingsTab::Behavior,
+     .panelOrder = 0,
+     .widget = SettingsWidget::Combo,
+     .labelEn = "Language",
+     .labelZh = "语言"},
+    {.section = "app",
+     .key = "hide_on_focus_loss",
+     .kind = ConfigValueKind::Bool,
+     .boolField = &Config::hideOnFocusLoss,
+     .valueError = "expected true/false for {name}",
+     .tab = SettingsTab::Behavior,
+     .panelOrder = 1,
+     .widget = SettingsWidget::Checkbox,
+     .labelEn = "Hide on focus loss",
+     .labelZh = "失焦时隐藏"},
+    {.section = "app",
+     .key = "hide_delay_ms",
+     .kind = ConfigValueKind::Int,
+     .intField = &Config::hideDelayMs,
+     .minValue = 0,
+     .maxValue = 10000,
+     .valueError = "expected 0..10000 for {name}",
+     .tab = SettingsTab::Behavior,
+     .panelOrder = 2,
+     .widget = SettingsWidget::SliderInt,
+     .labelEn = "Hide delay (ms)",
+     .labelZh = "隐藏延迟（毫秒）",
+     .uiMin = 0,
+     .uiMax = 2000},
+    {.section = "app",
+     .key = "quit_on_shell_exit",
+     .kind = ConfigValueKind::Bool,
+     .boolField = &Config::quitOnShellExit,
+     .valueError = "expected true/false for {name}"},
+
+    // ----- [window] --------------------------------------------------------
+    {.section = "window",
+     .key = "placement",
+     .kind = ConfigValueKind::Enum,
+     .enumGet = placementGet,
+     .enumSet = placementSet,
+     .enumValues = kPlacementValues,
+     .enumCount = countOf(kPlacementValues),
+     .valueError =
+         "invalid {name} (center|cursor-screen|dropdown-top|bottom|left|right)",
+     .tab = SettingsTab::Window,
+     .panelOrder = 0,
+     .widget = SettingsWidget::Combo,
+     .labelEn = "Placement",
+     .labelZh = "弹出位置"},
+    {.section = "window",
+     .key = "width",
+     .kind = ConfigValueKind::Int,
+     .windowIntField = &WindowSpec::widthPx,
+     .minValue = 1,
+     .maxValue = 100000,
+     .valueError = "expected a positive integer for {name}",
+     .tab = SettingsTab::Window,
+     .panelOrder = 1,
+     .widget = SettingsWidget::SliderInt,
+     .labelEn = "Width",
+     .labelZh = "宽度",
+     .uiMin = 400,
+     .uiMax = 3000},
+    {.section = "window",
+     .key = "height",
+     .kind = ConfigValueKind::Int,
+     .windowIntField = &WindowSpec::heightPx,
+     .minValue = 1,
+     .maxValue = 100000,
+     .valueError = "expected a positive integer for {name}",
+     .tab = SettingsTab::Window,
+     .panelOrder = 2,
+     .widget = SettingsWidget::SliderInt,
+     .labelEn = "Height",
+     .labelZh = "高度",
+     .uiMin = 200,
+     .uiMax = 2000},
+    {.section = "window",
+     .key = "margin",
+     .kind = ConfigValueKind::Int,
+     .windowIntField = &WindowSpec::marginPx,
+     .minValue = 0,
+     .maxValue = 10000,
+     .valueError = "expected a non-negative integer for {name}"},
+    {.section = "window",
+     .key = "screen_padding",
+     .kind = ConfigValueKind::Int,
+     .windowIntField = &WindowSpec::screenPaddingPx,
+     .minValue = 0,
+     .maxValue = 10000,
+     .valueError = "expected a non-negative integer for {name}"},
+    {.section = "window",
+     .key = "opacity",
+     .kind = ConfigValueKind::Float,
+     .windowFloatField = &WindowSpec::opacity,
+     .minValue = 0,
+     .maxValue = 1,
+     .valueError = "expected a number in [0, 1] for {name}",
+     .tab = SettingsTab::Window,
+     .panelOrder = 8,
+     .widget = SettingsWidget::SliderFloat,
+     .labelEn = "Opacity",
+     .labelZh = "透明度",
+     .tooltipEn = "Whole-window transparency; text fades with it.",
+     .tooltipZh = "整窗半透明，文字也会一起变淡。",
+     .uiMin = 0.30,
+     .uiMax = 1.0,
+     .uiStep = 0.01},
+    {.section = "window",
+     .key = "always_on_top",
+     .kind = ConfigValueKind::Bool,
+     .windowBoolField = &WindowSpec::alwaysOnTop,
+     .valueError = "expected true/false for {name}",
+     .tab = SettingsTab::Window,
+     .panelOrder = 7,
+     .widget = SettingsWidget::Checkbox,
+     .labelEn = "Always on top",
+     .labelZh = "置顶"},
+    {.section = "window",
+     .key = "animate",
+     .kind = ConfigValueKind::Bool,
+     .animationBoolField = &AnimationSpec::enabled,
+     .valueError = "expected true/false for {name}",
+     .tab = SettingsTab::Window,
+     .panelOrder = 3,
+     .widget = SettingsWidget::Checkbox,
+     .labelEn = "Animate",
+     .labelZh = "动画"},
+    {.section = "window",
+     .key = "duration_ms",
+     .kind = ConfigValueKind::Int,
+     .animationIntField = &AnimationSpec::durationMs,
+     .minValue = 0,
+     .maxValue = 10000,
+     .valueError = "expected a non-negative integer for {name}",
+     .tab = SettingsTab::Window,
+     .panelOrder = 4,
+     .widget = SettingsWidget::SliderInt,
+     .labelEn = "Duration (ms)",
+     .labelZh = "时长（毫秒）",
+     .uiMin = 0,
+     .uiMax = 1000},
+    {.section = "window",
+     .key = "ease",
+     .kind = ConfigValueKind::Enum,
+     .enumGet = easeGet,
+     .enumSet = easeSet,
+     .enumValues = kEaseValues,
+     .enumCount = countOf(kEaseValues),
+     .valueError =
+         "invalid {name} (linear|outcubic|outquint|inoutcubic|outback)"},
+    {.section = "window",
+     .key = "corner_radius",
+     .kind = ConfigValueKind::Int,
+     .windowIntField = &WindowSpec::cornerRadiusPx,
+     .minValue = 0,
+     .maxValue = 64,
+     .valueError = "expected 0..64 for {name}",
+     .tab = SettingsTab::Window,
+     .panelOrder = 5,
+     .widget = SettingsWidget::SliderInt,
+     .labelEn = "Corner radius",
+     .labelZh = "圆角半径",
+     .uiMin = 0,
+     .uiMax = 32},
+    {.section = "window",
+     .key = "shadow",
+     .kind = ConfigValueKind::Bool,
+     .windowBoolField = &WindowSpec::shadow,
+     .valueError = "expected true/false for {name}",
+     .tab = SettingsTab::Window,
+     .panelOrder = 6,
+     .widget = SettingsWidget::Checkbox,
+     .labelEn = "Shadow",
+     .labelZh = "阴影"},
+
+    // ----- [font] ----------------------------------------------------------
+    {.section = "font",
+     .key = "path",
+     .kind = ConfigValueKind::String,
+     .fontStringField = &FontSpec::path,
+     .tab = SettingsTab::Appearance,
+     .panelOrder = 0,
+     .widget = SettingsWidget::FontPath,
+     .labelEn = "Font file",
+     .labelZh = "字体文件",
+     .hintEn = "system default / Nerd Font Mono path",
+     .hintZh = "系统默认 / Nerd Font Mono 路径",
+     .tooltipEn = "Empty = system monospace. Point this at a Nerd Font Mono "
+                  "file for icons.",
+     .tooltipZh = "留空使用系统等宽字体；Nerd Font Mono 文件可显示图标。"},
+    {.section = "font",
+     .key = "size",
+     .kind = ConfigValueKind::Int,
+     .fontIntField = &FontSpec::px,
+     .minValue = 1,
+     .maxValue = 1024,
+     .valueError = "expected a positive integer for {name}",
+     .tab = SettingsTab::Appearance,
+     .panelOrder = 1,
+     .widget = SettingsWidget::SliderInt,
+     .labelEn = "Font size",
+     .labelZh = "字号",
+     .uiMin = 8,
+     .uiMax = 40},
+    {.section = "font",
+     .key = "line_height",
+     .kind = ConfigValueKind::Float,
+     .fontFloatField = &FontSpec::lineHeight,
+     .minValue = 0.0,
+     .maxValue = 10.0,
+     .minInclusive = false,
+     .valueError = "expected a positive number for {name}",
+     .tab = SettingsTab::Appearance,
+     .panelOrder = 2,
+     .widget = SettingsWidget::SliderFloat,
+     .labelEn = "Line height",
+     .labelZh = "行高",
+     .uiMin = 0.8,
+     .uiMax = 2.0,
+     .uiStep = 0.01},
+
+    // ----- [term] ----------------------------------------------------------
+    {.section = "term",
+     .key = "shell",
+     .kind = ConfigValueKind::String,
+     .stringField = &Config::shell},
+    {.section = "term",
+     .key = "scrollback_bytes",
+     .kind = ConfigValueKind::Int,
+     .intField = &Config::scrollbackBytes,
+     .minValue = 0,
+     .maxValue = 0x7FFFFFFF,
+     .valueError = "expected a non-negative integer for {name}",
+     .tab = SettingsTab::Terminal,
+     .panelOrder = 0,
+     .widget = SettingsWidget::ScrollbackMb,
+     .labelEn = "Scrollback (MB)",
+     .labelZh = "回滚缓冲（MB）",
+     .uiMin = 0,
+     .uiMax = 64},
+    {.section = "term",
+     .key = "cursor_style",
+     .kind = ConfigValueKind::Enum,
+     .enumGet = cursorStyleGet,
+     .enumSet = cursorStyleSet,
+     .enumValues = kCursorValues,
+     .enumCount = countOf(kCursorValues),
+     .valueError = "expected block|underline|bar for {name}",
+     .tab = SettingsTab::Terminal,
+     .panelOrder = 1,
+     .widget = SettingsWidget::Combo,
+     .labelEn = "Cursor",
+     .labelZh = "光标"},
+    {.section = "term",
+     .key = "cursor_blink",
+     .kind = ConfigValueKind::Bool,
+     .boolField = &Config::cursorBlink,
+     .valueError = "expected true/false for {name}",
+     .tab = SettingsTab::Terminal,
+     .panelOrder = 2,
+     .widget = SettingsWidget::Checkbox,
+     .labelEn = "Cursor blink",
+     .labelZh = "光标闪烁"},
+    {.section = "term",
+     .key = "bell",
+     .kind = ConfigValueKind::Enum,
+     .enumGet = bellGet,
+     .enumSet = bellSet,
+     .enumValues = kBellValues,
+     .enumCount = countOf(kBellValues),
+     .valueError = "expected visual|audible|off for {name}",
+     .tab = SettingsTab::Terminal,
+     .panelOrder = 3,
+     .widget = SettingsWidget::Combo,
+     .labelEn = "Bell",
+     .labelZh = "响铃"},
+
+    // ----- [misc] ----------------------------------------------------------
+    {.section = "misc",
+     .key = "padding",
+     .kind = ConfigValueKind::Int,
+     .intField = &Config::paddingPx,
+     .minValue = 0,
+     .maxValue = 10000,
+     .valueError = "expected a non-negative integer for {name}",
+     .tab = SettingsTab::Appearance,
+     .panelOrder = 5,
+     .widget = SettingsWidget::SliderInt,
+     .labelEn = "Padding",
+     .labelZh = "内边距",
+     .uiMin = 0,
+     .uiMax = 40},
+
+    // ----- [tabs] ----------------------------------------------------------
+    {.section = "tabs",
+     .key = "show",
+     .kind = ConfigValueKind::Bool,
+     .boolField = &Config::showTabBar,
+     .valueError = "expected true/false for {name}",
+     .tab = SettingsTab::Window,
+     .panelOrder = 9,
+     .widget = SettingsWidget::Checkbox,
+     .labelEn = "Show tab bar",
+     .labelZh = "显示标签栏"},
+    {.section = "tabs",
+     .key = "height",
+     .kind = ConfigValueKind::Int,
+     .intField = &Config::tabBarHeightPx,
+     .minValue = 0,
+     .maxValue = 200,
+     .valueError = "expected 0..200 for {name}",
+     .tab = SettingsTab::Window,
+     .panelOrder = 10,
+     .widget = SettingsWidget::SliderInt,
+     .labelEn = "Tab bar height",
+     .labelZh = "标签栏高度",
+     .tooltipEn = "0 = fit the font's line height",
+     .tooltipZh = "0 = 按字体行高自动",
+     .uiMin = 0,
+     .uiMax = 60},
+
+    // ----- [keys] ----------------------------------------------------------
+    {.section = "keys",
+     .key = "hotkey",
+     .kind = ConfigValueKind::String,
+     .stringField = &Config::hotkey,
+     .tab = SettingsTab::Shortcuts,
+     .group = SettingsGroup::None,
+     .panelOrder = 0,
+     .widget = SettingsWidget::Hotkey,
+     .labelEn = "Show / hide",
+     .labelZh = "显示 / 隐藏"},
+    {.section = "keys",
+     .key = "scroll_up",
+     .kind = ConfigValueKind::String,
+     .stringField = &Config::keyScrollUp,
+     .tab = SettingsTab::Shortcuts,
+     .group = SettingsGroup::Scrolling,
+     .panelOrder = 3,
+     .widget = SettingsWidget::Hotkey,
+     .labelEn = "Scroll up",
+     .labelZh = "向上滚动"},
+    {.section = "keys",
+     .key = "scroll_down",
+     .kind = ConfigValueKind::String,
+     .stringField = &Config::keyScrollDown,
+     .tab = SettingsTab::Shortcuts,
+     .group = SettingsGroup::Scrolling,
+     .panelOrder = 4,
+     .widget = SettingsWidget::Hotkey,
+     .labelEn = "Scroll down",
+     .labelZh = "向下滚动"},
+    {.section = "keys",
+     .key = "page_up",
+     .kind = ConfigValueKind::String,
+     .stringField = &Config::keyPageUp,
+     .tab = SettingsTab::Shortcuts,
+     .group = SettingsGroup::Scrolling,
+     .panelOrder = 5,
+     .widget = SettingsWidget::Hotkey,
+     .labelEn = "Page up",
+     .labelZh = "向上翻页"},
+    {.section = "keys",
+     .key = "page_down",
+     .kind = ConfigValueKind::String,
+     .stringField = &Config::keyPageDown,
+     .tab = SettingsTab::Shortcuts,
+     .group = SettingsGroup::Scrolling,
+     .panelOrder = 6,
+     .widget = SettingsWidget::Hotkey,
+     .labelEn = "Page down",
+     .labelZh = "向下翻页"},
+    {.section = "keys",
+     .key = "scroll_top",
+     .kind = ConfigValueKind::String,
+     .stringField = &Config::keyScrollTop,
+     .tab = SettingsTab::Shortcuts,
+     .group = SettingsGroup::Scrolling,
+     .panelOrder = 7,
+     .widget = SettingsWidget::Hotkey,
+     .labelEn = "History top",
+     .labelZh = "历史顶部"},
+    {.section = "keys",
+     .key = "scroll_bottom",
+     .kind = ConfigValueKind::String,
+     .stringField = &Config::keyScrollBottom,
+     .tab = SettingsTab::Shortcuts,
+     .group = SettingsGroup::Scrolling,
+     .panelOrder = 8,
+     .widget = SettingsWidget::Hotkey,
+     .labelEn = "Live bottom",
+     .labelZh = "实时底部"},
+    {.section = "keys",
+     .key = "copy",
+     .kind = ConfigValueKind::String,
+     .stringField = &Config::keyCopy,
+     .tab = SettingsTab::Shortcuts,
+     .group = SettingsGroup::Clipboard,
+     .panelOrder = 9,
+     .widget = SettingsWidget::Hotkey,
+     .labelEn = "Copy",
+     .labelZh = "复制"},
+    {.section = "keys",
+     .key = "paste",
+     .kind = ConfigValueKind::String,
+     .stringField = &Config::keyPaste,
+     .tab = SettingsTab::Shortcuts,
+     .group = SettingsGroup::Clipboard,
+     .panelOrder = 10,
+     .widget = SettingsWidget::Hotkey,
+     .labelEn = "Paste",
+     .labelZh = "粘贴"},
+    {.section = "keys",
+     .key = "settings",
+     .kind = ConfigValueKind::String,
+     .stringField = &Config::keySettings,
+     .tab = SettingsTab::Shortcuts,
+     .group = SettingsGroup::None,
+     .panelOrder = 1,
+     .widget = SettingsWidget::Hotkey,
+     .labelEn = "Open settings",
+     .labelZh = "打开设置"},
+    {.section = "keys",
+     .key = "search",
+     .kind = ConfigValueKind::String,
+     .stringField = &Config::keySearch,
+     .tab = SettingsTab::Shortcuts,
+     .group = SettingsGroup::None,
+     .panelOrder = 2,
+     .widget = SettingsWidget::Hotkey,
+     .labelEn = "Search",
+     .labelZh = "搜索"},
+    {.section = "keys",
+     .key = "new_tab",
+     .kind = ConfigValueKind::String,
+     .stringField = &Config::keyNewTab,
+     .tab = SettingsTab::Shortcuts,
+     .group = SettingsGroup::Tabs,
+     .panelOrder = 11,
+     .widget = SettingsWidget::Hotkey,
+     .labelEn = "New tab",
+     .labelZh = "新建标签页"},
+    {.section = "keys",
+     .key = "close_tab",
+     .kind = ConfigValueKind::String,
+     .stringField = &Config::keyCloseTab,
+     .tab = SettingsTab::Shortcuts,
+     .group = SettingsGroup::Tabs,
+     .panelOrder = 12,
+     .widget = SettingsWidget::Hotkey,
+     .labelEn = "Close tab",
+     .labelZh = "关闭标签页"},
+    {.section = "keys",
+     .key = "next_tab",
+     .kind = ConfigValueKind::String,
+     .stringField = &Config::keyNextTab,
+     .tab = SettingsTab::Shortcuts,
+     .group = SettingsGroup::Tabs,
+     .panelOrder = 13,
+     .widget = SettingsWidget::Hotkey,
+     .labelEn = "Next tab",
+     .labelZh = "下一个标签页"},
+    {.section = "keys",
+     .key = "prev_tab",
+     .kind = ConfigValueKind::String,
+     .stringField = &Config::keyPrevTab,
+     .tab = SettingsTab::Shortcuts,
+     .group = SettingsGroup::Tabs,
+     .panelOrder = 14,
+     .widget = SettingsWidget::Hotkey,
+     .labelEn = "Previous tab",
+     .labelZh = "上一个标签页"},
+
+    // ----- [theme] ---------------------------------------------------------
+    {.section = "theme",
+     .key = "name",
+     .kind = ConfigValueKind::String,
+     .special = ConfigSpecial::ThemeName,
+     .stringField = &Config::themeName,
+     .valueError = "expected a quoted string for {name}",
+     .tab = SettingsTab::Appearance,
+     .panelOrder = 3,
+     .widget = SettingsWidget::ThemePicker,
+     .labelEn = "Theme",
+     .labelZh = "主题"},
+    {.section = "theme",
+     .key = "file",
+     .kind = ConfigValueKind::String,
+     .special = ConfigSpecial::ThemeFile,
+     .stringField = &Config::themeFile,
+     .valueError = "expected a quoted string for {name}",
+     .tab = SettingsTab::Appearance,
+     .panelOrder = 4,
+     .widget = SettingsWidget::ThemeFileInfo,
+     .labelEn = "Theme file",
+     .labelZh = "主题文件"},
+    {.section = "theme",
+     .key = "background",
+     .kind = ConfigValueKind::Color,
+     .colorField = &Theme::defaultBg,
+     .valueError = "expected \"#RRGGBB\" or \"#RRGGBBAA\" for {name}"},
+    {.section = "theme",
+     .key = "foreground",
+     .kind = ConfigValueKind::Color,
+     .colorField = &Theme::defaultFg,
+     .valueError = "expected \"#RRGGBB\" or \"#RRGGBBAA\" for {name}"},
+    {.section = "theme",
+     .key = "cursor",
+     .kind = ConfigValueKind::Color,
+     .colorField = &Theme::cursor,
+     .valueError = "expected \"#RRGGBB\" or \"#RRGGBBAA\" for {name}"},
+    {.section = "theme",
+     .key = "selection",
+     .kind = ConfigValueKind::Color,
+     .colorField = &Theme::selection,
+     .valueError = "expected \"#RRGGBB\" or \"#RRGGBBAA\" for {name}"},
+    {.section = "theme",
+     .key = "palette",
+     .kind = ConfigValueKind::ColorArray,
+     .valueError = "expected an array of \"#RRGGBB\" strings for {name}"},
+
+    // ----- [colors.*] load-only aliases (pasted Alacritty blocks) ----------
+    {.section = "colors.primary",
+     .key = "background",
+     .kind = ConfigValueKind::Color,
+     .colorField = &Theme::defaultBg,
+     .colorSentinels = true,
+     .valueError = "expected \"#RRGGBB\" or \"#RRGGBBAA\" for {name}",
+     .syntaxError = "expected a quoted colour for {name}",
+     .emitInDiff = false},
+    {.section = "colors.primary",
+     .key = "foreground",
+     .kind = ConfigValueKind::Color,
+     .colorField = &Theme::defaultFg,
+     .colorSentinels = true,
+     .valueError = "expected \"#RRGGBB\" or \"#RRGGBBAA\" for {name}",
+     .syntaxError = "expected a quoted colour for {name}",
+     .emitInDiff = false},
+    {.section = "colors.cursor",
+     .key = "cursor",
+     .kind = ConfigValueKind::Color,
+     .colorField = &Theme::cursor,
+     .colorSentinels = true,
+     .valueError = "expected \"#RRGGBB\" or \"#RRGGBBAA\" for {name}",
+     .syntaxError = "expected a quoted colour for {name}",
+     .emitInDiff = false},
+    {.section = "colors.selection",
+     .key = "background",
+     .kind = ConfigValueKind::Color,
+     .colorField = &Theme::selection,
+     .colorSentinels = true,
+     .valueError = "expected \"#RRGGBB\" or \"#RRGGBBAA\" for {name}",
+     .syntaxError = "expected a quoted colour for {name}",
+     .emitInDiff = false},
+    {.section = "colors.normal",
+     .key = "black",
+     .kind = ConfigValueKind::Color,
+     .paletteIndex = 0,
+     .colorSentinels = true,
+     .valueError = "expected \"#RRGGBB\" or \"#RRGGBBAA\" for {name}",
+     .syntaxError = "expected a quoted colour for {name}",
+     .emitInDiff = false},
+    {.section = "colors.normal",
+     .key = "red",
+     .kind = ConfigValueKind::Color,
+     .paletteIndex = 1,
+     .colorSentinels = true,
+     .valueError = "expected \"#RRGGBB\" or \"#RRGGBBAA\" for {name}",
+     .syntaxError = "expected a quoted colour for {name}",
+     .emitInDiff = false},
+    {.section = "colors.normal",
+     .key = "green",
+     .kind = ConfigValueKind::Color,
+     .paletteIndex = 2,
+     .colorSentinels = true,
+     .valueError = "expected \"#RRGGBB\" or \"#RRGGBBAA\" for {name}",
+     .syntaxError = "expected a quoted colour for {name}",
+     .emitInDiff = false},
+    {.section = "colors.normal",
+     .key = "yellow",
+     .kind = ConfigValueKind::Color,
+     .paletteIndex = 3,
+     .colorSentinels = true,
+     .valueError = "expected \"#RRGGBB\" or \"#RRGGBBAA\" for {name}",
+     .syntaxError = "expected a quoted colour for {name}",
+     .emitInDiff = false},
+    {.section = "colors.normal",
+     .key = "blue",
+     .kind = ConfigValueKind::Color,
+     .paletteIndex = 4,
+     .colorSentinels = true,
+     .valueError = "expected \"#RRGGBB\" or \"#RRGGBBAA\" for {name}",
+     .syntaxError = "expected a quoted colour for {name}",
+     .emitInDiff = false},
+    {.section = "colors.normal",
+     .key = "magenta",
+     .kind = ConfigValueKind::Color,
+     .paletteIndex = 5,
+     .colorSentinels = true,
+     .valueError = "expected \"#RRGGBB\" or \"#RRGGBBAA\" for {name}",
+     .syntaxError = "expected a quoted colour for {name}",
+     .emitInDiff = false},
+    {.section = "colors.normal",
+     .key = "cyan",
+     .kind = ConfigValueKind::Color,
+     .paletteIndex = 6,
+     .colorSentinels = true,
+     .valueError = "expected \"#RRGGBB\" or \"#RRGGBBAA\" for {name}",
+     .syntaxError = "expected a quoted colour for {name}",
+     .emitInDiff = false},
+    {.section = "colors.normal",
+     .key = "white",
+     .kind = ConfigValueKind::Color,
+     .paletteIndex = 7,
+     .colorSentinels = true,
+     .valueError = "expected \"#RRGGBB\" or \"#RRGGBBAA\" for {name}",
+     .syntaxError = "expected a quoted colour for {name}",
+     .emitInDiff = false},
+    {.section = "colors.bright",
+     .key = "black",
+     .kind = ConfigValueKind::Color,
+     .paletteIndex = 8,
+     .colorSentinels = true,
+     .valueError = "expected \"#RRGGBB\" or \"#RRGGBBAA\" for {name}",
+     .syntaxError = "expected a quoted colour for {name}",
+     .emitInDiff = false},
+    {.section = "colors.bright",
+     .key = "red",
+     .kind = ConfigValueKind::Color,
+     .paletteIndex = 9,
+     .colorSentinels = true,
+     .valueError = "expected \"#RRGGBB\" or \"#RRGGBBAA\" for {name}",
+     .syntaxError = "expected a quoted colour for {name}",
+     .emitInDiff = false},
+    {.section = "colors.bright",
+     .key = "green",
+     .kind = ConfigValueKind::Color,
+     .paletteIndex = 10,
+     .colorSentinels = true,
+     .valueError = "expected \"#RRGGBB\" or \"#RRGGBBAA\" for {name}",
+     .syntaxError = "expected a quoted colour for {name}",
+     .emitInDiff = false},
+    {.section = "colors.bright",
+     .key = "yellow",
+     .kind = ConfigValueKind::Color,
+     .paletteIndex = 11,
+     .colorSentinels = true,
+     .valueError = "expected \"#RRGGBB\" or \"#RRGGBBAA\" for {name}",
+     .syntaxError = "expected a quoted colour for {name}",
+     .emitInDiff = false},
+    {.section = "colors.bright",
+     .key = "blue",
+     .kind = ConfigValueKind::Color,
+     .paletteIndex = 12,
+     .colorSentinels = true,
+     .valueError = "expected \"#RRGGBB\" or \"#RRGGBBAA\" for {name}",
+     .syntaxError = "expected a quoted colour for {name}",
+     .emitInDiff = false},
+    {.section = "colors.bright",
+     .key = "magenta",
+     .kind = ConfigValueKind::Color,
+     .paletteIndex = 13,
+     .colorSentinels = true,
+     .valueError = "expected \"#RRGGBB\" or \"#RRGGBBAA\" for {name}",
+     .syntaxError = "expected a quoted colour for {name}",
+     .emitInDiff = false},
+    {.section = "colors.bright",
+     .key = "cyan",
+     .kind = ConfigValueKind::Color,
+     .paletteIndex = 14,
+     .colorSentinels = true,
+     .valueError = "expected \"#RRGGBB\" or \"#RRGGBBAA\" for {name}",
+     .syntaxError = "expected a quoted colour for {name}",
+     .emitInDiff = false},
+    {.section = "colors.bright",
+     .key = "white",
+     .kind = ConfigValueKind::Color,
+     .paletteIndex = 15,
+     .colorSentinels = true,
+     .valueError = "expected \"#RRGGBB\" or \"#RRGGBBAA\" for {name}",
+     .syntaxError = "expected a quoted colour for {name}",
+     .emitInDiff = false},
+};
+
+// ---------------------------------------------------------------------------
+// Completeness checks: a Config member that can be edited but has no row here
+// fails the build, not just the tests.
+// ---------------------------------------------------------------------------
+
+constexpr bool hasPaletteDescriptor() {
+    for (const ConfigKey& key : kConfigKeys) {
+        if (key.kind == ConfigValueKind::ColorArray) return true;
+    }
+    return false;
+}
+
+template <typename T>
+constexpr bool hasRootMember(T Config::*member) {
+    for (const ConfigKey& key : kConfigKeys) {
+        if constexpr (std::is_same_v<T, int>) {
+            if (key.intField == member) return true;
+        } else if constexpr (std::is_same_v<T, float>) {
+            if (key.floatField == member) return true;
+        } else if constexpr (std::is_same_v<T, bool>) {
+            if (key.boolField == member) return true;
+        } else if constexpr (std::is_same_v<T, std::string>) {
+            if (key.stringField == member) return true;
+        }
+    }
+    return false;
+}
+
+template <typename T>
+constexpr bool hasWindowMember(T WindowSpec::*member) {
+    for (const ConfigKey& key : kConfigKeys) {
+        if constexpr (std::is_same_v<T, int>) {
+            if (key.windowIntField == member) return true;
+        } else if constexpr (std::is_same_v<T, float>) {
+            if (key.windowFloatField == member) return true;
+        } else if constexpr (std::is_same_v<T, bool>) {
+            if (key.windowBoolField == member) return true;
+        }
+    }
+    return false;
+}
+
+template <typename T>
+constexpr bool hasAnimationMember(T AnimationSpec::*member) {
+    for (const ConfigKey& key : kConfigKeys) {
+        if constexpr (std::is_same_v<T, int>) {
+            if (key.animationIntField == member) return true;
+        } else if constexpr (std::is_same_v<T, bool>) {
+            if (key.animationBoolField == member) return true;
+        }
+    }
+    return false;
+}
+
+template <typename T>
+constexpr bool hasFontMember(T FontSpec::*member) {
+    for (const ConfigKey& key : kConfigKeys) {
+        if constexpr (std::is_same_v<T, int>) {
+            if (key.fontIntField == member) return true;
+        } else if constexpr (std::is_same_v<T, float>) {
+            if (key.fontFloatField == member) return true;
+        } else if constexpr (std::is_same_v<T, std::string>) {
+            if (key.fontStringField == member) return true;
+        }
+    }
+    return false;
+}
+
+constexpr bool hasThemeColor(Color Theme::*member) {
+    for (const ConfigKey& key : kConfigKeys) {
+        if (key.colorField == member) return true;
+    }
+    return false;
+}
+
+static_assert(std::size(kConfigKeys) == 71,
+              "update the config schema table-size check when adding a key");
+
+static_assert(hasRootMember(&Config::configVersion));
+static_assert(hasRootMember(&Config::hideDelayMs));
+static_assert(hasRootMember(&Config::scrollbackBytes));
+static_assert(hasRootMember(&Config::paddingPx));
+static_assert(hasRootMember(&Config::tabBarHeightPx));
+static_assert(hasRootMember(&Config::prewarm));
+static_assert(hasRootMember(&Config::hideOnFocusLoss));
+static_assert(hasRootMember(&Config::quitOnShellExit));
+static_assert(hasRootMember(&Config::cursorBlink));
+static_assert(hasRootMember(&Config::showTabBar));
+static_assert(hasRootMember(&Config::language));
+static_assert(hasRootMember(&Config::themeName));
+static_assert(hasRootMember(&Config::themeFile));
+static_assert(hasRootMember(&Config::hotkey));
+static_assert(hasRootMember(&Config::shell));
+static_assert(hasRootMember(&Config::keyScrollUp));
+static_assert(hasRootMember(&Config::keyScrollDown));
+static_assert(hasRootMember(&Config::keyPageUp));
+static_assert(hasRootMember(&Config::keyPageDown));
+static_assert(hasRootMember(&Config::keyScrollTop));
+static_assert(hasRootMember(&Config::keyScrollBottom));
+static_assert(hasRootMember(&Config::keyCopy));
+static_assert(hasRootMember(&Config::keyPaste));
+static_assert(hasRootMember(&Config::keySettings));
+static_assert(hasRootMember(&Config::keyNewTab));
+static_assert(hasRootMember(&Config::keyCloseTab));
+static_assert(hasRootMember(&Config::keySearch));
+static_assert(hasRootMember(&Config::keyNextTab));
+static_assert(hasRootMember(&Config::keyPrevTab));
+
+static_assert(hasWindowMember(&WindowSpec::widthPx));
+static_assert(hasWindowMember(&WindowSpec::heightPx));
+static_assert(hasWindowMember(&WindowSpec::marginPx));
+static_assert(hasWindowMember(&WindowSpec::screenPaddingPx));
+static_assert(hasWindowMember(&WindowSpec::cornerRadiusPx));
+static_assert(hasWindowMember(&WindowSpec::opacity));
+static_assert(hasWindowMember(&WindowSpec::alwaysOnTop));
+static_assert(hasWindowMember(&WindowSpec::shadow));
+
+static_assert(hasAnimationMember(&AnimationSpec::durationMs));
+static_assert(hasAnimationMember(&AnimationSpec::enabled));
+
+static_assert(hasFontMember(&FontSpec::px));
+static_assert(hasFontMember(&FontSpec::lineHeight));
+static_assert(hasFontMember(&FontSpec::path));
+
+static_assert(hasThemeColor(&Theme::defaultBg));
+static_assert(hasThemeColor(&Theme::defaultFg));
+static_assert(hasThemeColor(&Theme::cursor));
+static_assert(hasThemeColor(&Theme::selection));
+static_assert(hasPaletteDescriptor());
+
+}  // namespace
+
+std::span<const ConfigKey> configKeys() { return kConfigKeys; }
+
+const ConfigKey* findConfigKey(std::string_view name) {
+    for (const ConfigKey& key : kConfigKeys) {
+        const std::string_view section(key.section);
+        const std::string_view shortKey(key.key);
+        if (name.size() != section.size() + 1 + shortKey.size()) continue;
+        if (!name.starts_with(section)) continue;
+        if (name[section.size()] != '.') continue;
+        if (name.substr(section.size() + 1) != shortKey) continue;
+        return &key;
+    }
+    return nullptr;
+}
+
+const ConfigKey* findConfigKey(std::string_view section,
+                               std::string_view key) {
+    for (const ConfigKey& entry : kConfigKeys) {
+        if (section == entry.section && key == entry.key) return &entry;
+    }
+    return nullptr;
+}
+
+std::size_t configKeyIndex(const ConfigKey& key) {
+    const auto keys = configKeys();
+    return static_cast<std::size_t>(&key - keys.data());
+}
+
+std::string configKeyName(const ConfigKey& key) {
+    return std::string(key.section) + "." + key.key;
+}
+
+const Config& defaultConfig() {
+    // A default-constructed Config is the single source of defaults: App's
+    // binding fallbacks and the settings panel read from here instead of
+    // repeating literals. Config::load additionally starts the theme from
+    // makeDefaultTheme() so the 6x6x6 cube exists; the four base colours are
+    // the same values as here.
+    static const Config defaults{};
+    return defaults;
+}
+
+std::string ConfigKey::defaultValueText() const {
+    return renderConfigValue(defaultConfig(), *this);
+}
+
+std::string renderConfigValue(const Config& cfg, const ConfigKey& key) {
+    switch (key.kind) {
+        case ConfigValueKind::String: {
+            const std::string* value = stringTarget(cfg, key);
+            return quoteStr(value ? *value : std::string());
+        }
+        case ConfigValueKind::Int: {
+            const int* value = intTarget(cfg, key);
+            return value ? std::to_string(*value) : std::string("0");
+        }
+        case ConfigValueKind::Float: {
+            const float* value = floatTarget(cfg, key);
+            if (!value) return "0";
+            char buf[32];
+            std::snprintf(buf, sizeof(buf), "%.3g",
+                          static_cast<double>(*value));
+            return buf;
+        }
+        case ConfigValueKind::Bool: {
+            const bool* value = boolTarget(cfg, key);
+            return (value && *value) ? "true" : "false";
+        }
+        case ConfigValueKind::Enum: {
+            if (!key.enumGet) return "\"\"";
+            const ConfigEnumValue* entry = enumEntry(key, key.enumGet(cfg));
+            return quoteStr(entry ? entry->name : std::string());
+        }
+        case ConfigValueKind::Color: {
+            const Color* value = colorTarget(cfg, key);
+            return value ? colorStr(*value, cfg.theme) : "\"#000000\"";
+        }
+        case ConfigValueKind::ColorArray:
+            return paletteStr(cfg.theme);
+    }
+    std::unreachable();
+}
+
+bool configValueEquals(const Config& a, const Config& b,
+                       const ConfigKey& key) {
+    switch (key.kind) {
+        case ConfigValueKind::String: {
+            const std::string* left = stringTarget(a, key);
+            const std::string* right = stringTarget(b, key);
+            return left && right && *left == *right;
+        }
+        case ConfigValueKind::Int: {
+            const int* left = intTarget(a, key);
+            const int* right = intTarget(b, key);
+            return left && right && *left == *right;
+        }
+        case ConfigValueKind::Float: {
+            const float* left = floatTarget(a, key);
+            const float* right = floatTarget(b, key);
+            return left && right && *left == *right;
+        }
+        case ConfigValueKind::Bool: {
+            const bool* left = boolTarget(a, key);
+            const bool* right = boolTarget(b, key);
+            return left && right && *left == *right;
+        }
+        case ConfigValueKind::Enum:
+            return key.enumGet && key.enumGet(a) == key.enumGet(b);
+        case ConfigValueKind::Color: {
+            const Color* left = colorTarget(a, key);
+            const Color* right = colorTarget(b, key);
+            return left && right && *left == *right;
+        }
+        case ConfigValueKind::ColorArray: {
+            for (int i = 0; i < kThemePaletteSize; ++i) {
+                if (a.theme.palette[i] != b.theme.palette[i]) return false;
+            }
+            return true;
+        }
+    }
+    std::unreachable();
+}
+
+bool configKeyDiffers(const Config& next, const Config& base,
+                      const ConfigKey& key, bool themeBaseChanged) {
+    // A base theme switch must rewrite the palette and the four base colours
+    // even when they happen to equal the snapshot: reload starts from the
+    // default preset and "Custom" (empty name) has nothing else to restore
+    // them from.
+    if (themeBaseChanged && key.emitInDiff &&
+        (key.kind == ConfigValueKind::Color ||
+         key.kind == ConfigValueKind::ColorArray)) {
+        return true;
+    }
+    return !configValueEquals(next, base, key);
+}
+
+const std::vector<const ConfigKey*>& settingsKeys(SettingsTab tab) {
+    static const std::array<std::vector<const ConfigKey*>,
+                            std::to_underlying(SettingsTab::Count)>
+        rows = [] {
+            std::array<std::vector<const ConfigKey*>,
+                       std::to_underlying(SettingsTab::Count)>
+                out;
+            for (const ConfigKey& key : kConfigKeys) {
+                if (key.widget == SettingsWidget::None) continue;
+                if (key.tab == SettingsTab::None) continue;
+                if (key.panelOrder < 0) continue;
+                out[std::to_underlying(key.tab)].push_back(&key);
+            }
+            for (std::vector<const ConfigKey*>& list : out) {
+                std::sort(list.begin(), list.end(),
+                          [](const ConfigKey* a, const ConfigKey* b) {
+                              return a->panelOrder < b->panelOrder;
+                          });
+            }
+            return out;
+        }();
+    const auto index = static_cast<std::size_t>(std::to_underlying(tab));
+    if (index >= rows.size()) return rows[0];
+    return rows[index];
+}
+
+int* configIntField(Config& cfg, const ConfigKey& key) {
+    return intTarget(cfg, key);
+}
+
+float* configFloatField(Config& cfg, const ConfigKey& key) {
+    return floatTarget(cfg, key);
+}
+
+bool* configBoolField(Config& cfg, const ConfigKey& key) {
+    return boolTarget(cfg, key);
+}
+
+std::string* configStringField(Config& cfg, const ConfigKey& key) {
+    return stringTarget(cfg, key);
+}
+
+const std::string* configStringField(const Config& cfg, const ConfigKey& key) {
+    return stringTarget(cfg, key);
+}
+
+bool applyConfigValue(Config& cfg, const ConfigKey& key,
+                      const std::string& raw, bool themeFromFile,
+                      std::string* error) {
+    std::string ignored;
+    std::string* err = error ? error : &ignored;
+    err->clear();
+    const std::string name = configKeyName(key);
+
+    switch (key.special) {
+        case ConfigSpecial::ThemeName:
+            return applyThemeName(cfg, key, name, raw, themeFromFile, err);
+        case ConfigSpecial::ThemeFile: {
+            // The pre-scan already loaded the file (or warned and left the
+            // preset/default in place). Only syntax errors are reported here.
+            std::string text;
+            if (!toml::parseQuoted(raw, &text)) {
+                *err = formatError(key, "expected a quoted string for {name}",
+                                   name);
+                return false;
+            }
+            return true;
+        }
+        case ConfigSpecial::Language:
+            return applyLanguage(cfg, key, name, raw, err);
+        case ConfigSpecial::None:
+            break;
+    }
+
+    switch (key.kind) {
+        case ConfigValueKind::String: {
+            std::string text;
+            if (!toml::parseQuoted(raw, &text)) {
+                *err = formatError(key, "expected a quoted string for {name}",
+                                   name);
+                return false;
+            }
+            std::string* target = stringTarget(cfg, key);
+            if (!target) {
+                *err = "internal: no string target for " + name;
+                return false;
+            }
+            *target = std::move(text);
+            return true;
+        }
+        case ConfigValueKind::Int: {
+            long long value = 0;
+            if (!toml::parseInt(raw, &value) ||
+                !inRange(key, static_cast<double>(value))) {
+                *err = formatError(key,
+                                   key.valueError
+                                       ? key.valueError
+                                       : "expected an integer for {name}",
+                                   name);
+                return false;
+            }
+            int* target = intTarget(cfg, key);
+            if (!target) {
+                *err = "internal: no integer target for " + name;
+                return false;
+            }
+            *target = static_cast<int>(value);
+            return true;
+        }
+        case ConfigValueKind::Float: {
+            float value = 0.0f;
+            if (!toml::parseFloat(raw, &value) ||
+                !inRange(key, static_cast<double>(value))) {
+                *err = formatError(key,
+                                   key.valueError
+                                       ? key.valueError
+                                       : "expected a number for {name}",
+                                   name);
+                return false;
+            }
+            float* target = floatTarget(cfg, key);
+            if (!target) {
+                *err = "internal: no number target for " + name;
+                return false;
+            }
+            *target = value;
+            return true;
+        }
+        case ConfigValueKind::Bool: {
+            bool value = false;
+            if (!toml::parseBool(raw, &value)) {
+                *err = formatError(key, "expected true/false for {name}", name);
+                return false;
+            }
+            bool* target = boolTarget(cfg, key);
+            if (!target) {
+                *err = "internal: no boolean target for " + name;
+                return false;
+            }
+            *target = value;
+            return true;
+        }
+        case ConfigValueKind::Enum: {
+            std::string text;
+            if (!toml::parseQuoted(raw, &text)) {
+                *err = formatError(
+                    key,
+                    key.syntaxError ? key.syntaxError
+                                    : "expected a quoted string for {name}",
+                    name);
+                return false;
+            }
+            for (int i = 0; i < key.enumCount && key.enumValues; ++i) {
+                if (text == key.enumValues[i].name) {
+                    key.enumSet(cfg, key.enumValues[i].value);
+                    return true;
+                }
+            }
+            *err = formatError(key,
+                               key.valueError ? key.valueError
+                                              : "invalid {name}",
+                               name);
+            return false;
+        }
+        case ConfigValueKind::Color: {
+            std::string text;
+            if (!toml::parseQuoted(raw, &text)) {
+                *err = formatError(
+                    key,
+                    key.syntaxError ? key.syntaxError : key.valueError,
+                    name);
+                return false;
+            }
+            Color* target = colorTarget(cfg, key);
+            if (!target) {
+                *err = "internal: no colour target for " + name;
+                return false;
+            }
+            if (key.colorSentinels && text == "CellForeground") {
+                *target = Color::defaultFg();
+                return true;
+            }
+            if (key.colorSentinels && text == "CellBackground") {
+                *target = Color::defaultBg();
+                return true;
+            }
+            uint32_t rgb = 0;
+            if (!toml::parseHexColor(text, &rgb)) {
+                *err = formatError(key, key.valueError, name);
+                return false;
+            }
+            *target = Color::rgb(static_cast<uint8_t>((rgb >> 16) & 0xFFu),
+                                 static_cast<uint8_t>((rgb >> 8) & 0xFFu),
+                                 static_cast<uint8_t>(rgb & 0xFFu));
+            return true;
+        }
+        case ConfigValueKind::ColorArray:
+            return applyColorArray(cfg, key, name, raw, err);
+    }
+    std::unreachable();
+}
+
+}  // namespace pt

@@ -44,4 +44,35 @@ Rect GridGeometry::cellRect(int col, int row) const {
     return Rect{padding + col * cellW, gridTop() + row * cellH, cellW, cellH};
 }
 
+Rect GridGeometry::searchBarRect(int widthCells) const {
+    const int maxCells = std::max(1, cols - 2);
+    const int wCells = std::clamp(widthCells, 1, maxCells);
+    const int w = wCells * cellW;
+    // One cell in from the right edge so the panel never touches the window
+    // border; 4 px below the grid top keeps it inside the first row while
+    // clearing the tab strip's 1 px rule.
+    const int x = padding + std::max(0, cols - 1 - wCells) * cellW;
+    const int y = gridTop() + 4;
+    const int h = cellH + 8;
+    return Rect{x, y, w, h};
+}
+
+Rect GridGeometry::scrollbarRect(int widthPx) const {
+    if (widthPx <= 0 || cellW <= 0 || cellH <= 0 || cols <= 0 || rows <= 0) {
+        return Rect{};
+    }
+    const int gridW = cols * cellW;
+    const int gridH = rows * cellH;
+    // A bar as wide as the grid (or an empty one) is degenerate: the caller
+    // would paint over every column instead of a slim edge overlay.
+    if (gridH <= 0 || widthPx >= gridW) return Rect{};
+    const int right = padding + gridW;
+    // Keep the bar right of the search panel's reserved one-cell inset. On a
+    // cell narrower than the nominal track the bar narrows instead of
+    // covering the panel.
+    const int minX = padding + (cols - 1) * cellW;
+    const int x = std::max(right - widthPx, minX);
+    return Rect{x, gridTop(), right - x, gridH};
+}
+
 }  // namespace pt

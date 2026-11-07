@@ -1,16 +1,30 @@
 // Linux platform layer: SDL screen geometry plus a global hotkey backend.
 //
 // X11: a dedicated Xlib connection (independent of SDL's) owns the hotkey
-// grab; the main loop drains its events through Platform::pollEvents. The
+// grab; the main loop drains its events through IPlatform::pollEvents. The
 // whole grab lives on the main thread, so the callback is invoked from the
-// thread that calls pollEvents().
+// thread that calls pollEvents(). The same call also drains the optional
+// D-Bus tray, which exists on Wayland too.
 //
 // Wayland: the compositor protocol has no global hotkey mechanism usable by a
-// regular toplevel, so registration fails with an actionable message pointing
-// at the IPC fallback (`popterm --toggle` bound in the desktop's shortcut
-// settings). This file deliberately does not depend on Wayland protocols.
+// regular toplevel and a toplevel cannot place itself, so IPlatform::hotkey()
+// returns nullptr and the startup guidance points at the fallbacks. The
+// supported degradation order is:
+//
+//   1. wlr-layer-shell placement (deferred, not implemented here);
+//   2. GlobalShortcuts portal hotkeys (deferred, not implemented here);
+//   3. a desktop shortcut bound to `popterm --toggle` (always works);
+//   4. POPTERM_XWAYLAND=1, which forces SDL_HINT_VIDEO_DRIVER=x11 before
+//      SDL_Init and then uses the normal X11 placement/hotkey path.
+//
+// This file deliberately does not depend on Wayland protocols or D-Bus. The
+// optional StatusNotifierItem tray lives in LinuxTray.cpp and only compiles its
+// D-Bus path when configure found dbus-1. See the seam notes below for the
+// exact interfaces the deferred backends need.
 
 #include "platform/IPlatform.h"
+#include "platform/PlatformStartup.h"
+#include "platform/linux/LinuxTray.h"
 
 #include <SDL3/SDL.h>
 
@@ -21,6 +35,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <iterator>
@@ -75,10 +90,52 @@ bool fail(std::string* err, std::string message) {
 // ---------------------------------------------------------------------------
 
 // Wayland fallback text. Kept verbatim so the UI can show it unchanged.
+// Defense in depth: createPlatform() normally runs after SDL_Init and hides
+// this backend on Wayland (hotkey() returns nullptr). If a caller obtains the
+// backend before SDL selects a driver, registerHotkey() still refuses instead
+// of attempting an Xlib grab.
 constexpr const char* kWaylandHotkeyError =
-    "global hotkeys are not available on Wayland; bind `popterm --toggle` in "
-    "your desktop's keyboard shortcut settings (GNOME: Settings > Keyboard > "
-    "Custom Shortcuts)";
+    "global hotkeys are not available on Wayland (the GlobalShortcuts portal "
+    "is not implemented); bind `popterm --toggle` in your desktop's keyboard "
+    "shortcut settings (GNOME: Settings > Keyboard > Custom Shortcuts) or "
+    "start with POPTERM_XWAYLAND=1";
+
+// ---------------------------------------------------------------------------
+// Deferred display-server backends (not compiled; see the design doc 6.1)
+// ---------------------------------------------------------------------------
+//
+// wlr-layer-shell placement
+//   TODO(wayland-layer-shell): implement when wayland-client is an optional
+//   build dependency. Protocol: zwlr_layer_surface_v1
+//   (wlr-layer-shell-unstable-v1). Needs wayland-client plus generated
+//   protocol headers (wayland-scanner), neither of which is a build dependency
+//   today. A layer surface (set_anchor/set_margin/set_size, layer=overlay,
+//   keyboard_interactivity) is not an SDL window, so wiring it means either an
+//   SDL backend hook or a separate wl_surface with its own renderer. Until
+//   then capabilities().layerShell and capabilities().nativePlacement stay
+//   false on Wayland.
+//
+// GlobalShortcuts portal
+//   TODO(wayland-global-shortcuts): implement when libdbus-1 (or GDBus) is an
+//   optional build dependency. D-Bus service org.freedesktop.portal.Desktop at
+//   /org/freedesktop/portal/desktop, interface
+//   org.freedesktop.portal.GlobalShortcuts:
+//     CreateSession(a{sv}) -> (o handle)
+//     BindShortcuts(o session, a(sa{sv}) shortcuts, s parent_window, a{sv})
+//     signal Activated(o session, s shortcut_id, t timestamp, a{sv})
+//   Until then capabilities().globalShortcutsPortal stays false and the
+//   startup guidance points at the desktop shortcut / `--toggle`.
+//
+// xdg-activation
+//   SDL3's Wayland backend already drives xdg_activation_v1 for
+//   SDL_RaiseWindow; capabilities().xdgActivation reports that path.
+//
+// tray
+//   Tray (org.kde.StatusNotifierItem + com.canonical.dbusmenu) lives in
+//   LinuxTray.cpp. It is compiled in only when configure found dbus-1
+//   (POPTERM_HAVE_DBUS); otherwise LinuxTray.cpp is a documented no-op and
+//   capabilities().tray stays false. See TODO(linux-tray) there for the
+//   interfaces still missing from the minimal implementation.
 
 // Set by the temporary error handler installed around the grab: XGrabKey
 // reports BadAccess asynchronously, so XSync() is the point where we learn
@@ -267,7 +324,7 @@ public:
     void unregister() override { release(); }
 
     // Drains pending X11 events without blocking. Called from the main loop
-    // through Platform::pollEvents; a no-op until a grab has been registered.
+    // through IPlatform::pollEvents; a no-op until a grab has been registered.
     void pump() {
         if (!display_) return;
         while (XPending(display_) > 0) {
@@ -298,6 +355,16 @@ private:
     std::function<void()> callback_;
 };
 
+// Whether a throwaway X connection can be opened for XBell. This is a startup
+// probe only: beep() still opens its own connection per call, so a display
+// that appears later keeps working exactly as before.
+bool canOpenX11Display() {
+    Display* display = XOpenDisplay(nullptr);
+    if (!display) return false;
+    XCloseDisplay(display);
+    return true;
+}
+
 #else  // !defined(__linux__)
 
 // Fallback used when this file is inspected/compiled outside Linux (the macOS
@@ -315,50 +382,140 @@ public:
 
 #endif  // defined(__linux__)
 
-}  // namespace
+// ---------------------------------------------------------------------------
+// IPlatform implementation
+// ---------------------------------------------------------------------------
 
-std::unique_ptr<Platform> createPlatform() {
-    auto platform = std::make_unique<Platform>();
+class LinuxPlatform final : public IPlatform {
+public:
+    LinuxPlatform(std::unique_ptr<IHotkey> hotkey, std::function<void()> poll,
+                  bool audibleBell, StartupDecision startup)
+        : hotkey_(std::move(hotkey)),
+          poll_(std::move(poll)),
+          audibleBell_(audibleBell),
+          startup_(startup) {}
 
-    platform->activeScreenUsableBounds = []() {
-        return queryActiveScreenUsableBounds();
-    };
+    PlatformCapabilities capabilities() const override {
+        // Unknown only happens when createPlatform() runs before SDL_Init (it
+        // does not today, but the ordering is not part of the interface): a
+        // non-Wayland session keeps the historical X11 assumption.
+        const bool x11 = isX11Backend(startup_);
+        const bool wayland = startup_.waylandSession;
 
-    // SDL_RaiseWindow plus the window manager's own _NET_ACTIVE_WINDOW
-    // handling already focus the window, so no extra hook is needed.
-    platform->activateApp = []() {};
-
-#if defined(__linux__)
-    auto hotkey = std::make_unique<X11Hotkey>();
-    X11Hotkey* rawHotkey = hotkey.get();
-    platform->hotkey = std::move(hotkey);
-    // Install the X11 pump only for the X11 backend (an as-yet unknown driver
-    // is allowed, since SDL may be initialized after createPlatform). The pump
-    // is inert until registerHotkey() succeeds and again after unregister();
-    // under Wayland registration always fails, so pollEvents stays empty and
-    // no X11 connection is ever opened.
-    const char* driver = SDL_GetCurrentVideoDriver();
-    if (!driver || std::strcmp(driver, "x11") == 0) {
-        platform->pollEvents = [rawHotkey]() { rawHotkey->pump(); };
+        PlatformCapabilities caps;
+        // Under Wayland the X11 backend exists but registration always fails;
+        // report the truthful "no native hotkey" answer so the caller does not
+        // retry it. The portal/desktop-shortcut fallback is not a hotkey
+        // backend and is reported separately.
+        caps.hotkey = x11 && hotkey_ != nullptr;
+        caps.screenBounds = true;
+        // SDL_RaiseWindow plus the window manager's own _NET_ACTIVE_WINDOW
+        // handling already focus the window, so activateApp() is a deliberate
+        // no-op rather than a missing feature.
+        caps.activateApp = true;
+        // True when at least one event source has to be drained: the X11
+        // hotkey pump, or the D-Bus tray connection (which also exists under
+        // Wayland, so this cannot be gated on the X11 backend alone).
+        caps.pollEvents = (x11 && static_cast<bool>(poll_)) ||
+                          linuxTrayCompiledIn();
+        // SDL/compositors already round and shadow windows on Linux.
+        caps.windowChrome = false;
+        caps.audibleBell = audibleBell_;
+        // Real StatusNotifierItem when built with dbus-1, otherwise false.
+        caps.tray = linuxTrayCompiledIn();
+        // Placement: only X11 lets the app move its own toplevel. Layer-shell
+        // and the portal are deferred seams (see the top of this file).
+        caps.nativePlacement = x11;
+        caps.layerShell = false;
+        caps.globalShortcutsPortal = false;
+        // SDL3's Wayland backend uses xdg_activation_v1 for SDL_RaiseWindow.
+        caps.xdgActivation = wayland;
+        return caps;
     }
-    // XBell through a throwaway connection: bells are rare, and this works even
-    // when the hotkey grab failed (Wayland/XWayland).
-    platform->beep = []() {
+
+    // The X11 backend is only exposed when it can actually grab: a Wayland
+    // toplevel has no global-hotkey protocol (the caller falls back to the
+    // portal/desktop shortcut described by capabilities()).
+    IHotkey* hotkey() override {
+        return isX11Backend(startup_) ? hotkey_.get() : nullptr;
+    }
+
+    Rect activeScreenUsableBounds() override {
+        return queryActiveScreenUsableBounds();
+    }
+
+    void activateApp() override {}
+
+    void pollEvents() override {
+        // Two independent sources: the X11 hotkey connection (X11 only) and
+        // the D-Bus tray, whose queued menu events are dispatched here. The
+        // tray must be pumped under Wayland too, where poll_ is empty.
+        if (poll_) poll_();
+        if (tray_) tray_->pollEvents();
+    }
+
+    void beep() override {
+#if defined(__linux__)
+        // XBell through a throwaway connection: bells are rare, and this works
+        // even when the hotkey grab failed (Wayland/XWayland).
         Display* display = XOpenDisplay(nullptr);
         if (!display) return;
         XBell(display, 0);
         XFlush(display);
         XCloseDisplay(display);
-    };
+#endif
+    }
+
+    ITray* tray() override { return tray_.get(); }
+
+private:
+    std::unique_ptr<IHotkey> hotkey_;
+    std::function<void()> poll_;
+    std::unique_ptr<ITray> tray_ = createLinuxTray();
+    bool audibleBell_ = false;
+    StartupDecision startup_{};
+};
+
+}  // namespace
+
+std::unique_ptr<IPlatform> createPlatform() {
+    std::unique_ptr<IHotkey> hotkey;
+    std::function<void()> poll;
+    bool audibleBell = false;
+    StartupDecision startup;
+
+#if defined(__linux__)
+    const char* const driver = SDL_GetCurrentVideoDriver();
+    const char* const waylandDisplay = std::getenv("WAYLAND_DISPLAY");
+    const char* const xwayland = std::getenv("POPTERM_XWAYLAND");
+    startup = decideStartup(driver ? driver : "",
+                            waylandDisplay ? waylandDisplay : "",
+                            xwayland ? xwayland : "");
+    const std::string guidance = startupGuidanceMessage(startup);
+    if (!guidance.empty()) logInfo("%s", guidance.c_str());
+
+    auto x11Hotkey = std::make_unique<X11Hotkey>();
+    X11Hotkey* rawHotkey = x11Hotkey.get();
+    hotkey = std::move(x11Hotkey);
+    // Install the X11 pump only for the X11 backend (an as-yet unknown driver
+    // in a non-Wayland session is allowed). The pump is inert until
+    // registerHotkey() succeeds and again after unregister(); under Wayland
+    // registration always fails, so pollEvents stays empty and no X11
+    // connection is ever opened.
+    if (isX11Backend(startup)) {
+        poll = [rawHotkey]() { rawHotkey->pump(); };
+    }
+    // XBell is available whenever a display can be opened; the capability is a
+    // startup snapshot, while beep() keeps its per-call connection attempt.
+    audibleBell = canOpenX11Display();
 #else
-    platform->hotkey = std::make_unique<UnsupportedHotkey>();
+    startup.driver = VideoDriverKind::Other;  // stub backend: nothing works
+    hotkey = std::make_unique<UnsupportedHotkey>();
     // No platform event source on the stub backend.
 #endif
 
-    // SDL/compositors already round and shadow windows on Linux.
-    platform->applyWindowChrome = nullptr;
-
-    return platform;
+    return std::make_unique<LinuxPlatform>(std::move(hotkey), std::move(poll),
+                                           audibleBell, startup);
 }
 
 }  // namespace pt

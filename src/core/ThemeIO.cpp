@@ -13,22 +13,19 @@
 #include <utility>
 #include <vector>
 
+#include "core/Toml.h"
+
 namespace pt {
 namespace {
 
-std::string trim(std::string_view in) {
-    size_t begin = 0;
-    size_t end = in.size();
-    while (begin < end &&
-           std::isspace(static_cast<unsigned char>(in[begin]))) {
-        ++begin;
-    }
-    while (end > begin &&
-           std::isspace(static_cast<unsigned char>(in[end - 1]))) {
-        --end;
-    }
-    return std::string(in.substr(begin, end - begin));
-}
+// The scanner is shared with the config loader; these declarations keep the
+// import code reading as before while there is only one implementation.
+using toml::appendUtf8;
+using toml::findEquals;
+using toml::hexDigit;
+using toml::parseQuoted;
+using toml::stripComment;
+using toml::trim;
 
 std::string lower(std::string text) {
     for (char& ch : text) {
@@ -38,163 +35,13 @@ std::string lower(std::string text) {
     return text;
 }
 
-// Removes a trailing '#' comment, honouring double-quoted strings (with
-// escapes) and single-quoted TOML literal strings.
-std::string stripComment(std::string_view line) {
-    bool inDouble = false;
-    bool inSingle = false;
-    bool escaped = false;
-    std::string out;
-    out.reserve(line.size());
-    for (size_t i = 0; i < line.size(); ++i) {
-        const char ch = line[i];
-        if (inDouble) {
-            if (escaped) {
-                escaped = false;
-            } else if (ch == '\\') {
-                escaped = true;
-            } else if (ch == '"') {
-                inDouble = false;
-            }
-        } else if (inSingle) {
-            if (ch == '\'') inSingle = false;
-        } else if (ch == '"') {
-            inDouble = true;
-        } else if (ch == '\'') {
-            inSingle = true;
-        } else if (ch == '#') {
-            break;
-        }
-        out.push_back(ch);
-    }
-    return out;
-}
-
-// First '=' outside quoted strings.
-size_t findEquals(std::string_view line) {
-    bool inDouble = false;
-    bool inSingle = false;
-    bool escaped = false;
-    for (size_t i = 0; i < line.size(); ++i) {
-        const char ch = line[i];
-        if (inDouble) {
-            if (escaped) {
-                escaped = false;
-            } else if (ch == '\\') {
-                escaped = true;
-            } else if (ch == '"') {
-                inDouble = false;
-            }
-        } else if (inSingle) {
-            if (ch == '\'') inSingle = false;
-        } else if (ch == '"') {
-            inDouble = true;
-        } else if (ch == '\'') {
-            inSingle = true;
-        } else if (ch == '=') {
-            return i;
-        }
-    }
-    return std::string::npos;
-}
-
-int hexDigit(char ch) {
-    if (ch >= '0' && ch <= '9') return ch - '0';
-    if (ch >= 'a' && ch <= 'f') return ch - 'a' + 10;
-    if (ch >= 'A' && ch <= 'F') return ch - 'A' + 10;
-    return -1;
-}
-
-void appendUtf8(uint32_t codepoint, std::string* out) {
-    if (codepoint <= 0x7F) {
-        out->push_back(static_cast<char>(codepoint));
-    } else if (codepoint <= 0x7FF) {
-        out->push_back(static_cast<char>(0xC0 | (codepoint >> 6)));
-        out->push_back(static_cast<char>(0x80 | (codepoint & 0x3F)));
-    } else {
-        out->push_back(static_cast<char>(0xE0 | (codepoint >> 12)));
-        out->push_back(static_cast<char>(0x80 | ((codepoint >> 6) & 0x3F)));
-        out->push_back(static_cast<char>(0x80 | (codepoint & 0x3F)));
-    }
-}
-
 // "#RRGGBB" or "#RRGGBBAA" (alpha is ignored).
 bool parseHexColor(std::string_view text, Color* out) {
-    if (text.size() != 7 && text.size() != 9) return false;
-    if (text.front() != '#') return false;
-    uint8_t rgb[3] = {};
-    for (int i = 0; i < 3; ++i) {
-        const int hi = hexDigit(text[1 + i * 2]);
-        const int lo = hexDigit(text[2 + i * 2]);
-        if (hi < 0 || lo < 0) return false;
-        rgb[i] = static_cast<uint8_t>(hi * 16 + lo);
-    }
-    if (text.size() == 9 &&
-        (hexDigit(text[7]) < 0 || hexDigit(text[8]) < 0)) {
-        return false;
-    }
-    *out = Color::rgb(rgb[0], rgb[1], rgb[2]);
-    return true;
-}
-
-// Parses a quoted string starting at s[i]. Single quotes are TOML literal
-// strings (no escapes); double quotes process backslash escapes.
-bool parseQuotedAt(const std::string& s, size_t& i, std::string* out) {
-    if (i >= s.size()) return false;
-    const char quote = s[i];
-    if (quote != '"' && quote != '\'') return false;
-    ++i;
-    std::string value;
-    while (i < s.size()) {
-        const char ch = s[i++];
-        if (quote == '"' && ch == '\\') {
-            if (i >= s.size()) return false;
-            const char escaped = s[i++];
-            switch (escaped) {
-                case 'n': value.push_back('\n'); break;
-                case 't': value.push_back('\t'); break;
-                case 'r': value.push_back('\r'); break;
-                case 'b': value.push_back('\b'); break;
-                case 'f': value.push_back('\f'); break;
-                case 'u': {
-                    if (i + 4 > s.size()) return false;
-                    uint32_t codepoint = 0;
-                    for (int d = 0; d < 4; ++d) {
-                        const int digit = hexDigit(s[i + static_cast<size_t>(d)]);
-                        if (digit < 0) return false;
-                        codepoint = (codepoint << 4) |
-                                    static_cast<uint32_t>(digit);
-                    }
-                    i += 4;
-                    appendUtf8(codepoint, &value);
-                    break;
-                }
-                default: value.push_back(escaped); break;
-            }
-        } else if (ch == quote) {
-            *out = std::move(value);
-            return true;
-        } else {
-            value.push_back(ch);
-        }
-    }
-    return false;
-}
-
-bool parseQuoted(std::string_view raw, std::string* out) {
-    const std::string text = trim(raw);
-    size_t i = 0;
-    std::string value;
-    if (!parseQuotedAt(text, i, &value)) return false;
-    i = static_cast<size_t>(
-        std::find_if(text.begin() + static_cast<std::ptrdiff_t>(i), text.end(),
-                     [](char c) {
-                         return std::isspace(static_cast<unsigned char>(c)) ==
-                                0;
-                     }) -
-        text.begin());
-    if (i != text.size()) return false;
-    *out = std::move(value);
+    std::uint32_t rgb = 0;
+    if (!toml::parseHexColor(text, &rgb)) return false;
+    *out = Color::rgb(static_cast<std::uint8_t>((rgb >> 16) & 0xFFu),
+                      static_cast<std::uint8_t>((rgb >> 8) & 0xFFu),
+                      static_cast<std::uint8_t>(rgb & 0xFFu));
     return true;
 }
 
@@ -310,14 +157,19 @@ bool loadAlacritty(const std::string& text, Theme* theme, int* recognized,
 
         if (line.empty()) continue;
         if (line.front() == '[') {
-            const size_t close = line.find(']');
-            if (close == std::string::npos) {
-                if (err) *err = "line " + std::to_string(lineNo) +
-                                ": unterminated section";
-                return false;
+            std::string name;
+            bool unterminated = false;
+            if (!toml::parseSectionHeader(line, &name, &unterminated)) {
+                if (unterminated) {
+                    if (err) {
+                        *err = "line " + std::to_string(lineNo) +
+                               ": unterminated section";
+                    }
+                    return false;
+                }
+                continue;
             }
-            section = lower(trim(std::string_view(line).substr(
-                1, close - 1)));
+            section = lower(name);
             continue;
         }
         if (section.rfind("colors.", 0) != 0) continue;
@@ -797,26 +649,14 @@ std::string fileExtension(const std::string& path) {
     return lower(filename.substr(dot));
 }
 
-}  // namespace
-
-bool loadThemeFile(const std::string& path, ThemeScheme* out,
-                   std::string* err) {
-    return loadThemeFile(path, std::string(), out, err);
-}
-
-bool loadThemeFile(const std::string& path, const std::string& schemeName,
-                   ThemeScheme* out, std::string* err) {
-    if (!out) {
-        if (err) *err = "null theme output";
-        return false;
-    }
-    if (err) err->clear();
-
+Result<ThemeScheme> loadThemeFileImpl(const std::string& path,
+                                      const std::string& schemeName) {
     std::string text;
-    if (!readFile(path, &text, err)) return false;
+    std::string error;
+    if (!readFile(path, &text, &error)) return fail(std::move(error));
 
-    out->name.clear();
-    out->theme = makeDefaultTheme();
+    ThemeScheme out;
+    out.theme = makeDefaultTheme();
 
     const std::string ext = fileExtension(path);
 
@@ -830,24 +670,39 @@ bool loadThemeFile(const std::string& path, const std::string& schemeName,
     int recognized = 0;
     bool ok = false;
     if (ext == ".itermcolors" || ext == ".plist" || firstChar == '<') {
-        recognized = loadIterm(text, &out->theme, &out->name);
+        recognized = loadIterm(text, &out.theme, &out.name);
         ok = true;
     } else if (ext == ".json" || firstChar == '{') {
-        recognized = loadWindowsTerminal(text, schemeName, &out->theme,
-                                         &out->name, err);
+        recognized =
+            loadWindowsTerminal(text, schemeName, &out.theme, &out.name,
+                                &error);
         ok = true;
     } else {
-        ok = loadAlacritty(text, &out->theme, &recognized, err);
+        ok = loadAlacritty(text, &out.theme, &recognized, &error);
     }
 
-    if (!ok) return false;
-    if (recognized == 0) {
-        if (err && err->empty()) {
-            *err = "no recognised colours in theme file: " + path;
-        }
-        return false;
+    if (!ok) {
+        if (error.empty()) error = "cannot load theme file: " + path;
+        return fail(std::move(error));
     }
-    return true;
+    if (recognized == 0) {
+        if (error.empty()) {
+            error = "no recognised colours in theme file: " + path;
+        }
+        return fail(std::move(error));
+    }
+    return out;
+}
+
+}  // namespace
+
+Result<ThemeScheme> loadThemeFile(const std::string& path) {
+    return loadThemeFileImpl(path, std::string());
+}
+
+Result<ThemeScheme> loadThemeFile(const std::string& path,
+                                  const std::string& schemeName) {
+    return loadThemeFileImpl(path, schemeName);
 }
 
 }  // namespace pt

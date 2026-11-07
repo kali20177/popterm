@@ -8,10 +8,12 @@
 
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <string>
 #include <vector>
 
-#include "render/Renderer.h"
+#include "core/Result.h"
+#include "render/FontSpec.h"
 
 namespace pt {
 
@@ -28,6 +30,18 @@ struct GlyphBitmap {
     std::vector<uint8_t> rgba;    // straight-alpha RGBA8888, pitch = w * 4
 };
 
+// One glyph of a shaped grapheme cluster. Offsets and advances are in logical
+// pixels relative to the cluster origin; y grows upwards (HarfBuzz's
+// convention), so a caller drawing in top-left coordinates places the glyph at
+// (left + xOffset, baseline - yOffset).
+struct ShapedGlyph {
+    uint32_t glyph = 0;
+    float xOffset = 0.0f;
+    float yOffset = 0.0f;
+    float xAdvance = 0.0f;
+    float yAdvance = 0.0f;
+};
+
 class FontProvider {
 public:
     FontProvider();
@@ -36,10 +50,14 @@ public:
     FontProvider(const FontProvider&) = delete;
     FontProvider& operator=(const FontProvider&) = delete;
 
-    bool init(const FontSpec& spec, std::string* err);
+    // Builds the primary face and the fallback chain. The error message names
+    // the requested path (or says no system monospace font was found) so the
+    // caller can log it verbatim.
+    Result<void> init(const FontSpec& spec);
     void shutdown();
 
-    bool setSize(int px, std::string* err);
+    // Re-applies the pixel size to the already loaded faces.
+    Result<void> setSize(int px);
 
     int cellWidth() const;
     int cellHeight() const;
@@ -57,6 +75,27 @@ public:
     // emoji, or a full-width fallback glyph in a narrow cell) are scaled down.
     bool rasterize(uint32_t cp, uint32_t style, int maxWidthPx, int maxHeightPx,
                    GlyphBitmap* out) const;
+
+    // Renders a glyph by its font-specific index. `baseCp` and `style` select
+    // the face exactly as rasterize() would for the cluster's base codepoint,
+    // so a glyph id from shapeCluster() always lands on the face that produced
+    // it. Returns false when the base has no face or the glyph is empty.
+    bool rasterizeGlyphIndex(uint32_t baseCp, uint32_t glyph, uint32_t style,
+                             int maxWidthPx, int maxHeightPx,
+                             GlyphBitmap* out) const;
+
+    // Shapes one grapheme cluster (base codepoint first, then combining marks /
+    // ZWJ parts) with HarfBuzz and the face that supplies the base. Positions
+    // are converted to logical pixels. Returns false when HarfBuzz is not
+    // compiled in (POPTERM_HAVE_HARFBUZZ), when no face has the base, or when
+    // shaping produced no glyphs; the caller then layers the codepoints with
+    // FreeType instead. `out` is cleared on failure.
+    bool shapeCluster(std::span<const uint32_t> cps, uint32_t style,
+                      std::vector<ShapedGlyph>* out) const;
+
+    // True when this build links HarfBuzz, so callers and tests can report
+    // which path is active.
+    static bool shapingAvailable();
 
 private:
     struct Impl;

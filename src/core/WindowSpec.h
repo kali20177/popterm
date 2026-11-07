@@ -1,0 +1,26 @@
+// Geometry/animation description of the popup window.
+//
+// It lives in core/ so Config can name a WindowSpec without including the SDL
+// adapter (app/WindowController.h) and PresentationController can include it
+// without owning the type. Both are pure value types with no SDL dependency.
+#pragma once
+
+#include "core/Transition.h"
+#include "core/Types.h"
+
+namespace pt {
+
+struct WindowSpec {
+    PlacementMode placement = PlacementMode::DropDownTop;
+    int widthPx = 960;
+    int heightPx = 480;
+    int marginPx = 10;        // distance from the screen edge for drop-down
+    int screenPaddingPx = 16; // keep some breathing room from screen edges
+    bool alwaysOnTop = true;
+    float opacity = 1.0f;
+    int cornerRadiusPx = 0;   // macOS only; 0 = square corners
+    bool shadow = false;      // macOS only
+    AnimationSpec animation{};
+};
+
+}  // namespace pt

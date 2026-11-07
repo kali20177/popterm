@@ -1,0 +1,84 @@
+// Glyph cache and text runs: FreeType rasterisation -> A8 atlas -> batch quads.
+//
+// Owns the FontProvider, the GlyphAtlas and the per-codepoint sprite cache, but
+// not the SDL texture: Renderer creates and destroys that and hands it in, so
+// the SDL resource stays with its owner. The atlas only wraps the texture.
+#pragma once
+
+#include <cstdint>
+#include <memory>
+#include <span>
+#include <string>
+
+#include <SDL3/SDL.h>
+
+#include "core/Result.h"
+#include "render/FontSpec.h"
+#include "render/Painter.h"
+
+namespace pt {
+
+class TextPainter {
+public:
+    TextPainter();
+    ~TextPainter();
+
+    TextPainter(const TextPainter&) = delete;
+    TextPainter& operator=(const TextPainter&) = delete;
+
+    // atlasTexture is owned by the caller and must outlive this painter.
+    Result<void> init(SDL_Texture* atlasTexture, int atlasSize,
+                      const FontSpec& font);
+    // Re-attaches to a (possibly recreated) texture and rebuilds the font.
+    Result<void> setFont(SDL_Texture* atlasTexture, int atlasSize,
+                         const FontSpec& font);
+    // Drops the atlas reference before the caller destroys its texture.
+    void detachAtlas();
+    void shutdown();
+
+    int cellWidth() const;
+    int cellHeight() const;
+    // Logical pixels from the top of a cell to the glyph baseline.
+    float ascent() const;
+
+    // Where solid quads sample the atlas. Changes when the atlas re-packs.
+    const AtlasRect& white() const;
+
+    // Places a rasterised glyph so its baseline sits at `baseline` (logical
+    // pixels). style bits: 1 = bold, 2 = italic. When `clipLeft` is set, the
+    // part of the glyph left of it is trimmed from the quad (texture
+    // coordinates included), not shifted right.
+    void addGlyph(QuadBatch& batch, float left, float baseline, uint32_t cp,
+                  uint32_t style, int spanPx, const SDL_FColor& color,
+                  float clipLeft = -1.0e9f);
+
+    // Paints one grapheme cluster: `cps` holds the base codepoint followed by
+    // its combining marks / ZWJ codepoints (as ScreenView::cellCluster()
+    // returns them), laid out inside a `spanPx`-wide cell. With HarfBuzz
+    // compiled in the cluster is shaped as a unit and the resulting glyphs are
+    // placed from the shaping positions; otherwise (or when the face has none
+    // of the codepoints) the base is drawn with its own bearings and every
+    // zero-width mark is layered on the cell origin, which is what FreeType's
+    // negative-bearing zero-advance marks are designed for.
+    //
+    // Results are cached per codepoint sequence + style + span, so "e" plus
+    // U+0301 never shares an entry with "e" plus U+0308 or with plain "e".
+    void addCluster(QuadBatch& batch, float left, float baseline,
+                    std::span<const uint32_t> cps, uint32_t style, int spanPx,
+                    const SDL_FColor& color, float clipLeft = -1.0e9f);
+
+    // Paints `utf8` left-aligned at `baseline`, clipped to `rightLimit` with
+    // an ellipsis. Shared by tab labels and menu rows. Cells that end at or
+    // before `clipLeft` are skipped, and a glyph that straddles the edge is
+    // trimmed at the boundary, so a horizontally scrolled tab label cannot
+    // paint over the strip edge.
+    void drawText(QuadBatch& batch, const std::string& utf8, float left,
+                  float baseline, float rightLimit, const SDL_FColor& color,
+                  float clipLeft = -1.0e9f);
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+}  // namespace pt

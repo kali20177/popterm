@@ -23,6 +23,7 @@
 #endif
 
 #include <cerrno>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <string>
@@ -30,6 +31,7 @@
 #include <utility>
 #include <vector>
 
+#include "core/Log.h"
 #include "term/ChildReaper.h"
 
 extern char** environ;
@@ -47,8 +49,6 @@ constexpr char kExecFailed = 2;
 constexpr char kChdirFailed = 3;
 constexpr char kSlaveFailed = 4;
 constexpr char kSessionFailed = 5;
-constexpr int kReadyTimeoutMs = 500;
-constexpr int kExecTimeoutMs = 500;
 
 // Set in the helper's environment until runPtyHelper() removes it before
 // exec'ing the shell. If a binary that links Pty forgets to dispatch the
@@ -253,21 +253,31 @@ std::string helperMessageText(char message, const std::string& slaveName,
 }
 
 // 1 = one byte read, 0 = EOF (peer closed / exec succeeded), -1 = timeout or
-// error.
-int pollByte(int fd, char* out, int timeoutMs) {
-    struct pollfd pfd {fd, POLLIN, 0};
-    int ready;
-    do {
-        ready = ::poll(&pfd, 1, timeoutMs);
-    } while (ready < 0 && errno == EINTR);
-    if (ready <= 0) return -1;
-    ssize_t n;
-    do {
-        n = ::read(fd, out, 1);
-    } while (n < 0 && errno == EINTR);
-    if (n == 1) return 1;
-    if (n == 0) return 0;
-    return -1;
+// error. The remaining time is recomputed from `deadline` on every poll, so an
+// EINTR retry cannot extend the caller's budget.
+int pollByte(int fd, char* out,
+             std::chrono::steady_clock::time_point deadline) {
+    for (;;) {
+        struct pollfd pfd {fd, POLLIN, 0};
+        const int timeout =
+            remainingSpawnMs(deadline, std::chrono::steady_clock::now());
+        const int ready = ::poll(&pfd, 1, timeout);
+        if (ready < 0 && errno == EINTR) {
+            // With no budget left poll(0) would keep returning EINTR in a
+            // signal storm; treat the deadline as a timeout instead of
+            // spinning.
+            if (timeout == 0) return -1;
+            continue;
+        }
+        if (ready <= 0) return -1;
+        ssize_t n;
+        do {
+            n = ::read(fd, out, 1);
+        } while (n < 0 && errno == EINTR);
+        if (n == 1) return 1;
+        if (n == 0) return 0;
+        return -1;
+    }
 }
 
 // Spawns `self --pty-helper ...` with posix_spawn(). posix_spawn is safe to
@@ -386,8 +396,16 @@ Result<int> spawnViaHelper(int master, const char* slaveName,
     }
 
     char message = 0;
-    const int readyResult = pollByte(readyRead.get(), &message,
-                                     kReadyTimeoutMs);
+    // One deadline for the whole handshake. Readiness and exec used to have
+    // independent 500 ms timeouts, so a wedged helper could hold the caller
+    // (the UI thread when a new tab is created) for up to 1 s. The helper
+    // reports ready in ~4 ms on a healthy system, so the shared budget is a
+    // failure bound, not a latency target: a hung helper blocks for at most
+    // kSpawnBudgetMs (plus the bounded SIGKILL/reap below), and a slow
+    // readiness report cannot leave a second full timeout for the exec wait.
+    const auto deadline = std::chrono::steady_clock::now() +
+                          std::chrono::milliseconds(kSpawnBudgetMs);
+    const int readyResult = pollByte(readyRead.get(), &message, deadline);
     if (readyResult != 1 || message != kReady) {
         killAndReapChild(child);
         return fail(readyResult == 1
@@ -396,7 +414,8 @@ Result<int> spawnViaHelper(int master, const char* slaveName,
     }
 
     // EOF now means execve() succeeded; a byte is the helper's exec failure.
-    const int execResult = pollByte(readyRead.get(), &message, kExecTimeoutMs);
+    // Only what is left of the shared budget is available here.
+    const int execResult = pollByte(readyRead.get(), &message, deadline);
     if (execResult != 0) {
         killAndReapChild(child);
         return fail(execResult == 1
@@ -483,6 +502,10 @@ Pty::~Pty() { terminate(); }
 
 Result<void> Pty::spawn(const PtyOptions& options) {
     if (master_) return fail("pty is already open");
+    writes_.clear();
+    droppedWriteBytes_ = 0;
+    writeBroken_ = false;
+    overflowLogged_ = false;
     if (const char* depth = std::getenv(kHelperDepthEnv);
         depth && *depth != '\0' && std::atoi(depth) > 0) {
         return fail("pty helper recursion: this executable must dispatch "
@@ -558,14 +581,10 @@ Result<void> Pty::spawn(const PtyOptions& options) {
     return {};
 }
 
-void Pty::close() {
-    master_.reset();
-    // The child is still reaped by ChildReaper (waitpid(-1)); closing the
-    // master only hangs up the terminal. It is not signalled here.
-}
-
 void Pty::terminate() {
     master_.reset();
+    writes_.clear();
+    overflowLogged_ = false;
 
     const int pid = pid_;
     if (pid <= 0) return;
@@ -575,8 +594,8 @@ void Pty::terminate() {
     ChildReaper::instance().terminate(pid);
 }
 
-bool Pty::write(std::string_view bytes) {
-    if (!master_) return false;
+size_t Pty::writeDirect(std::string_view bytes, int* error) {
+    *error = 0;
     size_t offset = 0;
     while (offset < bytes.size()) {
         const ssize_t n = ::write(master_.get(), bytes.data() + offset,
@@ -586,9 +605,89 @@ bool Pty::write(std::string_view bytes) {
             continue;
         }
         if (n < 0 && errno == EINTR) continue;
-        return false;  // EAGAIN or a hard error
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
+        *error = n < 0 ? errno : EIO;
+        break;
     }
-    return true;
+    return offset;
+}
+
+void Pty::noteWriteError(int error) {
+    writes_.clear();
+    if (!writeBroken_) {
+        logWarn("pty: write failed: %s; dropping queued input",
+                std::strerror(error));
+    }
+    // The fd is unusable; skip further syscalls instead of retrying a hard
+    // error every frame.
+    writeBroken_ = true;
+}
+
+void Pty::noteOverflow(size_t dropped) {
+    droppedWriteBytes_ += dropped;
+    if (overflowLogged_) return;
+    overflowLogged_ = true;
+    logWarn("pty: input queue full (%zu bytes pending); dropped %zu newest "
+            "byte(s)",
+            writes_.pending(), dropped);
+}
+
+bool Pty::write(std::string_view bytes) {
+    if (bytes.empty()) return true;
+    if (!master_ || writeBroken_) return false;
+
+    if (writes_.empty()) {
+        // Zero-copy fast path: small key input never touches the queue.
+        int error = 0;
+        const size_t written = writeDirect(bytes, &error);
+        if (error != 0) {
+            noteWriteError(error);
+            return false;
+        }
+        if (written == bytes.size()) return true;
+        // EAGAIN after a prefix: keep the un-written tail, in order. A single
+        // huge paste can overflow the queue here just like the slow path.
+        const size_t dropped = writes_.append(bytes.substr(written));
+        if (dropped != 0) {
+            noteOverflow(dropped);
+            return false;
+        }
+        return true;
+    }
+
+    // The queue is non-empty, so order is preserved by appending behind the
+    // existing tail. Overflow drops the newest bytes and reports them.
+    const size_t dropped = writes_.append(bytes);
+    if (dropped != 0) {
+        noteOverflow(dropped);
+        return false;
+    }
+    (void)flushPending();  // best effort; a hard error is logged there
+    return !writeBroken_;
+}
+
+bool Pty::flushPending() {
+    if (writes_.empty()) return true;
+    if (!master_ || writeBroken_) {
+        writes_.clear();
+        return false;
+    }
+
+    int error = 0;
+    (void)writes_.flush(
+        [this](std::string_view chunk) -> ssize_t {
+            const ssize_t n =
+                ::write(master_.get(), chunk.data(), chunk.size());
+            if (n >= 0) return n;
+            return -errno;
+        },
+        &error);
+    if (error != 0) {
+        noteWriteError(error);
+        return false;
+    }
+    if (writes_.empty()) overflowLogged_ = false;
+    return writes_.empty();
 }
 
 bool Pty::resize(int cols, int rows) {

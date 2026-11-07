@@ -4,25 +4,64 @@
 #include <vterm.h>
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
 namespace pt {
 namespace {
 
+// One cell's full grapheme cluster: the base codepoint followed by its
+// combining / ZWJ codepoints. libvterm caps a cell at
+// VTERM_MAX_CHARS_PER_CELL codepoints and zero-terminates the rest.
+struct ClusterEntry {
+    std::array<uint32_t, VTERM_MAX_CHARS_PER_CELL> cps{};
+    uint8_t count = 0;
+
+    std::span<const uint32_t> span() const {
+        return std::span<const uint32_t>(cps.data(), count);
+    }
+};
+
+// Cap on the live-grid cluster cache. Only cells that actually carry combining
+// marks get an entry, so a full 4K terminal with accents everywhere still tops
+// out far below this; the bound exists so a pathological screen cannot grow
+// the side cache without limit.
+constexpr size_t kMaxCachedClusters = 4096;
+
+// Process-wide source of ScreenView::graphicsEpoch() values. Relaxed order is
+// enough: an epoch is only compared for equality, never used to publish data.
+std::atomic<uint64_t> nextGraphicsEpoch{1};
+
+// A column in a scrollback line that carries a cluster. Lines are sparse: most
+// of them store no clusters at all, and the vector stays empty (just a header).
+struct HistoryCluster {
+    uint32_t col = 0;
+    ClusterEntry entry;
+};
+
 // One line pushed out of the primary screen. Trailing blanks are not stored,
 // so a mostly-empty line costs only the vector header.
 struct HistoryLine {
     std::vector<Cell> cells;
+    // Sorted by column, so cellCluster() can binary-search and the popline
+    // callback can walk it in step with the column loop.
+    std::vector<HistoryCluster> clusters;
     bool continuation = false;
 };
 
 struct Core {
+    // Unique per engine construction within the process; see
+    // ScreenView::graphicsEpoch(). Zero is reserved for backends that do not
+    // override it, so the counter starts at 1.
+    uint64_t graphicsEpoch = 0;
     VTerm* vt = nullptr;
     VTermScreen* screen = nullptr;
     VTermState* state = nullptr;
@@ -30,6 +69,9 @@ struct Core {
     int rows = 0;
     VTermEngine::OutputFn output;
     std::vector<uint8_t> rowDirty;
+    // Reusable row materialisation for ScreenView::row(). Sized to the grid
+    // once and reused: steady-state painting performs no row allocation.
+    mutable std::vector<Cell> rowScratch;
     uint64_t generation = 0;
     TermModes modes;
     // cursorVisible mirrors modes.cursorVisible; TermModes has no blink field
@@ -46,9 +88,29 @@ struct Core {
     std::string title;
     int bells = 0;
 
+    // Kitty/sixel state. Placements are created from the cursor position at
+    // parse time and cleared on ED/RIS, alt-screen switches and resizes.
+    GraphicsParser graphics;
+
+    // Tail of the last feed, so a full-screen erase split across two writes is
+    // still noticed. libvterm handles ED/RIS inside the state layer and offers
+    // no screen-callback hook, so the engine scans the byte stream instead.
+    std::string clearCarry;
+
     // Defaults from config; DECSCUSR overrides them at runtime.
     int defaultShape = 1;
     bool defaultBlink = true;
+
+    // Grapheme cluster side cache for the live grid, keyed by absolute row
+    // (historyLines() + gridY) and column. Only cells with extra codepoints are
+    // stored, and every content mutation clears the map, so an entry can never
+    // be read against a row that has since moved. Mutable because the
+    // read-only accessors populate it lazily.
+    mutable std::unordered_map<uint64_t, ClusterEntry> clusters;
+    // Per live row scan state: 0 = not scanned, 1 = scanned, no clusters,
+    // 2 = scanned, clusters present. Turns the per-cell lookup into a vector
+    // test for the overwhelmingly common cluster-free row.
+    mutable std::vector<uint8_t> clusterRows;
 };
 
 constexpr size_t kHistoryLineOverhead = sizeof(HistoryLine) + 16;
@@ -56,14 +118,91 @@ constexpr size_t kHistoryLineOverhead = sizeof(HistoryLine) + 16;
 Cell blankCell() { return Cell{}; }
 
 size_t historyLineBytes(const HistoryLine& line) {
-    return kHistoryLineOverhead + line.cells.size() * sizeof(Cell);
+    return kHistoryLineOverhead + line.cells.size() * sizeof(Cell) +
+           line.clusters.size() * sizeof(HistoryCluster);
+}
+
+uint64_t clusterKey(int absoluteRow, int col) {
+    return (static_cast<uint64_t>(static_cast<uint32_t>(absoluteRow)) << 32) |
+           static_cast<uint32_t>(col);
+}
+
+void clearClusters(Core& c) {
+    c.clusters.clear();
+    std::fill(c.clusterRows.begin(), c.clusterRows.end(), uint8_t{0});
+}
+
+// Erase detector. libvterm handles ED/EL and RIS inside the state layer and
+// gives the screen callbacks no erase hook, so the engine watches the raw
+// bytes and drops graphic placements before they are parsed. `carry` holds the
+// tail of the previous write so a sequence split across two write() calls
+// still matches.
+//
+// Partial erases (ED 0/1/2, EL 0/1/2, and the parameterless CSI J / CSI K
+// forms) drop every placement, not just the ones intersecting the erased
+// region. v1 has no rectangle bookkeeping for placements and this is the
+// conservative direction: clearing too much only costs a re-transmit, while
+// leaving a placement painted over erased cells corrupts the display. This is
+// a narrow heuristic overall: the only false positives are those byte
+// sequences appearing inside a string payload, which real terminal
+// applications do not send.
+bool scanEraseSequences(std::string* carry, std::string_view bytes) {
+    static constexpr std::string_view kPatterns[] = {
+        // Full-screen clears.
+        "\x1b[2J", "\x1b[?2J", "\x1b" "c",
+        // Partial display / line erases.
+        "\x1b[J", "\x1b[0J", "\x1b[1J", "\x1b[K", "\x1b[0K", "\x1b[1K",
+        "\x1b[2K"};
+    if (bytes.empty()) return false;
+
+    bool found = false;
+    for (const std::string_view pattern : kPatterns) {
+        if (bytes.find(pattern) != std::string_view::npos) {
+            found = true;
+            break;
+        }
+    }
+    if (!found && !carry->empty()) {
+        std::string probe = *carry;
+        probe.append(bytes.data(), std::min<size_t>(bytes.size(), 4));
+        for (const std::string_view pattern : kPatterns) {
+            if (probe.find(pattern) != std::string::npos) {
+                found = true;
+                break;
+            }
+        }
+    }
+
+    // Only the last few bytes of this write (plus the old carry when the write
+    // is very short) can be the start of a sequence continued next time.
+    std::string tail;
+    if (bytes.size() >= 4) {
+        tail.assign(bytes.data() + bytes.size() - 4, 4);
+    } else {
+        tail = *carry;
+        tail.append(bytes.data(), bytes.size());
+        if (tail.size() > 8) tail.erase(0, tail.size() - 8);
+    }
+    std::string next;
+    for (const std::string_view pattern : kPatterns) {
+        const size_t maxSuffix = std::min(pattern.size() - 1, tail.size());
+        for (size_t len = maxSuffix; len > 0; --len) {
+            if (tail.compare(tail.size() - len, len, pattern.substr(0, len)) ==
+                0) {
+                if (len > next.size()) next = tail.substr(tail.size() - len);
+                break;
+            }
+        }
+    }
+    *carry = std::move(next);
+    return found;
 }
 
 // A cell that a clear-to-end-of-line would leave behind. Only these are
 // trimmed from the end of a history line.
 bool isBlank(const Cell& c) {
     return c.cp == ' ' && c.fg.isDefaultFg() && c.bg.isDefaultBg() &&
-           (c.flags & ~static_cast<uint32_t>(kCellWidthMask)) == 0 &&
+           (c.flags & ~std::to_underlying(kCellWidthMask)) == 0 &&
            c.width() == 1;
 }
 
@@ -129,6 +268,30 @@ Cell cellFromVTerm(const VTermScreenCell& vc) {
     return out;
 }
 
+// Copies the full grapheme cluster of `vc` into `out`: the base codepoint
+// first, then the combining marks / ZWJ codepoints libvterm merged into the
+// cell. Returns false when the cell has no extras -- a blank cell, a wide-cell
+// right half (chars[0] == -1) or a plain single-codepoint glyph -- so the
+// caller can leave the fast path untouched.
+bool clusterFromVTerm(const VTermScreenCell& vc, ClusterEntry* out) {
+    if (vc.chars[0] == 0 || vc.chars[0] == static_cast<uint32_t>(-1)) {
+        return false;
+    }
+    if (vc.chars[1] == 0) return false;
+
+    ClusterEntry entry;
+    size_t count = 0;
+    // vterm_screen_get_cell() stops at the zero terminator but leaves the rest
+    // of the caller's array untouched, so bounds are the only stop condition.
+    for (; count < entry.cps.size() && vc.chars[count]; ++count) {
+        entry.cps[count] = vc.chars[count];
+    }
+    entry.count = static_cast<uint8_t>(count);
+    if (entry.count < 2) return false;
+    *out = entry;
+    return true;
+}
+
 void appendUtf8(std::string& out, uint32_t cp) {
     if (cp == 0 || cp > 0x10FFFFu) return;
     if (cp < 0x80u) {
@@ -151,6 +314,85 @@ void appendUtf8(std::string& out, uint32_t cp) {
 void trimTrailingSpaces(std::string& s) {
     while (!s.empty() && s.back() == ' ') s.pop_back();
 }
+
+// Decodes one UTF-8 codepoint from `s` at byte offset `i`. Malformed input
+// yields U+FFFD with a length of one byte, so a scan always advances. This
+// stays local instead of using SDL_StepUTF8 because ScreenView::search() is
+// part of the SDL-free terminal core.
+struct Utf8Codepoint {
+    uint32_t cp = 0xFFFD;
+    size_t len = 1;
+};
+
+Utf8Codepoint decodeUtf8(std::string_view s, size_t i) {
+    const auto byte = [&](size_t k) {
+        return static_cast<unsigned char>(s[k]);
+    };
+    Utf8Codepoint d;
+    if (i >= s.size()) return d;
+
+    const unsigned char c = byte(i);
+    if (c < 0x80) {
+        d.cp = c;
+        d.len = 1;
+    } else if ((c & 0xE0) == 0xC0 && i + 1 < s.size() &&
+               (byte(i + 1) & 0xC0) == 0x80) {
+        d.cp = ((c & 0x1Fu) << 6) | (byte(i + 1) & 0x3Fu);
+        d.len = 2;
+    } else if ((c & 0xF0) == 0xE0 && i + 2 < s.size() &&
+               (byte(i + 1) & 0xC0) == 0x80 &&
+               (byte(i + 2) & 0xC0) == 0x80) {
+        d.cp = ((c & 0x0Fu) << 12) | ((byte(i + 1) & 0x3Fu) << 6) |
+               (byte(i + 2) & 0x3Fu);
+        d.len = 3;
+    } else if ((c & 0xF8) == 0xF0 && i + 3 < s.size() &&
+               (byte(i + 1) & 0xC0) == 0x80 &&
+               (byte(i + 2) & 0xC0) == 0x80 &&
+               (byte(i + 3) & 0xC0) == 0x80) {
+        d.cp = ((c & 0x07u) << 18) | ((byte(i + 1) & 0x3Fu) << 12) |
+               ((byte(i + 2) & 0x3Fu) << 6) | (byte(i + 3) & 0x3Fu);
+        d.len = 4;
+    }
+    return d;
+}
+
+std::vector<uint32_t> decodeQuery(std::string_view query) {
+    std::vector<uint32_t> cps;
+    cps.reserve(query.size());
+    for (size_t i = 0; i < query.size();) {
+        const Utf8Codepoint d = decodeUtf8(query, i);
+        cps.push_back(d.cp);
+        i += d.len;
+    }
+    return cps;
+}
+
+// ASCII case folding only: A-Z become a-z, every other codepoint is unchanged.
+uint32_t foldAscii(uint32_t cp) {
+    return (cp >= 'A' && cp <= 'Z') ? cp + ('a' - 'A') : cp;
+}
+
+// Materialises one row as the codepoint sequence the user sees. Wide-cell
+// right halves and zero-width cells are skipped, so every entry has a real
+// start column and the inclusive end column of the cell it came from.
+struct SearchRow {
+    std::vector<uint32_t> cps;
+    std::vector<int> startCols;
+    std::vector<int> endCols;
+
+    void clear() {
+        cps.clear();
+        startCols.clear();
+        endCols.clear();
+    }
+
+    void append(const Cell& cell, int col) {
+        if (cell.isWideRight() || cell.width() == 0) return;
+        cps.push_back(cell.cp);
+        startCols.push_back(col);
+        endCols.push_back(col + static_cast<int>(cell.width()) - 1);
+    }
+};
 
 void clampScroll(Core& c) {
     const int max = c.modes.altScreen ? 0 : static_cast<int>(c.history.size());
@@ -176,6 +418,10 @@ void appendHistory(Core& c, HistoryLine&& line) {
     }
     c.history.push_back(std::move(line));
     c.historyBytes += bytes;
+
+    // A new line shifts every live row's absolute row by one, so the side
+    // cache's keys no longer describe the same cells.
+    clearClusters(c);
 
     // Keep the viewport anchored to the same text: one new history line means
     // one more line above the live screen.
@@ -233,6 +479,10 @@ int onSetTermProp(VTermProp prop, VTermValue* val, void* user) {
             c.modes.altScreen = val->boolean != 0;
             // No scrollback view of the alternate screen.
             c.scrollOffset = 0;
+            // Placements belong to the buffer that created them.
+            c.graphics.clearPlacements();
+            // The other buffer's rows are not this buffer's rows.
+            clearClusters(c);
             // libvterm does not emit per-row damage when the alt buffer is
             // entered, so force a full repaint.
             for (uint8_t& dirty : c.rowDirty) dirty = 1;
@@ -278,7 +528,15 @@ int onSbPushLine4(int cols, const VTermScreenCell* cells, bool continuation,
     int last = -1;
     for (int x = 0; x < cols; ++x) {
         line.cells[static_cast<size_t>(x)] = cellFromVTerm(cells[x]);
-        if (!isBlank(line.cells[static_cast<size_t>(x)])) last = x;
+        ClusterEntry entry;
+        const bool clustered = clusterFromVTerm(cells[x], &entry);
+        if (clustered) {
+            line.clusters.push_back(
+                HistoryCluster{static_cast<uint32_t>(x), entry});
+        }
+        // A lone combining mark on a blank base leaves a cell that isBlank()
+        // considers empty; keep the column so the cluster is not trimmed away.
+        if (clustered || !isBlank(line.cells[static_cast<size_t>(x)])) last = x;
     }
     line.cells.resize(static_cast<size_t>(last + 1));
     appendHistory(c, std::move(line));
@@ -293,6 +551,7 @@ int onSbPopLine(int cols, VTermScreenCell* cells, void* user) {
     c.history.pop_back();
     c.historyBytes -= historyLineBytes(line);
 
+    size_t nextCluster = 0;
     for (int x = 0; x < cols; ++x) {
         VTermScreenCell& out = cells[x];
         out = VTermScreenCell{};
@@ -308,6 +567,21 @@ int onSbPopLine(int cols, VTermScreenCell* cells, void* user) {
             out.chars[0] = src.cp;
             out.width = static_cast<char>(src.width() >= 2 ? 2 : 1);
         }
+
+        // Put the combining / ZWJ codepoints back so the reflowed grid keeps
+        // the grapheme instead of silently flattening it to its base.
+        const uint32_t column = static_cast<uint32_t>(x);
+        while (nextCluster < line.clusters.size() &&
+               line.clusters[nextCluster].col < column) {
+            ++nextCluster;
+        }
+        if (nextCluster < line.clusters.size() &&
+            line.clusters[nextCluster].col == column) {
+            const ClusterEntry& entry = line.clusters[nextCluster].entry;
+            for (size_t i = 1; i < entry.count; ++i) out.chars[i] = entry.cps[i];
+            ++nextCluster;
+        }
+
         out.attrs.bold = (src.flags & kCellBold) ? 1 : 0;
         out.attrs.italic = (src.flags & kCellItalic) ? 1 : 0;
         out.attrs.underline = (src.flags & kCellUnderline)
@@ -321,6 +595,7 @@ int onSbPopLine(int cols, VTermScreenCell* cells, void* user) {
         out.bg = toVTermColor(src.bg);
     }
 
+    clearClusters(c);
     if (c.scrollOffset > 0) --c.scrollOffset;
     clampScroll(c);
     return 1;
@@ -331,6 +606,7 @@ int onSbClear(void* user) {
     c.history.clear();
     c.historyBytes = 0;
     c.scrollOffset = 0;
+    clearClusters(c);
     return 1;
 }
 
@@ -345,6 +621,46 @@ const VTermScreenCallbacks kScreenCallbacks = {
     .sb_popline = &onSbPopLine,
     .sb_clear = &onSbClear,
     .sb_pushline4 = &onSbPushLine4,
+};
+
+// DCS/APC strings the state layer does not recognise reach these fallbacks.
+// Each fragment refreshes the cursor cell first: a placement belongs where the
+// cursor was when the string terminated.
+int onGraphicsDcs(const char* command, size_t commandlen,
+                  VTermStringFragment frag, void* user) {
+    auto& c = *static_cast<Core*>(user);
+    VTermPos pos{};
+    if (c.state) vterm_state_get_cursorpos(c.state, &pos);
+    c.graphics.setCursor(pos.col, pos.row);
+    const GraphicStringFragment payload{frag.str, frag.len, frag.initial,
+                                        frag.final};
+    c.graphics.feedDcs(
+        command && commandlen > 0 ? std::string_view(command, commandlen)
+                                  : std::string_view{},
+        payload);
+    return 1;
+}
+
+int onGraphicsApc(VTermStringFragment frag, void* user) {
+    auto& c = *static_cast<Core*>(user);
+    VTermPos pos{};
+    if (c.state) vterm_state_get_cursorpos(c.state, &pos);
+    c.graphics.setCursor(pos.col, pos.row);
+    c.graphics.feedApc(
+        frag.str && frag.len > 0 ? std::string_view(frag.str, frag.len)
+                                 : std::string_view{},
+        frag.initial, frag.final);
+    return 1;
+}
+
+const VTermStateFallbacks kGraphicsFallbacks = {
+    .control = nullptr,
+    .csi = nullptr,
+    .osc = nullptr,
+    .dcs = &onGraphicsDcs,
+    .apc = &onGraphicsApc,
+    .pm = nullptr,
+    .sos = nullptr,
 };
 
 VTermModifier toVTermMods(uint16_t sdlMod) {
@@ -459,11 +775,44 @@ bool resolveRow(const Core& c, int y, RowRef* out) {
     return out->gridY >= 0 && out->gridY < c.rows;
 }
 
+// Fills the live-grid cluster cache for one row and records whether the row has
+// any clusters at all. Runs at most once per row per content mutation, so a
+// cluster-free screen pays one pass per repaint instead of one failed lookup
+// per cell. A row the cache cap cannot hold is still marked scanned: its
+// clusters simply render as their base codepoint.
+void scanClusterRow(const Core& c, int gridY) {
+    if (!c.screen || gridY < 0 || gridY >= c.rows) return;
+    uint8_t& state = c.clusterRows[static_cast<size_t>(gridY)];
+    if (state != 0) return;
+
+    const int absRow = static_cast<int>(c.history.size()) + gridY;
+    bool any = false;
+    for (int x = 0; x < c.cols; ++x) {
+        VTermScreenCell vc{};
+        if (!vterm_screen_get_cell(c.screen, VTermPos{.row = gridY, .col = x},
+                                   &vc)) {
+            continue;
+        }
+        ClusterEntry entry;
+        if (!clusterFromVTerm(vc, &entry)) continue;
+        any = true;
+        if (c.clusters.size() >= kMaxCachedClusters) {
+            state = 2;
+            return;
+        }
+        c.clusters[clusterKey(absRow, x)] = entry;
+    }
+    state = any ? 2 : 1;
+}
+
 }  // namespace
 
 struct VTermEngine::Impl final : Core {};
 
-VTermEngine::VTermEngine() : impl_(std::make_unique<Impl>()) {}
+VTermEngine::VTermEngine() : impl_(std::make_unique<Impl>()) {
+    impl_->graphicsEpoch =
+        nextGraphicsEpoch.fetch_add(1, std::memory_order_relaxed);
+}
 
 VTermEngine::~VTermEngine() { shutdown(); }
 
@@ -479,6 +828,8 @@ bool VTermEngine::init(int cols, int rows, OutputFn output,
     c.cols = cols;
     c.rows = rows;
     c.rowDirty.assign(static_cast<size_t>(rows), 1);
+    c.clusterRows.assign(static_cast<size_t>(rows), 0);
+    c.clusters.clear();
     c.generation = 0;
     c.modes = TermModes{};
     c.cursorVisible = true;
@@ -506,9 +857,13 @@ bool VTermEngine::init(int cols, int rows, OutputFn output,
     }
 
     vterm_screen_set_callbacks(c.screen, &kScreenCallbacks, &c);
+    vterm_screen_set_unrecognised_fallbacks(c.screen, &kGraphicsFallbacks,
+                                            &c);
     vterm_screen_enable_altscreen(c.screen, 1);
     vterm_screen_enable_reflow(c.screen, 1);
     vterm_screen_set_damage_merge(c.screen, VTERM_DAMAGE_ROW);
+    c.graphics.reset();
+    c.clearCarry.clear();
     vterm_screen_reset(c.screen, 1);
     // Reset clears the flag, so opt in to the continuation-aware callback last.
     vterm_screen_callbacks_has_pushline4(c.screen);
@@ -531,6 +886,9 @@ void VTermEngine::shutdown() {
     c.state = nullptr;
     c.output = nullptr;
     c.rowDirty.clear();
+    c.rowScratch.clear();
+    c.clusters.clear();
+    c.clusterRows.clear();
     c.cols = 0;
     c.rows = 0;
     c.modes = TermModes{};
@@ -541,6 +899,8 @@ void VTermEngine::shutdown() {
     c.scrollOffset = 0;
     c.title.clear();
     c.bells = 0;
+    c.graphics.reset();
+    c.clearCarry.clear();
 }
 
 void VTermEngine::setScrollbackLimit(size_t bytes) {
@@ -554,6 +914,7 @@ void VTermEngine::setScrollbackLimit(size_t bytes) {
         c.history.clear();
         c.historyBytes = 0;
     }
+    clearClusters(c);
     clampScroll(c);
 }
 
@@ -573,8 +934,20 @@ void VTermEngine::setCursorDefaults(int shape, bool blink) {
 void VTermEngine::feed(std::string_view bytes) {
     Core& c = *impl_;
     if (!c.vt || !c.screen || bytes.empty()) return;
+    // Any write may rewrite arbitrary cells; the cached clusters describe the
+    // screen as it was before this call.
+    clearClusters(c);
+    // A full ED/RIS or any partial erase drops placements before the same
+    // write can add new ones.
+    if (scanEraseSequences(&c.clearCarry, bytes)) {
+        c.graphics.clearPlacements();
+    }
+    const uint64_t graphicsBefore = c.graphics.revision();
     vterm_input_write(c.vt, bytes.data(), bytes.size());
     vterm_screen_flush_damage(c.screen);
+    // An APC/DCS can change graphics without touching a text cell, so row
+    // damage alone would leave the frame unrepainted.
+    if (c.graphics.revision() != graphicsBefore) ++c.generation;
     if (anyDirty()) ++c.generation;
 }
 
@@ -587,7 +960,11 @@ void VTermEngine::resize(int cols, int rows) {
     vterm_set_size(c.vt, rows, cols);
     c.cols = cols;
     c.rows = rows;
+    // Cell coordinates from the old grid are meaningless on the new one.
+    c.graphics.clearPlacements();
     c.rowDirty.assign(static_cast<size_t>(rows), 1);
+    c.clusterRows.assign(static_cast<size_t>(rows), 0);
+    c.clusters.clear();
     clampScroll(c);
     markAllDirty();
     vterm_screen_flush_damage(c.screen);
@@ -690,6 +1067,20 @@ int VTermEngine::takeBellCount() {
     return count;
 }
 
+void VTermEngine::setCellPixelSize(int width, int height) {
+    impl_->graphics.setCellSize(width, height);
+}
+
+std::span<const GraphicPlacement> VTermEngine::graphics() const {
+    return impl_->graphics.placements();
+}
+
+const GraphicImage* VTermEngine::graphic(uint32_t id) const {
+    return impl_->graphics.image(id);
+}
+
+uint64_t VTermEngine::graphicsEpoch() const { return impl_->graphicsEpoch; }
+
 int VTermEngine::cols() const { return impl_->cols; }
 
 int VTermEngine::rows() const { return impl_->rows; }
@@ -714,6 +1105,92 @@ Cell VTermEngine::cell(int x, int y) const {
         return blankCell();
     }
     return cellFromVTerm(vc);
+}
+
+std::span<const uint32_t> VTermEngine::cellCluster(int x, int y) const {
+    const Core& c = *impl_;
+    if (!c.screen || x < 0 || x >= c.cols) return {};
+
+    RowRef row;
+    if (!resolveRow(c, y, &row)) return {};
+
+    if (row.history) {
+        const std::vector<HistoryCluster>& stored = row.history->clusters;
+        if (stored.empty()) return {};
+        const uint32_t column = static_cast<uint32_t>(x);
+        const auto it = std::lower_bound(
+            stored.begin(), stored.end(), column,
+            [](const HistoryCluster& entry, uint32_t col) {
+                return entry.col < col;
+            });
+        if (it == stored.end() || it->col != column) return {};
+        return it->entry.span();
+    }
+
+    // First touch of a live row scans it once; the row state then short
+    // circuits every other column without touching the map.
+    scanClusterRow(c, row.gridY);
+    if (c.clusterRows[static_cast<size_t>(row.gridY)] != 2) return {};
+    const auto it = c.clusters.find(
+        clusterKey(static_cast<int>(c.history.size()) + row.gridY, x));
+    if (it == c.clusters.end()) return {};
+    return it->second.span();
+}
+
+std::span<const Cell> VTermEngine::row(int y) const {
+    const Core& c = *impl_;
+    if (!c.screen || c.cols <= 0) return {};
+
+    RowRef ref;
+    if (!resolveRow(c, y, &ref)) return {};
+
+    // One shared scratch buffer: the span returned below is ephemeral by
+    // contract, so a later row()/cell() call may overwrite it.
+    std::vector<Cell>& scratch = impl_->rowScratch;
+    const size_t cols = static_cast<size_t>(c.cols);
+    scratch.resize(cols);
+
+    if (ref.history) {
+        // History lines drop their trailing blanks, so pad the tail to keep
+        // the span length exactly cols().
+        const std::vector<Cell>& stored = ref.history->cells;
+        const size_t copied = std::min(stored.size(), cols);
+        std::copy_n(stored.begin(), copied, scratch.begin());
+        std::fill(scratch.begin() + static_cast<std::ptrdiff_t>(copied),
+                  scratch.end(), blankCell());
+    } else {
+        const int absRow = static_cast<int>(c.history.size()) + ref.gridY;
+        // scanClusterRow() may already have marked this row as clustered and
+        // stopped at the cache cap. Starting from that state keeps the "has
+        // clusters" bit even though this pass cannot insert every entry: the
+        // entries already in the map must stay reachable through cellCluster().
+        bool anyCluster =
+            impl_->clusterRows[static_cast<size_t>(ref.gridY)] == 2;
+        for (int x = 0; x < c.cols; ++x) {
+            VTermScreenCell vc{};
+            // A failed lookup has no cell; mirror cell() and emit a blank.
+            if (!vterm_screen_get_cell(
+                    c.screen, VTermPos{.row = ref.gridY, .col = x}, &vc)) {
+                scratch[static_cast<size_t>(x)] = blankCell();
+                continue;
+            }
+            scratch[static_cast<size_t>(x)] = cellFromVTerm(vc);
+            // The row is materialised anyway, so record its clusters here:
+            // cellCluster() then never has to re-fetch the row.
+            ClusterEntry entry;
+            if (clusterFromVTerm(vc, &entry)) {
+                // A cluster the cap cannot hold still means the row has
+                // clusters; the cell simply renders as its base codepoint.
+                anyCluster = true;
+                if (impl_->clusters.size() < kMaxCachedClusters) {
+                    impl_->clusters[clusterKey(absRow, x)] = entry;
+                }
+            }
+        }
+        impl_->clusterRows[static_cast<size_t>(ref.gridY)] =
+            anyCluster ? 2 : 1;
+    }
+    return std::span<const Cell>(scratch.data(), scratch.size());
 }
 
 CursorState VTermEngine::cursor() const {
@@ -743,6 +1220,8 @@ void VTermEngine::scrollUp(int lines) {
                               static_cast<int>(c.history.size()));
     if (next == c.scrollOffset) return;
     c.scrollOffset = next;
+    // Keep the side cache bounded to the cells the viewport can show.
+    clearClusters(c);
     markAllDirty();
     ++c.generation;
 }
@@ -753,6 +1232,7 @@ void VTermEngine::scrollDown(int lines) {
     const int next = std::max(0, c.scrollOffset - lines);
     if (next == c.scrollOffset) return;
     c.scrollOffset = next;
+    clearClusters(c);
     markAllDirty();
     ++c.generation;
 }
@@ -761,6 +1241,19 @@ void VTermEngine::scrollToBottom() {
     Core& c = *impl_;
     if (c.scrollOffset == 0) return;
     c.scrollOffset = 0;
+    clearClusters(c);
+    markAllDirty();
+    ++c.generation;
+}
+
+void VTermEngine::setScrollOffset(int offset) {
+    Core& c = *impl_;
+    // The alternate screen has no scrollback view: max offset 0.
+    const int max = c.modes.altScreen ? 0 : static_cast<int>(c.history.size());
+    const int next = std::clamp(offset, 0, max);
+    if (next == c.scrollOffset) return;
+    c.scrollOffset = next;
+    clearClusters(c);
     markAllDirty();
     ++c.generation;
 }
@@ -796,6 +1289,12 @@ std::string VTermEngine::toUtf8(int x0, int y0, int x1, int y1) const {
             const Cell v = cell(x, y);
             if (v.isWideRight() || v.width() == 0) continue;
             appendUtf8(logical, v.cp == 0 ? ' ' : v.cp);
+            // Combining marks and ZWJ parts live in the same cell; a copy that
+            // dropped them would lose the grapheme the user selected.
+            const std::span<const uint32_t> cluster = cellCluster(x, y);
+            for (size_t i = 1; i < cluster.size(); ++i) {
+                appendUtf8(logical, cluster[i]);
+            }
         }
 
         const bool continues = y < endY && rowWrapped(y + 1);
@@ -807,6 +1306,87 @@ std::string VTermEngine::toUtf8(int x0, int y0, int x1, int y1) const {
         }
     }
     return out;
+}
+
+std::vector<SearchMatch> VTermEngine::search(std::string_view query) const {
+    std::vector<SearchMatch> matches;
+    const Core& c = *impl_;
+    if (!c.screen || c.cols <= 0 || query.empty()) return matches;
+
+    const std::vector<uint32_t> needle = decodeQuery(query);
+    if (needle.empty()) return matches;
+
+    const int historyCount = static_cast<int>(c.history.size());
+    const int totalRows = historyCount + c.rows;
+    SearchRow row;
+
+    for (int absRow = 0; absRow < totalRows; ++absRow) {
+        row.clear();
+        if (absRow < historyCount) {
+            const HistoryLine& line = c.history[static_cast<size_t>(absRow)];
+            for (size_t x = 0; x < line.cells.size(); ++x) {
+                row.append(line.cells[x], static_cast<int>(x));
+            }
+        } else {
+            const int gridY = absRow - historyCount;
+            for (int x = 0; x < c.cols; ++x) {
+                VTermScreenCell vc{};
+                if (vterm_screen_get_cell(
+                        c.screen, VTermPos{.row = gridY, .col = x}, &vc)) {
+                    row.append(cellFromVTerm(vc), x);
+                }
+            }
+        }
+
+        const size_t rowLen = row.cps.size();
+        const size_t needleLen = needle.size();
+        if (needleLen > rowLen) continue;
+
+        // Overlapping occurrences count: "aa" matches twice in "aaa".
+        for (size_t i = 0; i + needleLen <= rowLen; ++i) {
+            bool found = true;
+            for (size_t j = 0; j < needleLen; ++j) {
+                if (foldAscii(row.cps[i + j]) != foldAscii(needle[j])) {
+                    found = false;
+                    break;
+                }
+            }
+            if (!found) continue;
+
+            SearchMatch match;
+            match.row = absRow;
+            match.startCol = row.startCols[i];
+            match.endCol = row.endCols[i + needleLen - 1];
+            matches.push_back(match);
+            if (matches.size() >= kMaxSearchMatches) return matches;
+        }
+    }
+    return matches;
+}
+
+void VTermEngine::revealRow(int absoluteRow) {
+    Core& c = *impl_;
+    if (!c.vt || c.rows <= 0 || c.modes.altScreen) return;
+
+    const int historyCount = static_cast<int>(c.history.size());
+    const int lastRow = historyCount + c.rows - 1;
+    if (lastRow < 0) return;
+    const int row = std::clamp(absoluteRow, 0, lastRow);
+
+    // Viewport top in absolute rows. Centring leaves rows/2 lines above the
+    // target where the scrollback has them; near either end the clamp keeps
+    // the live screen anchored to the bottom/history top.
+    int top = row - c.rows / 2;
+    top = std::clamp(top, 0, historyCount);
+    const int target = historyCount - top;
+
+    // Reuse scrollUp/scrollDown so row damage, generation and the scroll
+    // bookkeeping stay in one place.
+    if (target > c.scrollOffset) {
+        scrollUp(target - c.scrollOffset);
+    } else if (target < c.scrollOffset) {
+        scrollDown(c.scrollOffset - target);
+    }
 }
 
 bool VTermEngine::rowDirty(int y) const {

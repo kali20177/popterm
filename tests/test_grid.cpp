@@ -148,6 +148,41 @@ void testCellRectRoundtrip() {
     }
 }
 
+void testScrollbarRect() {
+    const GridGeometry g = GridGeometry::compute(900, 420, 8, 18, 8, 30);
+
+    // The default 8 px track hugs the right edge of the grid cells and spans
+    // the full grid height, below the tab strip.
+    const Rect bar = g.scrollbarRect();
+    CHECK(bar.w == 8);
+    CHECK(bar.h == g.rows * g.cellH);
+    CHECK(bar.y == g.gridTop());
+    CHECK(bar.x == g.padding + g.cols * g.cellW - 8);
+    CHECK(bar.x + bar.w == g.padding + g.cols * g.cellW);
+
+    // A wider track stays flush with the same right edge when the cell can
+    // hold it.
+    const GridGeometry wideGrid =
+        GridGeometry::compute(900, 420, 16, 36, 8, 30);
+    const Rect wide = wideGrid.scrollbarRect(12);
+    CHECK(wide.w == 12);
+    CHECK(wide.x == wideGrid.padding + wideGrid.cols * wideGrid.cellW - 12);
+
+    // A cell narrower than the nominal track narrows the bar instead of
+    // covering the search panel's reserved right cell.
+    const GridGeometry narrow = GridGeometry::compute(100, 100, 4, 8, 0, 0);
+    const Rect slim = narrow.scrollbarRect();
+    CHECK(slim.w == narrow.cellW);
+    CHECK(slim.x == narrow.padding + (narrow.cols - 1) * narrow.cellW);
+    CHECK(slim.x + slim.w == narrow.padding + narrow.cols * narrow.cellW);
+
+    // Degenerate metrics and a bar that would cover the whole grid are empty.
+    CHECK(g.scrollbarRect(0).w == 0);
+    CHECK(g.scrollbarRect(-4).w == 0);
+    CHECK(g.scrollbarRect(g.cols * g.cellW).w == 0);
+    CHECK(GridGeometry{}.scrollbarRect().w == 0);
+}
+
 }  // namespace
 
 int main() {
@@ -156,6 +191,7 @@ int main() {
     testContentSizeAtLeastOne();
     testCellCoordinatesClamp();
     testCellRectRoundtrip();
+    testScrollbarRect();
 
     if (gFailures) {
         std::fprintf(stderr, "%d test(s) failed\n", gFailures);

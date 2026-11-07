@@ -2,7 +2,9 @@
 #pragma once
 
 #include <cstdint>
+#include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace pt {
@@ -28,14 +30,18 @@ struct Color {
     uint32_t v = (kDefaultFg << 30);
 
     static constexpr Color palette(uint32_t index) {
-        return Color{uint32_t(kPalette) << 30 | (index & 0xFFu)};
+        return Color{std::to_underlying(kPalette) << 30 | (index & 0xFFu)};
     }
     static constexpr Color rgb(uint8_t r, uint8_t g, uint8_t b) {
-        return Color{uint32_t(kRgb) << 30 | (uint32_t(r) << 16) |
+        return Color{std::to_underlying(kRgb) << 30 | (uint32_t(r) << 16) |
                      (uint32_t(g) << 8) | uint32_t(b)};
     }
-    static constexpr Color defaultFg() { return Color{uint32_t(kDefaultFg) << 30}; }
-    static constexpr Color defaultBg() { return Color{uint32_t(kDefaultBg) << 30}; }
+    static constexpr Color defaultFg() {
+        return Color{std::to_underlying(kDefaultFg) << 30};
+    }
+    static constexpr Color defaultBg() {
+        return Color{std::to_underlying(kDefaultBg) << 30};
+    }
 
     constexpr uint32_t kind() const { return v >> 30; }
     constexpr uint32_t index() const { return v & 0xFFu; }
@@ -94,14 +100,24 @@ struct CursorState {
 };
 
 // Columns a codepoint occupies on the grid (wcwidth subset used for IME
-// preedit layout; libvterm owns the authoritative width for screen cells).
+// preedit layout and label text; libvterm owns the authoritative width for
+// screen cells).
 inline int codepointCellWidth(uint32_t cp) {
     if (cp == 0) return 0;
     if (cp < 0x20 || (cp >= 0x7F && cp < 0xA0)) return 0;  // C0/C1 controls
-    // Combining marks.
+    // Combining marks, format controls and variation selectors. This is the
+    // zero-width set libvterm merges into one cell (base + extras), so the
+    // renderer classifies cluster parts exactly like the parser did.
     if ((cp >= 0x0300 && cp <= 0x036F) || (cp >= 0x1AB0 && cp <= 0x1AFF) ||
         (cp >= 0x1DC0 && cp <= 0x1DFF) || (cp >= 0x20D0 && cp <= 0x20FF) ||
-        (cp >= 0xFE20 && cp <= 0xFE2F)) {
+        (cp >= 0xFE20 && cp <= 0xFE2F) ||
+        // ZWSP..RLM (zero-width joiner is U+200D), bidi controls and
+        // invisible operators, BOM/ZWNBSP.
+        (cp >= 0x200B && cp <= 0x200F) || (cp >= 0x202A && cp <= 0x202E) ||
+        (cp >= 0x2060 && cp <= 0x2063) || (cp >= 0x206A && cp <= 0x206F) ||
+        cp == 0xFEFF ||
+        // Variation selectors VS1..VS16 and VS17..VS256.
+        (cp >= 0xFE00 && cp <= 0xFE0F) || (cp >= 0xE0100 && cp <= 0xE01EF)) {
         return 0;
     }
     if (cp >= 0x1100 &&
@@ -166,6 +182,39 @@ struct Point {
     int y = 0;
 };
 
+// In-grid search bar. `rect` is in window points; `current` is the 0-based
+// index of the selected match (-1 when there is none) and `total` the number
+// of matches. `hint` is the localized placeholder drawn while `query` is
+// empty. The panel is drawn above the grid and below the context menu; it
+// never overlaps the tab strip.
+struct SearchOverlay {
+    Rect rect;
+    std::string query;
+    std::string hint = "Search";
+    int current = -1;
+    int total = 0;
+    bool focused = true;
+};
+
+// One search match translated to display coordinates (y == 0 is the top of
+// the current viewport). Columns are inclusive; a wide CJK match covers both
+// of its cell halves. `current` marks the selected match, painted stronger.
+struct SearchHighlight {
+    int row = 0;
+    int startCol = 0;
+    int endCol = 0;
+    bool current = false;
+};
+
+// Hovered URL decoration in display coordinates. Columns are inclusive; a wide
+// cell covers both of its halves. App sets it only while the pointer is over a
+// detected link, so the painter never re-runs URL detection.
+struct LinkHighlight {
+    int row = 0;
+    int startCol = 0;
+    int endCol = 0;
+};
+
 // Inclusive cell range in display coordinates (y == 0 is the top of the
 // current viewport, so scrolling moves a selection with the text).
 struct SelRange {
@@ -189,6 +238,11 @@ inline SelRange normalizeSelection(int ax, int ay, int bx, int by) {
 // ---------------------------------------------------------------------------
 // Theme
 // ---------------------------------------------------------------------------
+// Number of ANSI palette entries a theme file/config owns. The Theme struct
+// stores 256 resolution slots (the xterm cube and greys live there), but the
+// user-editable, saved and compared palette is always the 16 ANSI colours.
+inline constexpr int kThemePaletteSize = 16;
+
 struct Theme {
     Color defaultFg = Color::rgb(0xCD, 0xD6, 0xF4);
     Color defaultBg = Color::rgb(0x1E, 0x1E, 0x2E);
@@ -209,7 +263,39 @@ Theme makeDefaultTheme();
 int themePresetCount();
 const char* themePresetName(int index);
 const char* themePresetSlug(int index);
-// Accepts a slug ("tokyo-night") or a display name ("Tokyo Night"),
+
+// One compatibility spelling for a preset slug. Preset slugs are immutable:
+// renaming or removing a preset ships an alias pointing at the new/current
+// slug first. `deprecated` marks an alias kept only for old config files; the
+// loader canonicalises it and warns, so the next save writes the current slug.
+struct ThemePresetAlias {
+    const char* alias = "";   // accepted spelling, normalised for lookup
+    const char* target = "";  // canonical preset slug (must exist)
+    bool deprecated = false;
+};
+
+// The built-in alias table, exposed so callers and tests can verify the
+// invariant that every target resolves to an existing preset.
+std::span<const ThemePresetAlias> themePresetAliases();
+
+// Accepts a slug ("tokyo-night"), a display name ("Tokyo Night") or an alias
+// ("tokyonight"), case-insensitively with spaces/underscores folded to '-'.
+// Returns the canonical preset slug, or an empty string when unknown.
+// `wasAlias` reports an alias match (a display name is not an alias), and
+// `deprecated` reports whether that alias is marked deprecated.
+std::string canonicalThemePresetSlug(const std::string& slug,
+                                     bool* wasAlias = nullptr,
+                                     bool* deprecated = nullptr);
+
+// Same resolver against an explicit table; the default overload above uses
+// themePresetAliases(). Tests use this to exercise the deprecation flag and
+// the "target must exist" invariant without adding fake aliases to the
+// production table.
+std::string canonicalThemePresetSlug(
+    const std::string& slug, std::span<const ThemePresetAlias> aliases,
+    bool* wasAlias = nullptr, bool* deprecated = nullptr);
+
+// Accepts a slug ("tokyo-night"), a display name ("Tokyo Night") or an alias,
 // case-insensitively. Returns -1 when unknown.
 int findThemePreset(const std::string& name);
 void applyThemePreset(int index, Theme* theme);

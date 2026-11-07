@@ -1,4 +1,4 @@
-#include "ui/TabBar.h"
+#include "core/TabBarLayout.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -73,7 +73,8 @@ int tabBarHeightFor(int cellHeight, int configuredHeight) {
 TabBarOverlay layoutTabBar(int windowW, int barHeight, int cellWidth,
                            int cellHeight, const std::vector<TabInfo>& tabs,
                            int hoveredTabId, int hoveredCloseId,
-                           bool hoveredPlus, bool hoveredGear) {
+                           bool hoveredPlus, bool hoveredGear,
+                           int scrollOffset) {
     TabBarOverlay bar;
     bar.height = barHeight;
     if (barHeight <= 0) return bar;
@@ -119,34 +120,14 @@ TabBarOverlay layoutTabBar(int windowW, int barHeight, int cellWidth,
     const int tabsLeft = kInset;
     const int tabsRight = (plusVisible ? plusX : gearX) - kTabGap;
     const int available = std::max(0, tabsRight - tabsLeft);
-
-    // Squeeze the inter-tab gaps before collapsing tabs to zero width, so a
-    // large tab count still leaves every tab at least one pixel wide while
-    // there is any space at all.
-    int tabGap = kTabGap;
-    if (n > 1) {
-        tabGap = available > 0 ? std::min(kTabGap, (available - n) / (n - 1))
-                               : 0;
-        tabGap = std::max(0, tabGap);
-    }
-    const int budget =
-        n > 0 ? std::max(0, (available - tabGap * (n - 1)) / n) : 0;
+    const int viewportWidth = available;
+    bar.viewLeft = tabsLeft;
+    bar.viewRight = std::max(tabsLeft, tabsRight);
 
     const int tabTop = std::min(4, std::max(0, barHeight - 1));
     const int tabH = std::max(1, barHeight - tabTop);
 
-    int x = tabsLeft;
-    for (const TabInfo& info : tabs) {
-        const int closeReserve = kCloseGap + kCloseSize;
-        const int desired = tabTextWidth(info.title, cellWidth) +
-                            kTabPadX * 2 + closeReserve;
-        int w = std::clamp(desired, kTabBarTabMinWidth, kTabBarTabMaxWidth);
-        if (budget > 0) {
-            w = std::min(w, budget);
-        } else {
-            w = 0;
-        }
-
+    auto makeItem = [&](const TabInfo& info, int x, int w) {
         TabBarItem item;
         item.id = info.id;
         item.title = info.title;
@@ -158,33 +139,145 @@ TabBarOverlay layoutTabBar(int windowW, int barHeight, int cellWidth,
         const int closeSize = std::min(kCloseSize, tabH);
         const bool canClose = w >= kTabPadX * 2 + kCloseSize &&
                               closeSize == kCloseSize;
-        item.showClose =
-            canClose && (item.active || item.hovered);
+        item.showClose = canClose && (item.active || item.hovered);
         if (canClose) {
             item.closeRect =
                 Rect{x + w - kTabPadX - kCloseSize,
                      tabTop + std::max(0, (tabH - kCloseSize) / 2),
                      kCloseSize, kCloseSize};
         }
+        // A cross the viewport cuts is invisible, so it must neither paint
+        // nor capture a click; the tab then behaves like one without a cross.
+        // This holds for idle tabs too: their reserved rect is only meaningful
+        // while it is actually on screen.
+        if (item.closeRect.w > 0 &&
+            (item.closeRect.x < bar.viewLeft ||
+             item.closeRect.x + item.closeRect.w > bar.viewRight)) {
+            item.closeRect = Rect{};
+        }
+        item.showClose = item.showClose && item.closeRect.w > 0;
 
         // The label never runs into the close button (or the strip edge). An
         // ellipsis is therefore only ever drawn inside this rect; the renderer
-        // also refuses to draw one when the rect is narrower than a cell.
+        // also refuses to draw one when the rect is narrower than a cell. The
+        // close reserve is kept even when the cross itself is out of view, so
+        // a scrolling tab does not reflow its title.
         const int padX = std::min(kTabPadX, w / 2);
         const int textLeft = x + padX;
         int textRight = x + w - padX;
         if (canClose) {
-            textRight = std::min(textRight, item.closeRect.x - kCloseGap);
+            const int closeLeft = x + w - kTabPadX - kCloseSize;
+            textRight = std::min(textRight, closeLeft - kCloseGap);
         }
         item.textRect =
             Rect{textLeft, tabTop, std::max(0, textRight - textLeft), tabH};
+        return item;
+    };
 
-        bar.items.push_back(std::move(item));
+    const auto desiredWidth = [&](const TabInfo& info) {
+        const int closeReserve = kCloseGap + kCloseSize;
+        const int desired = tabTextWidth(info.title, cellWidth) +
+                            kTabPadX * 2 + closeReserve;
+        return std::clamp(desired, kTabBarTabMinWidth, kTabBarTabMaxWidth);
+    };
 
-        x += w + tabGap;
+    // Does the whole row fit at its preferred widths? Only then may the tabs
+    // be squeezed the way the fixed-width layout always did; when it does not
+    // fit, keeping every tab readable is more important than showing the row
+    // without a scrollbar.
+    long long desiredTotal = 0;
+    for (const TabInfo& info : tabs) desiredTotal += desiredWidth(info);
+    if (n > 1) {
+        desiredTotal += static_cast<long long>(kTabGap) * (n - 1);
+    }
+    const bool overflow = n > 0 && desiredTotal > available;
+
+    if (!overflow) {
+        // Squeeze the inter-tab gaps before shrinking tabs, exactly as before:
+        // a large tab count that still fits may leave every tab at least one
+        // pixel wide while there is any space at all.
+        int tabGap = kTabGap;
+        if (n > 1) {
+            tabGap = available > 0
+                         ? std::min(kTabGap, (available - n) / (n - 1))
+                         : 0;
+            tabGap = std::max(0, tabGap);
+        }
+        const int budget =
+            n > 0 ? std::max(0, (available - tabGap * (n - 1)) / n) : 0;
+
+        int x = tabsLeft;
+        for (const TabInfo& info : tabs) {
+            int w = desiredWidth(info);
+            w = budget > 0 ? std::min(w, budget) : 0;
+            bar.items.push_back(makeItem(info, x, w));
+            x += w + tabGap;
+        }
+        bar.contentWidth =
+            n > 0 ? std::max(0, x - tabGap - tabsLeft) : 0;
+        bar.scrollOffset = 0;
+        return bar;
     }
 
+    // Overflow: the row keeps its preferred widths in content coordinates and
+    // scrolls behind the fixed icons. A window narrower than one tab is the
+    // one case where a tab is clamped to the viewport instead, so a sliver of
+    // it can still be seen and clicked.
+    std::vector<int> widths(static_cast<size_t>(n));
+    int contentWidth = 0;
+    for (int i = 0; i < n; ++i) {
+        if (available <= 0) {
+            widths[static_cast<size_t>(i)] = 0;
+        } else if (available < kTabBarTabMinWidth) {
+            widths[static_cast<size_t>(i)] =
+                std::min(desiredWidth(tabs[static_cast<size_t>(i)]),
+                         available);
+        } else {
+            widths[static_cast<size_t>(i)] =
+                desiredWidth(tabs[static_cast<size_t>(i)]);
+        }
+        contentWidth += widths[static_cast<size_t>(i)];
+        if (i + 1 < n) contentWidth += kTabGap;
+    }
+    if (available <= 0) contentWidth = 0;
+
+    const int maxScroll = std::max(0, contentWidth - viewportWidth);
+    const int scroll = std::clamp(scrollOffset, 0, maxScroll);
+
+    int contentX = 0;
+    for (int i = 0; i < n; ++i) {
+        const int w = widths[static_cast<size_t>(i)];
+        bar.items.push_back(
+            makeItem(tabs[static_cast<size_t>(i)],
+                     tabsLeft + contentX - scroll, w));
+        contentX += w + kTabGap;
+    }
+    bar.contentWidth = contentWidth;
+    bar.scrollOffset = scroll;
     return bar;
+}
+
+int tabBarScrollToTab(const TabBarOverlay& bar, int tabId, int currentScroll) {
+    const int viewportWidth = std::max(0, bar.viewRight - bar.viewLeft);
+    const int maxScroll = std::max(0, bar.contentWidth - viewportWidth);
+    int scroll = std::clamp(currentScroll, 0, maxScroll);
+    if (tabId == 0 || bar.height <= 0) return scroll;
+
+    for (const TabBarItem& item : bar.items) {
+        if (item.id != tabId || item.rect.w <= 0) continue;
+        // The item's rect was laid out at bar.scrollOffset; recover its
+        // position in content coordinates before deciding which way to move.
+        const int contentLeft =
+            item.rect.x - bar.viewLeft + bar.scrollOffset;
+        const int contentRight = contentLeft + item.rect.w;
+        if (contentLeft < scroll) {
+            scroll = contentLeft;
+        } else if (contentRight > scroll + viewportWidth) {
+            scroll = contentRight - viewportWidth;
+        }
+        break;
+    }
+    return std::clamp(scroll, 0, maxScroll);
 }
 
 TabBarHitResult hitTestTabBar(const TabBarOverlay& bar, float x, float y) {
@@ -200,16 +293,20 @@ TabBarHitResult hitTestTabBar(const TabBarOverlay& bar, float x, float y) {
         hit.kind = TabBarHit::Plus;
         return hit;
     }
+    // Tabs only exist inside the scroll viewport: one scrolled under the gear
+    // or off the left edge is not clickable, even though its full rect is
+    // still recorded for the reveal helper.
+    const int px = static_cast<int>(x);
+    if (px < bar.viewLeft || px >= bar.viewRight) return hit;
     for (const TabBarItem& item : bar.items) {
         if (item.rect.w <= 0 || item.rect.h <= 0) continue;
         if (item.showClose &&
-            item.closeRect.contains(static_cast<int>(x),
-                                    static_cast<int>(y))) {
+            item.closeRect.contains(px, static_cast<int>(y))) {
             hit.kind = TabBarHit::Close;
             hit.tabId = item.id;
             return hit;
         }
-        if (item.rect.contains(static_cast<int>(x), static_cast<int>(y))) {
+        if (item.rect.contains(px, static_cast<int>(y))) {
             hit.kind = TabBarHit::Tab;
             hit.tabId = item.id;
             return hit;

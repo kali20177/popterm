@@ -121,18 +121,27 @@ void testCodepointWidth() {
     CHECK(codepointCellWidth(0x1F600) == 2);  // 😀
     CHECK(codepointCellWidth(0x0301) == 0);   // combining acute
     CHECK(codepointCellWidth(0x0007) == 0);   // BEL
+    // Cluster parts libvterm merges into the base cell take no column either.
+    CHECK(codepointCellWidth(0x200D) == 0);   // zero-width joiner
+    CHECK(codepointCellWidth(0xFE0F) == 0);   // variation selector 16
+    CHECK(codepointCellWidth(0x200B) == 0);   // zero-width space
+    CHECK(codepointCellWidth(0xE0100) == 0);  // variation selector 17
 }
 
 void testInputHelpers() {
-    // Bindings fire on the physical press only, but a matched chord is always
-    // consumed: its auto-repeat must never leak into the shell. Unmatched keys
-    // keep their normal terminal repeat.
-    CHECK(bindingAllowed(false));
-    CHECK(!bindingAllowed(true));
-    CHECK(bindingConsumed(true, false));
-    CHECK(bindingConsumed(true, true));    // repeat of a bound chord: swallowed
-    CHECK(!bindingConsumed(false, false)); // unmatched: terminal input
-    CHECK(!bindingConsumed(false, true));  // unmatched repeat: terminal input
+    // Contract: the action fires on the initial press only, while a matched
+    // chord is consumed on both press and repeat so its auto-repeat can never
+    // leak into the shell. Unmatched keys are never consumed and keep their
+    // normal terminal repeat.
+    CHECK(bindingAllowed(false));  // initial press: run the action
+    CHECK(!bindingAllowed(true));  // auto-repeat: swallow only
+    CHECK(bindingConsumed(true, false));    // press of a bound chord
+    CHECK(bindingConsumed(true, true));     // repeat of a bound chord
+    CHECK(!bindingConsumed(false, false));  // unmatched: terminal input
+    CHECK(!bindingConsumed(false, true));   // unmatched repeat: terminal input
+    // keyRepeat is deliberately irrelevant to the consume decision.
+    CHECK(bindingConsumed(true, false) == bindingConsumed(true, true));
+    CHECK(bindingConsumed(false, false) == bindingConsumed(false, true));
 
     // The active tab always paints its cross, so a click there closes even
     // without a fresh hover. An idle tab only closes when its cross was
@@ -152,6 +161,46 @@ void testInputHelpers() {
     CHECK(contextMenuWidth(8, 0) == 56);    // 4 cells * 8 px + padding
     CHECK(contextMenuWidth(0, 10) == 34);   // degenerate cell width is 1
     CHECK(contextMenuWidth(8, -5) == 56);   // negative label width is ignored
+
+    // Key-up ownership: while search is open every release is swallowed, and
+    // a release whose press search consumed stays swallowed after Escape
+    // closed the field.
+    CHECK(!keyUpOwnedBySearch(false, false));
+    CHECK(keyUpOwnedBySearch(true, false));
+    CHECK(keyUpOwnedBySearch(false, true));
+    CHECK(keyUpOwnedBySearch(true, true));
+}
+
+// Search output refresh: keep the current match by nearest row/column and
+// translate only the visible row range when the scrollback grows under it.
+void testSearchHelpers() {
+    const SearchMatch matches[] = {
+        {.row = 0, .startCol = 1, .endCol = 2},
+        {.row = 2, .startCol = 5, .endCol = 7},
+        {.row = 2, .startCol = 9, .endCol = 9},
+        {.row = 5, .startCol = 0, .endCol = 3},
+        {.row = 9, .startCol = 4, .endCol = 4},
+    };
+    const std::span<const SearchMatch> all(matches);
+
+    CHECK(nearestSearchMatch(all, 2, 9) == 2);
+    CHECK(nearestSearchMatch(all, 2, 7) == 1);  // column tie -> earlier match
+    CHECK(nearestSearchMatch(all, 3, 0) == 1);  // nearest row wins
+    CHECK(nearestSearchMatch(all, -4, 0) == 0);
+    CHECK(nearestSearchMatch({}, 0, 0) == -1);
+
+    auto range = visibleSearchMatchRange(all, 2, 7);  // rows [2, 9)
+    CHECK(range.first == 1);
+    CHECK(range.second == 4);
+    range = visibleSearchMatchRange(all, 10, 3);  // past the end
+    CHECK(range.first == 5);
+    CHECK(range.second == 5);
+    range = visibleSearchMatchRange(all, -10, 5);  // before the first row
+    CHECK(range.first == 0);
+    CHECK(range.second == 0);
+    range = visibleSearchMatchRange({}, 0, 10);
+    CHECK(range.first == 0);
+    CHECK(range.second == 0);
 }
 
 }  // namespace
@@ -165,6 +214,7 @@ int main() {
     testTransitionProgress();
     testCodepointWidth();
     testInputHelpers();
+    testSearchHelpers();
 
     if (gFailures) {
         std::fprintf(stderr, "%d test(s) failed\n", gFailures);

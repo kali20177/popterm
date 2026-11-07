@@ -26,6 +26,7 @@
 #include "core/Log.h"
 #include "core/Types.h"
 #include "platform/IPlatform.h"
+#include "platform/macos/MacTray.h"
 
 // Carbon's hotkey API and -[NSApplication activateIgnoringOtherApps:] are
 // deprecated in current SDKs but fully functional; keep the build noise-free.
@@ -297,7 +298,7 @@ void ensureActivationPolicy() {
     g_activationPolicyApplied = true;
 }
 
-Rect activeScreenUsableBounds() {
+Rect queryActiveScreenUsableBounds() {
     ensureActivationPolicy();
 
     float mouseX = 0.0f;
@@ -323,7 +324,7 @@ Rect activeScreenUsableBounds() {
     return Rect{bounds.x, bounds.y, bounds.w, bounds.h};
 }
 
-void activateApp() {
+void activateApplication() {
     ensureActivationPolicy();
 
     if (![NSThread isMainThread]) {
@@ -337,29 +338,49 @@ void activateApp() {
     [NSApp activateIgnoringOtherApps:YES];
 }
 
-}  // namespace
+// ---------------------------------------------------------------------------
+// IPlatform implementation
+// ---------------------------------------------------------------------------
 
-std::unique_ptr<Platform> createPlatform() {
-    // Keep SDL from switching the app to NSApplicationActivationPolicyRegular
-    // when it creates NSApplication. Only effective when this runs before
-    // SDL_Init(), which is why the policy is also applied/retried lazily.
-    SDL_SetHint(SDL_HINT_MAC_BACKGROUND_APP, "1");
+class MacPlatform final : public IPlatform {
+public:
+    MacPlatform() = default;
 
-    ensureActivationPolicy();
-    installHotkeyHandler();
+    PlatformCapabilities capabilities() const override {
+        return PlatformCapabilities{.hotkey = true,
+                                    .screenBounds = true,
+                                    .activateApp = true,
+                                    // Carbon hotkeys arrive through the main
+                                    // run loop; pollEvents() has nothing extra
+                                    // to pump but the seam is present.
+                                    .pollEvents = true,
+                                    .windowChrome = true,
+                                    .audibleBell = true,
+                                    // NSStatusItem in the menu bar (MacTray).
+                                    .tray = true,
+                                    // AppKit positions the panel itself.
+                                    // layerShell/globalShortcutsPortal/
+                                    // xdgActivation stay at their false
+                                    // defaults (Wayland-only concepts).
+                                    .nativePlacement = true};
+    }
 
-    auto platform = std::make_unique<Platform>();
-    platform->hotkey = std::make_unique<MacHotkey>();
-    platform->activeScreenUsableBounds = [] { return activeScreenUsableBounds(); };
-    platform->activateApp = [] { activateApp(); };
+    IHotkey* hotkey() override { return &hotkey_; }
+
+    Rect activeScreenUsableBounds() override {
+        return queryActiveScreenUsableBounds();
+    }
+
+    void activateApp() override { activateApplication(); }
+
     // Carbon hotkeys are delivered by the main run loop that SDL already
     // pumps; no dedicated event source to poll.
-    platform->pollEvents = nullptr;
+    void pollEvents() override {}
 
-    // SDL does not expose borderless-window chrome, so reach the NSWindow and
-    // clip its content layer to make the corners actually transparent.
-    platform->applyWindowChrome = [](SDL_Window* window, int radius,
-                                     bool shadow) {
+    void applyWindowChrome(SDL_Window* window, int radius,
+                           bool shadow) override {
+        // SDL does not expose borderless-window chrome, so reach the NSWindow
+        // and clip its content layer to make the corners actually transparent.
         if (!window) return;
         SDL_PropertiesID props = SDL_GetWindowProperties(window);
         NSWindow* ns = (NSWindow*)SDL_GetPointerProperty(
@@ -374,9 +395,29 @@ std::unique_ptr<Platform> createPlatform() {
         view.layer.masksToBounds = radius > 0;
         ns.opaque = radius > 0 ? NO : YES;
         if (radius > 0) ns.backgroundColor = [NSColor clearColor];
-    };
-    platform->beep = [] { NSBeep(); };
-    return platform;
+    }
+
+    void beep() override { NSBeep(); }
+
+    ITray* tray() override { return tray_.get(); }
+
+private:
+    MacHotkey hotkey_;
+    std::unique_ptr<ITray> tray_ = createMacTray();
+};
+
+}  // namespace
+
+std::unique_ptr<IPlatform> createPlatform() {
+    // Keep SDL from switching the app to NSApplicationActivationPolicyRegular
+    // when it creates NSApplication. Only effective when this runs before
+    // SDL_Init(), which is why the policy is also applied/retried lazily.
+    SDL_SetHint(SDL_HINT_MAC_BACKGROUND_APP, "1");
+
+    ensureActivationPolicy();
+    installHotkeyHandler();
+
+    return std::make_unique<MacPlatform>();
 }
 
 }  // namespace pt

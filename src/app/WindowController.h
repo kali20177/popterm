@@ -1,35 +1,21 @@
-// Window placement + show/hide animation.
+// SDL adapter for the popup window.
 //
-// Owns the visibility state machine and drives SDL window geometry/opacity.
-// Adding a placement mode is: extend PlacementMode + Transition.h tables, no
-// changes to the event loop.
+// The visibility policy lives in PresentationController; this class only
+// supplies the clock (SDL_GetTicks) and maps the returned PresentationFrame
+// onto SDL_Window calls. Keeping the clock at this boundary is what lets the
+// state machine be tested without SDL.
 #pragma once
 
 #include <cstdint>
 #include <functional>
-#include <string>
 
-#include "core/Transition.h"
+#include "app/PresentationController.h"
 #include "core/Types.h"
+#include "core/WindowSpec.h"
 
 struct SDL_Window;
 
 namespace pt {
-
-enum class Visibility { Hidden, Showing, Visible, Hiding };
-
-struct WindowSpec {
-    PlacementMode placement = PlacementMode::DropDownTop;
-    int widthPx = 960;
-    int heightPx = 480;
-    int marginPx = 10;        // distance from the screen edge for drop-down
-    int screenPaddingPx = 16; // keep some breathing room from screen edges
-    bool alwaysOnTop = true;
-    float opacity = 1.0f;
-    int cornerRadiusPx = 0;   // macOS only; 0 = square corners
-    bool shadow = false;      // macOS only
-    AnimationSpec animation{};
-};
 
 class WindowController {
 public:
@@ -50,21 +36,36 @@ public:
     int contentWidth() const;
     int contentHeight() const;
 
-    void toggle();
+    // Returns true when the toggle started hiding the window; App then runs its
+    // own hide bookkeeping (hover/press state belongs to the visible UI).
+    bool toggle(bool contentReady);
     void show();
+    // Show on behalf of a user request; contentReady is the active tab's
+    // first-output flag. Without it the show waits for the prompt.
+    void requestShow(bool contentReady);
     void hide();
+    // Drop a queued prompt-wait show (e.g. there is no session to show).
+    void cancelPendingShow();
 
     // Advance animation. Call once per frame with SDL_GetTicks().
-    void tick(uint64_t nowMs);
+    void tick(uint64_t nowMs, bool contentReady);
 
-    Visibility visibility() const { return state_; }
-    bool isVisible() const { return state_ == Visibility::Visible; }
-    bool isAnimating() const {
-        return state_ == Visibility::Showing || state_ == Visibility::Hiding;
-    }
+    // Focus-loss auto-hide. The controller records the deadline; the adapter
+    // exposes it through takeHideDue() so App can close settings before hiding.
+    void focusLost(uint64_t nowMs, int delayMs);
+    void focusGained();
+    bool takeHideDue();
 
-    Rect rect() const { return current_.rect; }
-    float opacity() const { return current_.opacity; }
+    Visibility visibility() const { return pc_.visibility(); }
+    bool isVisible() const { return pc_.isVisible(); }
+    bool isAnimating() const { return pc_.isAnimating(); }
+    // True while a show is queued behind the shell's first output (or the
+    // prompt-wait deadline). App uses this to keep the tray deferred until a
+    // frame actually needs painting on a hidden start.
+    bool isPendingShow() const { return pc_.isPendingShow(); }
+
+    Rect rect() const { return pc_.rect(); }
+    float opacity() const { return pc_.opacity(); }
 
     // Called after the hide animation finished (window already hidden).
     std::function<void()> onHidden;
@@ -72,20 +73,20 @@ public:
     std::function<void()> onShown;
 
 private:
-    void startShow(uint64_t nowMs);
-    void startHide(uint64_t nowMs);
-    void applyWindowState();
+    void syncScreenBounds();
+    void apply(const PresentationFrame& frame);
+    void applyGeometry(const Rect& rect, float opacity);
 
     SDL_Window* window_ = nullptr;
-    WindowSpec spec_{};
+    PresentationController pc_{};
     std::function<Rect()> screenBounds_;
-    Visibility state_ = Visibility::Hidden;
-    Transition transition_{};
-    TransitionEnds current_{};
-    uint64_t nowMs_ = 0;
-    int contentW_ = 960;
-    int contentH_ = 480;
     bool appliedVisible_ = false;
+    bool hideDue_ = false;
+    // One-way capability latches: once SDL rejects raising the window or
+    // changing its opacity, stop retrying for this window and log once. They
+    // are per instance and per window, not per spec, and init() clears them.
+    bool alwaysOnTopUnsupported_ = false;
+    bool opacityUnsupported_ = false;
 };
 
 }  // namespace pt

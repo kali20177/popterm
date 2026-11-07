@@ -4,6 +4,7 @@
 #include <cstdlib>
 #include <string>
 #include <string_view>
+#include <utility>
 
 #if defined(__APPLE__)
 #include <CoreFoundation/CoreFoundation.h>
@@ -149,7 +150,7 @@ std::string canonicalUiLanguageSetting(const std::string& setting) {
         case LanguagePref::English: return "en";
         case LanguagePref::Unknown: return {};
     }
-    return {};
+    std::unreachable();
 }
 
 UiLanguage resolveUiLanguageFrom(const std::string& setting,

@@ -1,10 +1,11 @@
 // Tab strip layout: widths, truncation and hit-testing. No SDL needed.
+#include <algorithm>
 #include <cstdio>
 #include <initializer_list>
 #include <string>
 #include <vector>
 
-#include "ui/TabBar.h"
+#include "core/TabBarLayout.h"
 
 using namespace pt;
 
@@ -91,27 +92,162 @@ void testHoveredClose() {
               .kind == TabBarHit::Tab);
 }
 
-void testOverflowCompresses() {
+int viewportWidth(const TabBarOverlay& bar) {
+    return std::max(0, bar.viewRight - bar.viewLeft);
+}
+
+bool intersectsViewport(const TabBarOverlay& bar, const Rect& r) {
+    return r.w > 0 && r.h > 0 && r.x < bar.viewRight &&
+           r.x + r.w > bar.viewLeft;
+}
+
+void testOverflowScrolls() {
     const std::vector<TabInfo> tabs = makeTabs(20);
     const TabBarOverlay bar =
         layoutTabBar(600, 30, 8, 18, tabs, 0, 0, false, false);
     CHECK(bar.items.size() == 20);
-    int lastRight = 0;
-    for (const TabBarItem& item : bar.items) {
+    CHECK(bar.viewLeft == 8);
+    CHECK(bar.viewRight > bar.viewLeft);
+    // The row is wider than the viewport, so it scrolls instead of squeezing
+    // every label into an unreadable sliver.
+    CHECK(bar.contentWidth > viewportWidth(bar));
+    CHECK(bar.scrollOffset == 0);
+    CHECK(bar.items[0].rect.x == bar.viewLeft);
+    CHECK(bar.items[0].rect.w >= kTabBarTabMinWidth);
+
+    for (size_t i = 0; i < bar.items.size(); ++i) {
+        const TabBarItem& item = bar.items[i];
+        CHECK(item.rect.w >= kTabBarTabMinWidth);
         CHECK(item.rect.w <= kTabBarTabMaxWidth);
-        CHECK(item.rect.x >= lastRight);
-        lastRight = item.rect.x + item.rect.w;
-    }
-    // Nothing may run into the "+" button.
-    CHECK(lastRight <= bar.plusRect.x);
-    // Close crosses disappear once tabs are too narrow to hold them.
-    for (const TabBarItem& item : bar.items) {
-        if (!item.showClose) {
-            CHECK(hitTestTabBar(bar, static_cast<float>(item.rect.x + 1),
-                                static_cast<float>(item.rect.y + 1))
-                      .kind == TabBarHit::Tab);
+        if (i > 0) {
+            CHECK(item.rect.x > bar.items[i - 1].rect.x);
+            CHECK(item.rect.x >= bar.items[i - 1].rect.x +
+                                     bar.items[i - 1].rect.w);
+        }
+        // Tabs entirely outside the viewport must not show a close cross.
+        if (!intersectsViewport(bar, item.rect)) {
+            CHECK(!item.showClose);
+            CHECK(item.closeRect.w == 0 && item.closeRect.h == 0);
         }
     }
+    // The row really runs past the fixed gear/plus area.
+    const TabBarItem& last = bar.items.back();
+    CHECK(last.rect.x + last.rect.w > bar.viewRight);
+}
+
+void testScrollOffsetsShiftContent() {
+    const std::vector<TabInfo> tabs = makeTabs(20);
+    const TabBarOverlay at0 =
+        layoutTabBar(600, 30, 8, 18, tabs, 0, 0, false, false, 0);
+    const int maxScroll = at0.contentWidth - viewportWidth(at0);
+    CHECK(maxScroll > 0);
+    CHECK(maxScroll > 100);
+
+    // A mid-row offset shifts every content rect by exactly that amount and
+    // never changes widths or the total content width.
+    const TabBarOverlay at100 =
+        layoutTabBar(600, 30, 8, 18, tabs, 0, 0, false, false, 100);
+    CHECK(at100.scrollOffset == 100);
+    CHECK(at100.contentWidth == at0.contentWidth);
+    for (size_t i = 0; i < at0.items.size(); ++i) {
+        CHECK(at100.items[i].rect.x == at0.items[i].rect.x - 100);
+        CHECK(at100.items[i].rect.w == at0.items[i].rect.w);
+        CHECK(at100.items[i].textRect.x == at0.items[i].textRect.x - 100);
+    }
+
+    // The offset clamps at both ends instead of exposing empty space.
+    const TabBarOverlay negative =
+        layoutTabBar(600, 30, 8, 18, tabs, 0, 0, false, false, -500);
+    CHECK(negative.scrollOffset == 0);
+    CHECK(negative.items[0].rect.x == at0.items[0].rect.x);
+
+    const TabBarOverlay beyond = layoutTabBar(600, 30, 8, 18, tabs, 0, 0,
+                                              false, false, maxScroll + 500);
+    CHECK(beyond.scrollOffset == maxScroll);
+    const TabBarItem& last = beyond.items.back();
+    CHECK(last.rect.x + last.rect.w == beyond.viewRight);
+}
+
+void testHitTestClipsToViewport() {
+    const std::vector<TabInfo> tabs = makeTabs(20);
+    const TabBarOverlay bar =
+        layoutTabBar(600, 30, 8, 18, tabs, 0, 0, false, false, 50);
+    const float y = static_cast<float>(bar.items[0].rect.y + 2);
+
+    // The first tab starts left of the viewport; only its visible part is
+    // clickable, so a point over its hidden left part reports None.
+    const TabBarItem& first = bar.items[0];
+    CHECK(first.rect.x < bar.viewLeft);
+    CHECK(hitTestTabBar(bar, static_cast<float>(first.rect.x + 1), y).kind ==
+          TabBarHit::None);
+    const TabBarHitResult visible =
+        hitTestTabBar(bar, static_cast<float>(bar.viewLeft + 1), y);
+    CHECK(visible.kind == TabBarHit::Tab);
+    CHECK(visible.tabId == first.id);
+
+    // A tab scrolled past the right edge (under the gear/plus) cannot be
+    // clicked at its recorded rect.
+    const TabBarItem& last = bar.items.back();
+    CHECK(last.rect.x >= bar.viewRight);
+    CHECK(hitTestTabBar(bar, static_cast<float>(last.rect.x + 1), y).kind ==
+          TabBarHit::None);
+    CHECK(hitTestTabBar(bar, static_cast<float>(bar.viewRight), y).kind ==
+          TabBarHit::None);
+
+    // The tab that straddles the right edge stays clickable up to the edge.
+    bool sawStraddling = false;
+    for (const TabBarItem& item : bar.items) {
+        if (item.rect.x < bar.viewRight &&
+            item.rect.x + item.rect.w > bar.viewRight) {
+            const TabBarHitResult hit = hitTestTabBar(
+                bar, static_cast<float>(bar.viewRight - 1), y);
+            CHECK(hit.tabId == item.id);
+            sawStraddling = true;
+        }
+    }
+    CHECK(sawStraddling);
+
+    // The fixed icons stay outside the scroll viewport and keep working.
+    CHECK(hitTestTabBar(bar, static_cast<float>(bar.gearRect.x + 1),
+                        static_cast<float>(bar.gearRect.y + 1))
+              .kind == TabBarHit::Gear);
+    if (bar.plusRect.w > 0) {
+        CHECK(hitTestTabBar(bar, static_cast<float>(bar.plusRect.x + 1),
+                            static_cast<float>(bar.plusRect.y + 1))
+                  .kind == TabBarHit::Plus);
+    }
+}
+
+void testActiveTabReveal() {
+    std::vector<TabInfo> tabs = makeTabs(20);
+    tabs[0].active = false;
+    tabs[19].active = true;
+    const TabBarOverlay bar =
+        layoutTabBar(600, 30, 8, 18, tabs, 0, 0, false, false, 0);
+    const int maxScroll = bar.contentWidth - viewportWidth(bar);
+
+    // Bringing the last tab into view scrolls to the very end.
+    CHECK(tabBarScrollToTab(bar, 20, 0) == maxScroll);
+
+    const TabBarOverlay shown =
+        layoutTabBar(600, 30, 8, 18, tabs, 0, 0, false, false, maxScroll);
+    const TabBarItem& last = shown.items.back();
+    CHECK(last.rect.x >= shown.viewLeft);
+    CHECK(last.rect.x + last.rect.w <= shown.viewRight);
+
+    // A middle tab is revealed too, and the first tab scrolls back to zero.
+    const int midScroll = tabBarScrollToTab(bar, 10, 0);
+    CHECK(midScroll > 0);
+    const TabBarOverlay mid =
+        layoutTabBar(600, 30, 8, 18, tabs, 0, 0, false, false, midScroll);
+    const TabBarItem& middle = mid.items[9];
+    CHECK(middle.rect.x >= mid.viewLeft);
+    CHECK(middle.rect.x + middle.rect.w <= mid.viewRight);
+    CHECK(tabBarScrollToTab(shown, 1, maxScroll) == 0);
+
+    // Unknown ids and "no tab" keep the clamped current offset.
+    CHECK(tabBarScrollToTab(shown, 999, 50) == 50);
+    CHECK(tabBarScrollToTab(shown, 0, -5) == 0);
 }
 
 void testZeroWidth() {
@@ -199,13 +335,12 @@ void testManyTabsStayClickable() {
         const TabBarOverlay bar =
             layoutTabBar(900, 30, 8, 18, tabs, 0, 0, false, false);
         CHECK(bar.items.size() == static_cast<size_t>(n));
-        int lastRight = 0;
+        // These rows do not fit at their preferred widths, so they scroll.
+        CHECK(bar.contentWidth > viewportWidth(bar));
         for (const TabBarItem& item : bar.items) {
-            // There is enough room for each tab, so none may collapse.
-            CHECK(item.rect.w >= 1);
-            CHECK(item.rect.x >= lastRight);
-            CHECK(item.rect.x + item.rect.w <= bar.plusRect.x);
-            lastRight = item.rect.x + item.rect.w;
+            // No tab collapses below the minimum; the row overflows instead.
+            CHECK(item.rect.w >= kTabBarTabMinWidth);
+            CHECK(item.rect.w <= kTabBarTabMaxWidth);
 
             CHECK(item.textRect.x >= item.rect.x);
             CHECK(item.textRect.x + item.textRect.w <=
@@ -223,9 +358,14 @@ void testManyTabsStayClickable() {
             } else {
                 CHECK(item.closeRect.h == 0);
             }
-            // Clicking inside the tab still reports the tab (or its close).
+            // Every visible part of a tab is clickable and reports the tab.
+            if (!intersectsViewport(bar, item.rect)) continue;
+            const int left = std::max(item.rect.x, bar.viewLeft);
+            const int right = std::min(item.rect.x + item.rect.w,
+                                       bar.viewRight);
+            if (right - left < 2) continue;
             const TabBarHitResult hit =
-                hitTestTabBar(bar, static_cast<float>(item.rect.x + 1),
+                hitTestTabBar(bar, static_cast<float>(left + 1),
                               static_cast<float>(item.rect.y + 1));
             CHECK(hit.kind == TabBarHit::Tab ||
                   hit.kind == TabBarHit::Close);
@@ -247,14 +387,16 @@ void testEllipsisRoomGeometry() {
     CHECK(bar.items[0].textRect.x + bar.items[0].textRect.w <=
           bar.items[0].closeRect.x);
 
-    // When a tab is too narrow for a close cross there is no reserve, so the
-    // text area occupies the whole padded tab (never a stale close rect).
-    const TabBarOverlay narrow =
+    // Overflow keeps every tab at its minimum width, so the label area always
+    // has room for a cell and the close reserve never overlaps it.
+    const TabBarOverlay overflow =
         layoutTabBar(600, 30, 8, 18, makeTabs(20), 0, 0, false, false);
-    for (const TabBarItem& item : narrow.items) {
+    for (const TabBarItem& item : overflow.items) {
+        CHECK(item.rect.w >= kTabBarTabMinWidth);
         CHECK(item.textRect.x >= item.rect.x);
         CHECK(item.textRect.x + item.textRect.w <=
               item.rect.x + item.rect.w);
+        CHECK(item.textRect.w >= 8);
         if (item.closeRect.w > 0) {
             CHECK(item.textRect.x + item.textRect.w <= item.closeRect.x);
         } else {
@@ -262,18 +404,14 @@ void testEllipsisRoomGeometry() {
         }
     }
 
-    // Extremely compressed tabs leave less than one cell for the label. The
-    // layout must report that honestly; the renderer skips the ellipsis when
-    // textRect cannot hold a cell.
-    const TabBarOverlay compressed =
+    // A window narrower than one tab clamps a tab to the viewport rather than
+    // inventing a wider strip; the visible tab still keeps a label cell.
+    const TabBarOverlay tiny =
         layoutTabBar(100, 30, 8, 18, makeTabs(30), 0, 0, false, false);
-    bool sawSubCellText = false;
-    for (const TabBarItem& item : compressed.items) {
-        CHECK(!item.showClose);
-        CHECK(item.closeRect.w == 0 && item.closeRect.h == 0);
-        if (item.textRect.w < 8) sawSubCellText = true;
-    }
-    CHECK(sawSubCellText);
+    CHECK(!tiny.items.empty());
+    CHECK(tiny.items[0].rect.w > 0);
+    CHECK(tiny.items[0].rect.w <= viewportWidth(tiny));
+    CHECK(tiny.items[0].textRect.w >= 8);
 }
 
 }  // namespace
@@ -283,7 +421,10 @@ int main() {
     testHeight();
     testSingleTab();
     testHoveredClose();
-    testOverflowCompresses();
+    testOverflowScrolls();
+    testScrollOffsetsShiftContent();
+    testHitTestClipsToViewport();
+    testActiveTabReveal();
     testZeroWidth();
     testConfiguredHeightsStayInsideBar();
     testNarrowWindowsKeepIconsApart();

@@ -1,0 +1,316 @@
+// Painter arithmetic: label truncation and menu-row clipping. No SDL, no
+// window: these are the pure rules the painters and their layers share.
+#include <cstdio>
+#include <string>
+
+#include "core/GridGeometry.h"
+#include "core/TabBarLayout.h"
+#include "core/Types.h"
+#include "render/PaintMath.h"
+
+using namespace pt;
+
+namespace {
+
+int gFailures = 0;
+
+#define CHECK(cond)                                                       \
+    do {                                                                  \
+        if (!(cond)) {                                                    \
+            std::fprintf(stderr, "%s:%d: CHECK failed: %s\n", __FILE__,   \
+                         __LINE__, #cond);                                \
+            ++gFailures;                                                  \
+        }                                                                 \
+    } while (0)
+
+void testLabelFits() {
+    const LabelFit fit = fitLabel("abc", 8, 24);
+    CHECK(fit.draw);
+    CHECK(fit.bytes == 3);
+    CHECK(!fit.truncated);
+
+    // Extra room changes nothing: a label that fits is never elided.
+    const LabelFit roomy = fitLabel("abc", 8, 1000);
+    CHECK(roomy.draw);
+    CHECK(roomy.bytes == 3);
+    CHECK(!roomy.truncated);
+}
+
+void testLabelTruncationBoundary() {
+    // 6 cells of 8px in a 3-cell budget: 2 characters plus the ellipsis.
+    const LabelFit three = fitLabel("abcdef", 8, 24);
+    CHECK(three.draw);
+    CHECK(three.bytes == 2);
+    CHECK(three.truncated);
+
+    // One pixel less than three cells still fits two cells of text.
+    const LabelFit under = fitLabel("abcdef", 8, 23);
+    CHECK(under.draw);
+    CHECK(under.bytes == 1);
+    CHECK(under.truncated);
+
+    // A single-cell budget can only hold the ellipsis.
+    const LabelFit one = fitLabel("abcdef", 8, 8);
+    CHECK(one.draw);
+    CHECK(one.bytes == 0);
+    CHECK(one.truncated);
+
+    // The returned prefix always ends on a codepoint boundary.
+    const std::string text = "a-very-long-shell-title-that-will-be-elided";
+    const LabelFit longFit = fitLabel(text, 8, 80);
+    CHECK(longFit.draw);
+    CHECK(longFit.truncated);
+    CHECK(longFit.bytes > 0 && longFit.bytes < text.size());
+    CHECK((static_cast<unsigned char>(text[longFit.bytes]) & 0xC0) != 0x80);
+}
+
+void testLabelWideCharacters() {
+    // "中文": two 2-cell codepoints, 6 bytes total.
+    const std::string cjk = "\xE4\xB8\xAD\xE6\x96\x87";
+    CHECK(tabTextWidth(cjk, 8) == 32);
+
+    // Exactly two cells: both characters fit, no ellipsis.
+    const LabelFit both = fitLabel(cjk, 8, 32);
+    CHECK(both.draw);
+    CHECK(both.bytes == 6);
+    CHECK(!both.truncated);
+
+    // Three cells: one wide character plus the ellipsis.
+    const LabelFit one = fitLabel(cjk, 8, 24);
+    CHECK(one.draw);
+    CHECK(one.bytes == 3);
+    CHECK(one.truncated);
+
+    // Two cells: the ellipsis reserve leaves one cell, which cannot hold a
+    // wide character, so only the ellipsis is drawn.
+    const LabelFit two = fitLabel(cjk, 8, 16);
+    CHECK(two.draw);
+    CHECK(two.bytes == 0);
+    CHECK(two.truncated);
+
+    // A single cell cannot hold a wide character: only the ellipsis remains.
+    const LabelFit narrow = fitLabel(cjk, 8, 8);
+    CHECK(narrow.draw);
+    CHECK(narrow.bytes == 0);
+    CHECK(narrow.truncated);
+
+    // Mixed widths: "a中" is 1 + 2 cells.
+    const std::string mixed = "a\xE4\xB8\xAD";
+    const LabelFit mixedFit = fitLabel(mixed, 8, 16);
+    CHECK(mixedFit.draw);
+    CHECK(mixedFit.bytes == 1);
+    CHECK(mixedFit.truncated);
+}
+
+void testLabelZeroAndNegativeWidth() {
+    // No room for even one cell: draw nothing rather than an ellipsis that
+    // would spill over the caller's reserved area.
+    for (int maxWidth : {0, -1, -100, 7}) {
+        const LabelFit fit = fitLabel("abcdef", 8, maxWidth);
+        CHECK(!fit.draw);
+        CHECK(fit.bytes == 0);
+        CHECK(!fit.truncated);
+    }
+
+    // Degenerate metrics are rejected, not divided by zero.
+    CHECK(!fitLabel("abc", 0, 100).draw);
+    CHECK(!fitLabel("abc", -8, 100).draw);
+
+    // Empty text draws nothing even with a huge budget.
+    CHECK(!fitLabel("", 8, 1000).draw);
+}
+
+void testLabelZeroWidthCodepoints() {
+    // A combining mark takes no cells and must stay with its base character
+    // when the whole cluster fits.
+    const std::string combining = "a\xCC\x81";  // a + U+0301
+    const LabelFit fit = fitLabel(combining, 8, 8);
+    CHECK(fit.draw);
+    CHECK(fit.bytes == combining.size());
+    CHECK(!fit.truncated);
+
+    // Control characters take no cells either; the fit walks past them.
+    const std::string control = "a\x01" "b";
+    const LabelFit ctrl = fitLabel(control, 8, 16);
+    CHECK(ctrl.draw);
+    CHECK(ctrl.bytes == control.size());
+    CHECK(!ctrl.truncated);
+}
+
+void testLabelCombiningClusterBoundary() {
+    // "e" + U+0301 is one cell: the base takes the column and the mark takes
+    // none. Truncation must never leave the mark behind on its own.
+    const std::string eAcute = "e\xCC\x81";
+    const std::string text = eAcute + "b" + eAcute + "c";
+
+    // Four cells: the whole label fits.
+    const LabelFit full = fitLabel(text, 8, 32);
+    CHECK(full.draw);
+    CHECK(!full.truncated);
+    CHECK(full.bytes == text.size());
+
+    // Two cells: one cluster plus the ellipsis, ending after the mark.
+    const LabelFit two = fitLabel(text, 8, 16);
+    CHECK(two.draw);
+    CHECK(two.truncated);
+    CHECK(two.bytes == eAcute.size());
+    CHECK(text.compare(0, two.bytes, eAcute) == 0);
+
+    // One cell is consumed by the ellipsis, so no cluster is drawn at all.
+    const LabelFit one = fitLabel(text, 8, 8);
+    CHECK(one.draw);
+    CHECK(one.truncated);
+    CHECK(one.bytes == 0);
+
+    // A cluster that does not fit the reserved prefix is dropped whole: "a",
+    // then the cluster needs the second cell, which the ellipsis took.
+    const std::string abCluster = "ab" + eAcute;
+    const LabelFit cut = fitLabel(abCluster, 8, 16);
+    CHECK(cut.draw);
+    CHECK(cut.truncated);
+    CHECK(cut.bytes == 1);
+    CHECK(abCluster[cut.bytes] == 'b');
+
+    // Wide base + mark: the cluster costs both of its cells and stays whole.
+    const std::string wide = "\xE4\xB8\xAD\xCC\x81";  // 中 + U+0301
+    const LabelFit wideWhole = fitLabel(wide, 8, 16);
+    CHECK(wideWhole.draw);
+    CHECK(!wideWhole.truncated);
+    CHECK(wideWhole.bytes == wide.size());
+
+    // Four cells of text in a three-cell budget: the wide cluster fits the
+    // two-cell prefix after the ellipsis reserve, so it is kept with its mark.
+    const std::string wideTail = wide + "xy";
+    const LabelFit wideFit = fitLabel(wideTail, 8, 24);
+    CHECK(wideFit.draw);
+    CHECK(wideFit.truncated);
+    CHECK(wideFit.bytes == wide.size());
+
+    // A two-cell budget cannot hold the wide cluster plus the ellipsis.
+    const LabelFit wideCut = fitLabel(wide + "x", 8, 16);
+    CHECK(wideCut.draw);
+    CHECK(wideCut.truncated);
+    CHECK(wideCut.bytes == 0);
+}
+
+void testGlyphClipBoundary() {
+    // Fully right of the edge: origin and texture stay untouched.
+    const GlyphClip visible = clipGlyphLeft(20.0f, 8.0f, 12.0f);
+    CHECK(visible.draw);
+    CHECK(visible.left == 20.0f);
+    CHECK(visible.cut == 0.0f);
+
+    // Fully at or left of the edge: nothing is emitted.
+    CHECK(!clipGlyphLeft(0.0f, 8.0f, 8.0f).draw);
+    CHECK(!clipGlyphLeft(0.0f, 8.0f, 12.0f).draw);
+
+    // Straddling: the visible origin moves to the edge and the hidden width
+    // is reported so the caller trims the same fraction from the texture.
+    const GlyphClip clipped = clipGlyphLeft(4.0f, 8.0f, 7.5f);
+    CHECK(clipped.draw);
+    CHECK(clipped.left == 7.5f);
+    CHECK(clipped.cut == 3.5f);
+
+    // A zero-width or negative-width glyph never paints.
+    CHECK(!clipGlyphLeft(10.0f, 0.0f, 0.0f).draw);
+    CHECK(!clipGlyphLeft(10.0f, -1.0f, 0.0f).draw);
+
+    // The default unclipped edge leaves even a negative origin alone.
+    const GlyphClip unclipped = clipGlyphLeft(-5.0f, 8.0f, -1.0e9f);
+    CHECK(unclipped.draw);
+    CHECK(unclipped.left == -5.0f);
+    CHECK(unclipped.cut == 0.0f);
+}
+
+void testMenuRowsFullPanel() {
+    constexpr int itemH = 20;
+    // InputRouter sizes the panel as items*itemHeight + 2*padding.
+    const int full = itemH * 3 + 2 * kMenuPadding;
+    CHECK(visibleMenuRows(full, itemH, kMenuPadding, 3) == 3);
+    // Extra height never invents rows.
+    CHECK(visibleMenuRows(full + 100, itemH, kMenuPadding, 3) == 3);
+    CHECK(visibleMenuRows(full, itemH, kMenuPadding, 2) == 2);
+}
+
+void testMenuRowsClampedPanel() {
+    constexpr int itemH = 20;
+    // Rows end at padding + 3*itemHeight = 64; the panel's bottom padding is
+    // not required for the third row to fit.
+    CHECK(visibleMenuRows(64, itemH, kMenuPadding, 3) == 3);
+    // One pixel less cuts the third row completely.
+    CHECK(visibleMenuRows(63, itemH, kMenuPadding, 3) == 2);
+    CHECK(visibleMenuRows(44, itemH, kMenuPadding, 3) == 2);
+    CHECK(visibleMenuRows(43, itemH, kMenuPadding, 3) == 1);
+    CHECK(visibleMenuRows(24, itemH, kMenuPadding, 3) == 1);
+    CHECK(visibleMenuRows(23, itemH, kMenuPadding, 3) == 0);
+}
+
+void testMenuRowsPaddingBoundary() {
+    constexpr int itemH = 20;
+    // The top padding alone leaves no room for a row.
+    CHECK(visibleMenuRows(kMenuPadding, itemH, kMenuPadding, 3) == 0);
+    CHECK(visibleMenuRows(kMenuPadding + itemH, itemH, kMenuPadding, 3) == 1);
+    CHECK(visibleMenuRows(kMenuPadding + itemH - 1, itemH, kMenuPadding, 3) ==
+          0);
+    // Zero padding starts the first row at the panel top.
+    CHECK(visibleMenuRows(0, itemH, 0, 3) == 0);
+    CHECK(visibleMenuRows(itemH * 3, itemH, 0, 3) == 3);
+    CHECK(visibleMenuRows(itemH * 3 - 1, itemH, 0, 3) == 2);
+}
+
+void testMenuRowsDegenerate() {
+    CHECK(visibleMenuRows(0, 20, kMenuPadding, 3) == 0);
+    CHECK(visibleMenuRows(-10, 20, kMenuPadding, 3) == 0);
+    CHECK(visibleMenuRows(100, 0, kMenuPadding, 3) == 0);
+    CHECK(visibleMenuRows(100, -20, kMenuPadding, 3) == 0);
+    CHECK(visibleMenuRows(100, 20, kMenuPadding, 0) == 0);
+}
+
+void testSearchBarGeometry() {
+    const GridGeometry grid = GridGeometry::compute(900, 600, 8, 16, 8, 30);
+
+    // One cell tall plus 8 px, flush right with one cell of inset, and below
+    // the tab strip's grid top.
+    const Rect bar = grid.searchBarRect(28);
+    CHECK(bar.w == 28 * grid.cellW);
+    CHECK(bar.h == grid.cellH + 8);
+    CHECK(bar.y == grid.gridTop() + 4);
+    CHECK(bar.x >= grid.padding);
+    CHECK(bar.x + bar.w == grid.padding + (grid.cols - 1) * grid.cellW);
+
+    // A narrow window clamps the panel to the grid, keeping the right inset.
+    const GridGeometry narrow = GridGeometry::compute(160, 120, 8, 16, 8, 30);
+    const Rect clamped = narrow.searchBarRect(28);
+    CHECK(clamped.w == (narrow.cols - 2) * narrow.cellW);
+    CHECK(clamped.x + clamped.w ==
+          narrow.padding + (narrow.cols - 1) * narrow.cellW);
+    CHECK(clamped.x >= narrow.padding);
+
+    // The 2x2 floor still yields a one-cell panel instead of a negative width.
+    const GridGeometry tiny = GridGeometry::compute(1, 1, 8, 16, 8, 30);
+    CHECK(tiny.searchBarRect(28).w == tiny.cellW);
+    CHECK(tiny.searchBarRect(0).w == tiny.cellW);
+}
+
+}  // namespace
+
+int main() {
+    testLabelFits();
+    testLabelTruncationBoundary();
+    testLabelWideCharacters();
+    testLabelZeroAndNegativeWidth();
+    testLabelZeroWidthCodepoints();
+    testLabelCombiningClusterBoundary();
+    testGlyphClipBoundary();
+    testMenuRowsFullPanel();
+    testMenuRowsClampedPanel();
+    testMenuRowsPaddingBoundary();
+    testMenuRowsDegenerate();
+    testSearchBarGeometry();
+    if (gFailures != 0) {
+        std::fprintf(stderr, "%d painter check(s) failed\n", gFailures);
+        return 1;
+    }
+    std::printf("painters: all checks passed\n");
+    return 0;
+}

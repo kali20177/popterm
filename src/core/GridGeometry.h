@@ -37,6 +37,20 @@ struct GridGeometry {
     // Top-left corner and size of a cell in window points. The caller is
     // responsible for clamping col/row.
     Rect cellRect(int col, int row) const;
+
+    // Panel rect for the in-grid search bar: `widthCells` cells wide (clamped
+    // to the grid, leaving one cell at the right edge) and one cell tall plus
+    // vertical padding. It starts just below the grid top, so it can never
+    // overlap the tab strip.
+    Rect searchBarRect(int widthCells) const;
+
+    // Overlay scrollbar track: up to `widthPx` wide on the right edge of the
+    // grid cells, spanning the full grid height. It overlays the rightmost
+    // column (the search panel already reserves one cell at the right edge,
+    // so the two stay side by side; a cell narrower than the requested width
+    // narrows the bar instead of covering the panel). Empty when the metrics
+    // are degenerate or the bar would cover the whole grid.
+    Rect scrollbarRect(int widthPx = 8) const;
 };
 
 }  // namespace pt

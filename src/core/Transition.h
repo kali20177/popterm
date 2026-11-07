@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <utility>
 
 #include "core/Types.h"
 
@@ -54,7 +55,7 @@ inline float easeValue(Ease ease, float t) {
             return 1.0f + c3 * u * u * u + c1 * u * u;
         }
     }
-    return t;
+    std::unreachable();
 }
 
 inline int lerpInt(int a, int b, float t) {

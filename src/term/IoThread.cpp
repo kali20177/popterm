@@ -10,7 +10,6 @@
 #include <cstring>
 #include <deque>
 #include <mutex>
-#include <set>
 #include <stop_token>
 #include <string>
 #include <string_view>
@@ -34,23 +33,25 @@ constexpr size_t kMaxDrainPerWake = 1024 * 1024;
 constexpr size_t kMaxHangupDrainPerWake = 16 * 1024 * 1024;
 
 struct Session {
-    int id = 0;
+    IoThread::ChannelPtr channel;
     UniqueFd fd;
 };
 
 // A snapshot of a session for one poll() call: the fd is borrowed, not owned.
+// The channel pointer keeps the identity stable for the whole wake, even if
+// the main thread removes and re-adds the same numeric id meanwhile.
 struct PollTarget {
-    int id = 0;
+    IoThread::ChannelPtr channel;
     int fd = -1;
 };
 
 struct Chunk {
-    int id = 0;
+    IoThread::ChannelPtr channel;
     std::string data;
 };
 
 struct Exit {
-    int id = 0;
+    IoThread::ChannelPtr channel;
     int status = -1;
 };
 
@@ -60,12 +61,11 @@ struct Core {
     // plain joinable() check is not enough for start().
     std::atomic<bool> active{false};
     std::mutex mutex;
-    // The IoThread owns a dup() of every master so a concurrent pty.close()
+    // The IoThread owns a dup() of every master so a concurrent pty teardown
     // on the main thread cannot pull the fd number out from under poll().
     std::vector<Session> sessions;
-    // Ids removed since their last add. Chunks queued before/around a removal
-    // are dropped in pump() so a stale wake cannot deliver another tab's data.
-    std::set<int> removed;
+    // Queued events keep their channel alive; pump() drops those whose
+    // channel is no longer live (removed or replaced by a re-used id).
     std::deque<Chunk> chunks;
     std::deque<Exit> exits;
     UniqueFd wakeRead;
@@ -93,42 +93,45 @@ void drainCore(Core& c) {
     }
 }
 
-void enqueueChunk(Core& c, int id, const char* data, size_t len) {
+void enqueueChunk(Core& c, const IoThread::ChannelPtr& channel,
+                  const char* data, size_t len) {
     {
         std::lock_guard<std::mutex> lock(c.mutex);
         Chunk chunk;
-        chunk.id = id;
+        chunk.channel = channel;
         chunk.data.assign(data, len);
         c.chunks.push_back(std::move(chunk));
     }
     wakeCore(c);
 }
 
-bool isLiveLocked(const Core& c, int id, int fd) {
+bool isLiveLocked(const Core& c, const IoThread::ChannelPtr& channel, int fd) {
     for (const Session& s : c.sessions) {
-        if (s.id == id && s.fd.get() == fd) return true;
+        if (s.channel.get() == channel.get() && s.fd.get() == fd) return true;
     }
     return false;
 }
 
 // Removes the session so the fd is not polled again, and reports the hangup
 // exactly once. The dup is closed here (the IoThread owns it). Unlike
-// removeSession(), the id is *not* marked removed: the final output and the
-// exit event must still reach the app so the tab can close cleanly.
+// removeSession(), the channel stays live: the final output and the exit event
+// must still reach the app so the tab can close cleanly. The app drops the
+// channel afterwards through removeSession().
 void enqueueExit(Core& c, const PollTarget& session) {
     bool found = false;
     UniqueFd fd;
     {
         std::lock_guard<std::mutex> lock(c.mutex);
         for (auto it = c.sessions.begin(); it != c.sessions.end(); ++it) {
-            if (it->id == session.id && it->fd.get() == session.fd) {
+            if (it->channel.get() == session.channel.get() &&
+                it->fd.get() == session.fd) {
                 fd = std::move(it->fd);
                 c.sessions.erase(it);
                 found = true;
                 break;
             }
         }
-        if (found) c.exits.push_back(Exit{session.id, -1});
+        if (found) c.exits.push_back(Exit{session.channel, -1});
     }
     // fd closes here, after the lock is released.
     if (found) wakeCore(c);
@@ -146,7 +149,7 @@ void ioLoop(Core& c, std::stop_token token) {
             polled.clear();
             polled.reserve(c.sessions.size());
             for (const Session& s : c.sessions) {
-                polled.push_back(PollTarget{s.id, s.fd.get()});
+                polled.push_back(PollTarget{s.channel, s.fd.get()});
             }
         }
 
@@ -178,15 +181,15 @@ void ioLoop(Core& c, std::stop_token token) {
                 (revents & (POLLHUP | POLLERR | POLLNVAL)) != 0;
 
             // Validate and drain while holding the lock: removeSession() closes
-            // the dup, so the id/fd pair must still be live between the check
-            // and the read. Data is moved out and queued after unlocking.
+            // the dup, so the channel/fd pair must still be live between the
+            // check and the read. Data is moved out and queued after unlocking.
             std::string data;
             bool live = false;
             bool eof = false;
             bool capped = false;
             {
                 std::lock_guard<std::mutex> lock(c.mutex);
-                if (!isLiveLocked(c, session.id, session.fd)) continue;
+                if (!isLiveLocked(c, session.channel, session.fd)) continue;
                 live = true;
                 // On hang-up keep reading even when poll() did not also report
                 // POLLIN: bytes buffered before the peer closed must not be
@@ -225,7 +228,7 @@ void ioLoop(Core& c, std::stop_token token) {
                 eof = true;
             }
             if (!data.empty()) {
-                enqueueChunk(c, session.id, data.data(), data.size());
+                enqueueChunk(c, session.channel, data.data(), data.size());
             }
             // A capped hangup drain is not EOF: the session stays polled, so
             // the next wake reads the remainder before the exit event.
@@ -296,14 +299,16 @@ void IoThread::stop() {
     c.active.store(false, std::memory_order_relaxed);
 
     std::lock_guard<std::mutex> lock(c.mutex);
+    for (Session& s : c.sessions) {
+        s.channel->live_.store(false, std::memory_order_release);
+    }
     c.wakeRead.reset();
     c.wakeWrite.reset();
     c.sessions.clear();
-    c.removed.clear();
     wakeRead_ = -1;
 }
 
-Result<void> IoThread::addSession(int id, int fd) {
+Result<IoThread::ChannelPtr> IoThread::addSession(int id, int fd) {
     if (!impl_ || fd < 0) return fail("invalid session fd");
 
     // The main thread may close/reuse its master at any time; poll the dup.
@@ -323,37 +328,38 @@ Result<void> IoThread::addSession(int id, int fd) {
         return fail(std::string("fcntl(F_SETFL): ") + std::strerror(errno));
     }
 
-    UniqueFd old;
+    // Every registration owns a fresh channel: an id that was used before gets
+    // a new identity, so stale events queued for the old session can never be
+    // attributed to this one.
+    ChannelPtr channel(new Channel(id));
+    std::vector<UniqueFd> replaced;
     {
         std::lock_guard<std::mutex> lock(impl_->mutex);
-        impl_->removed.erase(id);
-        bool updated = false;
-        for (Session& s : impl_->sessions) {
-            if (s.id == id) {
-                old = std::move(s.fd);
-                s.fd = std::move(dupFd);
-                updated = true;
-                break;
+        for (auto it = impl_->sessions.begin(); it != impl_->sessions.end();) {
+            if (it->channel->id_ == id) {
+                it->channel->live_.store(false, std::memory_order_release);
+                replaced.push_back(std::move(it->fd));
+                it = impl_->sessions.erase(it);
+            } else {
+                ++it;
             }
         }
-        if (!updated) {
-            impl_->sessions.push_back(Session{id, std::move(dupFd)});
-        }
+        impl_->sessions.push_back(Session{channel, std::move(dupFd)});
     }
-    // old closes here, after the lock is released.
+    // Replaced fds close here, after the lock is released.
     wakeCore(*impl_);
-    return {};
+    return channel;
 }
 
-void IoThread::removeSession(int id) {
-    if (!impl_) return;
+void IoThread::removeSession(const ChannelPtr& channel) {
+    if (!impl_ || !channel) return;
     UniqueFd fd;
     {
         std::lock_guard<std::mutex> lock(impl_->mutex);
-        impl_->removed.insert(id);
+        channel->live_.store(false, std::memory_order_release);
         for (auto it = impl_->sessions.begin(); it != impl_->sessions.end();
              ++it) {
-            if (it->id == id) {
+            if (it->channel.get() == channel.get()) {
                 fd = std::move(it->fd);
                 impl_->sessions.erase(it);
                 break;
@@ -378,27 +384,26 @@ size_t IoThread::pendingChunks() const {
 void IoThread::pump(const DataFn& onData, const ExitFn& onExit) {
     std::deque<Chunk> chunks;
     std::deque<Exit> exits;
-    std::set<int> removed;
     {
         std::lock_guard<std::mutex> lock(impl_->mutex);
         chunks.swap(impl_->chunks);
         exits.swap(impl_->exits);
-        removed = impl_->removed;
     }
 
     if (onData) {
         for (const Chunk& chunk : chunks) {
-            // A chunk that was queued before removeSession() must not reach
-            // the tab that now lives under a different id.
-            if (removed.count(chunk.id) != 0) continue;
-            onData(chunk.id,
+            // A chunk that was queued before removeSession() (or before the id
+            // was re-registered under a new channel) must not reach the tab
+            // that now lives under the same numeric id.
+            if (!chunk.channel->live()) continue;
+            onData(chunk.channel,
                    std::string_view(chunk.data.data(), chunk.data.size()));
         }
     }
     if (onExit) {
         for (const Exit& exit : exits) {
-            if (removed.count(exit.id) != 0) continue;
-            onExit(exit.id, exit.status);
+            if (!exit.channel->live()) continue;
+            onExit(exit.channel, exit.status);
         }
     }
 }

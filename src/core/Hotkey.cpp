@@ -112,6 +112,32 @@ bool parseHotkey(std::string_view text, HotkeySpec* out, std::string* err) {
     return true;
 }
 
+bool parseBindingOrFallback(std::string_view text, std::string_view fallback,
+                            HotkeySpec* out, std::string* err) {
+    if (!out) return false;
+    if (text.empty()) {
+        *out = HotkeySpec{};  // explicitly disabled
+        if (err) err->clear();
+        return true;
+    }
+    std::string configuredError;
+    if (parseHotkey(text, out, &configuredError)) {
+        if (err) err->clear();
+        return true;
+    }
+    if (err) *err = configuredError;
+    // The configured chord is unusable; use the default rather than leaving a
+    // stale spec (or a disabled binding) in *out. A broken fallback disables.
+    HotkeySpec spec;
+    std::string fallbackError;
+    if (parseHotkey(fallback, &spec, &fallbackError)) {
+        *out = spec;
+    } else {
+        *out = HotkeySpec{};
+    }
+    return false;
+}
+
 std::string hotkeyToString(const HotkeySpec& spec) {
     std::string s;
     auto add = [&](const char* m) {

@@ -85,21 +85,24 @@ struct PumpState {
 };
 
 // Mirrors the app's I/O pump: feed every chunk into the session, record that
-// output arrived and note the hangup.
+// output arrived and note the hangup. Events are matched by the session's
+// channel handle, not by its numeric id.
 bool pumpUntilExit(IoThread& io, TerminalSession& session, PumpState* state,
                    int timeoutMs) {
     const auto deadline = std::chrono::steady_clock::now() +
                           std::chrono::milliseconds(timeoutMs);
+    const IoThread::ChannelPtr channel = session.channel();
     for (;;) {
         io.pump(
-            [&](int id, std::string_view data) {
-                if (id != session.id()) return;
+            [&](const IoThread::ChannelPtr& eventChannel,
+                std::string_view data) {
+                if (eventChannel != channel) return;
                 session.markGotOutput();
                 session.feed(data);
                 state->output.append(data);
             },
-            [&](int id, int) {
-                if (id == session.id()) state->exited = true;
+            [&](const IoThread::ChannelPtr& eventChannel, int) {
+                if (eventChannel == channel) state->exited = true;
             });
         if (state->exited) return true;
         if (std::chrono::steady_clock::now() >= deadline) return false;
@@ -124,6 +127,11 @@ void testCreateFeedExitAndIdempotentClose() {
     CHECK(session->number() == 1);
     CHECK(session->pty().fd() >= 0);
     CHECK(session->pty().pid() > 0);
+    CHECK(session->channel() != nullptr);
+    CHECK(session->channel()->id() == session->id());
+    CHECK(session->channel()->live());
+    // Keep a copy: close() drops the session's own handle.
+    const IoThread::ChannelPtr handle = session->channel();
     CHECK(!session->gotOutput());
     CHECK(session->title().empty());
     CHECK(session->engine().cols() == kCols);
@@ -143,6 +151,8 @@ void testCreateFeedExitAndIdempotentClose() {
 
     session->close();
     session->close();  // idempotent: no second shutdown/detach/signal
+    CHECK(session->channel() == nullptr);
+    CHECK(!handle->live());
     CHECK(session->pty().fd() == -1);
     CHECK(session->pty().pid() == -1);
     CHECK(waitForNoChildren(1000));
@@ -192,6 +202,7 @@ void testTitleAndNumberAccessors() {
     CHECK(session->title() == "override");
 
     session->close();
+    CHECK(session->channel() == nullptr);
     CHECK(session->pty().fd() == -1);
 
     io.stop();

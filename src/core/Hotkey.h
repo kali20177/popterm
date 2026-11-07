@@ -25,6 +25,14 @@ struct HotkeySpec {
 // Uses SDL key names plus a few friendly aliases. Returns false on parse error.
 bool parseHotkey(std::string_view text, HotkeySpec* out, std::string* err);
 
+// Parses a configurable binding with a default chord. An empty `text` disables
+// the binding and returns true. When `text` is invalid, `*out` receives the
+// parsed `fallback` (or a disabled spec when the fallback is invalid too) and
+// `*err` receives the configured chord's error; the return is false so the
+// caller can warn. A valid configured chord goes straight to `*out`.
+bool parseBindingOrFallback(std::string_view text, std::string_view fallback,
+                            HotkeySpec* out, std::string* err);
+
 // Human-readable rendering for logs: "Super+`".
 std::string hotkeyToString(const HotkeySpec& spec);
 

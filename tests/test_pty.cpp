@@ -13,6 +13,7 @@
 #include <mach-o/dyld.h>
 #endif
 
+#include <algorithm>
 #include <chrono>
 #include <cerrno>
 #include <cstdio>
@@ -21,10 +22,12 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "term/ChildReaper.h"
 #include "term/Pty.h"
+#include "term/WriteQueue.h"
 
 using namespace pt;
 
@@ -138,6 +141,351 @@ bool readUntil(Pty& pty, std::string_view needle, int timeoutMs) {
         if (pfd.revents & POLLHUP) return false;
     }
     return false;
+}
+
+// --- WriteQueue: deterministic backpressure paths, no real fd ---------------
+
+void testWriteQueuePartialWritesAndEagain() {
+    WriteQueue queue(32);
+    CHECK(queue.empty());
+    CHECK(queue.capacity() == 32);
+    CHECK(queue.append("") == 0);
+    CHECK(queue.empty());
+    CHECK(queue.append("abcdef") == 0);
+    CHECK(queue.pending() == 6);
+    CHECK(queue.front() == "abcdef");
+
+    std::string out;
+    size_t budget = 2;
+    auto writer = [&out, &budget](std::string_view chunk) -> ssize_t {
+        if (budget == 0) return -EAGAIN;
+        const size_t n = std::min(chunk.size(), budget);
+        out.append(chunk.substr(0, n));
+        budget -= n;
+        return static_cast<ssize_t>(n);
+    };
+
+    int error = -1;
+    CHECK(queue.flush(writer, &error) == 2);
+    CHECK(error == 0);
+    CHECK(out == "ab");
+    CHECK(queue.pending() == 4);
+    CHECK(queue.front() == "cdef");
+
+    // A zero-length would-block must not consume anything.
+    CHECK(queue.flush([](std::string_view) -> ssize_t { return 0; },
+                      &error) == 0);
+    CHECK(error == 0);
+    CHECK(queue.pending() == 4);
+
+    budget = 100;
+    CHECK(queue.flush(writer, &error) == 4);
+    CHECK(out == "abcdef");
+    CHECK(queue.empty());
+}
+
+void testWriteQueueRetriesEintrAndClearsOnHardError() {
+    WriteQueue queue;
+    CHECK(queue.append("xy") == 0);
+    int calls = 0;
+    std::string out;
+    auto writer = [&](std::string_view chunk) -> ssize_t {
+        if (calls++ == 0) return -EINTR;
+        out.append(chunk);
+        return static_cast<ssize_t>(chunk.size());
+    };
+    int error = 0;
+    CHECK(queue.flush(writer, &error) == 2);
+    CHECK(error == 0);
+    CHECK(out == "xy");
+    CHECK(queue.empty());
+
+    CHECK(queue.append("abc") == 0);
+    error = 0;
+    CHECK(queue.flush([](std::string_view) -> ssize_t { return -EIO; },
+                      &error) == 0);
+    CHECK(error == EIO);
+    CHECK(queue.empty());
+    CHECK(queue.front().empty());
+}
+
+void testWriteQueueCapDropsNewestBytes() {
+    WriteQueue queue(8);
+    CHECK(queue.append("12345678") == 0);
+    CHECK(queue.append("9") == 1);
+    CHECK(queue.pending() == 8);
+    CHECK(queue.front() == "12345678");
+
+    // A second append while full drops everything offered, not the old bytes.
+    CHECK(queue.append("abc") == 3);
+    CHECK(queue.pending() == 8);
+    CHECK(queue.front() == "12345678");
+
+    std::string out;
+    CHECK(queue.flush([&out](std::string_view chunk) -> ssize_t {
+              out.append(chunk);
+              return static_cast<ssize_t>(chunk.size());
+          }) == 8);
+    CHECK(out == "12345678");
+    CHECK(queue.empty());
+}
+
+void testWriteQueueCompactsConsumedPrefix() {
+    WriteQueue queue(16);
+    CHECK(queue.append("abcdef") == 0);
+
+    std::string out;
+    size_t budget = 4;
+    auto writer = [&out, &budget](std::string_view chunk) -> ssize_t {
+        if (budget == 0) return -EAGAIN;
+        const size_t n = std::min(chunk.size(), budget);
+        out.append(chunk.substr(0, n));
+        budget -= n;
+        return static_cast<ssize_t>(n);
+    };
+    CHECK(queue.flush(writer) == 4);
+    CHECK(out == "abcd");
+    CHECK(queue.front() == "ef");
+
+    // 6-byte buffer + 14-byte append exceeds the 16-byte cap, so append must
+    // compact the 4 consumed bytes first and keep all 14 new bytes.
+    CHECK(queue.append("ghijklmnopqrst") == 0);
+    CHECK(queue.pending() == 16);
+    CHECK(queue.front() == "efghijklmnopqrst");
+
+    CHECK(queue.flush([&out](std::string_view chunk) -> ssize_t {
+              out.append(chunk);
+              return static_cast<ssize_t>(chunk.size());
+          }) == 16);
+    CHECK(out == "abcdefghijklmnopqrst");
+}
+
+// A moved-from queue must stay usable: the move transfers the pending tail
+// and resets the source offset, so pending()/front() on the source do not
+// underflow or throw.
+void testWriteQueueMoveResetsSource() {
+    WriteQueue source(32);
+    CHECK(source.append("abcdef") == 0);
+
+    // Consume a prefix so offset_ != 0 at move time.
+    std::string out;
+    size_t budget = 2;
+    auto writer = [&out, &budget](std::string_view chunk) -> ssize_t {
+        if (budget == 0) return -EAGAIN;
+        const size_t n = std::min(chunk.size(), budget);
+        out.append(chunk.substr(0, n));
+        budget -= n;
+        return static_cast<ssize_t>(n);
+    };
+    CHECK(source.flush(writer) == 2);
+    CHECK(out == "ab");
+    CHECK(source.pending() == 4);
+
+    WriteQueue moved(std::move(source));
+    CHECK(moved.pending() == 4);
+    CHECK(moved.front() == "cdef");
+    CHECK(source.pending() == 0);
+    CHECK(source.empty());
+    CHECK(source.front().empty());
+    // The source is still a working queue.
+    CHECK(source.append("x") == 0);
+    CHECK(source.front() == "x");
+
+    // Move assignment behaves the same and replaces the destination's tail.
+    WriteQueue target(8);
+    CHECK(target.append("old") == 0);
+    target = std::move(moved);
+    CHECK(target.pending() == 4);
+    CHECK(target.front() == "cdef");
+    CHECK(moved.pending() == 0);
+    CHECK(moved.empty());
+    CHECK(moved.front().empty());
+}
+
+// --- Pty write backpressure over a real master ------------------------------
+
+std::string makePayload(size_t size) {
+    std::string payload(size, '\0');
+    for (size_t i = 0; i < size; ++i) {
+        payload[i] = static_cast<char>('a' + (i % 26));
+    }
+    return payload;
+}
+
+bool readFile(const std::string& path, std::string* out) {
+    FILE* file = std::fopen(path.c_str(), "rb");
+    if (!file) return false;
+    char buffer[8192];
+    size_t n = 0;
+    while ((n = std::fread(buffer, 1, sizeof(buffer), file)) > 0) {
+        out->append(buffer, n);
+    }
+    const bool ok = std::ferror(file) == 0;
+    std::fclose(file);
+    return ok;
+}
+
+std::string readLogFile(int fd) {
+    if (::lseek(fd, 0, SEEK_SET) < 0) return {};
+    std::string out;
+    char buffer[4096];
+    for (;;) {
+        const ssize_t n = ::read(fd, buffer, sizeof(buffer));
+        if (n > 0) {
+            out.append(buffer, static_cast<size_t>(n));
+            continue;
+        }
+        if (n < 0 && errno == EINTR) continue;
+        break;
+    }
+    return out;
+}
+
+size_t countOccurrences(std::string_view haystack, std::string_view needle) {
+    size_t count = 0;
+    for (size_t pos = haystack.find(needle); pos != std::string_view::npos;
+         pos = haystack.find(needle, pos + needle.size())) {
+        ++count;
+    }
+    return count;
+}
+
+// A child that does not read fills the kernel pty buffer; the tail must land
+// in Pty's queue. Once the child starts reading, flushing until empty must
+// deliver every byte in order.
+void testWriteBackpressureIsLossless() {
+    char tmpl[] = "/tmp/popterm-write-XXXXXX";
+    char* dir = ::mkdtemp(tmpl);
+    CHECK(dir != nullptr);
+    if (!dir) return;
+    const std::string path = std::string(dir) + "/payload.bin";
+
+    constexpr size_t kPayloadSize = 768 * 1024;
+    const std::string payload = makePayload(kPayloadSize);
+    // stty raw first: the payload has no newlines and would otherwise be
+    // mangled (or rejected past MAX_CANON) by the line discipline.
+    const std::string command =
+        "stty raw -echo; printf ready; sleep 1; head -c " +
+        std::to_string(kPayloadSize) + " > '" + path + "'; printf done";
+
+    Pty pty;
+    std::string err;
+    CHECK(spawnOk(pty, exitOptions(command.c_str()), &err));
+    CHECK(err.empty());
+    if (!err.empty()) {
+        pty.terminate();
+        ::rmdir(dir);
+        return;
+    }
+    CHECK(readUntil(pty, "ready", 3000));
+
+    size_t offset = 0;
+    bool sawPending = false;
+    bool allAccepted = true;
+    constexpr size_t kChunk = 16 * 1024;
+    while (offset < payload.size()) {
+        const size_t n = std::min(kChunk, payload.size() - offset);
+        if (!pty.write(std::string_view(payload).substr(offset, n))) {
+            allAccepted = false;
+        }
+        offset += n;
+        if (pty.hasPendingWrites()) sawPending = true;
+        (void)pty.flushPending();
+    }
+    CHECK(allAccepted);
+    CHECK(sawPending);
+    CHECK(pty.droppedWriteBytes() == 0);
+
+    const auto deadline = std::chrono::steady_clock::now() +
+                          std::chrono::milliseconds(10000);
+    while (!pty.flushPending() &&
+           std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    CHECK(!pty.hasPendingWrites());
+    CHECK(readUntil(pty, "done", 5000));
+
+    std::string got;
+    CHECK(readFile(path, &got));
+    CHECK(got.size() == payload.size());
+    CHECK(got == payload);
+
+    int status = -1;
+    CHECK(waitForReap(pty, &status, 3000));
+    CHECK(status == 0);
+    pty.terminate();
+
+    ::unlink(path.c_str());
+    ::rmdir(dir);
+}
+
+// Overflow is explicit backpressure: bytes are dropped, but the queue stays
+// at its cap and exactly one warning is logged for the episode.
+void testWriteQueueOverflowLogsOnce() {
+    char tmpl[] = "/tmp/popterm-writelog-XXXXXX";
+    const int logFd = ::mkstemp(tmpl);
+    CHECK(logFd >= 0);
+    if (logFd < 0) return;
+
+    Pty pty;
+    std::string err;
+    // raw mode keeps the tty layer from discarding canonical input past
+    // MAX_CANON instead of applying backpressure to the master. Wait for it
+    // before writing: the shell starts after spawn() already returned.
+    CHECK(spawnOk(pty, exitOptions("stty raw -echo; printf ready; exec sleep 30"),
+                  &err));
+    CHECK(err.empty());
+    if (!err.empty()) {
+        pty.terminate();
+        ::close(logFd);
+        ::unlink(tmpl);
+        return;
+    }
+    CHECK(readUntil(pty, "ready", 3000));
+
+    const int savedErr = ::dup(STDERR_FILENO);
+    CHECK(savedErr >= 0);
+    if (savedErr < 0) {
+        pty.terminate();
+        ::close(logFd);
+        ::unlink(tmpl);
+        return;
+    }
+    CHECK(::dup2(logFd, STDERR_FILENO) >= 0);
+
+    const std::string payload(2048 * 1024, 'x');  // > the 1 MiB cap
+    size_t offset = 0;
+    constexpr size_t kChunk = 64 * 1024;
+    bool rejected = false;
+    while (offset < payload.size()) {
+        const size_t n = std::min(kChunk, payload.size() - offset);
+        if (!pty.write(std::string_view(payload).substr(offset, n))) {
+            rejected = true;
+        }
+        offset += n;
+    }
+
+    CHECK(::dup2(savedErr, STDERR_FILENO) >= 0);
+    ::close(savedErr);
+
+    CHECK(rejected);
+    CHECK(pty.droppedWriteBytes() > 0);
+    CHECK(pty.pendingWriteBytes() <= Pty::kWriteQueueCapacity);
+
+    const std::string log = readLogFile(logFd);
+    CHECK(log.find("input queue full") != std::string::npos);
+    CHECK(countOccurrences(log, "input queue full") == 1);
+
+    pty.terminate();
+    ::close(logFd);
+    ::unlink(tmpl);
+}
+
+void testWriteAfterCloseIsRejected() {
+    Pty pty;
+    CHECK(pty.flushPending());  // empty queue: no syscall, no fd needed
+    CHECK(!pty.write("x"));
+    CHECK(pty.pendingWriteBytes() == 0);
 }
 
 void testExitStatus() {
@@ -272,6 +620,27 @@ void testTerminateDoesNotBlock() {
     CHECK(waitForReapedPid(pid, 3000));
 }
 
+// ~Pty() must perform the same handoff as terminate(): the destructor is the
+// backstop for a session that never called close(), so it cannot degrade to
+// closing the master and leaving a HUP-ignoring shell behind.
+void testDestructorTerminatesChild() {
+    int pid = -1;
+    {
+        Pty pty;
+        std::string err;
+        CHECK(spawnOk(pty,
+                      exitOptions("trap '' HUP; echo ready; exec sleep 30"),
+                      &err));
+        CHECK(err.empty());
+        if (!err.empty()) return;
+        CHECK(readUntil(pty, "ready", 2000));
+        pid = pty.pid();
+        CHECK(pid > 0);
+    }
+    // The destructor handed the child to the reaper, which signals and reaps.
+    CHECK(waitForReapedPid(pid, 3000));
+}
+
 void testTerminateAfterExit() {
     Pty pty;
     std::string err;
@@ -349,14 +718,56 @@ void testSpawnWithClosedStdio() {
     CHECK(code == 0);
 }
 
+// The readiness and exec waits share one deadline. Pin the arithmetic without
+// depending on a real 400 ms hang: once the budget is spent the remainder is
+// 0, which poll() treats as a non-blocking check rather than another sleep.
+void testSpawnBudgetDeadlineMath() {
+    using clock = std::chrono::steady_clock;
+    // 400 ms keeps a healthy helper (~4 ms, but slower on a loaded machine)
+    // safe while staying well below the old two-independent-500 ms worst case.
+    CHECK(kSpawnBudgetMs == 400);
+
+    const auto start = clock::now();
+    const auto budget = std::chrono::milliseconds(kSpawnBudgetMs);
+
+    CHECK(remainingSpawnMs(start + budget, start) == kSpawnBudgetMs);
+    CHECK(remainingSpawnMs(start + std::chrono::milliseconds(100), start) ==
+          100);
+
+    // A passed deadline never yields a positive wait.
+    CHECK(remainingSpawnMs(start, start) == 0);
+    CHECK(remainingSpawnMs(start, start + std::chrono::milliseconds(1)) == 0);
+
+    // Sub-millisecond remainders truncate to 0: the last poll cannot sleep.
+    CHECK(remainingSpawnMs(start + std::chrono::microseconds(999), start) == 0);
+
+    // The second wait only sees what the first left: spending 120 ms of the
+    // budget leaves budget - 120 for the exec wait.
+    const auto afterReady = start + std::chrono::milliseconds(120);
+    CHECK(remainingSpawnMs(start + budget, afterReady) ==
+          kSpawnBudgetMs - 120);
+}
+
 void testFailedExecLeavesNoChild() {
     Pty pty;
     std::string err;
     PtyOptions options;
     options.shell = "/nonexistent/popterm-test-shell";
+    const auto start = std::chrono::steady_clock::now();
     const bool ok = spawnOk(pty, options, &err);
+    const auto elapsedMs =
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - start)
+            .count();
     CHECK(!ok);
     CHECK(!err.empty());
+    // The helper reports ready before exec fails, so this exercises the
+    // second wait of the shared budget.
+    CHECK(err.find("exec failed") != std::string::npos);
+    // Generous wall-clock bound: 2x the budget tolerates scheduling noise
+    // under ASan. The constant check above pins the actual budget; a tight
+    // bound here would be flaky.
+    CHECK(elapsedMs < 2 * kSpawnBudgetMs);
     CHECK(pty.fd() == -1);
     CHECK(pty.pid() <= 0);
 
@@ -430,13 +841,24 @@ int main(int argc, char** argv) {
     // Every shell this test spawns is reaped by the shared reaper thread.
     ChildReaper::instance().start();
 
+    testWriteQueuePartialWritesAndEagain();
+    testWriteQueueRetriesEintrAndClearsOnHardError();
+    testWriteQueueCapDropsNewestBytes();
+    testWriteQueueCompactsConsumedPrefix();
+    testWriteQueueMoveResetsSource();
+    testWriteBackpressureIsLossless();
+    testWriteQueueOverflowLogsOnce();
+    testWriteAfterCloseIsRejected();
+
     testExitStatus();
     testExitStatusAvailableAfterHangup();
     testControllingTerminal();
     testEnvPathResolvesShell();
     testTerminateDoesNotBlock();
+    testDestructorTerminatesChild();
     testTerminateAfterExit();
     testSpawnWithClosedStdio();
+    testSpawnBudgetDeadlineMath();
     testFailedExecLeavesNoChild();
     testMissingShellIsRejected();
     testHelperRecursionGuard();

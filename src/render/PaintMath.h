@@ -1,0 +1,70 @@
+// Pure painting arithmetic shared by the painters and their headless tests.
+//
+// No SDL and no window: these are UTF-8 and pixel-budget rules only. Keeping
+// them here means label truncation and menu-row clipping can be asserted
+// without a renderer, while the painters consume the exact same functions.
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <span>
+#include <string>
+
+namespace pt {
+
+// How a label fits into a pixel budget.
+struct LabelFit {
+    // Bytes of the prefix that fits. Only meaningful when `draw` is true.
+    size_t bytes = 0;
+    // The text is longer than the prefix: an ellipsis must follow it. One
+    // cell is reserved before refitting, so the ellipsis always fits.
+    bool truncated = false;
+    // False when the budget cannot hold even one cell (or the text is empty):
+    // drawing an ellipsis alone would spill over the reserved close area, so
+    // the caller draws nothing.
+    bool draw = false;
+};
+
+// Fits `utf8` into `maxWidth` logical pixels using `cellWidth`-wide cells.
+// Wide (CJK) codepoints count as two cells; control and combining codepoints
+// take no room. When the text does not fit, the returned prefix leaves one
+// cell free for the ellipsis.
+//
+// A zero-width codepoint is always consumed together with the cell-wide
+// codepoint before it, so a base plus its combining marks is never split
+// across the truncation boundary: the prefix either contains the cluster or
+// none of it.
+LabelFit fitLabel(const std::string& utf8, int cellWidth, int maxWidth);
+
+// Cache key for a shaped grapheme cluster: the whole codepoint sequence plus
+// the style bits and the cell span. Keying on the base codepoint alone would
+// make "e" + U+0301 share an entry with "e" + U+0308 (and with plain "e"), so
+// clusters with the same base but different marks never collide.
+uint64_t clusterKey(std::span<const uint32_t> cps, uint32_t style, int spanPx);
+
+// Horizontal placement of one glyph under a left clip edge.
+struct GlyphClip {
+    // False when the glyph's whole span lies at or left of `clipLeft`, or when
+    // it has no width.
+    bool draw = false;
+    // Visible left edge. Clamped to `clipLeft` when the glyph straddles it, so
+    // nothing paints into the clipped area. With the default unclipped call (a
+    // very negative clipLeft) this is the input origin.
+    float left = 0.0f;
+    // Logical pixels trimmed off the glyph's left edge. The caller applies the
+    // same fraction to the texture coordinates, so the visible part stays put
+    // instead of being shifted right by the clamp.
+    float cut = 0.0f;
+};
+
+// Applies a left clip edge to a glyph of width `advance` starting at `left`.
+// A truncated label scrolled under the tab strip uses this to drop glyphs that
+// are fully hidden and to keep a partially visible one inside the viewport.
+GlyphClip clipGlyphLeft(float left, float advance, float clipLeft);
+
+// Number of leading menu rows fully inside a panel of `panelHeight` pixels.
+// Row i starts at `padding + i * itemHeight` below the panel top; a row that a
+// height-clamped panel cuts off is not drawn at all.
+int visibleMenuRows(int panelHeight, int itemHeight, int padding, int rowCount);
+
+}  // namespace pt
