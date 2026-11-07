@@ -1,0 +1,73 @@
+# popterm_platform is the platform seam: IPlatform.h plus the pure Wayland
+# startup decision. popterm_platform_os is the real backend (AppKit/Carbon or
+# X11/dbus) and is only linked by the application target.
+#
+# Keeping the seam separate lets test_platform exercise capability defaults and
+# startup decisions without pulling a GUI toolkit into the test binary.
+
+add_library(popterm_platform STATIC PlatformStartup.cpp)
+add_library(popterm::platform ALIAS popterm_platform)
+
+target_link_libraries(popterm_platform
+    PUBLIC popterm_core
+    PRIVATE ${POPTERM_SDL3_TARGET})
+
+if(APPLE)
+    add_library(popterm_platform_os STATIC
+        macos/MacPlatform.mm
+        macos/MacTray.mm
+    )
+    add_library(popterm::platform_os ALIAS popterm_platform_os)
+
+    target_link_libraries(popterm_platform_os
+        PUBLIC popterm_platform
+        PRIVATE ${POPTERM_SDL3_TARGET}
+                "-framework Cocoa"
+                "-framework Carbon"
+                "-framework CoreFoundation")
+    set_target_properties(popterm_platform_os PROPERTIES
+        OBJCXX_STANDARD 23
+        OBJCXX_STANDARD_REQUIRED ON
+        OBJCXX_EXTENSIONS OFF)
+
+elseif(UNIX)
+    add_library(popterm_platform_os STATIC
+        linux/LinuxPlatform.cpp
+        linux/LinuxTray.cpp
+    )
+    add_library(popterm::platform_os ALIAS popterm_platform_os)
+
+    # LinuxPlatform.cpp includes Xlib unconditionally: global hotkeys use a
+    # dedicated X11 connection. Treating X11 as optional here only moved the
+    # failure from configure time to a compiler error.
+    find_package(X11 REQUIRED)
+    target_link_libraries(popterm_platform_os
+        PUBLIC popterm_platform
+        PRIVATE ${POPTERM_SDL3_TARGET} X11::X11)
+
+    # Optional tray dependency: the StatusNotifierItem backend in
+    # LinuxTray.cpp needs libdbus-1. Detection is never fatal - without it the
+    # file compiles to a documented no-op and capabilities().tray stays false,
+    # so a plain build (or a system without D-Bus development headers) keeps
+    # working.
+    # DBus detection needs pkg-config; without it the tray is simply disabled.
+    set(DBUS_FOUND FALSE)
+    if(PKG_CONFIG_FOUND)
+        pkg_check_modules(DBUS QUIET IMPORTED_TARGET dbus-1)
+    endif()
+    if(DBUS_FOUND)
+        target_link_libraries(popterm_platform_os PRIVATE PkgConfig::DBUS)
+        target_compile_definitions(popterm_platform_os
+            PRIVATE POPTERM_HAVE_DBUS=1)
+        message(STATUS
+            "popterm: dbus-1 ${DBUS_VERSION} found -> Linux tray "
+            "(StatusNotifierItem) enabled")
+    else()
+        message(STATUS
+            "popterm: dbus-1 not found -> Linux tray disabled "
+            "(hotkey/IPC still work; install libdbus-1-dev to enable it)")
+    endif()
+
+else()
+    message(FATAL_ERROR "popterm supports macOS and Linux only")
+endif()

@@ -371,12 +371,13 @@ void testShutdownClearsCallbacks(SDL_Window* window,
 
 int main() {
     // The suite must run without a display: select SDL's dummy video driver
-    // before SDL_Init. A build without it reports the skip and passes.
+    // before SDL_Init. A build without it reports SKIP (77, see
+    // tests/CMakeLists.txt) instead of a false pass.
     SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "dummy");
     if (!SDL_Init(SDL_INIT_VIDEO)) {
         std::printf("skipped: SDL dummy video driver unavailable: %s\n",
                     SDL_GetError());
-        return EXIT_SUCCESS;
+        return 77;
     }
 
     const char* driver = SDL_GetCurrentVideoDriver();
@@ -384,7 +385,7 @@ int main() {
         std::printf("skipped: SDL dummy video driver not selected (got %s)\n",
                     driver ? driver : "none");
         SDL_Quit();
-        return EXIT_SUCCESS;
+        return 77;
     }
 
     SDL_Window* window = SDL_CreateWindow(
@@ -392,7 +393,7 @@ int main() {
     if (!window) {
         std::printf("skipped: SDL_CreateWindow failed: %s\n", SDL_GetError());
         SDL_Quit();
-        return EXIT_SUCCESS;
+        return 77;
     }
     SDL_HideWindow(window);
 

@@ -321,18 +321,19 @@ void testShortImageBufferIsSkipped(SDL_Renderer* renderer) {
 }  // namespace
 
 int main() {
+    // 77 is CTest's SKIP_RETURN_CODE for this test (tests/CMakeLists.txt).
     SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "dummy");
     if (!SDL_Init(SDL_INIT_VIDEO)) {
         std::printf("skipped: SDL dummy video driver unavailable: %s\n",
                     SDL_GetError());
-        return EXIT_SUCCESS;
+        return 77;
     }
     const char* driver = SDL_GetCurrentVideoDriver();
     if (!driver || std::string_view(driver) != "dummy") {
         std::printf("skipped: SDL dummy video driver not selected (got %s)\n",
                     driver ? driver : "none");
         SDL_Quit();
-        return EXIT_SUCCESS;
+        return 77;
     }
 
     SDL_Window* window =
@@ -340,7 +341,7 @@ int main() {
     if (!window) {
         std::printf("skipped: SDL_CreateWindow failed: %s\n", SDL_GetError());
         SDL_Quit();
-        return EXIT_SUCCESS;
+        return 77;
     }
     SDL_Renderer* renderer = SDL_CreateRenderer(window, nullptr);
     if (!renderer) {
@@ -348,7 +349,7 @@ int main() {
                     SDL_GetError());
         SDL_DestroyWindow(window);
         SDL_Quit();
-        return EXIT_SUCCESS;
+        return 77;
     }
     std::printf("renderer: %s\n", SDL_GetRendererName(renderer));
 

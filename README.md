@@ -169,7 +169,8 @@ without changing them; reload reproduces exactly those colours.
 The panel is built with [Dear ImGui](https://github.com/ocornut/imgui) using its
 SDL3/SDLRenderer3 backends and fetched at configure time from the Gitee mirror
 [`kali_mufasa/imgui`](https://gitee.com/kali_mufasa/imgui) (a mirror of
-upstream, pinned to `v1.93.0`). The ImGui context is created lazily when the
+upstream, pinned to the `v1.93.0` commit `c1aaac65`). The ImGui context is
+created lazily when the
 panel opens and destroyed when it closes, so neither the resident terminal nor
 its idle memory footprint includes the UI atlas. For offline
 builds, point CMake at a local checkout:
@@ -177,15 +178,18 @@ builds, point CMake at a local checkout:
 
 ## Build
 
-Minimum versions are enforced at configure time: `sdl3>=3.4` and FreeType
->= 2.5.0 through `pkg_check_modules`, plus the vendored libvterm 0.3.x and
-Dear ImGui >= 1.93.0 from their headers. A missing or too-old dependency fails
-`cmake` with a platform install hint instead of a compiler/linker error.
+Minimum versions are enforced at configure time: SDL3 >= 3.4 and FreeType
+>= 2.5.0 are discovered through their CMake packages when available, falling
+back to `pkg_check_modules`; the vendored libvterm 0.3.x and Dear ImGui
+>= 1.93.0 are checked from the headers actually compiled. A missing or too-old
+dependency fails `cmake` with a platform install hint instead of a
+compiler/linker error.
 
-HarfBuzz is optional (`harfbuzz>=2.6` through `pkg_check_modules`): found, it
-shapes each grapheme cluster as a unit; absent, the renderer layers combining
-marks with FreeType and the build is otherwise unchanged. `-DPOPTERM_WITH_HARFBUZZ=OFF`
-forces the fallback. The configure log states which path is active.
+HarfBuzz is optional (CMake config package or `harfbuzz>=2.6` through
+pkg-config): found, it shapes each grapheme cluster as a unit; absent, the
+renderer layers combining marks with FreeType and the build is otherwise
+unchanged. `-DPOPTERM_WITH_HARFBUZZ=OFF` forces the fallback. The configure log
+states which path is active.
 
 macOS (Homebrew; Xcode 15+ / AppleClang 15+ for C++23):
 
@@ -208,6 +212,36 @@ cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=g++
 cmake --build build
 ./build/popterm --help
 ```
+
+### Build layout and presets
+
+The build is split into module libraries rather than one executable target:
+`popterm_core`, `popterm_term`, `popterm_render`, `popterm_platform` /
+`popterm_platform_os`, `popterm_config`, `popterm_ui` and `popterm_app`.
+Tests link those libraries instead of re-compiling production sources, so each
+source file is compiled once with the same definitions as the application, and
+the target graph is the layer contract (core ← term ← render, core ← config ←
+ui, app on top). Vendor targets live in `third_party/` and do not inherit the
+project's warning policy or C++ standard.
+
+`CMakePresets.json` provides the four configurations used during development:
+
+```bash
+cmake --preset debug            # build-debug/
+cmake --build --preset debug
+ctest --preset debug
+
+cmake --preset release          # build/, the default packaging directory
+cmake --build --preset release
+ctest --preset release
+
+cmake --preset asan             # build-asan/, ASan + UBSan
+cmake --preset ubsan            # build-ubsan/
+```
+
+`-DPOPTERM_SANITIZE=address,undefined` enables the same instrumentation in a
+custom build directory; vendored C code is instrumented too. Add
+`-DBUILD_TESTING=OFF` for a packaging-oriented build without test executables.
 
 ## Packaging / 打包
 

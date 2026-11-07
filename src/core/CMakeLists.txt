@@ -1,0 +1,31 @@
+# popterm_core: dependency-free building blocks.
+#
+# Types, logging, themes, locale, hotkey parsing, geometry and the shared TOML
+# scanner. Only Hotkey.cpp consumes SDL (key names); the include stays private
+# so consumers do not inherit SDL's headers through this target.
+
+add_library(popterm_core STATIC
+    Bench.cpp
+    GridGeometry.cpp
+    Hotkey.cpp
+    Locale.cpp
+    Log.cpp
+    Scrollbar.cpp
+    TabBarLayout.cpp
+    Theme.cpp
+    ThemeIO.cpp
+    Toml.cpp
+    UrlDetect.cpp
+)
+add_library(popterm::core ALIAS popterm_core)
+
+target_link_libraries(popterm_core
+    PUBLIC popterm_flags
+    PRIVATE ${POPTERM_SDL3_TARGET})
+
+# Locale.cpp reads the macOS preferred-language list through CoreFoundation.
+# It used to be repeated on four test targets; declaring it here keeps every
+# consumer (app and tests) consistent.
+if(APPLE)
+    target_link_libraries(popterm_core PRIVATE "-framework CoreFoundation")
+endif()
