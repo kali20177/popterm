@@ -88,6 +88,7 @@ public:
     std::string toUtf8(int x0, int y0, int x1, int y1) const override;
     std::vector<SearchMatch> search(std::string_view query) const override;
     void revealRow(int absoluteRow) override;
+    std::span<const CommandMark> commandMarks() const override;
     bool rowDirty(int y) const override;
     bool anyDirty() const override;
     void clearDamage() override;

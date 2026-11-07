@@ -12,6 +12,7 @@
 #include <string_view>
 #include <vector>
 
+#include "core/CommandMark.h"
 #include "core/Types.h"
 #include "term/Graphics.h"
 
@@ -151,6 +152,16 @@ public:
     // bookkeeping for the scroll. The alternate screen has no scrollback view,
     // so it ignores the request.
     virtual void revealRow(int /*absoluteRow*/) {}
+
+    // OSC 133 shell-integration marks, one per recorded command boundary
+    // event, ascending by row. Rows use the same absolute coordinate space as
+    // SearchMatch::row; see CommandMark for the row contract. The display
+    // layer anchors a command on its PromptStart marks and gates on
+    // modes().altScreen. The span is valid until the next engine mutation
+    // (feed, resize, scroll, scrollback limit change); callers consume it
+    // immediately and must not retain it. The default returns {} so a backend
+    // without shell-integration support stays valid.
+    virtual std::span<const CommandMark> commandMarks() const { return {}; }
 
     // Row-level damage. A row is dirty when its contents changed since the last
     // clearDamage(). Implementations may be conservative (whole row).

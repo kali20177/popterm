@@ -9,6 +9,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <limits>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -87,6 +89,24 @@ struct Core {
 
     std::string title;
     int bells = 0;
+
+    // OSC 133 shell-integration marks, ascending by absolute row. Anchored
+    // at record time as historyLines() + cursor row and kept correct by the
+    // eviction/remap paths below; see core/CommandMark.h.
+    std::vector<CommandMark> marks;
+
+    // Pending OSC 133 payload. The state layer does not know command 133, so
+    // its fragments arrive through the unrecognised-OSC fallback and must be
+    // accumulated until the terminating BEL/ST. A pending payload that grows
+    // past the cap is discarded at the final fragment instead of matched.
+    std::string osc133;
+    bool osc133Overflow = false;
+
+    // True while vterm_set_size() re-wraps the buffers. History evictions
+    // during the reflow defer their mark shift until the grid remap has run,
+    // because the remap's output lives in the pre-eviction row space.
+    bool reflowInProgress = false;
+    int reflowEvictedLines = 0;
 
     // Kitty/sixel state. Placements are created from the cursor position at
     // parse time and cleared on ED/RIS, alt-screen switches and resizes.
@@ -412,9 +432,11 @@ void appendHistory(Core& c, HistoryLine&& line) {
     const size_t bytes = historyLineBytes(line);
     if (bytes > c.historyLimit) return;
 
+    int evicted = 0;
     while (!c.history.empty() && c.historyBytes + bytes > c.historyLimit) {
         c.historyBytes -= historyLineBytes(c.history.front());
         c.history.pop_front();
+        ++evicted;
     }
     c.history.push_back(std::move(line));
     c.historyBytes += bytes;
@@ -427,6 +449,19 @@ void appendHistory(Core& c, HistoryLine&& line) {
     // one more line above the live screen.
     if (c.scrollOffset > 0) ++c.scrollOffset;
     clampScroll(c);
+
+    // Marks follow the same text-anchoring rule as scrollOffset: a mark on an
+    // evicted line is silently dropped, a surviving one re-anchors to the new
+    // absolute row. During a reflow the shift must wait until the grid remap
+    // has run, since the remap's output is in the pre-eviction row space.
+    if (evicted > 0) {
+        if (c.reflowInProgress) {
+            c.reflowEvictedLines += evicted;
+        } else if (!c.marks.empty()) {
+            c.marks = marksAfterEviction(c.marks, evicted);
+            ++c.generation;
+        }
+    }
 }
 
 void onOutput(const char* s, size_t len, void* user) {
@@ -603,10 +638,18 @@ int onSbPopLine(int cols, VTermScreenCell* cells, void* user) {
 
 int onSbClear(void* user) {
     auto& c = *static_cast<Core*>(user);
+    // CSI 3J erases the saved lines: marks anchored in history vanish with
+    // their content, grid marks re-anchor onto the live rows -- exactly the
+    // eviction of the whole history prefix.
+    const int evicted = static_cast<int>(c.history.size());
     c.history.clear();
     c.historyBytes = 0;
     c.scrollOffset = 0;
     clearClusters(c);
+    if (evicted > 0 && !c.marks.empty()) {
+        c.marks = marksAfterEviction(c.marks, evicted);
+        ++c.generation;
+    }
     return 1;
 }
 
@@ -653,10 +696,115 @@ int onGraphicsApc(VTermStringFragment frag, void* user) {
     return 1;
 }
 
-const VTermStateFallbacks kGraphicsFallbacks = {
+// OSC commands the state layer does not recognise (anything but 0/1/2/52)
+// reach this hook; command 133 is the shell-integration channel. Payloads
+// arrive in fragments -- an initial one, any number of continuation pieces,
+// then the final one carrying ST/BEL -- and are matched only once the whole
+// payload is in. An OSC aborted by a stray ESC never produces a final
+// fragment; the next sequence's initial fragment discards the stale bytes.
+constexpr int kOscShellIntegration = 133;
+// A legitimate 133 payload (event letter, optional exit code, optional
+// FinalTerm-style parameters) is a few dozen bytes; the cap only bounds a
+// hostile stream that never terminates.
+constexpr size_t kMaxOsc133Payload = 4096;
+
+// Classifies one complete 133 payload. "133;D" with no argument means
+// success; D exit codes must be plain digits (saturated at INT_MAX), A/B/C
+// tolerate FinalTerm-style ";cl=m" parameter lists. Everything else --
+// unknown final letter, non-digit codes, junk after the event letter -- is
+// rejected so a malformed sequence cannot fabricate a mark.
+struct Osc133Event {
+    MarkEvent event;
+    int exitCode = 0;
+};
+
+std::optional<Osc133Event> parseOsc133(std::string_view payload) {
+    if (payload.empty()) return std::nullopt;
+    Osc133Event out;
+    switch (payload[0]) {
+        case 'A': out.event = MarkEvent::PromptStart; break;
+        case 'B': out.event = MarkEvent::PromptEnd; break;
+        case 'C': out.event = MarkEvent::CommandStart; break;
+        case 'D': out.event = MarkEvent::CommandDone; break;
+        default: return std::nullopt;
+    }
+    const std::string_view rest = payload.substr(1);
+    if (out.event != MarkEvent::CommandDone) {
+        if (!rest.empty() && rest[0] != ';') return std::nullopt;
+        return out;
+    }
+    if (rest.empty()) return out;
+    if (rest[0] != ';') return std::nullopt;
+
+    std::string_view field = rest.substr(1);
+    if (const size_t next = field.find(';'); next != std::string_view::npos) {
+        field = field.substr(0, next);
+    }
+    if (field.empty()) return out;
+
+    constexpr int kMaxExitCode = std::numeric_limits<int>::max();
+    int code = 0;
+    for (const char ch : field) {
+        if (ch < '0' || ch > '9') return std::nullopt;
+        const int digit = ch - '0';
+        if (code > (kMaxExitCode - digit) / 10) {
+            code = kMaxExitCode;
+        } else {
+            code = code * 10 + digit;
+        }
+    }
+    out.exitCode = code;
+    return out;
+}
+
+void recordMark(Core& c, MarkEvent event, int exitCode) {
+    // The mark anchors where the cursor stands when the sequence terminates:
+    // absolute row = history lines + live-grid row (the alt screen has no
+    // history of its own, so its rows land in the same space).
+    VTermPos pos{};
+    if (c.state) vterm_state_get_cursorpos(c.state, &pos);
+    CommandMark mark;
+    mark.row = static_cast<int>(c.history.size()) + pos.row;
+    mark.event = event;
+    mark.exitCode = exitCode;
+    c.marks.push_back(mark);
+    ++c.generation;
+}
+
+int onOscFallback(int command, VTermStringFragment frag, void* user) {
+    auto& c = *static_cast<Core*>(user);
+    if (command != kOscShellIntegration) return 0;
+    if (frag.initial) {
+        c.osc133.clear();
+        c.osc133Overflow = false;
+    }
+    if (frag.str && frag.len > 0 && !c.osc133Overflow) {
+        if (frag.len <= kMaxOsc133Payload &&
+            c.osc133.size() + frag.len <= kMaxOsc133Payload) {
+            c.osc133.append(frag.str, frag.len);
+        } else {
+            c.osc133Overflow = true;
+        }
+    }
+    if (!frag.final) return 1;
+
+    if (!c.osc133Overflow) {
+        if (const std::optional<Osc133Event> event = parseOsc133(c.osc133)) {
+            recordMark(c, event->event, event->exitCode);
+        }
+    }
+    c.osc133.clear();
+    c.osc133Overflow = false;
+    return 1;
+}
+
+// The screen-level unrecognised-fallbacks table; libvterm forwards it to the
+// state layer. OSC carries the shell-integration hook, DCS/APC the graphics
+// decoders; CSI/control/PM/SOS stay unhandled.
+const VTermStateFallbacks kUnrecognisedFallbacks = {
     .control = nullptr,
     .csi = nullptr,
-    .osc = nullptr,
+    .osc = &onOscFallback,
     .dcs = &onGraphicsDcs,
     .apc = &onGraphicsApc,
     .pm = nullptr,
@@ -857,7 +1005,7 @@ bool VTermEngine::init(int cols, int rows, OutputFn output,
     }
 
     vterm_screen_set_callbacks(c.screen, &kScreenCallbacks, &c);
-    vterm_screen_set_unrecognised_fallbacks(c.screen, &kGraphicsFallbacks,
+    vterm_screen_set_unrecognised_fallbacks(c.screen, &kUnrecognisedFallbacks,
                                             &c);
     vterm_screen_enable_altscreen(c.screen, 1);
     vterm_screen_enable_reflow(c.screen, 1);
@@ -899,6 +1047,11 @@ void VTermEngine::shutdown() {
     c.scrollOffset = 0;
     c.title.clear();
     c.bells = 0;
+    c.marks.clear();
+    c.osc133.clear();
+    c.osc133Overflow = false;
+    c.reflowInProgress = false;
+    c.reflowEvictedLines = 0;
     c.graphics.reset();
     c.clearCarry.clear();
 }
@@ -906,13 +1059,21 @@ void VTermEngine::shutdown() {
 void VTermEngine::setScrollbackLimit(size_t bytes) {
     Core& c = *impl_;
     c.historyLimit = bytes;
+    int evicted = 0;
     while (!c.history.empty() && c.historyBytes > c.historyLimit) {
         c.historyBytes -= historyLineBytes(c.history.front());
         c.history.pop_front();
+        ++evicted;
     }
     if (bytes == 0) {
+        evicted += static_cast<int>(c.history.size());
         c.history.clear();
         c.historyBytes = 0;
+    }
+    // Same anchoring rule as the eviction inside appendHistory().
+    if (evicted > 0 && !c.marks.empty()) {
+        c.marks = marksAfterEviction(c.marks, evicted);
+        ++c.generation;
     }
     clearClusters(c);
     clampScroll(c);
@@ -951,13 +1112,79 @@ void VTermEngine::feed(std::string_view bytes) {
     if (anyDirty()) ++c.generation;
 }
 
+// Captures the live grid's logical-line structure just before a resize, so
+// grid marks can be remapped after vterm_set_size() re-wrapped the buffer.
+// Content widths mirror libvterm's line_popcount() and continuation flags
+// come from the state layer; `newCols` is the pending width because each
+// line's new height is ceil(width / newCols).
+std::vector<ReflowLine> captureReflowLines(const Core& c, int newCols) {
+    std::vector<ReflowLine> lines;
+    if (!c.state || !c.screen || c.cols <= 0 || c.rows <= 0) return lines;
+
+    std::vector<int> widths(static_cast<size_t>(c.rows), 0);
+    std::vector<uint8_t> continuation(static_cast<size_t>(c.rows), 0);
+    for (int y = 0; y < c.rows; ++y) {
+        const VTermLineInfo* info = vterm_state_get_lineinfo(c.state, y);
+        continuation[static_cast<size_t>(y)] =
+            info && info->continuation ? 1 : 0;
+        // Same "last non-blank cell" rule as line_popcount(): a wide-cell
+        // right half counts as content.
+        int last = -1;
+        for (int x = 0; x < c.cols; ++x) {
+            VTermScreenCell vc{};
+            if (vterm_screen_get_cell(c.screen, VTermPos{.row = y, .col = x},
+                                      &vc) &&
+                vc.chars[0] != 0) {
+                last = x;
+            }
+        }
+        widths[static_cast<size_t>(y)] = last + 1;
+    }
+
+    int start = 0;
+    for (int y = 0; y < c.rows; ++y) {
+        const bool endsLine = y == c.rows - 1 || continuation[y + 1] == 0;
+        if (!endsLine) continue;
+        ReflowLine line;
+        line.startRow = start;
+        line.oldHeight = y - start + 1;
+        int width = 0;
+        for (int r = start; r <= y; ++r) {
+            // A row followed by a continuation row counts as full-width: its
+            // trailing blanks are part of the logical line.
+            width += (r < y) ? c.cols : widths[static_cast<size_t>(r)];
+        }
+        line.blank = width == 0;
+        line.newHeight = width == 0 ? 1 : (width + newCols - 1) / newCols;
+        lines.push_back(line);
+        start = y + 1;
+    }
+    return lines;
+}
+
 void VTermEngine::resize(int cols, int rows) {
     Core& c = *impl_;
     if (!c.vt || !c.screen) return;
     if (cols <= 0 || rows <= 0) return;
     if (cols == c.cols && rows == c.rows) return;
 
+    // Grid marks need the old grid's logical-line map to survive the re-wrap.
+    // The alt screen's buffer is not tracked (its lineinfo/cells belong to a
+    // different buffer), so marks are left alone while it is active.
+    std::vector<ReflowLine> reflowLines;
+    const int oldHistory = static_cast<int>(c.history.size());
+    int oldGridRows = -1;
+    int cursorRow = -1;
+    if (!c.marks.empty() && !c.modes.altScreen) {
+        reflowLines = captureReflowLines(c, cols);
+        oldGridRows = c.rows;
+        VTermPos pos{};
+        if (c.state) vterm_state_get_cursorpos(c.state, &pos);
+        cursorRow = pos.row;
+    }
+    c.reflowInProgress = !c.marks.empty();
     vterm_set_size(c.vt, rows, cols);
+    c.reflowInProgress = false;
     c.cols = cols;
     c.rows = rows;
     // Cell coordinates from the old grid are meaningless on the new one.
@@ -969,6 +1196,27 @@ void VTermEngine::resize(int cols, int rows) {
     markAllDirty();
     vterm_screen_flush_damage(c.screen);
     ++c.generation;
+
+    // Remap grid marks into the re-wrapped buffer, then apply the eviction
+    // shift the reflow deferred. The clamp bound is the pre-eviction row
+    // space's last row (current history + the deferred evictions): the
+    // blank-line overflow corner can land one row past the live grid.
+    if (oldGridRows >= 0) {
+        const int preEvictionLast =
+            static_cast<int>(c.history.size()) + c.reflowEvictedLines + rows -
+            1;
+        for (CommandMark& mark : c.marks) {
+            mark.row = remapMarkAfterReflow(reflowLines, oldGridRows, rows,
+                                            oldHistory, mark.row, cursorRow);
+            mark.row = std::clamp(mark.row, 0, std::max(0, preEvictionLast));
+        }
+        ++c.generation;
+    }
+    if (c.reflowEvictedLines > 0 && !c.marks.empty()) {
+        c.marks = marksAfterEviction(c.marks, c.reflowEvictedLines);
+        ++c.generation;
+    }
+    c.reflowEvictedLines = 0;
 }
 
 void VTermEngine::keyEvent(uint32_t sdlKeycode, uint16_t sdlMod,
@@ -1387,6 +1635,10 @@ void VTermEngine::revealRow(int absoluteRow) {
     } else if (target < c.scrollOffset) {
         scrollDown(c.scrollOffset - target);
     }
+}
+
+std::span<const CommandMark> VTermEngine::commandMarks() const {
+    return impl_->marks;
 }
 
 bool VTermEngine::rowDirty(int y) const {

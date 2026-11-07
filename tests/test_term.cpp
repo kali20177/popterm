@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <initializer_list>
+#include <limits>
 #include <span>
 #include <string>
 #include <string_view>
@@ -1014,6 +1015,401 @@ void testGraphicsPlacementCap() {
     CHECK(t.engine.graphic(45) != nullptr);
 }
 
+// --- OSC 133 command marks --------------------------------------------------
+
+// Expects exactly one recorded mark, with the given event, row and exit code.
+void checkSingleMark(const Engine& t, MarkEvent event, int row, int exit) {
+    const std::span<const CommandMark> marks = t.engine.commandMarks();
+    if (marks.size() != 1) {
+        std::fprintf(stderr, "%s:%d: expected 1 mark, got %zu\n", __FILE__,
+                     __LINE__, marks.size());
+        ++gFailures;
+        return;
+    }
+    CHECK(marks[0].event == event);
+    CHECK(marks[0].row == row);
+    CHECK(marks[0].exitCode == exit);
+}
+
+std::string osc133D(int exitCode) {
+    return "\x1b]133;D;" + std::to_string(exitCode) + "\x07";
+}
+
+// The mark for `event` of `round` (0-based command round in a session of
+// A/B/C/D rounds), or a sentinel row of -1 when it is missing.
+int markRow(const Engine& t, int round, MarkEvent event) {
+    const std::span<const CommandMark> marks = t.engine.commandMarks();
+    // Rounds emit their events in order, so the nth mark of a kind is round
+    // nth -- provided every round recorded that kind.
+    int seen = 0;
+    for (const CommandMark& mark : marks) {
+        if (mark.event != event) continue;
+        if (seen == round) return mark.row;
+        ++seen;
+    }
+    return -1;
+}
+
+int markExit(const Engine& t, int round) {
+    const std::span<const CommandMark> marks = t.engine.commandMarks();
+    int seen = 0;
+    for (const CommandMark& mark : marks) {
+        if (mark.event != MarkEvent::CommandDone) continue;
+        if (seen == round) return mark.exitCode;
+        ++seen;
+    }
+    return -1;
+}
+
+size_t markCount(const Engine& t, MarkEvent event) {
+    size_t count = 0;
+    for (const CommandMark& mark : t.engine.commandMarks()) {
+        if (mark.event == event) ++count;
+    }
+    return count;
+}
+
+// Feeds one command round: prompt markers around `prompt`, a wrapped output
+// line ending in `tag`, and a D marker carrying `exit`.
+void feedCommandRound(Engine& t, const std::string& prompt,
+                      const std::string& tag, int exit) {
+    t.feed("\x1b]133;A\x07");
+    t.feed(prompt);
+    t.feed("\x1b]133;B\x07\x1b]133;C\x07\r\n");
+    t.feed(tag);
+    t.feed("\r\n");
+    t.feed(osc133D(exit));
+}
+
+// Scrolls until grid row 0 starts a logical line. libvterm's reflow has a
+// pre-existing out-of-bounds read when a soft-wrapped line straddles the
+// history boundary (grid row 0 is a continuation row): resize_buffer() then
+// walks its line grouping up to row -1 and copies cells from before the old
+// grid. third_party is not patched here; a shell prompt at the boundary
+// produces exactly this settled state, so the test arranges it.
+void settleWrapBoundary(Engine& t) {
+    for (int i = 0; i < 64 && t.engine.rowWrapped(0); ++i) {
+        t.feed("\r\n");
+    }
+}
+
+// The row where `text` currently lives, or -1 when it is not on screen.
+int rowOfText(const Engine& t, const std::string& text) {
+    const std::vector<SearchMatch> matches = t.engine.search(text);
+    return matches.empty() ? -1 : matches.front().row;
+}
+
+void testCommandMarksRecordEvents() {
+    Engine t;
+    CHECK(t.init(20, 4));
+    CHECK(t.engine.commandMarks().empty());
+
+    // A/B/C share the prompt row; the chunked D lands on the next row.
+    t.feed("\x1b]133;A\x07PROMPT1$");
+    t.feed("\x1b]133;B\x07");
+    t.feed("\x1b]133;C\x07\r\n");
+    t.feed("\x1b]133;D;");
+    t.feed("4");
+    t.feed("2\x07");
+    CHECK(markRow(t, 0, MarkEvent::PromptStart) == 0);
+    CHECK(markRow(t, 0, MarkEvent::PromptEnd) == 0);
+    CHECK(markRow(t, 0, MarkEvent::CommandStart) == 0);
+    CHECK(markRow(t, 0, MarkEvent::CommandDone) == 1);
+    CHECK(markExit(t, 0) == 42);
+    CHECK(t.engine.commandMarks().size() == 4);
+
+    // A second round; D without an exit code means success.
+    t.feed("\r\n\x1b]133;A\x07PROMPT2$\x1b]133;B\x07\x1b]133;C\x07\r\n");
+    t.feed("done");
+    t.feed(osc133D(0));
+    CHECK(markRow(t, 1, MarkEvent::PromptStart) == 2);
+    CHECK(markRow(t, 1, MarkEvent::CommandDone) == 3);
+    CHECK(markExit(t, 1) == 0);
+    CHECK(t.engine.commandMarks().size() == 8);
+
+    // Marks are anchored in the absolute-row space, so scrolling the content
+    // into history does not move them.
+    t.feed("\r\n\r\n\r\n\r\n");
+    CHECK(t.engine.historyLines() > 0);
+    CHECK(markRow(t, 0, MarkEvent::PromptStart) == 0);
+    CHECK(rowOfText(t, "PROMPT1$") == 0);
+    CHECK(markRow(t, 1, MarkEvent::CommandDone) == 3);
+
+    // Events keep arriving in ascending row order.
+    int previous = -1;
+    for (const CommandMark& mark : t.engine.commandMarks()) {
+        CHECK(mark.row >= previous);
+        previous = mark.row;
+    }
+}
+
+void testCommandMarksResizeReflow() {
+    Engine t;
+    CHECK(t.init(30, 8));
+
+    // Three rounds; the ~88-char outputs wrap into 3 rows at 30 columns.
+    // Every round's prompt and output tag are unique, so search() pins the
+    // text's absolute row and the marks must agree with it. Prompts carry no
+    // trailing blank: history lines drop theirs.
+    feedCommandRound(t, "P1>", "o1o1o1o1o1o1o1o1o1o1o1o1o1o1o1o1o1o1o1o1o1o1o1"
+                               "o1o1o1o1o1o1o1o1o1o1o1o1o1o1o1o1o1o1o1TAG1", 7);
+    t.feed("\r\n");
+    feedCommandRound(t, "P2>", "o2o2o2o2o2o2o2o2o2o2o2o2o2o2o2o2o2o2o2o2o2o2o2"
+                               "o2o2o2o2o2o2o2o2o2o2o2o2o2o2o2o2o2o2o2TAG2", 0);
+    t.feed("\r\n");
+    feedCommandRound(t, "P3>", "o3o3o3o3o3o3o3o3o3o3o3o3o3o3o3o3o3o3o3o3o3o3o3"
+                               "o3o3o3o3o3o3o3o3o3o3o3o3o3o3o3o3o3o3o3TAG3", 1);
+    t.feed("\r\n");
+
+    // The anchor invariant holds before any resize.
+    for (int round = 0; round < 3; ++round) {
+        const std::string prompt = "P" + std::to_string(round + 1) + ">";
+        const std::string tag = "TAG" + std::to_string(round + 1);
+        const int promptRow = rowOfText(t, prompt);
+        const int tagRow = rowOfText(t, tag);
+        CHECK(promptRow >= 0);
+        CHECK(tagRow >= 0);
+        CHECK(markRow(t, round, MarkEvent::PromptStart) == promptRow);
+        CHECK(markRow(t, round, MarkEvent::CommandStart) == promptRow);
+        CHECK(markRow(t, round, MarkEvent::CommandDone) == tagRow + 1);
+    }
+
+    // Widening joins the wrapped outputs (3 rows -> 2 each): the grid content
+    // shrinks, scrollback backfills, and the marks must follow their text.
+    settleWrapBoundary(t);
+    t.engine.resize(60, 8);
+    for (int round = 0; round < 3; ++round) {
+        const std::string prompt = "P" + std::to_string(round + 1) + ">";
+        const std::string tag = "TAG" + std::to_string(round + 1);
+        const int promptRow = rowOfText(t, prompt);
+        const int tagRow = rowOfText(t, tag);
+        CHECK(promptRow >= 0);
+        CHECK(tagRow >= 0);
+        CHECK(markRow(t, round, MarkEvent::PromptStart) == promptRow);
+        CHECK(markRow(t, round, MarkEvent::CommandStart) == promptRow);
+        CHECK(markRow(t, round, MarkEvent::CommandDone) == tagRow + 1);
+    }
+
+    // Narrow rows squeeze the live screen hard enough to spill rows into
+    // scrollback. libvterm drops the breaking line's continuation rows on
+    // this path, so the last output's tail (TAG3) can vanish from the buffer
+    // entirely. The marks must stay inside the buffer and ascending either
+    // way, and every text that survived must still carry its marks.
+    settleWrapBoundary(t);
+    t.engine.resize(30, 3);
+    const std::span<const CommandMark> afterNarrow = t.engine.commandMarks();
+    CHECK(!afterNarrow.empty());
+    int previous = -1;
+    for (const CommandMark& mark : afterNarrow) {
+        CHECK(mark.row >= 0);
+        CHECK(mark.row < t.engine.historyLines() + t.engine.rows());
+        CHECK(mark.row >= previous);
+        previous = mark.row;
+    }
+    for (int round = 0; round < 3; ++round) {
+        const std::string prompt = "P" + std::to_string(round + 1) + ">";
+        const std::string tag = "TAG" + std::to_string(round + 1);
+        const int promptRow = rowOfText(t, prompt);
+        if (promptRow >= 0) {
+            CHECK(markRow(t, round, MarkEvent::PromptStart) == promptRow);
+            CHECK(markRow(t, round, MarkEvent::CommandStart) == promptRow);
+        }
+        const int tagRow = rowOfText(t, tag);
+        if (tagRow >= 0) {
+            CHECK(markRow(t, round, MarkEvent::CommandDone) == tagRow + 1);
+        }
+    }
+    // The last prompt survived the spill and keeps its mark.
+    CHECK(rowOfText(t, "P3>") >= 0);
+    CHECK(markRow(t, 2, MarkEvent::PromptStart) == rowOfText(t, "P3>"));
+}
+
+void testCommandMarksHistoryEviction() {
+    // A 200-byte budget keeps a single short line (see testScrollbackByteLimit),
+    // so every round evicts the previous rounds' lines and their marks.
+    Engine t;
+    CHECK(t.init(10, 3, 200));
+
+    for (int round = 0; round < 6; ++round) {
+        feedCommandRound(t, "c" + std::to_string(round) + ">",
+                         "x" + std::to_string(round) + "x", round);
+        t.feed("\r\n");
+
+        // Marks stay ascending and inside the buffer.
+        const std::span<const CommandMark> marks = t.engine.commandMarks();
+        CHECK(!marks.empty());
+        int previous = -1;
+        for (const CommandMark& mark : marks) {
+            CHECK(mark.row >= 0);
+            CHECK(mark.row >= previous);
+            previous = mark.row;
+        }
+
+        // A marks and their prompt text live and die together: every
+        // searchable prompt has an A mark on its row, and every A mark sits
+        // on a searchable prompt's row.
+        std::vector<int> anchorRows;
+        for (const CommandMark& mark : marks) {
+            if (mark.event == MarkEvent::PromptStart) {
+                anchorRows.push_back(mark.row);
+            }
+        }
+        int searchable = 0;
+        for (int earlier = 0; earlier <= round; ++earlier) {
+            const std::string prompt = "c" + std::to_string(earlier) + ">";
+            const int promptRow = rowOfText(t, prompt);
+            if (promptRow < 0) continue;
+            ++searchable;
+            bool anchored = false;
+            for (int row : anchorRows) anchored = anchored || row == promptRow;
+            CHECK(anchored);
+        }
+        CHECK(anchorRows.size() == static_cast<size_t>(searchable));
+    }
+
+    // The oldest rounds must actually have been dropped, not merely shifted:
+    // not every round can still have its A mark.
+    const std::span<const CommandMark> marks = t.engine.commandMarks();
+    size_t anchorCount = 0;
+    for (const CommandMark& mark : marks) {
+        if (mark.event == MarkEvent::PromptStart) ++anchorCount;
+    }
+    CHECK(anchorCount < 6);
+    // The newest round's prompt is always the last A mark.
+    const int newestPrompt = rowOfText(t, "c5>");
+    CHECK(newestPrompt >= 0);
+    CHECK(marks.back().event == MarkEvent::CommandDone);
+    int lastAnchor = -1;
+    for (const CommandMark& mark : marks) {
+        if (mark.event == MarkEvent::PromptStart) lastAnchor = mark.row;
+    }
+    CHECK(lastAnchor == newestPrompt);
+
+    // Dropping the whole scrollback budget keeps grid marks (re-anchored to
+    // the live rows) and drops the rest.
+    t.engine.setScrollbackLimit(0);
+    CHECK(t.engine.historyLines() == 0);
+    for (const CommandMark& mark : t.engine.commandMarks()) {
+        CHECK(mark.row >= 0);
+        CHECK(mark.row < t.engine.rows());
+    }
+}
+
+void testCommandMarksAltScreen() {
+    Engine t;
+    CHECK(t.init(20, 4));
+    feedCommandRound(t, "P>", "out", 5);
+    const size_t primaryMarks = t.engine.commandMarks().size();
+    CHECK(primaryMarks == 4);
+    CHECK(markRow(t, 0, MarkEvent::PromptStart) == 0);
+
+    // Marks recorded on the alternate screen anchor to the same absolute-row
+    // space (history lines + alt-grid row); the alt grid never pushes
+    // history, so nothing drifts while it produces output.
+    t.feed("\x1b[?1049h");
+    CHECK(t.engine.modes().altScreen);
+    const int base = t.engine.historyLines();
+    const int rowAtA = t.engine.cursor().y;
+    t.feed("\x1b]133;A\x07vim\x1b]133;B\x07\x1b]133;C\x07");
+    t.feed("\r\n\r\n\r\n");
+    const int rowAtD = t.engine.cursor().y;
+    t.feed(osc133D(9));
+    CHECK(t.engine.historyLines() == base);
+    CHECK(markRow(t, 1, MarkEvent::PromptStart) == base + rowAtA);
+    CHECK(markRow(t, 1, MarkEvent::CommandDone) == base + rowAtD);
+    CHECK(markExit(t, 1) == 9);
+
+    // Resizing on the alt screen leaves the recorded anchors alone: the
+    // primary reflow is not tracked while the alt grid owns the display.
+    t.engine.resize(30, 4);
+    CHECK(markRow(t, 1, MarkEvent::PromptStart) == base + rowAtA);
+    CHECK(markRow(t, 0, MarkEvent::PromptStart) == 0);
+
+    // Leaving the alt screen restores the primary buffer and its marks.
+    t.feed("\x1b[?1049l");
+    CHECK(!t.engine.modes().altScreen);
+    CHECK(rowOfText(t, "P>") == 0);
+    CHECK(markRow(t, 0, MarkEvent::PromptStart) == 0);
+    CHECK(markRow(t, 0, MarkEvent::CommandDone) == 2);
+    CHECK(t.engine.commandMarks().size() == primaryMarks + 4);
+}
+
+void testCommandMarksClearScrollback() {
+    Engine t;
+    CHECK(t.init(20, 2));
+    feedCommandRound(t, "P>", "out", 3);
+    CHECK(t.engine.historyLines() == 1);
+    CHECK(markRow(t, 0, MarkEvent::PromptStart) == 0);
+    CHECK(markRow(t, 0, MarkEvent::CommandDone) == 2);
+
+    // CSI 3J erases the saved lines: history marks go with them, and the
+    // grid mark (D) re-anchors onto the live rows.
+    t.feed("\x1b[3J");
+    CHECK(t.engine.historyLines() == 0);
+    CHECK(markRow(t, 0, MarkEvent::PromptStart) == -1);
+    checkSingleMark(t, MarkEvent::CommandDone, 1, 3);
+}
+
+void testCommandMarksMalformed() {
+    Engine t;
+    CHECK(t.init(20, 4));
+
+    // Unknown final letter, unknown command, an OSC with no command number,
+    // and a bare 133 with an empty payload produce nothing.
+    t.feed("\x1b]133;E\x07");
+    t.feed("\x1b]533;A\x07");
+    t.feed("\x1b];A\x07");
+    t.feed("\x1b]133\x07");
+    t.feed("\x1b]133;\x07");
+    CHECK(t.engine.commandMarks().empty());
+
+    // A truncated D (no terminator) must not leak into the next sequence:
+    // aborting the string with CAN discards the pending payload, and the
+    // following A is the only mark.
+    t.feed("\x1b]133;D;12");
+    t.feed("junk that never closes the OSC");
+    t.feed("\x18");
+    t.feed("\x1b]133;A\x07prompt\x07");
+    CHECK(t.engine.commandMarks().size() == 1);
+    CHECK(markRow(t, 0, MarkEvent::PromptStart) == 0);
+
+    // A truncated payload followed by a fresh 133 sequence records nothing
+    // at all: libvterm swallows the introducer while a string is still open.
+    // No crash, no fabricated mark.
+    t.feed("\x1b]133;D;99");
+    t.feed("more unclosed junk");
+    t.feed("\x1b]133;A\x07");
+    CHECK(t.engine.commandMarks().size() == 1);
+
+    // Garbage exit codes: non-digit fields and negatives are rejected; extra
+    // parameters after the code are ignored; a huge digit run saturates
+    // instead of overflowing.
+    t.feed("\x1b]133;D;abc\x07");
+    t.feed("\x1b]133;D;-1\x07");
+    t.feed("\x1b]133;D;12;34\x07");
+    CHECK(markCount(t, MarkEvent::CommandDone) == 1);
+    CHECK(markExit(t, 0) == 12);
+    std::string huge = "\x1b]133;D;";
+    huge.append(64, '9');
+    huge.push_back('\x07');
+    t.feed(huge);
+    CHECK(markCount(t, MarkEvent::CommandDone) == 2);
+    CHECK(markExit(t, 1) == std::numeric_limits<int>::max());
+
+    // A/B/C tolerate integration parameters (FinalTerm's cl=m style).
+    t.feed("\x1b]133;A;cl=m\x07");
+    CHECK(markCount(t, MarkEvent::PromptStart) == 2);
+
+    // A very long non-133 payload must not grow memory without bound or
+    // leak into the 133 parser.
+    std::string longTitle = "\x1b]2;";
+    longTitle.append(8192, 't');
+    longTitle.push_back('\x07');
+    t.feed(longTitle);
+    CHECK(t.engine.title().size() == 8192);
+    CHECK(t.engine.commandMarks().size() == 4);
+}
+
 }  // namespace
 
 int main() {
@@ -1052,6 +1448,12 @@ int main() {
     testGraphicsClearing();
     testGraphicsPartialEraseClears();
     testGraphicsPlacementCap();
+    testCommandMarksRecordEvents();
+    testCommandMarksResizeReflow();
+    testCommandMarksHistoryEviction();
+    testCommandMarksAltScreen();
+    testCommandMarksClearScrollback();
+    testCommandMarksMalformed();
 
     if (gFailures) {
         std::fprintf(stderr, "%d test(s) failed\n", gFailures);

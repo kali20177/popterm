@@ -6,6 +6,7 @@
 
 add_library(popterm_core STATIC
     Bench.cpp
+    CommandMark.cpp
     GridGeometry.cpp
     Hotkey.cpp
     Locale.cpp
