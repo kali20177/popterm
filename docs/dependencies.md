@@ -7,12 +7,45 @@ popterm 的目标是“单二进制 + 少量系统库”，所以依赖升级必
 | 依赖 | 版本 | 来源 | 说明 |
 |---|---|---|---|
 | SDL3 | ≥ 3.4 | 系统 / Homebrew / 发行版 | 窗口、渲染、IME、剪贴板 |
-| FreeType | 系统版本 | 系统 / Homebrew | 字形光栅化、彩色 emoji |
+| FreeType | ≥ 2.5.0 | 系统 / Homebrew | 字形光栅化、彩色 emoji；`FT_LOAD_COLOR` / `FT_PIXEL_MODE_BGRA` 自 2.5 起 |
+| HarfBuzz | ≥ 2.6（**可选**） | 系统 / Homebrew | 字素簇整形；缺失时退回 FreeType 分层，构建与测试照常 |
 | Xlib | 系统版本（仅 Linux） | 系统 | 全局热键 |
 | libvterm | **0.3.3** | vendored `third_party/libvterm` | 解析器 + 参考 screen；`VTERM_VERSION_*` 在 `include/vterm.h` |
 | Dear ImGui | **v1.93.0** | FetchContent，Gitee 镜像 `kali_mufasa/imgui` | 仅设置面板；离线用 `-DFETCHCONTENT_SOURCE_DIR_IMGUI=...` |
 | CMake | ≥ 3.24 | 系统 | C++23 + FetchContent |
 | 编译器 | GCC 12+ / Clang 16+ / AppleClang 15+ | 系统 | `std::expected`、`std::jthread`、`std::string::contains` |
+
+## 配置期强制检查
+
+版本下限不是只写在文档里：`cmake` 配置阶段会校验，缺失或过旧直接 `FATAL_ERROR`，并打印平台安装提示（macOS 用 brew，Debian/Ubuntu 用 apt 或源码构建）。修改版本时 `README.md`、本文件与 `CMakeLists.txt` 三处必须同步。
+
+| 依赖 | 下限 | 检查位置 / 方式 |
+|---|---|---|
+| SDL3 | 3.4 | `CMakeLists.txt`：`pkg_check_modules(SDL3 ... "sdl3>=3.4")` |
+| FreeType | 2.5.0 | `CMakeLists.txt`：`pkg_check_modules(FREETYPE ... "freetype2>=2.5.0")`，并解析 `freetype/freetype.h` 的 `FREETYPE_MAJOR/MINOR/PATCH`。upstream/Homebrew 的 `freetype2.pc` 版本是 libtool 版本（2.15.0 报 26.7.20），单靠 pkg-config 无法拒绝 2.4，所以两者都查 |
+| libvterm | 0.3.x | `CMakeLists.txt`：解析 vendored `third_party/libvterm/include/vterm.h` 的 `VTERM_VERSION_MAJOR/MINOR/PATCH` |
+| Dear ImGui | 1.93.0 | `CMakeLists.txt`：FetchContent 后解析 `${imgui_SOURCE_DIR}/imgui.h` 的 `IMGUI_VERSION_NUM >= 19300`，离线 `-DFETCHCONTENT_SOURCE_DIR_IMGUI` 同样受检 |
+| CMake | 3.24 | `cmake_minimum_required(VERSION 3.24)` |
+| 编译器 | GCC 12+ / Clang 16+ / AppleClang 15+ | `CMakeLists.txt` 顶部比较 `CMAKE_CXX_COMPILER_ID` / `CMAKE_CXX_COMPILER_VERSION` |
+
+可选探测不进入上表：Linux 上的 `dbus-1` 只影响托盘（`pkg_check_modules(DBUS QUIET
+IMPORTED_TARGET dbus-1)`），找到与否都继续 configure；`tests/test_platform.cpp` 不依赖
+D-Bus，平台测试在没有会话总线的环境里照常运行。
+
+HarfBuzz 同样只是可选探测，不影响 configure 结果：`pkg_check_modules(HARFBUZZ QUIET
+IMPORTED_TARGET "harfbuzz>=2.6")` 找到时链接 `PkgConfig::HARFBUZZ` 并定义
+`POPTERM_HAVE_HARFBUZZ=1`，`FontProvider::shapeCluster()` 用
+`hb_ft_font_create_referenced()` 复用 FreeType 的 face 对单个字素簇做整形；未找到时同一
+段代码返回 false，渲染器退回 FreeType 分层（基字按自身 bearing 绘制，零宽组合符叠加在
+同一格原点）。2.6.0 是 `hb_ft_font_create_referenced()` 首次出现的版本，因此是版本下限。
+`-DPOPTERM_WITH_HARFBUZZ=OFF` 可以在装了 HarfBuzz 的机器上强制构建回退路径；配置日志会
+打印当前走的是哪一条。`popterm_shaping_tests` 在两种构型下都运行，未编译整形路径时打印
+skip 而不是失败。
+
+Kitty/sixel 图形不新增任何依赖：`src/term/Graphics.cpp` 自带标准 base64 解码器和六
+sixel 解码器，只产出 RGBA8888；SDL 侧只使用现有的 `SDL_CreateTexture` /
+`SDL_UpdateTexture`。这也意味着依赖 libpng/libjpeg 才能解的数据被明确拒绝（kitty
+`f=100` PNG、文件/共享内存传输、zlib 压缩各记录一次日志后忽略），链接库表保持不变。
 
 ## 升级规则
 
@@ -31,14 +64,43 @@ popterm 的目标是“单二进制 + 少量系统库”，所以依赖升级必
 
 ### SDL3 / FreeType / Xlib
 
-1. 先改 README 的最低版本与构建说明，再改代码。
+1. 先改 README 的最低版本与构建说明，再改代码；同步更新 `CMakeLists.txt` 里 `pkg_check_modules` 的版本约束（配置期实际执行的是它）。
 2. 在 macOS（Homebrew）和 Linux（发行版包）各跑一次完整 ctest + 实机启动。
 3. 如果用到新的 SDL3 API，确认最低版本仍然满足；否则同步提高 README 和 CI 镜像版本。
+
+## 可选/未启用的平台依赖（Wayland 降级、Linux 托盘）
+
+当前构建**不强制**链接以下库；实现对应能力时通过 pkg-config 可选检测，
+缺失只会让对应的 `PlatformCapabilities` 位保持 false 或让后端退化为无操作，
+不会让 configure 失败：
+
+| 能力 | 需要的库 | 现状 |
+|---|---|---|
+| wlr-layer-shell 定位 | wayland-client + wlr-layer-shell 协议（`wayland-scanner` 生成头） | 未实现；`LinuxPlatform.cpp` 顶部保留 seam 注释 |
+| GlobalShortcuts portal | libdbus-1（`dbus-1`）或 GDBus | 未实现；`LinuxPlatform.cpp` 顶部保留 seam 注释 |
+| Linux 托盘（StatusNotifierItem + DBusMenu） | libdbus-1（`dbus-1`），开发包 `libdbus-1-dev` | 已实现：`CMakeLists.txt` 用 `pkg_check_modules(DBUS QUIET IMPORTED_TARGET dbus-1)` 探测；找到时链接 `PkgConfig::DBUS` 并定义 `POPTERM_HAVE_DBUS=1`，`LinuxTray.cpp` 编译 SNI 后端；未找到时同一文件编译为无操作后端，日志提示一次，`capabilities().tray=false`。**不是必需依赖**，不安装 DBus 开发包也能正常构建和运行 |
+| XWayland 兜底 | 无新增（SDL3 的 x11 后端 + 现有 Xlib） | 已实现：`POPTERM_XWAYLAND=1` 在 `SDL_Init` 前强制 `SDL_HINT_VIDEO_DRIVER=x11` |
+
+Linux 托盘实现使用会话总线上的
+`org.kde.StatusNotifierItem`（对象路径 `/StatusNotifierItem`）、
+`com.canonical.dbusmenu`（`/MenuBar`）和
+`org.kde.StatusNotifierWatcher`（`RegisterStatusNotifierItem`）。没有 SNI 宿主
+（例如未安装 AppIndicator 扩展的 GNOME）时注册失败只记一条 warning，托盘图标不显示，
+热键与 `popterm --toggle` 不受影响。当前未实现的部分见 `LinuxTray.cpp` 的
+`TODO(linux-tray)`（Attention/Overlay 图标 pixmap、`LayoutUpdated` 等
+DBusMenu 信号、watcher 重启后的重新注册）。
+
+打包提示：`packaging/linux/build-deb.sh` 的默认 `Depends` 不包含 dbus
+（未启用托盘的构建不需要它）。若构建机装了 `libdbus-1-dev`、二进制因此链接了
+`libdbus-1.so`，Debian 系发行版上应在 `POPTERM_DEB_DEPENDS` 里补上
+`libdbus-1-3`（或确认目标系统已安装）；不补只会让托盘在缺少该库的系统上不可用，
+不影响其他功能。macOS 构建不涉及该依赖。
 
 ## 升级检查清单
 
 - [ ] `cmake --build build` 与 `cmake --build build-asan`
-- [ ] `ctest --test-dir build` 与 `ctest --test-dir build-asan`（12/12）
+- [ ] `ctest --test-dir build` 与 `ctest --test-dir build-asan`（27/27，含
+      `popterm_shaping_tests`；有/无 HarfBuzz 两种构型都要跑）
 - [ ] `./build/popterm_bench_pty` 无失败、无残留进程
 - [ ] 实机 `--restart` 后能弹出并退出（`--quit`）
 - [ ] 更新本文件的版本表
@@ -47,4 +109,3 @@ popterm 的目标是“单二进制 + 少量系统库”，所以依赖升级必
 ## 待补
 
 - CI 矩阵（macOS + Debian 12 + Ubuntu 22.04 with g++-12），目前没有 `.github/` 或 CI 配置。
-- `pkg_check_modules` 目前没有写最低版本约束（README 有，CMake 没有）；后续可以把 SDL3 ≥ 3.4 写进 `pkg_check_modules`。

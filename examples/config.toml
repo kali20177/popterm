@@ -1,5 +1,8 @@
 # Local test configuration for popterm.
 [app]
+# Schema version written by popterm. Missing/older files are backed up to
+# config.toml.bak and migrated on first load; do not edit by hand.
+config_version = 1
 prewarm = true
 hide_on_focus_loss = false
 # false: an exited shell only hides the popup; the resident process (and the
@@ -52,6 +55,8 @@ paste = "super+v"
 # Opens the settings panel (also available from the right-click menu and
 # `popterm --settings`).
 settings = "super+comma"
+# In-terminal search over the scrollback and the live screen.
+search = "super+f"           # Linux: ctrl+shift+f
 # Tabs: "+" and the tab strip are clickable; these are the keyboard paths.
 new_tab = "super+t"          # Linux: ctrl+shift+t
 close_tab = "super+w"        # Linux: ctrl+shift+w

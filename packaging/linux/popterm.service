@@ -1,0 +1,22 @@
+[Unit]
+Description=popterm pop-up terminal
+Documentation=file:///usr/share/doc/popterm/README.md
+PartOf=graphical-session.target
+After=graphical-session.target
+# A display-less session (or a missing session environment) must not spin
+# forever: five failures in 30 seconds stop the unit until the next login.
+StartLimitIntervalSec=30
+StartLimitBurst=5
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/popterm
+Restart=on-failure
+RestartSec=2
+# A second instance exits cleanly after reporting the existing socket; the
+# unit therefore only restarts on real failures. POPTERM_LOG=1 keeps warnings
+# and errors visible in the journal without debug noise.
+Environment=POPTERM_LOG=1
+
+[Install]
+WantedBy=graphical-session.target

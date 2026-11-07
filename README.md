@@ -24,10 +24,38 @@ Working:
   `SDL_RenderGeometry` call per frame
 - byte-limited scrollback with a sticky viewport, wheel/keyboard scrolling and
   alternate scroll (wheel → Up/Down) in full-screen applications
+- scrollback scrollbar: a slim overlay on the grid's right edge appears
+  whenever history exists. Drag the thumb or click the track to jump through
+  the scrollback; the wheel and keyboard keep their old behaviour. It is
+  hidden in the alternate screen and during the show/hide animation, and the
+  search panel stays to its left
 - selection: drag, double-click word, triple-click line, highlight overlay and
   copy/paste through the system clipboard
+- in-terminal search (`Cmd+F` / `Ctrl+Shift+F`): scans scrollback and the live
+  screen, highlights every match with a stronger tint on the current one, shows
+  an `n/m` counter in a top-right panel, and cycles matches with
+  `Enter`/`Shift+Enter` (Escape closes). Matching is single-row and
+  ASCII-case-insensitive; non-ASCII text compares exactly
+- URL hover and open: the link under the pointer is underlined (with a
+  pointing-hand cursor), and `Cmd+click` on macOS / `Ctrl+click` on Linux
+  opens `http://`, `https://`, `ftp://`, `file://` and bare `www.` addresses
+  (the bare form gets `https://` when opened). Trailing sentence punctuation
+  and unbalanced closing brackets are trimmed, leading `(`/`[`/`<`/`"` are
+  ignored, schemes are case-insensitive, and wide CJK neighbours keep the
+  highlighted columns aligned. The modified click is consumed by the popup, so
+  it starts no selection and is not forwarded to a mouse-reporting
+  application; a plain click still selects
 - font fallback chain: CJK/symbols from platform fonts, colour emoji (Apple
   Color Emoji / Noto Color Emoji) rasterised into the same RGBA atlas
+- grapheme clusters: libvterm stores a base codepoint plus its combining marks
+  (and a ZWJ) in one cell, and the renderer paints them as one cluster.
+  HarfBuzz shapes the cluster when it is installed (optional, detected with
+  `pkg-config`; `-DPOPTERM_WITH_HARFBUZZ=OFF` builds the fallback), so marks
+  are positioned from the font's GPOS data; without HarfBuzz the base is drawn
+  with its own bearings and each zero-width mark is layered on the cell origin.
+  Shaping is per cell: Arabic/Indic joining across cells, bidi reordering and
+  cross-cell ZWJ ligatures are not implemented. Copying keeps the marks with
+  their base codepoint
 - real bold/italic faces where the family provides them — collection faces
   (Menlo.ttc ships Regular/Bold/Italic/BoldItalic) *and* sibling files
   (`DejaVuSansMono-Bold.ttf`, `Arial Narrow Bold.ttf`). Synthetic embolden is
@@ -51,45 +79,70 @@ Working:
 - rounded corners and a drop shadow (macOS), configurable default cursor
   style/blink and visual/audible/off bell
 - window title from OSC 0/2; DECSCUSR still overrides the configured cursor
+- inline graphics decoded by the terminal core without an image library: kitty
+  raw RGB/RGBA (`f=24`/`f=32`) direct transmissions, transmit-and-display,
+  chunked base64 (`m=1`/`m=0`) and delete-by-id/all; sixel with palettes,
+  repeats, raster attributes and a transparent background. Images are drawn in
+  the grid on an SDL texture (z-ordered) and stay above the text but below the
+  menu
 - thin tab strip with one shell per tab: `+` to open, `×` to close, click to
   switch, and a gear icon at the far right that opens the settings panel. A
   configured strip height is promoted to at least 20 px so the icons and close
   crosses stay inside and clickable; the `+` hides when the window is too
   narrow to hold it beside the gear, and labels elide without running into the
-  close reserve
+  close reserve. A row wider than the strip scrolls horizontally with the
+  wheel instead of squeezing every tab into a sliver; the fixed gear/plus stay
+  in place and the active tab is scrolled into view
 - settings UI in English or Chinese (`[app] language`, follows the OS by
   default) with a merged CJK font; whole-window opacity slider
 - named themes with complete 16-colour ANSI palettes; Alacritty colour blocks
   paste directly into the config, and `--import-theme` converts Windows
   Terminal JSON / iTerm2 `.itermcolors`
 - TOML config, reloaded with `--reload` or the IPC command (no file watcher yet)
+- packaging scripts: `packaging/macos/package.sh` builds an ad-hoc or
+  Developer ID signed `.dmg` (notarization when `POPTERM_NOTARY_PROFILE` is
+  set); `packaging/linux/build-deb.sh` stages a `.deb` with a desktop entry and
+  a systemd user unit
+- menu-bar tray: macOS shows an `NSStatusItem` labelled `popterm` with
+  Show/Hide, Settings and Quit; Linux uses a `StatusNotifierItem`
+  (`org.kde.StatusNotifierItem` + `com.canonical.dbusmenu`) when `dbus-1` is
+  found at configure time. Without libdbus-1 the Linux tray is a documented
+  no-op (`capabilities().tray = false`) and the hotkey/IPC path is unchanged
 
-Not yet implemented (next milestones): HarfBuzz shaping and grapheme clusters
-(ZWJ emoji/combining marks render as separate cells), configurable fallback
-fonts, kitty/sixel, Wayland `layer-shell` placement, tray icon, `.deb`/`.dmg`
-packaging.
+Not yet implemented (next milestones): cross-line
+search, run-level shaping (Arabic/Indic joining across cells, bidi),
+configurable fallback fonts, the full kitty graphics protocol (PNG/file
+transmission, zlib, animation) and the kitty keyboard protocol, Wayland
+`layer-shell` placement, the GlobalShortcuts portal, signed/notarized release
+artifacts and an apt repository (the packaging scripts exist, but release
+credentials/infrastructure do not), Sparkle auto-update.
 
 ## Terminal controls
 
 | input | action (default binding, all rebindable in `[keys]`) |
 |---|---|
 | wheel | scroll history; in the alternate screen without mouse reporting, sends Up/Down |
+| drag the scrollbar / click its track | jump through scrollback (visible only while history exists and not in the alternate screen) |
 | `Ctrl+Shift+Up` / `Ctrl+Shift+Down` | scroll one line (`scroll_up` / `scroll_down`) |
 | `Shift+PageUp` / `Shift+PageDown` | scroll one page (`page_up` / `page_down`) |
 | `Ctrl+Shift+Home` / `Ctrl+Shift+End` | oldest history / live screen (`scroll_top` / `scroll_bottom`) |
+| `Cmd+F` / `Ctrl+Shift+F` | search scrollback and the live screen (`search`); Enter/Shift+Enter next/previous, Escape or the same chord closes |
 | drag, double-click, triple-click | select range, word, line |
+| `Cmd+click` / `Ctrl+click` | open the URL under the pointer (http, https, ftp, file, bare www.); a plain click still selects and Shift keeps the old routing |
 | `Cmd+C` / `Ctrl+Shift+C` | copy the selection (`copy`) |
 | `Cmd+V` / `Ctrl+Shift+V` | paste (`paste`) |
 | right-click | context menu (Copy / Paste / Settings); Shift+right-click when a full-screen app owns the mouse |
 | `Cmd+,` / `Ctrl+,` | open the settings panel (`settings` binding) |
 | click a tab / `×` / `+` | switch, close, or open a tab (strip above the grid) |
+| wheel over the tab strip | scroll the tab row horizontally when it overflows |
 | `Cmd+T` / `Ctrl+Shift+T` | new tab (`new_tab`) |
 | `Cmd+W` / `Ctrl+Shift+W` | close the active tab (`close_tab`) |
 | `Ctrl+Tab` / `Ctrl+Shift+Tab` | next / previous tab (`next_tab` / `prev_tab`) |
 
 The defaults are `super+c` / `super+v` on macOS and `ctrl+shift+c` /
 `ctrl+shift+v` elsewhere. An empty binding string disables it. `settings`
-opens the settings panel (`super+comma` on macOS, `ctrl+comma` elsewhere).
+opens the settings panel (`super+comma` on macOS, `ctrl+comma` elsewhere), and
+`search` opens the search bar (`super+f` on macOS, `ctrl+shift+f` elsewhere).
 
 Any other keystroke returns the viewport to the live screen. `scrollback_bytes
 = 0` in `[term]` disables history.
@@ -124,6 +177,16 @@ builds, point CMake at a local checkout:
 
 ## Build
 
+Minimum versions are enforced at configure time: `sdl3>=3.4` and FreeType
+>= 2.5.0 through `pkg_check_modules`, plus the vendored libvterm 0.3.x and
+Dear ImGui >= 1.93.0 from their headers. A missing or too-old dependency fails
+`cmake` with a platform install hint instead of a compiler/linker error.
+
+HarfBuzz is optional (`harfbuzz>=2.6` through `pkg_check_modules`): found, it
+shapes each grapheme cluster as a unit; absent, the renderer layers combining
+marks with FreeType and the build is otherwise unchanged. `-DPOPTERM_WITH_HARFBUZZ=OFF`
+forces the fallback. The configure log states which path is active.
+
 macOS (Homebrew; Xcode 15+ / AppleClang 15+ for C++23):
 
 ```bash
@@ -133,8 +196,8 @@ cmake --build build
 ./build/popterm.app/Contents/MacOS/popterm --config examples/config.toml --show
 ```
 
-Linux (Debian/Ubuntu) needs SDL3 ≥ 3.4, FreeType, Xlib, CMake and a C++23
-compiler (GCC 12+ or Clang 16+). SDL3 is not packaged in Debian 12 / Ubuntu
+Linux (Debian/Ubuntu) needs SDL3 ≥ 3.4, FreeType ≥ 2.5.0, Xlib, CMake and a
+C++23 compiler (GCC 12+ or Clang 16+). SDL3 is not packaged in Debian 12 / Ubuntu
 22.04, so vendor or build it (the project is set up to link `sdl3` through
 pkg-config). Ubuntu 22.04's default GCC 11 is too old; install `g++-12` and
 point CMake at it:
@@ -145,6 +208,151 @@ cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=g++
 cmake --build build
 ./build/popterm --help
 ```
+
+## Packaging / 打包
+
+Both scripts live in `packaging/`, write to `dist/` (ignored by git), accept an
+existing build directory with `--no-build`, and never store credentials.
+`--help` lists every flag.
+
+### macOS (`dist/popterm-<version>-macos-<arch>.dmg`)
+
+```bash
+# Build Release in ./build if needed, then ad-hoc sign and create the dmg.
+packaging/macos/package.sh
+
+# Reuse an existing build directory (no rebuild).
+packaging/macos/package.sh --no-build --build-dir build-release
+
+# Developer ID signing + notarization (the keychain profile is created once).
+xcrun notarytool store-credentials popterm-notary   # interactive
+export POPTERM_CODESIGN_IDENTITY="Developer ID Application: Example (TEAMID1234)"
+export POPTERM_NOTARY_PROFILE=popterm-notary
+packaging/macos/package.sh
+```
+
+The script:
+
+- builds `popterm.app` through CMake/Ninja unless `--no-build` is given;
+- copies the bundle into a staging tree next to an `/Applications` symlink and
+  signs it there (`codesign --force --options runtime --timestamp` for a
+  Developer ID; `codesign --force --deep --sign -` when
+  `POPTERM_CODESIGN_IDENTITY` is unset or `-`);
+- verifies the bundle with `codesign --verify --deep --strict`;
+- creates and verifies the compressed dmg with `hdiutil create` / `verify`;
+- submits the dmg with `xcrun notarytool submit --wait`, staples the ticket and
+  runs `spctl --assess` only when `POPTERM_NOTARY_PROFILE` is set; otherwise it
+  says so and leaves the artifact not notarized;
+- prints the final path and removes its temporary directory.
+
+The dmg contains `popterm.app` and an `/Applications` symlink. Install by
+dragging the app there (or `cp -R`); the bundle is `LSUIElement` (menu-bar
+agent, no Dock icon) and targets macOS 12+. `cmake --install build --prefix
+/Applications` also installs `popterm.app` at the prefix root.
+
+Rollback: keep the previous `popterm.app` (for example rename it to
+`popterm-previous.app` before copying the new one), restore it when needed, and
+run `popterm --restart`. `--restart` asks the running instance to exit and
+starts the current binary, so an old process never keeps executing replaced
+code.
+
+### Linux (`dist/popterm_<version>_<arch>.deb`)
+
+```bash
+sudo apt install dpkg-dev cmake ninja-build pkg-config libfreetype-dev libx11-dev
+packaging/linux/build-deb.sh
+
+# or reuse an existing build:
+packaging/linux/build-deb.sh --no-build --build-dir build-release
+
+sudo apt install ./dist/popterm_0.1.0_arm64.deb
+```
+
+The script stages a package root and calls `dpkg-deb --build
+--root-owner-group` (no fakeroot). It requires Linux and `dpkg-deb`; a missing
+tool aborts with a clear message. Package contents:
+
+| path | purpose |
+|---|---|
+| `/usr/bin/popterm` | binary |
+| `/usr/share/applications/popterm.desktop` | desktop entry (`Exec=popterm --toggle`, `NoDisplay=true`) for DE hotkey bindings |
+| `/usr/lib/systemd/user/popterm.service` | resident instance at graphical login |
+| `/usr/share/doc/popterm/` | README, `examples/config.toml`, license if present |
+| `/usr/share/icons/hicolor/.../apps/popterm.png` | only when an icon is found |
+
+Enable login start explicitly (the package does not enable user units for
+you):
+
+```bash
+systemctl --user daemon-reload
+systemctl --user enable --now popterm.service
+
+# XDG autostart alternative, if not using systemd:
+mkdir -p ~/.config/autostart
+cp /usr/share/applications/popterm.desktop ~/.config/autostart/
+```
+
+Then bind `/usr/bin/popterm --toggle` to a desktop shortcut (GNOME: Settings →
+Keyboard → Custom Shortcuts; see Usage above); the installed desktop entry is
+available where the desktop reads application entries.
+
+`Depends` is best-effort: `libc6 (>= 2.34)`, `libstdc++6 (>= 12)`,
+`libfreetype6`, `libsdl3-0 (>= 3.4)` and `libx11-6`. SDL3 is not packaged in
+Debian 12 or Ubuntu 22.04, so install a backport or ship a statically linked
+SDL3 build. Override the field with `POPTERM_DEB_DEPENDS` (and
+`POPTERM_DEB_RECOMMENDS`, `POPTERM_DEB_MAINTAINER`) when package names differ.
+The default maintainer is a placeholder — set it before distributing.
+
+Icons: the scripts install `packaging/linux/popterm.png` / `.svg` or
+`$POPTERM_ICON` when present and then add `Icon=popterm` to the desktop file;
+without an icon the key is omitted and the package still works.
+
+Rollback: keep the previous `.deb` (apt also keeps old versions in
+`/var/cache/apt/archives` until cleaned), install it explicitly with `sudo apt
+install ./popterm_<old-version>_<arch>.deb`, then run `popterm --restart`.
+With an apt repository configured, `sudo apt install popterm=<version>` does
+the same downgrade.
+
+#### apt repository sketch
+
+This is not a script; it is the shape a release host needs. `reprepro` and
+`aptly` both work. Sign the repository key once and serve the pool over HTTPS:
+
+```bash
+# One-time, on the release host:
+reprepro -b /srv/apt/popterm init stable
+gpg --full-generate-key       # repository signing key, then export it
+
+# Each release:
+reprepro -b /srv/apt/popterm includedeb stable dist/popterm_0.1.0_arm64.deb
+reprepro -b /srv/apt/popterm export stable
+# Publish /srv/apt/popterm over HTTPS (nginx/S3/rsync). Clients then add:
+#   deb [signed-by=/usr/share/keyrings/popterm.gpg] https://apt.example.invalid/popterm stable main
+
+# aptly alternative:
+#   aptly repo create -distribution=stable -component=main popterm
+#   aptly repo add popterm dist/popterm_0.1.0_arm64.deb
+#   aptly publish repo -gpg-key=<key-id> popterm
+```
+
+Signed `Release`/`InRelease` metadata, a hosted keyring and the credentials to
+sign at all are release infrastructure, not part of this repository.
+
+### Auto-update (Sparkle, optional, not integrated)
+
+popterm does not link [Sparkle](https://sparkle-project.org/) and ships no
+appcast. Adding it later requires:
+
+- an HTTPS appcast feed plus `SUFeedURL` and `SUPublicEDKey` in
+  `packaging/macos/Info.plist.in` (release builds only);
+- Developer ID signed and notarized releases, with every update archive signed
+  by Sparkle's EdDSA key (`generate_appcast`);
+- `Sparkle.framework` embedded and signed/notarized together with the app;
+- never pointing unsigned or ad-hoc development builds at the feed and never
+  enabling automatic updates in them.
+
+Linux updates are expected to come from the apt repository (or the user's
+package manager); no self-updater is planned.
 
 ## Usage
 
@@ -164,11 +372,40 @@ rebuilding (it asks the old process to exit and starts the current binary).
 Only one resident process can run — a second plain launch logs
 `another popterm instance is running` and exits instead of stealing the socket.
 
-On Wayland there is no global-hotkey protocol. `popterm` logs a hint and you
-bind `popterm --toggle` in the desktop's custom shortcut settings (GNOME:
-Settings → Keyboard → Custom Shortcuts). On X11 the app grabs the hotkey
-itself with `XGrabKey`; on macOS it uses Carbon `RegisterEventHotKey`
-(no Accessibility permission required).
+On X11 the app grabs the hotkey itself with `XGrabKey`; on macOS it uses Carbon
+`RegisterEventHotKey` (no Accessibility permission required).
+
+### Wayland (Linux)
+
+Wayland has no core global-hotkey protocol, and a regular toplevel cannot place
+itself; under plain Wayland the compositor decides where the window goes and
+the animated drop-down/slide placements degrade to that behaviour. `popterm`
+detects the SDL video driver at startup and prints the active capabilities.
+The supported degradation order is:
+
+1. **wlr-layer-shell placement** (planned, not implemented): compositors such
+   as KDE Plasma, Sway and Hyprland could place an overlay surface; GNOME
+   Mutter does not support it.
+2. **GlobalShortcuts portal** (planned, not implemented): D-Bus
+   `org.freedesktop.portal.GlobalShortcuts`; availability varies with the
+   desktop version.
+3. **Desktop shortcut + IPC** (always works): bind `popterm --toggle` in the
+   desktop's custom shortcut settings (GNOME: Settings → Keyboard → Custom
+   Shortcuts).
+4. **XWayland fallback** (opt-in):
+
+   ```bash
+   POPTERM_XWAYLAND=1 popterm
+   ```
+
+   Set before startup, this forces `SDL_HINT_VIDEO_DRIVER=x11` (XWayland),
+   restoring native placement and `XGrabKey` hotkeys. The trade-off is that IME
+   falls back from Wayland text-input-v3 to XIM. The variable is ignored on
+   platforms other than Linux and only affects a newly started resident; use
+   `POPTERM_XWAYLAND=1 popterm --restart` to replace a running instance.
+
+Under plain Wayland the startup log contains one actionable line naming these
+fallbacks; with the fallback active it logs the selected X11 driver instead.
 
 ## Configuration
 
@@ -192,7 +429,7 @@ Animation knobs (`[window]`):
 
 Adding a placement is a two-step change in `src/core/Transition.h`
 (`PlacementMode` + the target/hidden-state switches); the state machine in
-`src/app/WindowController.cpp` needs no changes.
+`src/app/PresentationController.cpp` and the SDL adapter need no changes.
 
 Other keys:
 
@@ -210,7 +447,7 @@ Other keys:
 | `[term] cursor_blink` | `true`/`false` | blink the cursor |
 | `[term] bell` | `visual`/`audible`/`off` | BEL handling |
 | `[keys] hotkey` | combo | global show/hide hotkey |
-| `[keys] scroll_up`, `scroll_down`, `page_up`, `page_down`, `scroll_top`, `scroll_bottom`, `copy`, `paste`, `new_tab`, `close_tab`, `next_tab`, `prev_tab` | combo or `""` | terminal bindings (empty disables) |
+| `[keys] scroll_up`, `scroll_down`, `page_up`, `page_down`, `scroll_top`, `scroll_bottom`, `copy`, `paste`, `search`, `new_tab`, `close_tab`, `next_tab`, `prev_tab` | combo or `""` | terminal bindings (empty disables) |
 | `[tabs] show` | `true`/`false` | show the tab strip (its right edge holds the settings gear) |
 | `[tabs] height` | 0..200 | strip height in points; 0 fits the font's line height |
 | `[font] path` | file path | explicit font file; required for Nerd Font icons |
@@ -255,7 +492,9 @@ palette = [
 ```
 
 A malformed key is skipped and logged; the rest of the file still applies.
-More than 256 palette entries is warned about and truncated to 256.
+The user-editable palette is the 16 ANSI colours: entries after the 16th are
+ignored with a log warning, never saved, and never stored in the 256-colour
+resolution slots.
 
 **Paste an Alacritty theme directly.** Blocks from the `alacritty-theme`
 collection work unchanged:
@@ -305,10 +544,18 @@ popterm --import-theme ~/Downloads/settings.json --scheme "One Half Dark"
 ```
 
 This patches `[theme]` in place (comments, inline comments, CRLF line endings
-and unknown keys preserved) and sends `reload` to a running instance. The
-message names the patched config file; a resident only reloads it when it was
-started with the same `--config` (or `POPTERM_CONFIG`). `--import-theme`
-without a non-empty path is a usage error (exit 2).
+and unknown keys preserved). The import itself succeeds even without a running
+instance; if one is listening, the follow-up `reload` uses the same `hello`
+protocol handshake as `--reload`, so a daemon that speaks another protocol is
+reported with its protocol number and must be restarted with `popterm
+--restart` rather than being sent a command it could misread. Since protocol 2
+the handshake also reports the config file the resident actually loaded. When
+that file differs from the one just patched, the import skips the pointless
+`reload`: the message names both paths and suggests
+`popterm --restart --config <patched-file>`, or patching the resident's file
+instead. A daemon from before protocol 2 cannot report its config file and
+must be restarted once. `--import-theme` without a non-empty path is a usage
+error (exit 2).
 
 ### Default font
 
@@ -353,9 +600,30 @@ CJK and colour-emoji fallback keep working with a Nerd Font as the primary.
 Glyphs are allowed a small overhang (Powerline separators are 1px wider and a
 few pixels taller than the cell) so tiled bars stay seamless.
 
-Setting `POPTERM_BENCH=1` in the environment makes the app log stage timings
-(config, SDL init, window/renderer, fonts, PTY) plus show-to-first-frame and
-show-to-fully-visible latency.
+`POPTERM_BENCH=1` makes the app log stage timings (process entry, config
+sub-stages, PTY, SDL init, window/renderer, fonts, engine, IPC/hotkey, tray
+setup) plus shell-prompt and show-to-first-frame / fully-visible latency.
+It also logs `process -> first frame`, measured from the top of `main()`.
+`tools/bench-startup.sh` runs the app N times in an isolated `TMPDIR`
+(temporary config copy, IPC `--quit` after each run) and prints min/median/max
+per stage:
+
+```bash
+tools/bench-startup.sh --runs 5
+tools/bench-startup.sh --warmup 1 --runs 10 --binary build/popterm.app
+tools/bench-startup.sh --warmup 1 --runs 5 --budget-ms 200
+tools/bench-startup.sh --fast-prompt --warmup 1 --runs 5
+```
+
+`--budget-ms <n>` is the performance guardrail: after the measured runs the
+script exits non-zero with a clear line when the median `process -> first
+frame` exceeds `n` ms (it falls back to the `App::run` first frame on binaries
+that do not log the process-entry value). No budget is applied unless the flag
+is passed. `--fast-prompt` rewrites the copied config to `shell = "/bin/sh"`
+to show the app-init-bound floor; the default profile is shell-rc-bound.
+
+See [`docs/cold-start.md`](docs/cold-start.md) for the current baseline on
+this machine, the stage meanings, and the tray / prompt-wait changes.
 
 ## Layout
 
@@ -364,8 +632,8 @@ src/core      value types, transition math, logging, hotkey parsing, theme prese
 src/term      libvterm wrapper, PTY, I/O thread
 src/render    FreeType glyphs, atlas, SDL geometry batching
 src/app       app shell, window controller/animations, config, IPC
-src/ui        Dear ImGui settings panel (lazily initialised), tab strip layout
-src/platform  macOS (Carbon/AppKit) and Linux (X11/portal) shims
+src/ui        Dear ImGui settings panel (lazily initialised)
+src/platform  macOS (Carbon/AppKit + NSStatusItem tray) and Linux (X11 + Wayland startup hints + optional SNI tray) shims
 ```
 
 ## Measured on macOS (Release, arm64)
@@ -375,15 +643,21 @@ src/platform  macOS (Carbon/AppKit) and Linux (X11/portal) shims
 | binary | ~1.4 MB (SDL3/FreeType dynamic; ImGui is statically linked) |
 | physical footprint | ~23 MB idle before the settings panel is ever opened; ~27 MB with a full 8 MB scrollback and fallback fonts; while the panel is open it adds the ~25 MB ImGui CJK atlas, which is released again when the panel closes |
 | threads | 3 (main + I/O + child reaper) |
-| cold start (`POPTERM_BENCH`, warm caches) | ~140–160 ms to first frame: SDL init ~85–105 ms, window+renderer ~22–32 ms, PTY+fonts+engine ~5–8 ms |
-| SDL floor (same machine, blank window, no terminal) | ~95–120 ms |
+| cold start (`tools/bench-startup.sh`, warm caches, default config) | 5-run median **165.1 ms** process entry to first frame (164.2–167.5 ms; **165.0 ms** from `App::run`): init path ~94 ms (`SDL_Init` ~57 ms, window+renderer ~20 ms, PTY ~10 ms, config+fonts+engine ~6 ms), then the prewarmed zsh prompt (~161 ms on this host). With an immediate prompt (`--fast-prompt`) the floor is ~107 ms |
+| SDL init + window/renderer (same machine) | ~75 ms (`SDL_Init` ~55–57 ms, hidden window + renderer ~19 ms) |
 | wake-up latency | ~12–23 ms to first frame; "fully visible" ~235–245 ms including the 200 ms animation |
 | settings open (`--settings` or the gear) | ~55–60 ms extra for the ImGui context + font atlas (incl. CJK merge), paid on every open (the context is destroyed on close) |
 
-Cold start is essentially the SDL3/Cocoa floor: there is only ~5–10 ms of
-terminal-specific work left to remove. A very first launch after a rebuild also
-pays about 1 s of code-signature validation (`SDL_Init` alone shows ~740 ms),
-so benchmark warm-cache runs, not the first one.
+Cold start is dominated by SDL3/Cocoa: the app's own init path is ~94 ms and
+only ~12 ms of that is terminal work (PTY prewarm, font atlas, grid). On the
+default config the first frame then waits for the prewarmed shell's prompt
+(~161 ms here); the default profile is shell-rc-bound, and with an immediate
+prompt (`--fast-prompt`) the floor is ~107 ms. The tray (an `NSStatusItem`
+costs ~8 ms) is created after the first frame. A very first launch after a
+rebuild also pays about 1 s of code-signature validation (`SDL_Init` alone
+shows ~740 ms), so benchmark warm-cache runs, not the first one. The stage
+table, profiles and before/after numbers are in
+[`docs/cold-start.md`](docs/cold-start.md).
 
 ### PTY spawn and tab teardown
 
@@ -417,9 +691,11 @@ orders of magnitude:
   [single-instance docs](https://ghostty.org/docs/help/gtk-single-instance)).
 - **Alacritty / foot / st**: roughly 50–100 ms on Linux in several independent
   comparisons; Alacritty is usually the fastest mainstream terminal.
-- **popterm**: ~140–160 ms on macOS with SDL3, of which ~95–120 ms is the SDL
-  floor. It is ~2x Ghostty-macOS and several times faster than GTK Ghostty, but
-  it will not reach native-AppKit numbers without replacing SDL on macOS.
+- **popterm**: ~165 ms process entry to first frame on macOS arm64 with the
+  default zsh prompt (~107 ms with `--fast-prompt`, an immediate `/bin/sh`),
+  of which ~94 ms is app init including ~76 ms of SDL3/Cocoa. It is ~2x
+  Ghostty-macOS and several times faster than GTK Ghostty, but it will not
+  reach native-AppKit numbers without replacing SDL on macOS.
 
 For a resident hotkey terminal the number that matters is wake-up latency
 (~12–23 ms to first frame), which is already in the same class as the fastest
@@ -428,6 +704,19 @@ it warm; `prewarm = false` defers that cost to the first summon.
 
 ## Notes / known limitations
 
+- Wayland is detected at runtime (`SDL_GetCurrentVideoDriver()` plus
+  `WAYLAND_DISPLAY`). A plain Wayland toplevel reports
+  `nativePlacement=false`, `layerShell=false`, `globalShortcutsPortal=false` and
+  `hotkey=false`; `xdgActivation=true` because SDL3's Wayland backend uses
+  xdg-activation for `SDL_RaiseWindow`. X11 and XWayland report
+  `nativePlacement=true` and attempt `XGrabKey`. See "Wayland (Linux)" above for
+  the fallbacks; layer-shell and the portal are not implemented yet.
+- The tray is optional per build/platform. macOS always ships the NSStatusItem
+  (the bundle is `LSUIElement`, so the menu bar is its only presence). On Linux
+  the StatusNotifierItem compiles only when `pkg-config` finds `dbus-1`;
+  libdbus-1 is never a required dependency. A build without it logs one line
+  when the app first asks for the icon and reports `capabilities().tray=false`.
+  GNOME additionally needs an AppIndicator/SNI extension to show SNI items.
 - PTY creation uses a re-exec helper: `posix_spawn(self, "--pty-helper", ...)`
   starts a fresh process, that process calls `setsid()` and opens the slave,
   then `execve()`s the shell, so the pid stays valid and no `fork()` happens in
@@ -475,6 +764,17 @@ it warm; `prewarm = false` defers that cost to the first summon.
   clears `theme.file` so an external scheme cannot override it after reload;
   selecting Custom clears both `theme.name` and `theme.file` and keeps the
   current colours.
+- Kitty/sixel graphics are a deliberate v1 subset. Kitty: raw `f=24`/`f=32`
+  payloads, `a=t`/`a=T`, chunked `m=` transmissions and `a=d` deletes. Sixel:
+  `#n;2;r;g;b` palettes, repeats, raster attributes and transparent background.
+  PNG (`f=100`), file/shared-memory transmission (`t=f`/`t=t`/`t=s`), zlib
+  (`o=z`), animation frames, per-placement placement ids and the kitty keyboard
+  protocol are not implemented; each unsupported feature logs once. Placements
+  are anchored to live-screen cells when the payload is parsed and are cleared
+  by a full ED (CSI 2 J), RIS, an alternate-screen switch and a grid resize;
+  they do not follow scrollback and are hidden while the viewport is scrolled
+  up. Image data is capped at 8192x8192 and 64 MiB total, placements at 256
+  (oldest evicted), and the renderer's texture cache at 32 MiB / 64 textures.
 - Whole-window opacity uses the compositor's per-window alpha; text fades with
   the background. Background-only transparency is not implemented.
 - With `prewarm = true` (the default) the shell is spawned before SDL
@@ -491,13 +791,37 @@ it warm; `prewarm = false` defers that cost to the first summon.
 - Scrollback viewport, selection and copy/paste are covered by
   `popterm_term_tests` (`scrollback_bytes` byte accounting, soft-wrap joining,
   wide-cell preservation, sticky scrolling, alternate screen).
+- The scrollbar is covered by `popterm_scrollbar_tests` (thumb proportions and
+  the 16 px floor, offset 0 at the bottom / oldest at the top, track-click and
+  inverse mappings, zero history and degenerate tracks) and
+  `popterm_input_tests` (drag ownership, hover, release swallowed off-bar and
+  no forwarding to a mouse-reporting application).
+- In-terminal search is implemented in `ScreenView::search()`/`revealRow()` and
+  covered by `popterm_term_tests`: ASCII letters fold case, other codepoints
+  compare exactly, a match never spans a line break (including a soft wrap),
+  wide-cell right halves are skipped, and results are capped at 10,000. The
+  field opens with an empty query (the last query is not restored), takes
+  committed SDL text input only (IME preedit is not previewed in the bar), and
+  a click outside the panel closes it before the click reaches the grid.
 - Font fallback and colour emoji are covered by `popterm_font_tests`. The
   fallback chain is a platform default (Hiragino/Arial Unicode/Apple Color
   Emoji on macOS, Noto CJK/Noto Color Emoji on Linux); `FontSpec::fallbackPaths`
   is the extension point, but no config key exposes it yet.
-- Grapheme clusters are not shaped: libvterm gives one base codepoint per cell,
-  so combining marks and ZWJ emoji sequences render as separate cells until the
-  HarfBuzz/`ExtCell` work lands.
+- Grapheme clusters are shaped **per cell**: libvterm merges a base codepoint
+  with its combining marks (and a ZWJ) into one `VTermScreenCell`, the engine
+  exposes that sequence through `ScreenView::cellCluster()`, and the renderer
+  shapes it with HarfBuzz when the build has it, layering marks with FreeType
+  otherwise. Covered by `popterm_term_tests` (live cells, wide bases, ZWJ,
+  cache invalidation on feed/resize/scroll/alternate screen, scrollback
+  survival, copy fidelity), `popterm_shaping_tests` (cache-key distinctness,
+  glyph-index rasterisation, shaped vs layered paths) and
+  `popterm_painter_tests` (truncation never splits base from marks). What is
+  still missing: run-level shaping (Arabic/Indic joining across cells), bidi
+  reordering, and cross-cell ZWJ emoji ligatures — libvterm ends a cluster at
+  the first non-combining codepoint, so `👩‍💻` occupies two wide cells and each
+  cell is shaped on its own. Colour ZWJ sequences therefore depend on what the
+  font provides for the in-cell sequence. Search still matches the base
+  codepoint only.
 - The IME path (preedit overlay, candidate-window positioning, start/stop on
   focus) is implemented and the preedit overlay was verified from a rendered
   frame, but a real Input Method session was not driven end-to-end in this

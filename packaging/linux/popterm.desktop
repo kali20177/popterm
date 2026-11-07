@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=popterm
+GenericName=Pop-up Terminal
+Comment=Lightweight hotkey-driven pop-up terminal
+Exec=popterm --toggle
+Terminal=false
+NoDisplay=true
+StartupNotify=false
+Categories=System;TerminalEmulator;
+Keywords=terminal;shell;popup;hotkey;
