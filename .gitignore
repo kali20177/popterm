@@ -6,3 +6,4 @@ dist/
 *.a
 compile_commands.json
 .cache/
+.scratch/
