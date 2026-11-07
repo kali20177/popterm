@@ -1,7 +1,10 @@
 # 架构重构：所有权、错误与线程生命周期
 
-这份文档记录 popterm 的结构性重构方向。目标不是“多用几个 C++23 语法”，而是把三类反复出问题的地方
-变成**由类型和所有权保证**的规则：
+> 本文记录 2026 年 11 月的重构过程和结论，不是当前构建或运行手册。构建命令见根
+> `README.md`，性能数字见 `docs/performance.md`。
+
+这份文档记录 popterm 的结构性重构方向。目标是把三类反复出问题的地方变成
+**由类型和所有权保证**的规则，而不是多用几个 C++23 语法：
 
 1. **资源生命周期**：fd / 子进程 / 线程必须有唯一 owner，错误路径也不能泄漏。
 2. **失败传播**：失败是返回值的一部分，而不是一个容易被忽略的 `bool` + 出参。
@@ -25,7 +28,7 @@ C++23 只是实现这些规则的工具；选型以当前工具链（AppleClang 
 
 `std::move_only_function` 缺失是实测结论（Apple libc++ 未实现），因此不能把“回调改成 move-only”作为重构前提。
 
-## 三条不变量
+## 三条不变式
 
 ### 1. 一个 fd 只有一个 owner
 
@@ -147,7 +150,7 @@ public:
 App 不再直接拼 Pty + engine + io 注册，也不再保留 `Tab` 别名。`IoThread::addSession()` 返回
 `std::shared_ptr<Channel>`：channel 自带 `id()`（只用于日志/UI）和 `live()`，`removeSession(channel)`
 把它标记为 dead 并关闭 dup。队列里的 `Chunk`/`Exit` 持有 channel，`pump()` 丢弃 dead channel 的
-事件——即使数值 id 已被新会话复用，旧会话排队的字节也不会送给新 tab。原先 `Core` 里的全局
+事件。即使数值 id 已被新会话复用，旧会话排队的字节也不会送给新 tab。原先 `Core` 里的全局
 `removed` set 已删除；poll 快照保存 `{ChannelPtr, fd}`，`isLiveLocked` 按 channel 身份 + fd 校验。
 回调仍用 `std::function`（`std::move_only_function` 在 Apple libc++ 缺失），生命周期由 session
 拥有 engine 和 channel 句柄保证。
@@ -723,7 +726,7 @@ App 的 `loadConfigOrDefaults()` 在 Err 时记录 `config: <message>` 并回退
   future + 完成回调），属于下一阶段；当前只收紧上界，不改变同步调用模型。
 
 测试：`tests/test_pty.cpp` 的 `testSpawnBudgetDeadlineMath` 覆盖 deadline 已过、亚毫秒
-截断、以及“第二个 wait 只拿到剩余预算”的算术，并锁定预算在 100–400 ms 区间；
+截断、以及“第二个 wait 只拿到剩余预算”的算术，并锁定预算在 100-400 ms 区间；
 `testFailedExecLeavesNoChild` 额外断言一次 ready 之后 exec 失败的 spawn 在
 `2 × kSpawnBudgetMs` 内返回、错误文本仍是 `exec failed` 且不留下子进程（宽松上界，
 避免 ASan 下的调度抖动导致 flaky）。

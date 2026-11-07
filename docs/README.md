@@ -1,0 +1,16 @@
+# popterm documentation
+
+| document | kind | owns |
+|---|---|---|
+| [performance.md](performance.md) | reference | cold start, wake-up latency, PTY spawn and teardown, memory, terminal comparisons |
+| [limitations.md](limitations.md) | reference | unimplemented behaviour, platform caveats, paths not verified end-to-end |
+| [dependencies.md](dependencies.md) | reference and runbook | version floors, configure-time checks, upgrade checklist |
+| [upgrade-strategy.md](upgrade-strategy.md) | normative | app, config, theme, IPC and dependency upgrade rules |
+| [architecture-refactor.md](architecture-refactor.md) | historical | the 2026 refactor record, invariants and verification |
+| [跨平台弹出式终端-设计方案.md](跨平台弹出式终端-设计方案.md) | historical design | architecture baseline, trade-offs and interface sketches |
+
+Agent instructions live in [AGENTS.md](../AGENTS.md).
+
+Build, usage, configuration and packaging commands live in the root
+[README](../README.md). Measured numbers live only in `performance.md`; the
+authoritative version floors and upgrade checks live in `dependencies.md`.

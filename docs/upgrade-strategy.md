@@ -6,11 +6,11 @@
 
 | 层 | 已经有的 | 缺口 |
 |---|---|---|
-| 版本号 | CMake `project(VERSION)` 注入 `POPTERM_VERSION`；Info.plist 使用 bundle 版本（2026-11-06 统一） | 没有 tag/changelog 流程 |
+| 版本号 | CMake `project(VERSION)` 注入 `POPTERM_VERSION`；Info.plist 使用 bundle 版本 | 没有 tag/changelog 流程 |
 | 配置 | 未知键忽略；`Config::patchFile` 保留注释/未知键；`[app] config_version` + 迁移链（P1b） | 迁移链目前只有 v0 → v1 基线步骤 |
 | 主题 | 预设 slug 不可变；别名表 + `[theme] name` 加载时归一/弃用警告；16 色 palette；外部主题导入后内联写回 | 生产表暂无真实旧拼写（机制已就绪） |
 | IPC | 单行命令 + `hello` 握手（protocol 2，握手携带实际加载的配置路径）；`--restart` 先退出旧进程再启动新二进制 | `hide/quit` 故意不握手（旧 daemon 仍可关闭/隐藏） |
-| 依赖 | libvterm vendored；ImGui 固定 tag；见 `dependencies.md` | 没有 CI 矩阵；没有最低版本约束 |
+| 依赖 | libvterm vendored；ImGui 固定到 commit；SDL3/FreeType/HarfBuzz 有配置期版本门槛，见 `dependencies.md` | 没有 CI 矩阵 |
 | 分发 | macOS `.app` bundle；`packaging/macos/package.sh` 产出 `.dmg`（ad-hoc 或 Developer ID 签名，可选公证）；`packaging/linux/build-deb.sh` 产出 `.deb`（desktop 文件 + systemd user unit） | 真实签名/公证与 apt 仓库需要发布凭据/基础设施；Sparkle 未集成 |
 
 ## 四层升级
@@ -22,7 +22,7 @@
 - **Linux**：`.deb` + apt 仓库；systemd user unit 或 XDG autostart 负责常驻与热键。
 - **回退**：保留上一版 `.app`/`.deb`；安装后 `popterm --restart` 让新二进制接管。
 - **不要**在运行中的进程里“热替换”二进制：`--show/--toggle` 只会发给旧进程，这是 `--restart` 存在的原因。
-- **打包（已完成：脚本 + 文档）**：`packaging/macos/package.sh` 生成
+- **打包**：`packaging/macos/package.sh` 生成
   `dist/popterm-<version>-macos-<arch>.dmg`（`.app` + `/Applications` 软链）。
   未设置 `POPTERM_CODESIGN_IDENTITY` 时 ad-hoc 签名；设置后才用 Developer ID
   签名。`POPTERM_NOTARY_PROFILE` 设置后才提交 `notarytool`、staple 并
@@ -30,7 +30,7 @@
   `dist/popterm_<version>_<arch>.deb`，包含 `/usr/bin/popterm`、desktop 文件、
   systemd user unit 和文档。完整命令、环境变量与 apt 仓库草图见 README 的
   “Packaging / 打包”。
-- **Sparkle（可选，未集成/暂缓）**：本轮不引入 Sparkle 依赖。接入需要 HTTPS
+- **Sparkle（可选，未集成）**：接入需要 HTTPS
   appcast、Info.plist 的 `SUFeedURL` / `SUPublicEDKey`、Developer ID 签名 +
   公证的发布包，以及 EdDSA 签名的更新包；未签名或 ad-hoc 开发构建不得指向
   appcast 或开启自动更新。
@@ -110,7 +110,7 @@
 
 ### 4. 依赖
 
-见 [`dependencies.md`](dependencies.md)。原则：版本固定、升级有检查清单、libvterm vendored、ImGui 固定 tag；升级检查清单要求覆盖 macOS + 两个 Debian 系发行版（目前是手动执行，CI 矩阵尚未搭建，见下方 P2d）。
+见 [`dependencies.md`](dependencies.md)。原则：版本固定、升级有检查清单、libvterm vendored、ImGui 固定到 commit；升级检查清单要求覆盖 macOS + 两个 Debian 系发行版（目前是手动执行，CI 矩阵尚未搭建，见路线图 P2d）。
 
 Linux 托盘是唯一新增的可选构建依赖：`dbus-1`（`libdbus-1-dev`）由 configure 可选探测，
 缺失时 `LinuxTray.cpp` 编译为无操作后端，二进制照常启动。升级后是否出现托盘图标取决于
@@ -127,7 +127,7 @@ tools/bench-startup.sh --runs 5
 tools/bench-startup.sh --warmup 1 --runs 10 --binary build/popterm.app
 ```
 
-基线、阶段含义和本机实测值见 [`cold-start.md`](cold-start.md)。它不进入 ctest
+基线、阶段含义和本机实测值见 [`performance.md`](performance.md)。它不进入 ctest
 （时序测试在 CI/共享机器上会抖动）；升级后对比 `first frame`、`sdl-init`、
 `ipc+hotkey` 的中位数，任一阶段回退超过 10% 需要解释。重建后的首跑包含冷页缓存
 和签名校验，用 `--warmup 1` 取稳定值；`--keep-logs <dir>` 保留每次运行的日志。

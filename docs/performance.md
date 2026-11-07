@@ -1,4 +1,31 @@
-# Cold start
+# Performance
+
+This document owns the measured numbers: cold start, wake-up latency, PTY
+spawn and teardown, memory, and comparisons with other terminals. Build and
+usage instructions live in the [README](../README.md); the stage-by-stage
+startup baseline is below.
+
+## Latency summary
+
+| metric | value |
+|---|---|
+| wake-up to first frame | ~12-23 ms |
+| show to fully visible | ~235-245 ms, including the 220 ms animation |
+| settings open (`--settings` or the gear) | ~55-60 ms extra for the ImGui context and font atlas (including the CJK merge), paid on every open because the context is destroyed on close |
+| cold start, default config | see Baseline below |
+
+## Memory and binary footprint
+
+| metric | value |
+|---|---|
+| binary | ~1.4 MB (SDL3 and FreeType are dynamic; ImGui is statically linked) |
+| physical footprint | ~23 MB idle before the settings panel is ever opened; ~27 MB with a full 8 MB scrollback and fallback fonts. The panel adds its ~25 MB ImGui CJK atlas while open and releases it on close |
+| threads | 3 (main, I/O, child reaper) |
+
+The memory figures come from Activity Monitor on the same Release build. They
+move with the installed fallback fonts and with `scrollback_bytes`.
+
+## Cold start benchmark
 
 `tools/bench-startup.sh` is the repeatable cold-start check. It launches the
 app with `POPTERM_BENCH=1`, waits for the first frame and the shell prompt,
@@ -63,7 +90,7 @@ be flaky.
 The stage timestamps start at `App::run()`. `process -> run` and
 `process -> first frame` start at the top of `main()` instead, so they also
 include argument parsing and the child-reaper startup; the difference between
-the two first-frame values is typically 0.1–0.2 ms. The dynamic loader and
+the two first-frame values is typically 0.1-0.2 ms. The dynamic loader and
 code-signature validation before `main()` are outside both measurements, so
 wall-clock launch time is still a few milliseconds more than
 `process -> first frame` on a cold launch.
@@ -81,7 +108,7 @@ Release (`-O3`), SDL3/FreeType from Homebrew, ad-hoc signed `.app`. 6 runs
 `examples/config.toml` (`zsh`, `prewarm = true`). This host is a development
 machine, not a benchmark rig: treat the numbers as a regression baseline for
 this machine and expect different absolute values on other hardware/OS builds.
-Run-to-run spread is roughly ±2–4 ms. Font discovery depends on the installed
+Run-to-run spread is roughly ±2-4 ms. Font discovery depends on the installed
 fonts; for cross-machine comparisons pin `[font] path` in the benchmark config.
 
 | stage | min (ms) | median (ms) | max (ms) |
@@ -143,7 +170,7 @@ sed 's|shell = "/bin/zsh"|shell = "/tmp/fastshell.sh"|' \
 tools/bench-startup.sh --config /tmp/instant-prompt.toml --warmup 1 --runs 5
 ```
 
-With an immediate prompt the floor is **~106.8 ms median (104.6–108.5 ms)**:
+With an immediate prompt the floor is **~106.8 ms median (104.6-108.5 ms)**:
 ~94 ms of init plus ~13 ms from the show request to the first present. The
 remaining init is almost entirely SDL3/Cocoa (`SDL_Init` ~57 ms,
 window+renderer ~20 ms); terminal-specific work (PTY ~10 ms, font atlas
@@ -171,14 +198,14 @@ config):
 | pty stage median | 9.7 ms | 9.6 ms | ~0 |
 
 The spawn gain is consistent (~2.9 ms in every A/B pair). The end-to-end
-first-frame gain is ~1 ms and inside this host's ±2–3 ms run-to-run spread,
+first-frame gain is ~1 ms and inside this host's ±2-3 ms run-to-run spread,
 because shell startup itself varies by several ms; it never regressed in the
 interleaved A/B runs. No user-visible behaviour changed: same shell, same
 environment, same failure messages.
 
 ## Earlier startup changes (tray + prompt wait)
 
-Two changes, both invisible except for the timing:
+Two changes affect only timing:
 
 1. **Tray after the first frame.** `setupTray()` used to run before the loop.
    `NSStatusItem` + menu construction costs ~8 ms and is not needed to paint.
@@ -194,7 +221,7 @@ Two changes, both invisible except for the timing:
    lag the prompt by up to 50 ms. `wc_.isPendingShow()` now selects a 1 ms
    timeout; the wait is bounded by the existing 1.2 s prompt deadline and then
    returns to the normal 16/50 ms tick. This removed the quantization visible
-   in the old numbers (first frame 168–223 ms, bimodal) and is the larger part
+   in the old numbers (first frame 168-223 ms, bimodal) and is the larger part
    of the improvement under a real prompt.
 
 Measured before/after on the same host and session (5 runs each, default
@@ -203,7 +230,7 @@ config):
 | | before | after | delta |
 |---|---:|---:|---:|
 | first frame median | 217.9 ms | 162.9 ms | **-55.0 ms** |
-| first frame min–max | 168.5–222.6 ms | 161.8–168.7 ms | spread collapsed |
+| first frame min-max | 168.5-222.6 ms | 161.8-168.7 ms | spread collapsed |
 | ipc+hotkey median | 9.1 ms | 0.8 ms | -8.3 ms |
 | tray setup | (inside ipc+hotkey) | 7.9 ms after first frame | moved |
 
@@ -219,16 +246,16 @@ values, so treat the sub-millisecond entries as upper bounds):
 | candidate | cost | decision |
 |---|---:|---|
 | `applyWindowChrome` (rounded corners/shadow) | 0.4 ms | keep eager: corners/shadows would be visibly wrong for the first frame |
-| `SDL_StartTextInput` | 0.2 ms | keep eager: no IME in flight at startup, but below the 1–2 ms threshold |
+| `SDL_StartTextInput` | 0.2 ms | keep eager: no IME in flight at startup, but below the 1-2 ms threshold |
 | first `updateTextInputArea` | < 0.01 ms | keep: the call is a comparison plus at most one SDL call |
 | `registerHotkey` | 0.1 ms | keep eager: required before the loop |
 | `single_.listen` | 0.1 ms | keep eager: IPC must be live before the loop |
 | window creation / renderer / font atlas | ~19 + ~2 ms | cannot defer: needed to paint |
 
 The rule used: only move work that is invisible for a frame **and** costs at
-least 1–2 ms. The tray was the only item that passed both tests.
+least 1-2 ms. The tray was the only item that passed both tests.
 
-## Remaining time and why a native backend is out of scope
+## Why a native backend is out of scope
 
 The remaining cold-start time is not terminal emulation work:
 
@@ -243,10 +270,51 @@ The remaining cold-start time is not terminal emulation work:
   forever.
 - Terminal-specific work after that is ~12 ms (PTY prewarm, font atlas, grid).
 
-Ghostty-macOS numbers (~45–95 ms in community benchmarks) come from a native
-AppKit + Metal shell, not from a cross-platform toolkit. To go meaningfully
-below ~100 ms, popterm would need to replace SDL's window/event/renderer layer
-with direct AppKit + Metal (and probably its own font atlas/GPU submission
-path). That is a platform/render rewrite, not a startup refactor, and is out of
-scope for v1. The item this baseline closes was exactly that conclusion:
-further cold-start gains require the native macOS backend.
+Going meaningfully below ~100 ms would require replacing SDL's
+window/event/renderer layer with direct AppKit + Metal, and probably its own
+font atlas and GPU submission path. That is a platform/render rewrite, not a
+startup refactor, and is out of scope for v1. The comparison with Ghostty and
+other terminals is in "Startup vs other terminals" below.
+
+## PTY spawn and tab teardown
+
+`popterm_bench_pty` measures the spawn and teardown paths without SDL
+(`cmake --build build --target popterm_bench_pty`, then run it). Numbers below
+are 3 runs, `-O3`, same machine; the "before" column was compiled from
+`c1b36c6` (the commit before the re-exec helper):
+
+| phase | before (`fork`, blocking) | after (helper + reaper) |
+|---|---|---|
+| spawn (mean) | 2.85 ms | 4.22 ms |
+| spawn with a concurrent allocating thread | 1.77 ms | 3.02 ms |
+| close tab, child exits on SIGHUP | 10.9 ms UI block | 0.02 ms |
+| close tab, child ignores SIGHUP | 174.4 ms UI block | 0.04 ms (reaped off-thread at ~171 ms) |
+
+The helper costs ~1.4 ms per spawn (one extra exec). It removes `fork()` from
+a multithreaded process and avoids the Darwin file-action ordering trap when
+opening a controlling terminal. Tab close no longer blocks the UI; the 150 ms
+SIGHUP grace and SIGKILL escalation happen on the reaper thread.
+
+## Startup vs other terminals
+
+Reported numbers vary 3-5x with hardware and methodology, so treat them as
+orders of magnitude:
+
+- **Ghostty on macOS**: community benchmarks report ~45-95 ms; it uses a native
+  AppKit + Metal shell rather than a cross-platform toolkit.
+- **Ghostty on Linux (GTK)**: the maintainers put normal cold start at
+  300-500 ms, almost all of it GTK initialization that Ghostty "can do nothing
+  about" ([discussion #8475](https://github.com/ghostty-org/ghostty/discussions/8475),
+  [single-instance docs](https://ghostty.org/docs/help/gtk-single-instance)).
+- **Alacritty / foot / st**: roughly 50-100 ms on Linux in several independent
+  comparisons; Alacritty is usually the fastest mainstream terminal.
+- **popterm**: ~165 ms process entry to first frame on macOS arm64 with the
+  default zsh prompt (~107 ms with `--fast-prompt`, an immediate `/bin/sh`),
+  of which ~94 ms is app init including ~76 ms of SDL3/Cocoa. It is about 2x
+  Ghostty-macOS and several times faster than GTK Ghostty, but it will not
+  reach native-AppKit numbers without replacing SDL on macOS.
+
+For a resident hotkey terminal the number that matters is wake-up latency
+(~12-23 ms to first frame), which is already in the same class as the fastest
+terminals. `prewarm = true` (the default) spawns the shell at startup and keeps
+it warm; `prewarm = false` defers that cost to the first summon.

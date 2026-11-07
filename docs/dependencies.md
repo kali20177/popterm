@@ -12,7 +12,7 @@ popterm 的目标是“单二进制 + 少量系统库”，所以依赖升级必
 | Xlib | 系统版本（仅 Linux） | 系统 | 全局热键 |
 | libvterm | **0.3.3** | vendored `third_party/libvterm` | 解析器 + 参考 screen；`VTERM_VERSION_*` 在 `include/vterm.h` |
 | Dear ImGui | **v1.93.0**（`c1aaac65`） | FetchContent，Gitee 镜像 `kali_mufasa/imgui` | 仅设置面板；`GIT_TAG` 固定到 commit（tag 可移动），离线用 `-DFETCHCONTENT_SOURCE_DIR_IMGUI=...` |
-| CMake | ≥ 3.24 | 系统 | C++23 + FetchContent |
+| CMake | ≥ 3.24 | 系统 | 构建系统；FetchContent |
 | 编译器 | GCC 12+ / Clang 16+ / AppleClang 15+ | 系统 | `std::expected`、`std::jthread`、`std::string::contains` |
 
 ## 配置期强制检查
@@ -46,9 +46,9 @@ target 并定义
 打印当前走的是哪一条。`popterm_shaping_tests` 在两种构型下都运行，未编译整形路径时打印
 skip 而不是失败。
 
-Kitty/sixel 图形不新增任何依赖：`src/term/Graphics.cpp` 自带标准 base64 解码器和六
+Kitty/sixel 图形不新增任何依赖：`src/term/Graphics.cpp` 自带标准 base64 解码器和
 sixel 解码器，只产出 RGBA8888；SDL 侧只使用现有的 `SDL_CreateTexture` /
-`SDL_UpdateTexture`。这也意味着依赖 libpng/libjpeg 才能解的数据被明确拒绝（kitty
+`SDL_UpdateTexture`。依赖 libpng/libjpeg 才能解的数据因此被明确拒绝（kitty
 `f=100` PNG、文件/共享内存传输、zlib 压缩各记录一次日志后忽略），链接库表保持不变。
 
 ## 升级规则
