@@ -30,11 +30,15 @@ enum class MarkEvent : uint8_t {
 };
 
 // One command boundary. `exitCode` is meaningful for CommandDone marks and 0
-// for the others.
+// for the others. `col` is the cursor column at record time; the hover
+// preview reads it on PromptEnd (the typed input starts where the prompt
+// ended) and CommandStart (where the input ends when C arrives before the
+// echoed Enter). The other events only carry it for uniformity.
 struct CommandMark {
     int row = 0;
     MarkEvent event = MarkEvent::PromptStart;
     int exitCode = 0;
+    int col = 0;
 };
 
 // Returns the marks that survive the eviction of the oldest `evictedLines`

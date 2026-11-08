@@ -10,9 +10,11 @@ add_library(popterm_render STATIC
     GlyphAtlas.cpp
     GridPainter.cpp
     ImagePainter.cpp
+    MarkerRailPainter.cpp
     MenuPainter.cpp
     PaintMath.cpp
     Painter.cpp
+    RailTooltipPainter.cpp
     Renderer.cpp
     ScrollbarPainter.cpp
     SearchPainter.cpp

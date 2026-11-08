@@ -51,6 +51,16 @@ struct GridGeometry {
     // narrows the bar instead of covering the panel). Empty when the metrics
     // are degenerate or the bar would cover the whole grid.
     Rect scrollbarRect(int widthPx = 8) const;
+
+    // Dedicated marker-rail lane: up to `widthPx` wide, immediately left of
+    // the scrollbar with a small gap -- two separate columns, the way the
+    // reference harnesses draw them. Overlay like the bar (compute() takes
+    // no rail input, so appearing or disappearing never changes the column
+    // count). Empty when the bar is degenerate or the grid is too narrow to
+    // fit both lanes. The rail's own width constant lives in core/Rail.h;
+    // callers pass it so this geometry stays a plain rect function.
+    Rect railRect(int widthPx) const;
+
 };
 
 }  // namespace pt

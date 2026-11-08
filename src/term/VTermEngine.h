@@ -89,6 +89,8 @@ public:
     std::vector<SearchMatch> search(std::string_view query) const override;
     void revealRow(int absoluteRow) override;
     std::span<const CommandMark> commandMarks() const override;
+    std::string commandInputText(int anchorRow) const override;
+    std::string commandOutputText(int anchorRow) const override;
     bool rowDirty(int y) const override;
     bool anyDirty() const override;
     void clearDamage() override;

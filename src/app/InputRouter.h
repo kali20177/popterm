@@ -2,10 +2,10 @@
 //
 // App owns SDL and turns events into the normalized structs below, together
 // with the current tab-strip layout. The router applies the ownership rules
-// once (strip -> menu -> scrollbar/selection drag -> terminal) and returns
-// actions for App to execute. Keeping the state here makes "one click, one
-// owner" rules testable without a window, and keeps App from re-deriving them
-// per branch.
+// once (strip -> menu -> marker rail/scrollbar/selection drag -> terminal)
+// and returns actions for App to execute. Keeping the state here makes "one
+// click, one owner" rules testable without a window, and keeps App from
+// re-deriving them per branch.
 #pragma once
 
 #include <cstdint>
@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "core/Hotkey.h"
+#include "core/Rail.h"
 #include "core/Scrollbar.h"
 #include "core/TabBarLayout.h"
 #include "core/UrlDetect.h"
@@ -118,6 +119,14 @@ struct PointerScene {
     // from the engine and the grid; the router hit-tests the track/thumb and
     // owns the drag.
     std::optional<ScrollbarMetrics> scrollbar;
+    // Marker rail, or nullptr when hidden (fewer than two command anchors,
+    // history not past one screen, the alternate screen, the show/hide
+    // animation, rail.show off). App builds the overlay from the engine; the
+    // router hit-tests the centred ladder frame and its rows and owns the
+    // hover. Same chrome tier as the scrollbar: while the rail is visible its
+    // frame consumes the pointer before the terminal underneath, and when it
+    // is nullptr it has no effect at all.
+    const MarkerRailOverlay* rail = nullptr;
 };
 
 enum class InputActionType {
@@ -156,6 +165,8 @@ enum class InputActionType {
     ForwardKey,          // key, mods
     ScrollLines,         // lines (positive scrolls up/back)
     ScrollbarDrag,       // offset: target scroll offset (lines above live)
+    RailJump,            // offset: target scroll offset (lines above live)
+    RailScroll,          // offset: target rail scroll inside the ladder frame
     ScrollUp,
     ScrollDown,
     ScrollTop,
@@ -220,6 +231,12 @@ public:
     bool hoverGear() const { return hoverGear_; }
     bool scrollbarHovered() const { return scrollbarHovered_; }
     bool scrollbarDragging() const { return scrollbarDragging_; }
+    // Command index (into the full paired command list) the pointer is over
+    // (-1 = elsewhere, or over the frame with no row under the point). App
+    // resolves it to the visible dash so the painter can highlight it and the
+    // tooltip can name it; using the command index instead of the dash slot
+    // keeps the highlight on the same command when the ladder scrolls.
+    int railHoveredCommand() const { return railHoveredCommand_; }
     int clickCount() const { return clickCount_; }
 
     // External state changes (tab switched/closed, window hidden, config
@@ -229,6 +246,9 @@ public:
     // The bar can disappear under a stationary pointer (history cleared, alt
     // screen entered, window hidden); drop the hover so it cannot stick.
     bool clearScrollbarHover();
+    // Same for the rail: the pointer leaving the window (no motion event
+    // follows) or any external layout change must clear the highlight.
+    bool clearRailHover();
     bool closeContextMenu();
     void clearTabBarPress() { tabBarPressConsumed_ = false; }
     void resetClickState();
@@ -246,6 +266,12 @@ private:
                        const PointerScene& scene, InputActions& actions);
     bool scrollbarMove(const PointerMove& in, const PointerScene& scene,
                        InputActions& actions);
+    // Marker-rail press/hover helpers. No drag: a press on a dash jumps, any
+    // press in the hot zone is chrome and owns its release.
+    bool railDown(const PointerButtonInput& in, const PointerScene& scene,
+                  InputActions& actions);
+    bool railMove(const PointerMove& in, const PointerScene& scene,
+                  InputActions& actions);
     int menuItemAt(float x, float y) const;
     void openContextMenuAt(float x, float y, const MenuMetrics& metrics);
 
@@ -292,6 +318,13 @@ private:
     int scrollbarPressButton_ = 0;
     int scrollbarGrab_ = 0;
     int scrollbarDragOffset_ = 0;  // last target emitted for this drag
+
+    // Marker rail. Hover is the full-list command index under the pointer
+    // (-1 = none); a press consumed on the rail owns its release whatever the
+    // button, so a mouse-reporting application never sees a half click. 0 =
+    // none.
+    int railHoveredCommand_ = -1;
+    int railPressButton_ = 0;
 };
 
 }  // namespace pt

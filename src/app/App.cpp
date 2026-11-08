@@ -27,6 +27,7 @@
 #include "core/Hotkey.h"
 #include "core/Locale.h"
 #include "core/Log.h"
+#include "core/Rail.h"
 #include "core/Scrollbar.h"
 #include "core/TabBarLayout.h"
 #include "core/UrlDetect.h"
@@ -158,6 +159,11 @@ struct App::Impl {
     // moves the text under a stationary pointer, so those paths clear it.
     std::optional<UrlSpan> hoverLink_;
     int hoverLinkRow_ = -1;
+    // Manual rail scroll (a wheel notch over the ladder) and the active
+    // anchor it was taken at. Auto-centring resumes as soon as the viewport
+    // moves to another command; -1 means "no manual scroll".
+    int railManualScrollPx_ = -1;
+    int railManualAnchorRow_ = -1;
     // System cursors are cached: SDL_CreateSystemCursor must not run per
     // motion event. The active flag avoids redundant SDL_SetCursor calls.
     SDL_Cursor* pointerCursor_ = nullptr;
@@ -311,7 +317,22 @@ struct App::Impl {
     void updateTextInputArea();
     void closeContextMenu();
     MenuMetrics menuMetrics() const;
-    PointerScene pointerScene(const TabBarOverlay& bar) const;
+    // The rail overlay is frame-local (the marks span is only valid until the
+    // next engine mutation), so pointer events rebuild it into a caller-owned
+    // scratch: the returned scene points into it.
+    PointerScene pointerScene(const TabBarOverlay& bar,
+                              MarkerRailOverlay& railScratch) const;
+    // The active session's rail overlay, empty when the rail is hidden. Both
+    // the frame and the pointer scene build through this one path so the
+    // painter and the router agree on the geometry.
+    MarkerRailOverlay buildMarkerRail() const;
+    // The hover preview for the rail's hovered dash, anchored at the last
+    // pointer position (the preview follows the mouse), empty (hidden) when
+    // no dash is hovered or no pointer position is known. Frame-local like
+    // the rail itself: the command text is re-extracted from the marks every
+    // frame, so engine mutations can never leave a stale preview behind.
+    RailTooltip buildRailTooltip(const MarkerRailOverlay& rail, int windowW,
+                                 int windowH) const;
     void runActions(const InputActions& actions);
     void noteShowRequest();
     void loadBindings();
@@ -1410,6 +1431,28 @@ std::optional<UrlSpan> App::Impl::linkAtPoint(float x, float y,
             return std::nullopt;
         }
     }
+    // The marker rail is its own column left of the scrollbar: while it is
+    // visible, its hot zone consumes the press before any link underneath,
+    // so the underline must not light up there either. The cheap geometry
+    // guard keeps the O(marks) visibility build off the common path.
+    if (cfg_.railShow && !tab->engine().modes().altScreen &&
+        tab->engine().historyLines() > tab->engine().rows()) {
+        const Rect track = grid_.railRect(kRailWidthPx);
+        if (track.w > 0) {
+            const Rect hot = railHotZone(track);
+            if (hot.contains(static_cast<int>(x), static_cast<int>(y))) {
+                const std::vector<RailCommand> commands =
+                    pairRailCommands(tab->engine().commandMarks());
+                if (railVisible(tab->engine().modes().altScreen,
+                                tab->engine().historyLines(),
+                                tab->engine().rows(),
+                                static_cast<int>(commands.size()),
+                                cfg_.railShow)) {
+                    return std::nullopt;
+                }
+            }
+        }
+    }
 
     // Only the cells themselves count, not the padding or the empty area
     // below/right of a grid that does not fill the window.
@@ -1801,7 +1844,8 @@ void App::Impl::handleMouseMotion(const SDL_Event& event) {
     in.cellX = cellX(event.motion.x);
     in.cellY = cellY(event.motion.y);
     in.mods = static_cast<uint16_t>(SDL_GetModState());
-    runActions(input_.pointerMove(in, pointerScene(bar)));
+    MarkerRailOverlay railScratch;
+    runActions(input_.pointerMove(in, pointerScene(bar, railScratch)));
 }
 
 void App::Impl::handleMouseButton(const SDL_Event& event) {
@@ -1861,7 +1905,8 @@ void App::Impl::handleMouseButton(const SDL_Event& event) {
                 bar.plusRect.x + bar.plusRect.w);
     }
 
-    const PointerScene scene = pointerScene(bar);
+    MarkerRailOverlay railScratch;
+    const PointerScene scene = pointerScene(bar, railScratch);
     runActions(event.button.down ? input_.pointerDown(in, scene)
                                  : input_.pointerUp(in, scene));
 }
@@ -1875,7 +1920,8 @@ void App::Impl::handleMouseWheel(const SDL_Event& event) {
     const uint16_t mods = static_cast<uint16_t>(SDL_GetModState());
     in.mods = mods;
     in.shift = (mods & SDL_KMOD_SHIFT) != 0;
-    runActions(input_.wheel(in, pointerScene(bar)));
+    MarkerRailOverlay railScratch;
+    runActions(input_.wheel(in, pointerScene(bar, railScratch)));
 }
 
 void App::Impl::handleTextEditing(const SDL_Event& event) {
@@ -1963,7 +2009,94 @@ MenuMetrics App::Impl::menuMetrics() const {
     return MenuMetrics{cw, ch, widest, ww, wh};
 }
 
-PointerScene App::Impl::pointerScene(const TabBarOverlay& bar) const {
+MarkerRailOverlay App::Impl::buildMarkerRail() const {
+    MarkerRailOverlay overlay;
+    const TerminalSession* tab = activeTab();
+    if (!tab || wc_.isAnimating()) return overlay;
+    const VTermEngine& term = tab->engine();
+    // The marks span is valid only until the next engine mutation: consume
+    // it into frame-local storage immediately.
+    const std::vector<RailCommand> commands =
+        pairRailCommands(term.commandMarks());
+    if (!railVisible(term.modes().altScreen, term.historyLines(), term.rows(),
+                     static_cast<int>(commands.size()), cfg_.railShow)) {
+        return overlay;
+    }
+    const int currentRow = term.historyLines() - term.scrollOffset();
+    const int activeAnchor = railActiveAnchor(commands, currentRow);
+    // A manual ladder scroll stays valid only while the viewport still reads
+    // the same command; scrolling the terminal hands control back to the
+    // active-centring layout.
+    const int scroll =
+        railManualAnchorRow_ == activeAnchor ? railManualScrollPx_ : -1;
+    overlay = layoutMarkerRail(grid_.railRect(kRailWidthPx), currentRow,
+                               commands, scroll);
+    overlay.historyLines = term.historyLines();
+    return overlay;
+}
+
+RailTooltip App::Impl::buildRailTooltip(const MarkerRailOverlay& rail,
+                                        int windowW, int windowH) const {
+    RailTooltip tooltip;
+    if (!rail.visible()) return tooltip;
+    const int hovered = rail.hoveredDash;
+    if (hovered < 0 || hovered >= static_cast<int>(rail.dashes.size())) {
+        return tooltip;
+    }
+    const TerminalSession* tab = activeTab();
+    if (!tab) return tooltip;
+    const VTermEngine& term = tab->engine();
+    const RailDash& dash = rail.dashes[static_cast<size_t>(hovered)];
+
+    // The typed command between B and C, folded to one line; an empty
+    // extraction (content gone, integration gaps, an empty input) leaves
+    // that line out. The output tail follows as up to three dimmer lines,
+    // then the finished command's status.
+    std::vector<std::string> lines = foldCommandText(
+        term.commandInputText(dash.anchorRow), kRailTooltipMaxCols,
+        kRailTooltipMaxCommandLines);
+    tooltip.outputBegin = static_cast<int>(lines.size());
+    const std::string outputTail = tailCommandLines(
+        term.commandOutputText(dash.anchorRow), kRailTooltipMaxOutputLines);
+    std::vector<std::string> outputLines =
+        foldCommandText(outputTail, kRailTooltipMaxCols,
+                        kRailTooltipMaxOutputLines);
+    lines.insert(lines.end(), outputLines.begin(), outputLines.end());
+    tooltip.outputEnd = static_cast<int>(lines.size());
+    if (dash.done) lines.push_back(railStatusText(dash.exitCode, uiLanguage_));
+
+    // Panel size from the same cell metrics the painter lays the text out
+    // with; the widest line caps at the fold budget (a wide grapheme can
+    // overflow its folded line by one cell).
+    const int cellW = std::max(1, renderer_.cellWidth());
+    const int cellH = std::max(1, renderer_.cellHeight());
+    int widest = 0;
+    for (const std::string& line : lines) {
+        widest = std::max(widest, tabTextWidth(line, cellW));
+    }
+    widest = std::min(widest, kRailTooltipMaxCols * cellW);
+    const int lineH = cellH + kRailTooltipLineGapPx;
+    const int panelH = 2 * kRailTooltipPaddingPx +
+                       static_cast<int>(lines.size()) * lineH -
+                       kRailTooltipLineGapPx;
+
+    tooltip.lines = std::move(lines);
+    if (dash.done) {
+        tooltip.statusIndex = static_cast<int>(tooltip.lines.size()) - 1;
+    }
+    tooltip.statusDone = dash.done;
+    tooltip.statusExit = dash.exitCode;
+    const int panelW = 2 * kRailTooltipPaddingPx + widest;
+    // Anchor the card on the hovered row itself: the rail is a list, so the
+    // preview belongs beside the mark, not under the pointer. The card opens
+    // left over the terminal (the rail is the right-edge chrome).
+    tooltip.rect = railTooltipRect(dash.rect, panelW, panelH, windowW,
+                                   windowH);
+    return tooltip;
+}
+
+PointerScene App::Impl::pointerScene(const TabBarOverlay& bar,
+                                     MarkerRailOverlay& railScratch) const {
     PointerScene scene;
     scene.tabBar = &bar;
     scene.menu = menuMetrics();
@@ -1987,6 +2120,11 @@ PointerScene App::Impl::pointerScene(const TabBarOverlay& bar) const {
                 tab->engine().historyLines(), tab->engine().scrollOffset());
             if (metrics.visible()) scene.scrollbar = metrics;
         }
+        // Marker rail: the same build the frame paints, so hover and click
+        // hit-test the dashes the user sees. Hidden when the build says so;
+        // the router then leaves every interaction untouched.
+        railScratch = buildMarkerRail();
+        if (railScratch.visible()) scene.rail = &railScratch;
     }
     scene.link = hoverLink_ ? &*hoverLink_ : nullptr;
     return scene;
@@ -2158,6 +2296,38 @@ void App::Impl::runActions(const InputActions& actions) {
                 // setScrollOffset clamps against the current history.
                 setScrollOffset(action.offset);
                 break;
+            case InputActionType::RailJump:
+                // The router already clamped the dash anchor against the
+                // history depth, putting the mark's prompt row at the
+                // viewport top. setScrollOffset keeps a live selection
+                // text-anchored, exactly like a bar drag. The jump also
+                // dismisses the hover preview: the anchor belongs to the
+                // pre-jump frame, so the next pointer motion re-opens it
+                // fresh instead of flashing a stale panel.
+                setScrollOffset(action.offset);
+                railManualScrollPx_ = -1;
+                railManualAnchorRow_ = -1;
+                if (input_.clearRailHover()) dirty_ = true;
+                break;
+            case InputActionType::RailScroll: {
+                // The router clamped the target against the ladder's visible
+                // window. Remember it together with the command the viewport
+                // is reading; scrolling the terminal afterwards hands control
+                // back to active-centring. The hovered command keeps its
+                // identity, so the preview travels with its mark instead of
+                // jumping to whatever slid under the pointer.
+                const TerminalSession* tab = activeTab();
+                if (tab != nullptr) {
+                    const VTermEngine& term = tab->engine();
+                    const std::vector<RailCommand> commands =
+                        pairRailCommands(term.commandMarks());
+                    railManualAnchorRow_ = railActiveAnchor(
+                        commands, term.historyLines() - term.scrollOffset());
+                    railManualScrollPx_ = action.offset;
+                }
+                dirty_ = true;
+                break;
+            }
             case InputActionType::ScrollUp:
                 scrollByLines(1);
                 break;
@@ -2388,6 +2558,7 @@ void App::Impl::handleEvent(const SDL_Event& event) {
             // painted until the pointer came back.
             clearHoverLink();
             if (input_.clearScrollbarHover()) dirty_ = true;
+            if (input_.clearRailHover()) dirty_ = true;
             break;
 
         default:
@@ -2814,6 +2985,38 @@ void App::Impl::renderFrame() {
             }
         }
 
+        // Marker rail overlay: the fixed-pitch command ladder beside the
+        // scrollbar, built from the active session's OSC 133 marks through
+        // the same buildMarkerRail() the pointer events hit-test. The marks
+        // span is valid only until the next engine mutation, so it is
+        // consumed into frame-local storage immediately. The router stores
+        // the hovered command's full-list index; resolve it to the visible
+        // row so the painter can highlight it.
+        MarkerRailOverlay railOverlay = buildMarkerRail();
+        const MarkerRailOverlay* markerRail = nullptr;
+        if (railOverlay.visible()) {
+            const int hoveredCommand = input_.railHoveredCommand();
+            railOverlay.hoveredDash = -1;
+            for (std::size_t i = 0; i < railOverlay.dashes.size(); ++i) {
+                if (railOverlay.dashes[i].index == hoveredCommand) {
+                    railOverlay.hoveredDash = static_cast<int>(i);
+                    break;
+                }
+            }
+            markerRail = &railOverlay;
+        }
+
+        // Hover preview: derived from the same hovered index, so every path
+        // that clears the rail hover (mouse leave, context menu, click-state
+        // reset, a jump) clears the tooltip with it, and a new dash under
+        // the pointer switches the content on the next frame.
+        RailTooltip railTooltipOverlay;
+        const RailTooltip* railTooltip = nullptr;
+        if (markerRail != nullptr) {
+            railTooltipOverlay = buildRailTooltip(railOverlay, w, h);
+            if (railTooltipOverlay.visible()) railTooltip = &railTooltipOverlay;
+        }
+
         // One struct instead of ten positional arguments: the painters read
         // the same scene, so a new layer cannot shift another layer's inputs.
         FrameScene scene;
@@ -2832,6 +3035,8 @@ void App::Impl::renderFrame() {
             std::span<const SearchHighlight>(searchHighlights);
         scene.link = link;
         scene.scrollbar = scrollbar;
+        scene.markerRail = markerRail;
+        scene.railTooltip = railTooltip;
         // Placements are live-grid coordinates, so they are only shown on the
         // live view. While the user is scrolled into history the images stay
         // in the engine and reappear at the bottom.

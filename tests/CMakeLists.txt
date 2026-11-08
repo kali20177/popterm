@@ -43,6 +43,9 @@ target_link_libraries(popterm_scrollbar_tests PRIVATE popterm_core)
 popterm_add_test(popterm_commandmark_tests test_commandmark.cpp)
 target_link_libraries(popterm_commandmark_tests PRIVATE popterm_core)
 
+popterm_add_test(popterm_rail_tests test_rail.cpp)
+target_link_libraries(popterm_rail_tests PRIVATE popterm_core)
+
 popterm_add_test(popterm_theme_tests test_theme.cpp)
 target_link_libraries(popterm_theme_tests PRIVATE popterm_core)
 
@@ -88,6 +91,9 @@ target_link_libraries(popterm_shaping_tests PRIVATE popterm_render)
 
 popterm_add_test(popterm_painter_tests test_painters.cpp)
 target_link_libraries(popterm_painter_tests PRIVATE popterm_render)
+
+popterm_add_test(popterm_railpainter_tests test_railpainter.cpp)
+target_link_libraries(popterm_railpainter_tests PRIVATE popterm_render)
 
 # --- application / platform ------------------------------------------------
 popterm_add_test(popterm_input_tests test_input.cpp)

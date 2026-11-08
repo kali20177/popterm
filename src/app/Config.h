@@ -76,6 +76,12 @@ struct Config {
     bool showTabBar = true;
     int tabBarHeightPx = 0;  // 0 = derived from the font's cell height
 
+    // Right-edge marker rail for OSC 133 shell-integration command
+    // boundaries: a fixed-pitch command ladder beside the scrollbar. Single
+    // switch by design: width, pitch, hit zone and colours are hardcoded or
+    // theme-derived, not configurable.
+    bool railShow = true;
+
     // Default cursor; DECSCUSR from the running application overrides it.
     int cursorShape = 1;  // 1 = block, 2 = underline, 3 = bar
     bool cursorBlink = true;

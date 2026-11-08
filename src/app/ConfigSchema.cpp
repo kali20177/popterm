@@ -697,6 +697,21 @@ constexpr ConfigKey kConfigKeys[] = {
      .uiMin = 0,
      .uiMax = 60},
 
+    // ----- [rail] ----------------------------------------------------------
+    {.section = "rail",
+     .key = "show",
+     .kind = ConfigValueKind::Bool,
+     .boolField = &Config::railShow,
+     .valueError = "expected true/false for {name}",
+     .tab = SettingsTab::Terminal,
+     .panelOrder = 4,
+     .widget = SettingsWidget::Checkbox,
+     .labelEn = "Show command marks",
+     .labelZh = "显示命令标记",
+     .tooltipEn = "Command marks for shell integration (OSC 133) in the "
+                  "right-edge rail; failed commands are red.",
+     .tooltipZh = "在右缘标记条显示 shell integration 的命令边界（OSC 133）；失败的命令标红。"},
+
     // ----- [keys] ----------------------------------------------------------
     {.section = "keys",
      .key = "hotkey",
@@ -1135,7 +1150,7 @@ constexpr bool hasThemeColor(Color Theme::*member) {
     return false;
 }
 
-static_assert(std::size(kConfigKeys) == 71,
+static_assert(std::size(kConfigKeys) == 72,
               "update the config schema table-size check when adding a key");
 
 static_assert(hasRootMember(&Config::configVersion));
@@ -1148,6 +1163,7 @@ static_assert(hasRootMember(&Config::hideOnFocusLoss));
 static_assert(hasRootMember(&Config::quitOnShellExit));
 static_assert(hasRootMember(&Config::cursorBlink));
 static_assert(hasRootMember(&Config::showTabBar));
+static_assert(hasRootMember(&Config::railShow));
 static_assert(hasRootMember(&Config::language));
 static_assert(hasRootMember(&Config::themeName));
 static_assert(hasRootMember(&Config::themeFile));

@@ -11,7 +11,9 @@
 #include "render/FontSpec.h"
 #include "render/GridPainter.h"
 #include "render/ImagePainter.h"
+#include "render/MarkerRailPainter.h"
 #include "render/MenuPainter.h"
+#include "render/RailTooltipPainter.h"
 #include "render/SearchPainter.h"
 #include "render/ScrollbarPainter.h"
 #include "render/Renderer.h"
@@ -48,6 +50,8 @@ struct Renderer::Impl {
     MenuPainter menu{text, theme};
     SearchPainter search{text, theme};
     ScrollbarPainter scrollbar{theme};
+    MarkerRailPainter markerRail{theme};
+    RailTooltipPainter railTooltip{text, theme};
     ImagePainter images;
 
     ~Impl() { shutdown(); }
@@ -182,19 +186,22 @@ void Renderer::draw(const FrameScene& scene) {
 
     // Order is output: base fill, grid, images, then the UI overlays. Images
     // are separate SDL draw calls, so the grid quads below them must reach the
-    // GPU first; the search bar, scrollbar, tab strip and menu are painted
-    // after the image textures so they stay on top exactly as their input
-    // hit-testing priority implies. With no placements the batch stays open
-    // and every layer joins the same single flush; with placements there are
-    // two flushes (grid before the images, overlays at the end).
+    // GPU first; the search bar, scrollbar, marker rail, tab strip, menu and
+    // rail tooltip are painted after the image textures so they stay on top
+    // exactly as their input hit-testing priority implies. With no placements
+    // the batch stays open and every layer joins the same single flush; with
+    // placements there are two flushes (grid before the images, overlays at
+    // the end).
     d.grid.paintBase(d.renderer, scene);
     d.grid.paint(d.batch, scene, grid);
     if (!scene.graphics.empty()) d.batch.flush();
     d.images.paint(d.renderer, scene, grid);
     if (scene.search) d.search.paint(d.batch, *scene.search);
     if (scene.scrollbar) d.scrollbar.paint(d.batch, *scene.scrollbar);
+    if (scene.markerRail) d.markerRail.paint(d.batch, *scene.markerRail);
     if (barHeight > 0) d.tabBar.paint(d.batch, *scene.tabBar, scene.windowW);
     if (scene.menu) d.menu.paint(d.batch, *scene.menu);
+    if (scene.railTooltip) d.railTooltip.paint(d.batch, *scene.railTooltip);
 
     d.batch.flush();
 }

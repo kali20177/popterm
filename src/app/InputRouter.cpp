@@ -55,6 +55,12 @@ bool InputRouter::clearScrollbarHover() {
     return changed;
 }
 
+bool InputRouter::clearRailHover() {
+    const bool changed = railHoveredCommand_ != -1;
+    railHoveredCommand_ = -1;
+    return changed;
+}
+
 bool InputRouter::updateTabBarHover(const TabBarOverlay& bar, float x, float y,
                                     bool windowVisible) {
     // During the show/hide animation the strip is drawn in the logical
@@ -248,6 +254,59 @@ bool InputRouter::scrollbarMove(const PointerMove& in,
     return true;
 }
 
+bool InputRouter::railDown(const PointerButtonInput& in,
+                           const PointerScene& scene, InputActions& actions) {
+    if (!scene.rail || !scene.rail->visible()) return false;
+    if (!railHotZone(*scene.rail).contains(static_cast<int>(in.x),
+                                           static_cast<int>(in.y))) {
+        return false;
+    }
+    // A click can arrive without a preceding motion at that position (the
+    // window can appear under a stationary pointer), so the press refreshes
+    // the hover itself. The identity is the command index, not the visible
+    // row slot, so a later scroll keeps pointing at the same command.
+    const int dash = railDashAt(*scene.rail, in.x, in.y);
+    railHoveredCommand_ =
+        dash == -1 ? -1 : scene.rail->dashes[static_cast<size_t>(dash)].index;
+    railPressButton_ = in.button;
+    if (in.button == kMouseLeft && dash != -1) {
+        // The router maps the anchor to the scroll offset; setScrollOffset
+        // clamps against the current history.
+        const RailDash& hovered =
+            scene.rail->dashes[static_cast<size_t>(dash)];
+        push(actions, InputActionType::RailJump).offset =
+            railJumpOffset(*scene.rail, hovered.anchorRow);
+    }
+    // Chrome, not terminal input: the press must not reach a mouse-reporting
+    // application or start a selection either.
+    push(actions, InputActionType::Consume);
+    push(actions, InputActionType::MarkDirty);
+    return true;
+}
+
+bool InputRouter::railMove(const PointerMove& in, const PointerScene& scene,
+                           InputActions& actions) {
+    if (!scene.rail || !scene.rail->visible()) {
+        // The rail vanished under the pointer (alt screen, anchors gone):
+        // drop the hover so it cannot stick and route motion normally.
+        if (clearRailHover()) push(actions, InputActionType::MarkDirty);
+        return false;
+    }
+    const bool over = railHotZone(*scene.rail).contains(
+        static_cast<int>(in.x), static_cast<int>(in.y));
+    const int dash = over ? railDashAt(*scene.rail, in.x, in.y) : -1;
+    const int command =
+        dash == -1 ? -1 : scene.rail->dashes[static_cast<size_t>(dash)].index;
+    if (command != railHoveredCommand_) {
+        railHoveredCommand_ = command;
+        push(actions, InputActionType::MarkDirty);
+    }
+    // The rail is chrome: motion over it is not forwarded to the terminal,
+    // whether or not a dash sits under the pointer. Off the hot zone the
+    // grid underneath routes normally.
+    return over;
+}
+
 InputActions InputRouter::pointerMove(const PointerMove& in,
                                       const PointerScene& scene) {
     InputActions actions;
@@ -283,9 +342,10 @@ InputActions InputRouter::pointerMove(const PointerMove& in,
         }
         return actions;
     }
-    // Hover/drag ownership for the scrollbar comes after the menu and the
-    // selection drag, and before the terminal: the bar is chrome, so motion
-    // over it is never forwarded.
+    // Hover/drag ownership for the rail and the scrollbar comes after the
+    // menu and the selection drag, and before the terminal: both are chrome,
+    // so motion over them is never forwarded.
+    if (railMove(in, scene, actions)) return actions;
     if (scrollbarMove(in, scene, actions)) return actions;
     InputAction& action = push(actions, InputActionType::ForwardMouseMove);
     action.x = in.cellX;
@@ -310,6 +370,16 @@ InputActions InputRouter::pointerDown(const PointerButtonInput& in,
         // Right button: open the inline menu, unless the application owns the
         // mouse (then shift+right-click still opens it).
         if (reportMouse && !in.shift) {
+            if (scene.rail &&
+                railHotZone(*scene.rail).contains(static_cast<int>(in.x),
+                                                  static_cast<int>(in.y))) {
+                // The rail is chrome: never forward its press to the app.
+                // The matching release is swallowed below even if it lands
+                // off the rail.
+                railPressButton_ = kMouseRight;
+                push(actions, InputActionType::Consume);
+                return actions;
+            }
             if (scene.scrollbar &&
                 scrollbarHit(*scene.scrollbar, in.x, in.y)) {
                 // The bar is chrome: never forward its press to the app. The
@@ -361,8 +431,10 @@ InputActions InputRouter::pointerDown(const PointerButtonInput& in,
             push(actions, InputActionType::MarkDirty);
             return actions;
         }
-        // The bar overlays the grid's right edge; a press there owns the
-        // pointer before the link/mouse/selection branches below.
+        // The rail is its own column left of the scrollbar; a press anywhere
+        // in the lane owns the pointer before the link/mouse/selection
+        // branches below, and the scrollbar keeps its own column untouched.
+        if (railDown(in, scene, actions)) return actions;
         if (scrollbarDown(in, scene, actions)) return actions;
         if (scene.link != nullptr && !scene.link->url.empty() &&
             !in.shift && openLinkModifier(in.mods)) {
@@ -412,6 +484,14 @@ InputActions InputRouter::pointerDown(const PointerButtonInput& in,
     }
 
     if (reportMouse) {
+        if (scene.rail &&
+            railHotZone(*scene.rail)
+                .contains(static_cast<int>(in.x), static_cast<int>(in.y))) {
+            // Middle/extra press on the rail: chrome, never terminal input.
+            railPressButton_ = in.button;
+            push(actions, InputActionType::Consume);
+            return actions;
+        }
         if (scene.scrollbar && scrollbarHit(*scene.scrollbar, in.x, in.y)) {
             // Middle/extra press on the bar: chrome, never terminal input.
             scrollbarPressButton_ = in.button;
@@ -457,6 +537,13 @@ InputActions InputRouter::pointerUp(const PointerButtonInput& in,
     // so a mouse-reporting application never receives a lone mouse-up.
     if (scrollbarPressButton_ != 0 && in.button == scrollbarPressButton_) {
         scrollbarPressButton_ = 0;
+        push(actions, InputActionType::Consume);
+        return actions;
+    }
+    // A press consumed on the rail (any button) owns its release even off the
+    // rail: the click belongs to the chrome, not to the grid underneath.
+    if (railPressButton_ != 0 && in.button == railPressButton_) {
+        railPressButton_ = 0;
         push(actions, InputActionType::Consume);
         return actions;
     }
@@ -563,6 +650,29 @@ InputActions InputRouter::wheel(const WheelInput& in,
 
     int steps = static_cast<int>(std::lround(in.deltaY));
     if (steps == 0) steps = in.deltaY > 0.0f ? 1 : -1;
+
+    // Marker rail: while the pointer works the centred ladder frame, the
+    // wheel scrolls the list, not the terminal underneath. The branch sits
+    // before mouse reporting and alternate scroll so a full-screen or
+    // mouse-aware application never receives a wheel aimed at the rail, and
+    // it consumes even at the ends.
+    if (scene.rail != nullptr && scene.rail->visible() &&
+        railHotZone(*scene.rail).contains(static_cast<int>(in.x),
+                                          static_cast<int>(in.y))) {
+        push(actions, InputActionType::Consume);
+        if (scene.rail->maxScrollPx > 0) {
+            // One notch moves three rows: enough to browse without losing
+            // the active mark's neighbourhood.
+            const int target = std::clamp(
+                scene.rail->scrollPx + steps * 3 * kRailPitchPx, 0,
+                scene.rail->maxScrollPx);
+            if (target != scene.rail->scrollPx) {
+                push(actions, InputActionType::RailScroll).offset = target;
+                push(actions, InputActionType::MarkDirty);
+            }
+        }
+        return actions;
+    }
 
     if (scene.mouseReporting && !in.shift) {
         InputAction& action =
@@ -723,9 +833,10 @@ void InputRouter::openContextMenuAt(float x, float y,
     menuOpen_ = true;
     layoutContextMenu(metrics);
     menuHover_ = menuItemAt(x, y);
-    // The panel owns the pointer now; a bar hover underneath must not stay
-    // painted.
+    // The panel owns the pointer now; a bar or rail hover underneath must
+    // not stay painted.
     scrollbarHovered_ = false;
+    railHoveredCommand_ = -1;
 }
 
 bool InputRouter::closeContextMenu() {
@@ -766,6 +877,8 @@ void InputRouter::resetClickState() {
     scrollbarPressButton_ = 0;
     scrollbarGrab_ = 0;
     scrollbarDragOffset_ = 0;
+    railHoveredCommand_ = -1;
+    railPressButton_ = 0;
 }
 
 }  // namespace pt

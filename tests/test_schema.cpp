@@ -159,7 +159,7 @@ Config changedFor(const Config& base, const ConfigKey& key,
 
 void testTableShape() {
     const auto keys = configKeys();
-    CHECK(std::size(keys) == 71);
+    CHECK(std::size(keys) == 72);
     for (std::size_t i = 0; i < keys.size(); ++i) {
         CHECK(keys[i].section != nullptr && *keys[i].section != '\0');
         CHECK(keys[i].key != nullptr && *keys[i].key != '\0');
@@ -378,9 +378,40 @@ void testCompleteness() {
     }
     CHECK(settingsKeys(SettingsTab::Appearance).size() == 6);
     CHECK(settingsKeys(SettingsTab::Window).size() == 11);
-    CHECK(settingsKeys(SettingsTab::Terminal).size() == 4);
+    CHECK(settingsKeys(SettingsTab::Terminal).size() == 5);
     CHECK(settingsKeys(SettingsTab::Behavior).size() == 3);
     CHECK(settingsKeys(SettingsTab::Shortcuts).size() == 15);
+}
+
+// The marker-rail switch rides the standard table: one Bool row, Terminal-tab
+// checkbox, default true. Pinned here so a table edit cannot move or rekindle
+// it silently.
+void testRailShowRow() {
+    const ConfigKey* key = findConfigKey("rail", "show");
+    CHECK(key != nullptr);
+    if (!key) return;
+    CHECK(key->kind == ConfigValueKind::Bool);
+    CHECK(key->boolField == &Config::railShow);
+    CHECK(key->defaultValueText() == "true");
+    CHECK(key->emitInDiff);
+    CHECK(key->deprecatedSince == 0);
+    CHECK(key->widget == SettingsWidget::Checkbox);
+    CHECK(key->tab == SettingsTab::Terminal);
+    CHECK(key->panelOrder == 4);
+    CHECK(key->labelEn != nullptr && key->labelZh != nullptr);
+
+    // Loading the spelling flips the member; a bad value leaves it alone.
+    const std::string path = "/tmp/popterm-schema-rail-show.toml";
+    writeAll(path, "[rail]\nshow = false\n");
+    const Config off = loadConfig(path, nullptr);
+    CHECK(off.railShow == false);
+    writeAll(path, "[rail]\nshow = \"maybe\"\n");
+    std::string err;
+    const Config bad = loadConfig(path, &err);
+    CHECK(!err.empty());
+    CHECK(bad.railShow == true);
+    std::remove(path.c_str());
+    std::remove((path + ".bak").c_str());
 }
 
 // The scanner cases Config and ThemeIO used to cover only indirectly.
@@ -564,6 +595,7 @@ int main() {
     testDefaults();
     testInvalidValues();
     testCompleteness();
+    testRailShowRow();
     testPanelMetadata();
     testTomlScanner();
     testScannerIntegration();

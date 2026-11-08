@@ -414,6 +414,86 @@ struct SearchRow {
     }
 };
 
+// Row cap for commandInputText(): a tooltip folds to three lines, so a
+// pathological pasted command never needs more rows than this scanned per
+// hover frame; the fold's ellipsis hides the truncation either way.
+constexpr int kMaxCommandInputRows = 64;
+
+// Row cap for commandOutputText(): the preview shows the output's tail, so a
+// multi-megabyte build log only costs this many row reads per hover frame.
+constexpr int kMaxCommandOutputRows = 64;
+
+// True when absolute row `absRow` continues the row above it (a soft wrap):
+// the continuation flag lives on the wrapped-to row, in the history line or
+// in the live grid's line info. Absolute rows are the mark space, so the
+// hover preview can read them wherever the viewport sits.
+bool absRowWrapped(const Core& c, int absRow) {
+    const int historyCount = static_cast<int>(c.history.size());
+    if (absRow < historyCount) {
+        return absRow >= 0 &&
+               c.history[static_cast<size_t>(absRow)].continuation;
+    }
+    const int gridY = absRow - historyCount;
+    if (!c.state || gridY < 0 || gridY >= c.rows) return false;
+    const VTermLineInfo* info = vterm_state_get_lineinfo(c.state, gridY);
+    return info && info->continuation;
+}
+
+// Appends the visible text of one absolute row slice [fromCol, toCol) to
+// `out`, reading the row the same way search() does: history lines from the
+// deque, live-grid rows (alt screen included) from vterm_screen_get_cell.
+// Wide-cell right halves and zero-width cells are skipped, and the extra
+// codepoints of a cell's grapheme cluster ride along after the base, exactly
+// like toUtf8() copies a selection.
+void appendAbsRowText(const Core& c, int absRow, int fromCol, int toCol,
+                      std::string* out) {
+    if (absRow < 0 || fromCol >= toCol) return;
+    const int historyCount = static_cast<int>(c.history.size());
+    if (absRow < historyCount) {
+        const HistoryLine& line = c.history[static_cast<size_t>(absRow)];
+        const int cols = static_cast<int>(line.cells.size());
+        const size_t clusterCount = line.clusters.size();
+        size_t ci = 0;
+        for (int x = std::max(0, fromCol); x < std::min(toCol, cols); ++x) {
+            const Cell& v = line.cells[static_cast<size_t>(x)];
+            if (v.isWideRight() || v.width() == 0) continue;
+            appendUtf8(*out, v.cp == 0 ? ' ' : v.cp);
+            while (ci < clusterCount &&
+                   line.clusters[ci].col < static_cast<uint32_t>(x)) {
+                ++ci;
+            }
+            if (ci < clusterCount &&
+                line.clusters[ci].col == static_cast<uint32_t>(x)) {
+                const std::span<const uint32_t> cluster =
+                    line.clusters[ci].entry.span();
+                for (size_t k = 1; k < cluster.size(); ++k) {
+                    appendUtf8(*out, cluster[k]);
+                }
+            }
+        }
+        return;
+    }
+    const int gridY = absRow - historyCount;
+    if (!c.screen || gridY < 0 || gridY >= c.rows) return;
+    for (int x = std::max(0, fromCol); x < std::min(toCol, c.cols); ++x) {
+        VTermScreenCell vc{};
+        if (!vterm_screen_get_cell(c.screen, VTermPos{.row = gridY, .col = x},
+                                   &vc)) {
+            continue;
+        }
+        const Cell v = cellFromVTerm(vc);
+        if (v.isWideRight() || v.width() == 0) continue;
+        appendUtf8(*out, v.cp == 0 ? ' ' : v.cp);
+        ClusterEntry extra;
+        if (clusterFromVTerm(vc, &extra)) {
+            const std::span<const uint32_t> cluster = extra.span();
+            for (size_t k = 1; k < cluster.size(); ++k) {
+                appendUtf8(*out, cluster[k]);
+            }
+        }
+    }
+}
+
 void clampScroll(Core& c) {
     const int max = c.modes.altScreen ? 0 : static_cast<int>(c.history.size());
     c.scrollOffset = std::clamp(c.scrollOffset, 0, max);
@@ -424,6 +504,16 @@ void markRows(Core& c, int startRow, int endRow) {
     const int last = std::min(c.rows, endRow);
     for (int y = first; y < last; ++y) {
         c.rowDirty[static_cast<size_t>(y)] = 1;
+    }
+}
+
+// Marks follow evicted history lines: a mark on an evicted line is silently
+// dropped (it dies with its content), a surviving one re-anchors to the new
+// absolute row. Shared by every path that shrinks the history prefix.
+void evictCommandMarks(Core& c, int evicted) {
+    if (evicted > 0 && !c.marks.empty()) {
+        c.marks = marksAfterEviction(c.marks, evicted);
+        ++c.generation;
     }
 }
 
@@ -450,16 +540,15 @@ void appendHistory(Core& c, HistoryLine&& line) {
     if (c.scrollOffset > 0) ++c.scrollOffset;
     clampScroll(c);
 
-    // Marks follow the same text-anchoring rule as scrollOffset: a mark on an
-    // evicted line is silently dropped, a surviving one re-anchors to the new
-    // absolute row. During a reflow the shift must wait until the grid remap
-    // has run, since the remap's output is in the pre-eviction row space.
+    // Marks follow the same text-anchoring rule as scrollOffset (see
+    // evictCommandMarks). During a reflow the shift must wait until the grid
+    // remap has run, since the remap's output is in the pre-eviction row
+    // space.
     if (evicted > 0) {
         if (c.reflowInProgress) {
             c.reflowEvictedLines += evicted;
-        } else if (!c.marks.empty()) {
-            c.marks = marksAfterEviction(c.marks, evicted);
-            ++c.generation;
+        } else {
+            evictCommandMarks(c, evicted);
         }
     }
 }
@@ -646,10 +735,7 @@ int onSbClear(void* user) {
     c.historyBytes = 0;
     c.scrollOffset = 0;
     clearClusters(c);
-    if (evicted > 0 && !c.marks.empty()) {
-        c.marks = marksAfterEviction(c.marks, evicted);
-        ++c.generation;
-    }
+    evictCommandMarks(c, evicted);
     return 1;
 }
 
@@ -760,11 +846,14 @@ std::optional<Osc133Event> parseOsc133(std::string_view payload) {
 void recordMark(Core& c, MarkEvent event, int exitCode) {
     // The mark anchors where the cursor stands when the sequence terminates:
     // absolute row = history lines + live-grid row (the alt screen has no
-    // history of its own, so its rows land in the same space).
+    // history of its own, so its rows land in the same space). The column
+    // rides along for the hover preview: on B it is the first cell of the
+    // typed input, on C the cursor position that ends it.
     VTermPos pos{};
     if (c.state) vterm_state_get_cursorpos(c.state, &pos);
     CommandMark mark;
     mark.row = static_cast<int>(c.history.size()) + pos.row;
+    mark.col = pos.col;
     mark.event = event;
     mark.exitCode = exitCode;
     c.marks.push_back(mark);
@@ -1071,10 +1160,7 @@ void VTermEngine::setScrollbackLimit(size_t bytes) {
         c.historyBytes = 0;
     }
     // Same anchoring rule as the eviction inside appendHistory().
-    if (evicted > 0 && !c.marks.empty()) {
-        c.marks = marksAfterEviction(c.marks, evicted);
-        ++c.generation;
-    }
+    evictCommandMarks(c, evicted);
     clearClusters(c);
     clampScroll(c);
 }
@@ -1639,6 +1725,175 @@ void VTermEngine::revealRow(int absoluteRow) {
 
 std::span<const CommandMark> VTermEngine::commandMarks() const {
     return impl_->marks;
+}
+
+std::string VTermEngine::commandInputText(int anchorRow) const {
+    const Core& c = *impl_;
+    std::string out;
+    if (!c.state || c.cols <= 0) return out;
+
+    // Locate the command the way pairRailCommands() pairs the stream: a C
+    // cluster anchored on the nearest A, then this round's B and C. Real
+    // shells often run two emitter hooks side by side, and the other hook
+    // re-issues A and reports the *previous* command's D between our A and
+    // the round's B -- so the scan tolerates both and takes the first B and
+    // the first C after it. A stream that never recorded a B (integration
+    // gap) degrades to the anchor row alone.
+    const CommandMark* start = nullptr;
+    const CommandMark* promptEnd = nullptr;
+    const CommandMark* commandStart = nullptr;
+    for (const CommandMark& mark : c.marks) {
+        if (start == nullptr) {
+            if (mark.event == MarkEvent::PromptStart &&
+                mark.row == anchorRow) {
+                start = &mark;
+            }
+            continue;
+        }
+        if (promptEnd == nullptr) {
+            if (mark.event == MarkEvent::PromptEnd) promptEnd = &mark;
+        } else if (mark.event == MarkEvent::CommandStart) {
+            commandStart = &mark;
+            break;
+        }
+    }
+    if (start == nullptr || promptEnd == nullptr) return out;
+
+    // The typed input starts where the cursor stood when B arrived (the
+    // prompt decoration shares the row but ends before that column) and ends
+    // where the cursor stood when C arrived. A C at column 0 means the Enter
+    // the user pressed was already echoed, so the input ends on the row
+    // above; otherwise C still sits on the input and its column cuts the
+    // last row. A missing C (a partial integration) degrades to the B row.
+    const int firstRow = promptEnd->row;
+    int lastRow = firstRow;
+    int endCol = c.cols;
+    if (commandStart != nullptr) {
+        if (commandStart->col != 0) {
+            lastRow = commandStart->row;
+            endCol = commandStart->col;
+        } else if (commandStart->row > firstRow) {
+            lastRow = commandStart->row - 1;
+        }
+        lastRow = std::max(lastRow, firstRow);
+    }
+    lastRow = std::min(lastRow, firstRow + kMaxCommandInputRows - 1);
+
+    // Walk the rows like toUtf8() walks a selection: soft-wrapped rows join
+    // into one logical line (trailing blanks trimmed at its end), explicit
+    // breaks join with '\n'. A trailing newline belongs to the Enter the
+    // user pressed, not to the command text.
+    const int startCol = std::clamp(promptEnd->col, 0, c.cols - 1);
+    std::string logical;
+    for (int absRow = firstRow; absRow <= lastRow; ++absRow) {
+        const int from = absRow == firstRow ? startCol : 0;
+        const int to =
+            absRow == lastRow ? std::clamp(endCol, 0, c.cols) : c.cols;
+        appendAbsRowText(c, absRow, from, to, &logical);
+        const bool continues =
+            absRow < lastRow && absRowWrapped(c, absRow + 1);
+        if (!continues) {
+            trimTrailingSpaces(logical);
+            out += logical;
+            if (absRow < lastRow) out.push_back('\n');
+            logical.clear();
+        }
+    }
+    while (!out.empty() && out.back() == '\n') out.pop_back();
+    return out;
+}
+
+std::string VTermEngine::commandOutputText(int anchorRow) const {
+    const Core& c = *impl_;
+    std::string out;
+    if (!c.state || c.cols <= 0) return out;
+
+    // Locate the command with the same C-cluster pairing pairRailCommands()
+    // uses: the first A at `anchorRow`, then the first C after it. Only the
+    // first D after C closes the command; a foreign D between A and C (the
+    // double-emitter stream) belongs to the previous command and must not cut
+    // this output. A prompt start before any D bounds a command whose D was
+    // lost. B is not required -- a partial integration can still preview the
+    // output.
+    const CommandMark* start = nullptr;
+    const CommandMark* commandStart = nullptr;
+    const CommandMark* commandDone = nullptr;
+    const CommandMark* nextPrompt = nullptr;
+    for (const CommandMark& mark : c.marks) {
+        if (start == nullptr) {
+            if (mark.event == MarkEvent::PromptStart &&
+                mark.row == anchorRow) {
+                start = &mark;
+            }
+            continue;
+        }
+        if (commandStart == nullptr) {
+            if (mark.event == MarkEvent::CommandStart) commandStart = &mark;
+            continue;
+        }
+        if (mark.event == MarkEvent::CommandDone) {
+            commandDone = &mark;
+            break;
+        }
+        if (mark.event == MarkEvent::PromptStart) {
+            nextPrompt = &mark;
+            break;
+        }
+    }
+    if (start == nullptr || commandStart == nullptr) return out;
+
+    // The echoed input ends where the command starts. C at column 0 means
+    // the Enter was already echoed and the output begins on C's row; a C
+    // still sitting on the input row pushes the output one row down.
+    const int historyCount = static_cast<int>(c.history.size());
+    const int maxAbsRow = historyCount + c.rows;  // exclusive
+    const int firstRow = std::clamp(
+        commandStart->row + (commandStart->col != 0 ? 1 : 0), 0,
+        maxAbsRow - 1);
+    int lastRow = maxAbsRow - 1;
+    int lastCol = c.cols;
+    if (commandDone != nullptr) {
+        if (commandDone->col > 0) {
+            // The command left the cursor on its last output row (no
+            // trailing newline): that row is part of the output up to the
+            // prompt's first column.
+            lastRow = std::clamp(commandDone->row, 0, maxAbsRow - 1);
+            lastCol = std::clamp(commandDone->col, 0, c.cols);
+        } else {
+            lastRow = commandDone->row - 1;
+        }
+    } else if (nextPrompt != nullptr) {
+        lastRow = nextPrompt->row - 1;
+    }
+    lastRow = std::clamp(lastRow, -1, maxAbsRow - 1);
+    if (firstRow > lastRow) return out;
+
+    // Read the output's tail only: the preview shows the last few logical
+    // lines. Start at a soft-wrap group's first row so a partial leading
+    // line never leaks into the preview.
+    int scanFirst = std::max(firstRow, lastRow - kMaxCommandOutputRows + 1);
+    while (scanFirst > firstRow && absRowWrapped(c, scanFirst)) --scanFirst;
+
+    // Assemble logical lines the way commandInputText() does: wrapped rows
+    // glue into one line, explicit breaks join with '\n', and trailing blank
+    // padding falls away. Empty logical lines inside the output stay (they
+    // are real separation); the caller drops them when taking the tail.
+    std::string logical;
+    for (int absRow = scanFirst; absRow <= lastRow; ++absRow) {
+        const int to =
+            absRow == lastRow ? std::clamp(lastCol, 0, c.cols) : c.cols;
+        appendAbsRowText(c, absRow, 0, to, &logical);
+        const bool continues =
+            absRow < lastRow && absRowWrapped(c, absRow + 1);
+        if (!continues) {
+            trimTrailingSpaces(logical);
+            out += logical;
+            if (absRow < lastRow) out.push_back('\n');
+            logical.clear();
+        }
+    }
+    while (!out.empty() && out.back() == '\n') out.pop_back();
+    return out;
 }
 
 bool VTermEngine::rowDirty(int y) const {

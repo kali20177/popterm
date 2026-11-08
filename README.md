@@ -415,6 +415,49 @@ The supported degradation order is:
 Under plain Wayland the startup log contains one actionable line naming these
 fallbacks; with the fallback active it logs the selected X11 driver instead.
 
+### Shell integration (OSC 133)
+
+With shell integration sourced, popterm shows a command marker rail in its
+own column beside the scrollbar: one row per command at a fixed 10 px pitch,
+vertically centred, with the command at the viewport top lit as the current
+position and finished failures as red marks. A session with more commands
+than fit scrolls the ladder with the wheel while keeping the current command
+centred. Hovering a row previews the command text, up to three lines of its
+output and the exit status; clicking jumps to the command. The rail only
+appears when marks were detected, the session has at least two commands and
+the scrollable history exceeds a screen, and it stays hidden under the
+alternate screen (vim, htop, ...); `[rail] show` in the
+[Configuration](#configuration) table turns it off permanently.
+
+Install by sourcing the ready-made snippet from your rc file:
+
+```bash
+# ~/.zshrc
+source /path/to/popterm/examples/shell-integration/popterm-integration.zsh
+```
+
+```bash
+# ~/.bashrc
+source /path/to/popterm/examples/shell-integration/popterm-integration.bash
+```
+
+The snippets emit the four OSC 133 events (prompt start/end, command start,
+command done + exit code) around each interactive command, guard against
+double registration in nested shells via `POPTERM_SHELL_INTEGRATED`, and
+extend `PROMPT_COMMAND` without overwriting it. See
+[`examples/shell-integration/README.md`](examples/shell-integration/README.md)
+for the sequence details.
+
+Verification: after sourcing, run a few commands that scroll (a build, a
+large listing), then a failing one (`sh -c 'exit 3'`) -- the rail appears as
+a compact centred ladder, one row per command, and the failed command's row
+is red; hovering a row previews its command text, output tail and status,
+clicking jumps to it.
+
+If your shell already emits OSC 133 -- VS Code's shell integration, WezTerm's
+or iTerm2's scripts -- the rail works with zero configuration; the snippets
+are not needed.
+
 ## Configuration
 
 See [`examples/config.toml`](examples/config.toml). Resolution order:
@@ -458,6 +501,7 @@ Other keys:
 | `[keys] scroll_up`, `scroll_down`, `page_up`, `page_down`, `scroll_top`, `scroll_bottom`, `copy`, `paste`, `search`, `new_tab`, `close_tab`, `next_tab`, `prev_tab` | combo or `""` | terminal bindings (empty disables) |
 | `[tabs] show` | `true`/`false` | show the tab strip (its right edge holds the settings gear) |
 | `[tabs] height` | 0..200 | strip height in points; 0 fits the font's line height |
+| `[rail] show` | `true`/`false` | command marker rail beside the scrollbar for shell integration (OSC 133); a fixed-pitch ladder with failed commands in red |
 | `[font] path` | file path | explicit font file; required for Nerd Font icons |
 | `[font] size`, `line_height` | int, float | glyph size and line spacing |
 | `[theme] name` | preset slug | base theme with a full 16-colour palette |

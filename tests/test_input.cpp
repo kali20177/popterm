@@ -9,6 +9,8 @@
 
 #include "app/InputRouter.h"
 
+#include "core/Rail.h"
+
 using namespace pt;
 
 namespace {
@@ -935,6 +937,230 @@ void testScrollbarOwnership() {
     CHECK(has(actions, InputActionType::ForwardMouseButton));
 }
 
+// A rail in its own lane left of the scrollbar: 20 px lane at x=78 (the bar
+// sits at x=100), 400 px tall, history depth 100. Three commands form a
+// compact centred ladder (rows at y=225/235/245). Anchors cover the three
+// jump regimes: oldest (full depth), middle, and a live-grid anchor past
+// the history end (clamps to the live view).
+MarkerRailOverlay makeRail() {
+    const Rect track{78, 40, kRailWidthPx, 400};
+    const std::vector<RailCommand> commands = {
+        RailCommand{0, 1, true}, RailCommand{50, 0, true},
+        RailCommand{150, 0, false}};
+    MarkerRailOverlay rail = layoutMarkerRail(track, 40, commands);
+    rail.historyLines = 100;
+    CHECK(rail.visible());
+    CHECK(rail.dashes.size() == 3);
+    return rail;
+}
+
+void testRailHoverAndJumpOwnership() {
+    const TabBarOverlay bar = makeBar(900);
+    const MarkerRailOverlay rail = makeRail();
+    // Fixed-pitch ladder: three rows, 10 px apart, centred in the track.
+    CHECK(rail.dashes[0].rect.y == rail.frame.y + 1);
+    CHECK(rail.dashes[1].rect.y == rail.dashes[0].rect.y + kRailPitchPx);
+    CHECK(rail.dashes[2].rect.y == rail.dashes[1].rect.y + kRailPitchPx);
+
+    PointerScene scene = makeScene(bar);
+    scene.rail = &rail;
+    // The scrollbar keeps its own column next to the lane; the scene carries
+    // its metrics so the tests can prove the two never mix.
+    scene.scrollbar = computeScrollbar(Rect{100, 40, 8, 400}, 20, 100, 0);
+    InputRouter router;
+
+    // Hover over the middle row: it highlights and the motion is chrome --
+    // not forwarded to the terminal. The router reports the command index,
+    // not the visible row slot, so a scroll cannot retarget the highlight.
+    InputActions actions =
+        router.pointerMove(moveTo(82.0f, 240.0f, 0, 10), scene);
+    CHECK(router.railHoveredCommand() == 1);
+    CHECK(has(actions, InputActionType::MarkDirty));
+    CHECK(!has(actions, InputActionType::ForwardMouseMove));
+
+    // The whole 10 px row is the hit target, not just the 2 px mark.
+    actions = router.pointerMove(moveTo(80.0f, 236.0f, 1, 9), scene);
+    CHECK(router.railHoveredCommand() == 1);
+
+    // The 1 px frame padding above the first row is chrome with no row under
+    // it: nothing highlights, motion is still not forwarded.
+    actions = router.pointerMove(moveTo(82.0f, 224.0f, 0, 4), scene);
+    CHECK(router.railHoveredCommand() == -1);
+    CHECK(has(actions, InputActionType::MarkDirty));
+    CHECK(!has(actions, InputActionType::ForwardMouseMove));
+
+    // Leaving the hot zone resumes terminal motion forwarding (the track
+    // above/below the centred ladder is terminal, not rail chrome).
+    actions = router.pointerMove(moveTo(40.0f, 240.0f, 3, 10), scene);
+    CHECK(router.railHoveredCommand() == -1);
+    CHECK(has(actions, InputActionType::ForwardMouseMove));
+
+    // A left press on a row emits the jump with the clamped target and
+    // never starts a selection in the last column underneath.
+    PointerButtonInput down = pressAt(82.0f, 240.0f);
+    down.cellX = 0;
+    down.cellY = 10;
+    actions = router.pointerDown(down, scene);
+    const InputAction* jump = find(actions, InputActionType::RailJump);
+    CHECK(jump != nullptr && jump->offset == 50);  // 100 - anchor 50
+    CHECK(has(actions, InputActionType::Consume));
+    CHECK(has(actions, InputActionType::MarkDirty));
+    CHECK(!has(actions, InputActionType::SelectionStart));
+    CHECK(!has(actions, InputActionType::ForwardMouseButton));
+
+    // The press owns its release even far off the rail.
+    actions = router.pointerUp(releaseAt(40.0f, 240.0f), scene);
+    CHECK(has(actions, InputActionType::Consume));
+    CHECK(!has(actions, InputActionType::SelectionFinish));
+    CHECK(!has(actions, InputActionType::ForwardMouseButton));
+
+    // The oldest anchor maps to the deepest offset, an anchor past the
+    // history end (a live prompt) maps to the live view.
+    InputRouter topRouter;
+    actions = topRouter.pointerDown(pressAt(82.0f, 225.0f), scene);
+    jump = find(actions, InputActionType::RailJump);
+    CHECK(jump != nullptr && jump->offset == 100);
+    actions = topRouter.pointerUp(releaseAt(82.0f, 225.0f), scene);
+    CHECK(has(actions, InputActionType::Consume));
+
+    InputRouter bottomRouter;
+    actions = bottomRouter.pointerDown(pressAt(82.0f, 245.0f), scene);
+    jump = find(actions, InputActionType::RailJump);
+    CHECK(jump != nullptr && jump->offset == 0);
+    actions = bottomRouter.pointerUp(releaseAt(82.0f, 245.0f), scene);
+    CHECK(has(actions, InputActionType::Consume));
+
+    // A press on the frame padding (chrome, no row) is still consumed: no
+    // jump, no selection, no reach into the app -- and the scrollbar column
+    // next door is untouched, so no drag starts from the lane.
+    InputRouter trackRouter;
+    actions = trackRouter.pointerDown(pressAt(82.0f, 224.0f), scene);
+    CHECK(!has(actions, InputActionType::RailJump));
+    CHECK(!has(actions, InputActionType::SelectionStart));
+    CHECK(!has(actions, InputActionType::ForwardMouseButton));
+    CHECK(!has(actions, InputActionType::ScrollbarDrag));
+    CHECK(has(actions, InputActionType::Consume));
+    CHECK(!trackRouter.scrollbarDragging());
+    actions = trackRouter.pointerUp(releaseAt(82.0f, 224.0f), scene);
+    CHECK(has(actions, InputActionType::Consume));
+    CHECK(!has(actions, InputActionType::SelectionFinish));
+
+    // A mouse-reporting application never sees a press or release on a dash,
+    // whatever the button.
+    PointerScene reporting = makeScene(bar);
+    reporting.rail = &rail;
+    reporting.scrollbar = scene.scrollbar;
+    reporting.mouseReporting = true;
+    InputRouter reported;
+    actions = reported.pointerDown(pressAt(82.0f, 240.0f), reporting);
+    CHECK(has(actions, InputActionType::RailJump));
+    CHECK(has(actions, InputActionType::Consume));
+    CHECK(!has(actions, InputActionType::ForwardMouseButton));
+    actions = reported.pointerUp(releaseAt(40.0f, 240.0f), reporting);
+    CHECK(has(actions, InputActionType::Consume));
+    CHECK(!has(actions, InputActionType::ForwardMouseButton));
+    // The frame padding is lane chrome for every button.
+    actions = reported.pointerDown(
+        pressAt(92.0f, 224.0f, kMouseMiddle), reporting);
+    CHECK(has(actions, InputActionType::Consume));
+    CHECK(!reported.menuOpen());
+    CHECK(!has(actions, InputActionType::ForwardMouseButton));
+    actions = reported.pointerUp(
+        releaseAt(92.0f, 224.0f, kMouseMiddle), reporting);
+    CHECK(has(actions, InputActionType::Consume));
+    CHECK(!has(actions, InputActionType::ForwardMouseButton));
+    actions = reported.pointerDown(
+        pressAt(92.0f, 224.0f, kMouseRight), reporting);
+    CHECK(has(actions, InputActionType::Consume));
+    CHECK(!reported.menuOpen());
+    CHECK(!has(actions, InputActionType::ForwardMouseButton));
+    actions = reported.pointerUp(
+        releaseAt(92.0f, 224.0f, kMouseRight), reporting);
+    CHECK(has(actions, InputActionType::Consume));
+    CHECK(!has(actions, InputActionType::ForwardMouseButton));
+
+    // Right-click over the visible rail without mouse reporting behaves like
+    // over the scrollbar: the inline menu opens and owns the pointer, so the
+    // rail hover cannot stay painted underneath it.
+    InputRouter menuRouter;
+    (void)menuRouter.pointerMove(moveTo(82.0f, 240.0f, 0, 10), scene);
+    CHECK(menuRouter.railHoveredCommand() == 1);
+    actions =
+        menuRouter.pointerDown(pressAt(82.0f, 240.0f, kMouseRight), scene);
+    CHECK(menuRouter.menuOpen());
+    CHECK(menuRouter.railHoveredCommand() == -1);
+    CHECK(has(actions, InputActionType::Consume));
+    (void)menuRouter.pointerUp(releaseAt(82.0f, 240.0f, kMouseRight), scene);
+
+    // Invisible rail: identical inputs route exactly like before -- a press
+    // on the scrollbar track drags, the grid press starts a selection.
+    PointerScene bare = makeScene(bar);
+    bare.scrollbar = scene.scrollbar;
+    InputRouter hidden;
+    actions = hidden.pointerDown(pressAt(104.0f, 120.0f), bare);
+    CHECK(!has(actions, InputActionType::RailJump));
+    CHECK(has(actions, InputActionType::ScrollbarDrag));
+    CHECK(hidden.scrollbarDragging());
+    (void)hidden.pointerUp(releaseAt(104.0f, 120.0f), bare);
+    actions = hidden.pointerDown(pressAt(40.0f, 240.0f), bare);
+    CHECK(has(actions, InputActionType::SelectionStart));
+    CHECK(!has(actions, InputActionType::RailJump));
+    (void)hidden.pointerUp(releaseAt(40.0f, 240.0f), bare);
+}
+
+void testRailWheelScrollsLadder() {
+    const TabBarOverlay bar = makeBar(900);
+    // A hundred commands overflow the frame: the wheel works the ladder
+    // instead of the terminal or a mouse-reporting application.
+    std::vector<RailCommand> commands;
+    for (int i = 0; i < 100; ++i) {
+        commands.push_back(RailCommand{i * 10, 0, true});
+    }
+    MarkerRailOverlay rail = layoutMarkerRail(
+        Rect{78, 40, kRailWidthPx, 400}, 500, commands, 0);
+    CHECK(rail.maxScrollPx > 0);
+    PointerScene scene = makeScene(bar);
+    scene.rail = &rail;
+    InputRouter router;
+
+    WheelInput wheel;
+    wheel.x = 82.0f;
+    wheel.y = static_cast<float>(rail.frame.y + 20);
+    wheel.deltaY = 1.0f;
+    InputActions actions = router.wheel(wheel, scene);
+    const InputAction* scroll = find(actions, InputActionType::RailScroll);
+    CHECK(scroll != nullptr);
+    CHECK(scroll != nullptr && scroll->offset > rail.scrollPx);
+    CHECK(scroll != nullptr && scroll->offset <= rail.maxScrollPx);
+    CHECK(has(actions, InputActionType::Consume));
+    CHECK(!has(actions, InputActionType::ScrollLines));
+    CHECK(!has(actions, InputActionType::ForwardMouseWheel));
+
+    // A mouse-reporting application does not get a wheel aimed at the rail.
+    scene.mouseReporting = true;
+    actions = router.wheel(wheel, scene);
+    CHECK(has(actions, InputActionType::RailScroll));
+    CHECK(!has(actions, InputActionType::ForwardMouseWheel));
+    scene.mouseReporting = false;
+
+    // Outside the frame the old wheel routing is untouched.
+    wheel.x = 40.0f;
+    actions = router.wheel(wheel, scene);
+    CHECK(!has(actions, InputActionType::RailScroll));
+    CHECK(has(actions, InputActionType::ScrollLines));
+
+    // At the end the rail still consumes the wheel, but there is nothing to
+    // scroll; the terminal must not move underneath it.
+    wheel.x = 82.0f;
+    MarkerRailOverlay atEnd = layoutMarkerRail(
+        Rect{78, 40, kRailWidthPx, 400}, 500, commands, 1000000);
+    scene.rail = &atEnd;
+    actions = router.wheel(wheel, scene);
+    CHECK(has(actions, InputActionType::Consume));
+    CHECK(!has(actions, InputActionType::RailScroll));
+    CHECK(!has(actions, InputActionType::ScrollLines));
+}
+
 }  // namespace
 
 int main() {
@@ -952,6 +1178,8 @@ int main() {
     testSearchRouting();
     testLinkOpenRouting();
     testScrollbarOwnership();
+    testRailHoverAndJumpOwnership();
+    testRailWheelScrollsLadder();
     if (gFailures != 0) {
         std::fprintf(stderr, "%d input check(s) failed\n", gFailures);
         return 1;

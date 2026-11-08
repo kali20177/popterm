@@ -75,4 +75,14 @@ Rect GridGeometry::scrollbarRect(int widthPx) const {
     return Rect{x, gridTop(), right - x, gridH};
 }
 
+Rect GridGeometry::railRect(int widthPx) const {
+    const Rect bar = scrollbarRect(widthPx);
+    if (bar.w <= 0) return Rect{};
+    // Own column, 2 px of separation from the scrollbar: the rail is chrome
+    // the user aims at, not a decoration painted onto the bar.
+    const int x = bar.x - widthPx - 2;
+    if (x < padding) return Rect{};
+    return Rect{x, bar.y, widthPx, bar.h};
+}
+
 }  // namespace pt

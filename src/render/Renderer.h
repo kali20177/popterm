@@ -38,8 +38,9 @@ public:
 
     // Draws one whole frame into the current render target. Paint order:
     // base fill -> background runs -> selection -> search highlights -> cell
-    // glyphs -> preedit -> cursor -> search bar -> scrollbar -> kitty/sixel
-    // images -> tab bar -> context menu -> batch flush.
+    // glyphs -> preedit -> cursor -> search bar -> scrollbar -> marker rail ->
+    // kitty/sixel images -> tab bar -> context menu -> rail hover tooltip ->
+    // batch flush.
     void draw(const FrameScene& scene);
 
 private:

@@ -12,6 +12,7 @@
 
 #include <SDL3/SDL.h>
 
+#include "core/Rail.h"
 #include "core/Scrollbar.h"
 #include "core/TabBarLayout.h"
 #include "core/Types.h"
@@ -44,6 +45,14 @@ struct FrameScene {
     // Scrollback scrollbar, when the bar is visible. Drawn after the grid and
     // the search panel so it stays on top, and before the context menu.
     const ScrollbarOverlay* scrollbar = nullptr;
+    // Left marker rail (OSC 133 command marks), when the overlay reports
+    // visible. Same chrome layer as the scrollbar: drawn right after it,
+    // before the tab strip and the context menu.
+    const MarkerRailOverlay* markerRail = nullptr;
+    // Hover preview for one hovered rail dash, when a dash is hovered. The
+    // topmost panel of the frame: drawn after the tab strip and the context
+    // menu, so a floating preview never hides behind other chrome.
+    const RailTooltip* railTooltip = nullptr;
     // Kitty/sixel placements. The pixels come from screen->graphic(id);
     // ImagePainter sorts them by z and draws them above the grid, below the
     // search panel, scrollbar, tab strip and context menu. An empty span draws

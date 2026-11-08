@@ -163,6 +163,31 @@ public:
     // without shell-integration support stays valid.
     virtual std::span<const CommandMark> commandMarks() const { return {}; }
 
+    // Text of the command the user typed for one shell-integration command,
+    // addressed by its PromptStart anchor row (RailCommand::row / a dash's
+    // anchorRow): the screen rows the echoed input occupies between the
+    // command's PromptEnd (B) and CommandStart (C) marks. The prompt
+    // decoration is excluded by construction -- B records the cursor column
+    // the input starts at -- soft-wrapped rows glue back into one line and
+    // rows the input broke explicitly join with '\n'. Trailing blanks are
+    // trimmed. Returns "" for an unknown anchor, a command whose B mark is
+    // missing, or an empty input. Unlike the span accessors the result is an
+    // owned string, so it stays valid across engine mutations.
+    virtual std::string commandInputText(int anchorRow) const { return {}; }
+
+    // Tail text of one shell-integration command's output, addressed by its
+    // PromptStart anchor row: the rows between the command's CommandStart (C)
+    // and the first CommandDone (D) after it, or -- when D was lost or the
+    // command is still running -- up to the next PromptStart or the live
+    // grid's end. Soft-wrapped rows glue back into one logical line, rows the
+    // output broke explicitly join with '\n', trailing blanks are trimmed,
+    // and the scan is bounded to the output's last 64 rows so a
+    // multi-megabyte build log stays cheap to preview. The caller takes the
+    // last few logical lines; the returned string is an owned copy and stays
+    // valid across engine mutations. Returns "" for an unknown anchor, a
+    // command without a C mark, or empty output.
+    virtual std::string commandOutputText(int anchorRow) const { return {}; }
+
     // Row-level damage. A row is dirty when its contents changed since the last
     // clearDamage(). Implementations may be conservative (whole row).
     virtual bool rowDirty(int y) const = 0;

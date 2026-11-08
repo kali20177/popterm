@@ -1061,6 +1061,17 @@ int markExit(const Engine& t, int round) {
     return -1;
 }
 
+int markCol(const Engine& t, int round, MarkEvent event) {
+    const std::span<const CommandMark> marks = t.engine.commandMarks();
+    int seen = 0;
+    for (const CommandMark& mark : marks) {
+        if (mark.event != event) continue;
+        if (seen == round) return mark.col;
+        ++seen;
+    }
+    return -1;
+}
+
 size_t markCount(const Engine& t, MarkEvent event) {
     size_t count = 0;
     for (const CommandMark& mark : t.engine.commandMarks()) {
@@ -1350,6 +1361,47 @@ void testCommandMarksClearScrollback() {
     checkSingleMark(t, MarkEvent::CommandDone, 1, 3);
 }
 
+void testRailJumpKeepsTextAnchored() {
+    // The click-jump the rail performs is setScrollOffset(history -
+    // anchorRow): the prompt row lands at the viewport top. Regression for
+    // the interaction contract: new output arriving mid-history must keep
+    // the viewport text-anchored instead of yanking it back or drifting.
+    Engine t;
+    CHECK(t.init(20, 4));
+    feedCommandRound(t, "P1>", "o1", 0);
+    feedCommandRound(t, "P2>", "o2", 5);
+    feedCommandRound(t, "P3>", "o3", 0);
+    for (int i = 0; i < 4; ++i) t.feed("\r\n");
+    CHECK(t.engine.historyLines() > 0);
+
+    const int anchor = markRow(t, 1, MarkEvent::PromptStart);
+    CHECK(anchor == rowOfText(t, "P2>"));
+    const int history = t.engine.historyLines();
+
+    // The jump: clamp(history - anchor, 0, history) aligns the prompt with
+    // the viewport top. Mid-history here (P2 is not the newest round).
+    t.engine.setScrollOffset(history - anchor);
+    CHECK(t.engine.scrollOffset() == history - anchor);
+    CHECK(t.engine.scrollOffset() > 0);
+    CHECK_EQ_STR(t.row(0), "P2>");
+    CHECK(markRow(t, 1, MarkEvent::PromptStart) == anchor);
+
+    // Output while mid-history: every pushed line shifts the offset with the
+    // text, so the jumped-to prompt stays at the top and the mark keeps its
+    // absolute row.
+    const int before = t.engine.scrollOffset();
+    const int historyBefore = t.engine.historyLines();
+    t.feed("\r\nmore\r\noutput\r\n");
+    CHECK(t.engine.historyLines() == historyBefore + 3);
+    CHECK(t.engine.scrollOffset() == before + 3);
+    CHECK_EQ_STR(t.row(0), "P2>");
+    CHECK(markRow(t, 1, MarkEvent::PromptStart) == anchor);
+
+    // The mark still points at its prompt: the rail's next jump lands on the
+    // same text.
+    CHECK(markRow(t, 1, MarkEvent::PromptStart) == rowOfText(t, "P2>"));
+}
+
 void testCommandMarksMalformed() {
     Engine t;
     CHECK(t.init(20, 4));
@@ -1410,6 +1462,262 @@ void testCommandMarksMalformed() {
     CHECK(t.engine.commandMarks().size() == 4);
 }
 
+// ---------------------------------------------------------------------------
+// Hover tooltip: the typed command text extracted at the B..C boundaries.
+// ---------------------------------------------------------------------------
+
+void testCommandInputTextDoubleEmitter() {
+    // Regression from a real shell running two emitter hooks side by side:
+    // our A is followed by the other hook's D for the *previous* command and
+    // its own duplicate A before the round's B. The extraction must tolerate
+    // both and still read the typed input of this round.
+    Engine t;
+    CHECK(t.init(20, 4));
+
+    t.feed("\x1b]133;A\x07");              // our A (precmd, before the prompt)
+    t.feed("\x1b]133;D;0\x07");            // foreign D for the previous command
+    t.feed("\x1b]133;A\x07");              // foreign duplicate A
+    t.feed("in@host:~$ ");                  // the prompt text
+    t.feed("\x1b]133;B\x07");              // the round's B
+    CHECK(markCol(t, 0, MarkEvent::PromptEnd) == 11);
+    t.feed("echo hi\r\n");
+    t.feed("\x1b]133;C\x07");
+    t.feed("\x1b]133;C\x07");              // foreign duplicate C
+    t.feed("out\r\n");
+    t.feed(osc133D(7));
+
+    const int anchor = markRow(t, 0, MarkEvent::PromptStart);
+    CHECK_EQ_STR(t.engine.commandInputText(anchor), "echo hi");
+}
+
+void testCommandInputTextSingleLine() {
+    Engine t;
+    CHECK(t.init(20, 4));
+
+    // The prompt is decoration: B records the cursor column right after it,
+    // so extraction starts there and never sees the prompt text.
+    t.feed("\x1b]133;A\x07in@host:~$ ");
+    t.feed("\x1b]133;B\x07");
+    CHECK(markRow(t, 0, MarkEvent::PromptEnd) == 0);
+    CHECK(markCol(t, 0, MarkEvent::PromptEnd) == 11);
+    // The echoed input, then the Enter the user pressed (C lands after the
+    // echo at column 0 of the next row, the order real shells emit).
+    t.feed("echo hi\r\n");
+    t.feed("\x1b]133;C\x07");
+    CHECK(markCol(t, 0, MarkEvent::CommandStart) == 0);
+    t.feed("out\r\n");
+    t.feed(osc133D(0));
+
+    const int anchor = markRow(t, 0, MarkEvent::PromptStart);
+    CHECK_EQ_STR(t.engine.commandInputText(anchor), "echo hi");
+
+    // The rows scrolled into history keep extracting: the accessor reads
+    // absolute rows, not the viewport.
+    t.feed("\r\n\r\n\r\n\r\n");
+    CHECK(t.engine.historyLines() > 0);
+    CHECK_EQ_STR(t.engine.commandInputText(anchor), "echo hi");
+
+    // Some integrations emit C before the echoed Enter: the recorded cursor
+    // column then ends the input on the B row itself.
+    t.feed("\x1b]133;A\x07$ ");
+    t.feed("\x1b]133;B\x07ls -l");
+    t.feed("\x1b]133;C\x07\r\n");
+    t.feed(osc133D(0));
+    CHECK_EQ_STR(t.engine.commandInputText(markRow(t, 1, MarkEvent::PromptStart)),
+                 "ls -l");
+}
+
+void testCommandInputTextEmptyInput() {
+    Engine t;
+    CHECK(t.init(20, 4));
+
+    // Enter on an empty prompt: the echoed newline moves the cursor, C
+    // arrives at column 0 one row below B, and the B row holds nothing past
+    // the prompt column.
+    t.feed("\x1b]133;A\x07$ \x1b]133;B\x07\r\n\x1b]133;C\x07");
+    t.feed(osc133D(0));
+    CHECK_EQ_STR(t.engine.commandInputText(markRow(t, 0, MarkEvent::PromptStart)),
+                 "");
+
+    // B and C back to back (C recorded before any echo) are equally empty.
+    t.feed("\r\n\x1b]133;A\x07$ \x1b]133;B\x07\x1b]133;C\x07");
+    t.feed(osc133D(0));
+    CHECK_EQ_STR(t.engine.commandInputText(markRow(t, 1, MarkEvent::PromptStart)),
+                 "");
+}
+
+void testCommandInputTextWrapsAndJoins() {
+    Engine t;
+    CHECK(t.init(10, 6));
+
+    // A long input soft-wraps; the echoed Enter lands on the row after the
+    // last wrapped row. The wrapped rows glue back into the original text.
+    t.feed("\x1b]133;A\x07$ \x1b]133;B\x07");
+    t.feed("echo aaaaaaaaaaaaaaaaaaaa");  // 24 chars wrap over 3 rows
+    t.feed("\r\n\x1b]133;C\x07");
+    t.feed(osc133D(0));
+    CHECK_EQ_STR(t.engine.commandInputText(0),
+                 "echo aaaaaaaaaaaaaaaaaaaa");
+
+    // Rows the input broke explicitly (a pasted multiline command) keep
+    // their real newlines instead of gluing.
+    t.feed("\x1b]133;A\x07$ \x1b]133;B\x07" "echo a\r\necho b");
+    t.feed("\r\n\x1b]133;C\x07");
+    t.feed(osc133D(0));
+    CHECK_EQ_STR(t.engine.commandInputText(markRow(t, 1, MarkEvent::PromptStart)),
+                 "echo a\necho b");
+}
+
+void testCommandInputTextWideAndCombining() {
+    Engine t;
+    CHECK(t.init(20, 4));
+
+    // Wide cells reconstruct from their left halves (the right halves carry
+    // no codepoint) and a combining mark rides on its base.
+    t.feed("\x1b]133;A\x07$ \x1b]133;B\x07");
+    t.feed("\xE4\xBD\xA0\xE5\xA5\xBD e\xCC\x81");  // 你好 + decomposed é
+    t.feed("\r\n\x1b]133;C\x07");
+    t.feed(osc133D(0));
+    CHECK_EQ_STR(t.engine.commandInputText(0),
+                 "\xE4\xBD\xA0\xE5\xA5\xBD e\xCC\x81");
+}
+
+void testCommandInputTextDegenerate() {
+    Engine t;
+    CHECK(t.init(20, 4));
+
+    // No C at all (a partial integration): the B row alone is the fallback.
+    t.feed("\x1b]133;A\x07$ \x1b]133;B\x07" "echo");
+    t.feed(osc133D(0));
+    CHECK_EQ_STR(t.engine.commandInputText(0), "echo");
+
+    // Trailing blanks the user left on the line never reach the tooltip.
+    t.feed("\r\n\x1b]133;A\x07$ \x1b]133;B\x07ls   \x1b]133;C\x07");
+    t.feed(osc133D(0));
+    CHECK_EQ_STR(t.engine.commandInputText(markRow(t, 1, MarkEvent::PromptStart)),
+                 "ls");
+
+    // An anchor with no matching mark, and a bogus one, extract nothing.
+    CHECK(t.engine.commandInputText(999).empty());
+    CHECK(t.engine.commandInputText(-1).empty());
+    // A stream without any marks extracts nothing.
+    Engine bare;
+    CHECK(bare.init(20, 4));
+    bare.feed("plain output\r\n");
+    CHECK(bare.engine.commandInputText(0).empty());
+}
+
+void testCommandOutputTextTail() {
+    Engine t;
+    CHECK(t.init(20, 6));
+    // The prompt echo, then C at column 0 on the row after the Enter; D
+    // closes the output.
+    t.feed("\x1b]133;A\x07$ \x1b]133;B\x07");
+    t.feed("echo one\r\n\x1b]133;C\x07");
+    t.feed("alpha\r\nbeta\r\n");
+    t.feed(osc133D(0));
+    CHECK_EQ_STR(t.engine.commandOutputText(0), "alpha\nbeta");
+
+    // The output rows keep extracting after they scroll into history.
+    t.feed("\r\n\r\n\r\n\r\n");
+    CHECK(t.engine.historyLines() > 0);
+    CHECK_EQ_STR(t.engine.commandOutputText(0), "alpha\nbeta");
+
+    // A command still running has no D yet: the live grid's tail is the
+    // output.
+    t.feed("\x1b]133;A\x07$ \x1b]133;B\x07");
+    t.feed("sleep 1\r\n\x1b]133;C\x07");
+    t.feed("running output\r\n");
+    CHECK_EQ_STR(t.engine.commandOutputText(
+                     markRow(t, 1, MarkEvent::PromptStart)),
+                 "running output");
+
+    // Output without a trailing newline: D lands on the output row at the
+    // cursor column, and the text up to that column is the output.
+    t.feed("\x1b]133;D;0\x07");
+    t.feed("\x1b]133;A\x07$ \x1b]133;B\x07");
+    t.feed("printf foo\r\n\x1b]133;C\x07");
+    t.feed("foo");
+    t.feed(osc133D(0));
+    CHECK_EQ_STR(t.engine.commandOutputText(
+                     markRow(t, 2, MarkEvent::PromptStart)),
+                 "foo");
+}
+
+void testCommandOutputTextWraps() {
+    Engine t;
+    CHECK(t.init(10, 8));
+    t.feed("\x1b]133;A\x07$ \x1b]133;B\x07");
+    t.feed("run\r\n\x1b]133;C\x07");
+    // 16 cells over a 10-cell grid: two soft-wrapped rows glue back into one
+    // logical line.
+    t.feed("0123456789abcdef");
+    t.feed("\r\n");
+    t.feed(osc133D(0));
+    CHECK_EQ_STR(t.engine.commandOutputText(0), "0123456789abcdef");
+}
+
+void testCommandOutputTextKeepsTailWindow() {
+    Engine t;
+    CHECK(t.init(20, 6));
+    t.feed("\x1b]133;A\x07$ \x1b]133;B\x07");
+    t.feed("long\r\n\x1b]133;C\x07");
+    for (int i = 0; i < 100; ++i) {
+        t.feed("line " + std::to_string(i) + "\r\n");
+    }
+    t.feed(osc133D(0));
+    const std::string out = t.engine.commandOutputText(0);
+    // The scan is bounded to the tail: the newest lines survive, the oldest
+    // are outside the window.
+    CHECK(out.find("line 99") != std::string::npos);
+    CHECK(out.find("line 0\n") == std::string::npos);
+}
+
+void testCommandOutputTextStopsAtNextPrompt() {
+    Engine t;
+    CHECK(t.init(20, 6));
+    t.feed("\x1b]133;A\x07$ \x1b]133;B\x07");
+    t.feed("cmd\r\n\x1b]133;C\x07");
+    t.feed("orphan output\r\n");
+    // The command's D was lost: the next prompt bounds its output instead of
+    // letting the preview run into the following round.
+    t.feed("\x1b]133;A\x07$ \x1b]133;B\x07");
+    t.feed(osc133D(0));
+    CHECK_EQ_STR(t.engine.commandOutputText(0), "orphan output");
+}
+
+void testCommandOutputTextDoubleEmitter() {
+    Engine t;
+    CHECK(t.init(20, 6));
+    t.feed("\x1b]133;A\x07");
+    t.feed("\x1b]133;D;9\x07");  // foreign D for the previous command
+    t.feed("\x1b]133;A\x07");    // foreign duplicate A
+    t.feed("$ \x1b]133;B\x07");
+    t.feed("echo hi\r\n\x1b]133;C\x07");
+    t.feed("\x1b]133;C\x07");  // foreign duplicate C
+    t.feed("hi\r\n");
+    t.feed(osc133D(7));
+    CHECK_EQ_STR(t.engine.commandOutputText(
+                     markRow(t, 0, MarkEvent::PromptStart)),
+                 "hi");
+}
+
+void testCommandOutputTextDegenerate() {
+    Engine t;
+    CHECK(t.init(20, 4));
+    // No C at all (a partial integration): the output start is unknown.
+    t.feed("\x1b]133;A\x07$ \x1b]133;B\x07");
+    t.feed(osc133D(0));
+    CHECK(t.engine.commandOutputText(0).empty());
+    CHECK(t.engine.commandOutputText(999).empty());
+    CHECK(t.engine.commandOutputText(-1).empty());
+    // A stream without any marks extracts nothing.
+    Engine bare;
+    CHECK(bare.init(20, 4));
+    bare.feed("plain output\r\n");
+    CHECK(bare.engine.commandOutputText(0).empty());
+}
+
 }  // namespace
 
 int main() {
@@ -1453,7 +1761,20 @@ int main() {
     testCommandMarksHistoryEviction();
     testCommandMarksAltScreen();
     testCommandMarksClearScrollback();
+    testRailJumpKeepsTextAnchored();
     testCommandMarksMalformed();
+    testCommandInputTextSingleLine();
+    testCommandInputTextDoubleEmitter();
+    testCommandInputTextEmptyInput();
+    testCommandInputTextWrapsAndJoins();
+    testCommandInputTextWideAndCombining();
+    testCommandInputTextDegenerate();
+    testCommandOutputTextTail();
+    testCommandOutputTextWraps();
+    testCommandOutputTextKeepsTailWindow();
+    testCommandOutputTextStopsAtNextPrompt();
+    testCommandOutputTextDoubleEmitter();
+    testCommandOutputTextDegenerate();
 
     if (gFailures) {
         std::fprintf(stderr, "%d test(s) failed\n", gFailures);
