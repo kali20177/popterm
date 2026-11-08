@@ -27,6 +27,11 @@ inline constexpr int kMouseLeft = 1;
 inline constexpr int kMouseMiddle = 2;
 inline constexpr int kMouseRight = 3;
 
+// How far the pointer must travel on the tab bar before a press becomes a
+// window move instead of a click. Small enough to feel immediate, large
+// enough to ignore a shaky click.
+inline constexpr float kWindowMoveThresholdPx = 4.0f;
+
 // Key bindings App parsed from the config. The router matches them in a fixed
 // order so one chord can only ever trigger one action.
 struct InputBindings {
@@ -106,6 +111,10 @@ struct PointerScene {
     const TabBarOverlay* tabBar = nullptr;
     MenuMetrics menu;
     bool windowVisible = true;  // false while the show/hide animation runs
+    // The platform can move the window itself (macOS/X11). False on Wayland,
+    // where only the compositor places windows: tab clicks then stay
+    // press-based instead of becoming a dead drag.
+    bool windowMovable = false;
     bool hasTabs = false;
     bool mouseReporting = false;
     bool alternateScreen = false;
@@ -133,6 +142,7 @@ enum class InputActionType {
     None,
     Consume,             // event swallowed; no other effect
     MarkDirty,           // visible state changed; repaint
+    BeginWindowMove,     // the tab-bar drag crossed the threshold; App moves
     ScrollTabs,          // delta (pixels, positive scrolls the row right)
     ActivateTab,         // tabId
     CloseTab,            // tabId (0 = active tab)
@@ -250,7 +260,12 @@ public:
     // follows) or any external layout change must clear the highlight.
     bool clearRailHover();
     bool closeContextMenu();
-    void clearTabBarPress() { tabBarPressConsumed_ = false; }
+    void clearTabBarPress() {
+        tabBarPressConsumed_ = false;
+        tabBarPressArmed_ = false;
+        windowMoveStarted_ = false;
+        pendingTabBarActions_.clear();
+    }
     void resetClickState();
     void cancelSelectionDrag() { selDragging_ = false; }
 
@@ -282,6 +297,15 @@ private:
     bool hoverGear_ = false;
     // A press on the strip owns its release even if the pointer wanders off.
     bool tabBarPressConsumed_ = false;
+    // A left press on the strip is held until the pointer either crosses the
+    // move threshold (window move) or releases below it (the deferred click).
+    // The pending actions are replayed on the release so a drag never also
+    // activates a tab.
+    bool tabBarPressArmed_ = false;
+    bool windowMoveStarted_ = false;
+    float tabBarPressX_ = 0.0f;
+    float tabBarPressY_ = 0.0f;
+    InputActions pendingTabBarActions_;
 
     // Inline context menu. Geometry is in window points.
     bool menuOpen_ = false;

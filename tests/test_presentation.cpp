@@ -361,6 +361,144 @@ void testSpecSnapsWhileVisible() {
     CHECK(pc.isVisible());
 }
 
+// A user resize pins the window: the placement-derived rest is replaced for
+// the rest of the session, and the origin survives later content changes.
+void testUserRectPinsVisibleWindow() {
+    PresentationController pc = fresh();
+    pc.requestShow(0, true);
+    pc.tick(100, true);
+    CHECK(pc.isVisible());
+
+    PresentationFrame f = pc.setUserRect(Rect{100, 200, 500, 300}, 500);
+    CHECK(f.apply);
+    CHECK(f.mapped);
+    CHECK(f.rect == (Rect{100, 200, 500, 300}));
+    CHECK(pc.hasUserRect());
+    CHECK(pc.contentWidth() == 500);
+    CHECK(pc.contentHeight() == 300);
+
+    // Font/padding changes re-snap the size but keep the origin.
+    f = pc.setContentSize(600, 400, 520);
+    CHECK(f.apply);
+    CHECK(f.rect == (Rect{100, 200, 600, 400}));
+
+    // A move updates only the origin.
+    f = pc.setUserOrigin(50, 60, 540);
+    CHECK(f.apply);
+    CHECK(f.rect == (Rect{50, 60, 600, 400}));
+}
+
+// The pinned rect is the resting rect: hide slides away from it and the next
+// show returns to it, not to the placement-derived target.
+void testUserRectSurvivesHideShow() {
+    PresentationController pc = fresh();
+    pc.requestShow(0, true);
+    pc.tick(100, true);
+    pc.setUserRect(Rect{100, 200, 500, 300}, 200);
+
+    pc.hide(300);
+    PresentationFrame f = pc.tick(400, true);
+    // DropDownTop slides one window height plus margin above the screen; the
+    // pinned x is kept.
+    CHECK(f.becameHidden);
+    CHECK(f.rect == (Rect{100, -308, 500, 300}));
+
+    pc.requestShow(1000, true);
+    f = pc.tick(1100, true);
+    CHECK(f.becameVisible);
+    CHECK(f.rect == (Rect{100, 200, 500, 300}));
+}
+
+// Placement and margin are the placement's own knobs: changing either clears
+// the pin so the setting visibly takes effect.
+void testPlacementChangeClearsUserRect() {
+    PresentationController pc = fresh();
+    pc.requestShow(0, true);
+    pc.tick(100, true);
+    pc.setUserRect(Rect{100, 200, 500, 300}, 200);
+
+    WindowSpec next = makeSpec();
+    next.placement = PlacementMode::Center;
+    PresentationFrame f = pc.setSpec(next, 300);
+    CHECK(f.apply);
+    CHECK(!pc.hasUserRect());
+    CHECK(f.rect == (Rect{710, 260, 500, 300}));
+}
+
+void testMarginChangeClearsUserRect() {
+    PresentationController pc = fresh();
+    pc.requestShow(0, true);
+    pc.tick(100, true);
+    pc.setUserRect(Rect{100, 200, 500, 300}, 200);
+
+    WindowSpec next = makeSpec();
+    next.marginPx = 40;
+    const PresentationFrame f = pc.setSpec(next, 300);
+    CHECK(f.apply);
+    CHECK(!pc.hasUserRect());
+    CHECK(f.rect == (Rect{710, 40, 500, 300}));
+}
+
+// Updating an unrelated spec field keeps the user's rect.
+void testSameSpecKeepsUserRect() {
+    PresentationController pc = fresh();
+    pc.requestShow(0, true);
+    pc.tick(100, true);
+    pc.setUserRect(Rect{100, 200, 500, 300}, 200);
+
+    WindowSpec next = makeSpec();
+    next.opacity = 0.6f;
+    const PresentationFrame f = pc.setSpec(next, 300);
+    CHECK(f.apply);
+    CHECK(pc.hasUserRect());
+    CHECK(f.rect == (Rect{100, 200, 500, 300}));
+}
+
+// The size never outgrows the usable screen, but the origin stays absolute:
+// a window moved to another display must not jump to the pointer's screen.
+void testUserRectClampsSizeNotOrigin() {
+    PresentationController pc = fresh();
+    pc.requestShow(0, true);
+    pc.tick(100, true);
+
+    const PresentationFrame f =
+        pc.setUserRect(Rect{1800, 900, 3000, 3000}, 200);
+    CHECK(f.apply);
+    CHECK(f.rect == (Rect{1800, 900, 1888, 1048}));
+}
+
+// A pin installed while hidden becomes the show target.
+void testUserRectWhileHidden() {
+    PresentationController pc = fresh();
+    PresentationFrame f = pc.setUserRect(Rect{100, 200, 500, 300}, 0);
+    CHECK(!f.apply);
+    CHECK(!f.mapped);
+    CHECK(pc.hasUserRect());
+    CHECK(pc.rect() == (Rect{100, -308, 500, 300}));
+
+    f = pc.requestShow(0, true);
+    CHECK(f.mapped);
+    f = pc.tick(100, true);
+    CHECK(f.becameVisible);
+    CHECK(f.rect == (Rect{100, 200, 500, 300}));
+}
+
+// A new window starts from placement again; the pin is per-session state.
+void testResetClearsUserRect() {
+    PresentationController pc = fresh();
+    pc.requestShow(0, true);
+    pc.tick(100, true);
+    pc.setUserRect(Rect{100, 200, 500, 300}, 200);
+    CHECK(pc.hasUserRect());
+
+    pc.reset(makeSpec());
+    CHECK(!pc.hasUserRect());
+    CHECK(pc.visibility() == Visibility::Hidden);
+    // The placement rest is derived again from the kept content size (500x300)
+    // and the drop-down margin, not from the pinned origin.
+    CHECK(pc.rect() == (Rect{710, -308, 500, 300}));
+}
+
 void testDisabledAnimationSettlesImmediately() {
     WindowSpec spec = makeSpec();
     spec.animation.enabled = false;
@@ -454,6 +592,14 @@ int main() {
     testSetSpecRetargetsDuringShow();
     testResizeSnapsWhileVisible();
     testSpecSnapsWhileVisible();
+    testUserRectPinsVisibleWindow();
+    testUserRectSurvivesHideShow();
+    testPlacementChangeClearsUserRect();
+    testMarginChangeClearsUserRect();
+    testSameSpecKeepsUserRect();
+    testUserRectClampsSizeNotOrigin();
+    testUserRectWhileHidden();
+    testResetClearsUserRect();
     testDisabledAnimationSettlesImmediately();
     testZeroDurationSettlesImmediately();
     testSteadyStateNoOps();

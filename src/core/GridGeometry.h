@@ -9,6 +9,13 @@
 
 namespace pt {
 
+// Pixel size of a window showing a whole number of cells, padding and tab bar
+// included.
+struct WindowSize {
+    int w = 1;
+    int h = 1;
+};
+
 struct GridGeometry {
     int cellW = 1;
     int cellH = 1;
@@ -21,6 +28,12 @@ struct GridGeometry {
     // window holds, with a 2x2 floor so the grid is never empty.
     static GridGeometry compute(int windowW, int windowH, int cellW, int cellH,
                                 int padding, int tabBarHeight);
+
+    // Smallest window that still shows minCols x minRows whole cells, padding
+    // and tab bar included. Used for the window's resize minimum.
+    static WindowSize windowSizeForCells(int cellW, int cellH, int padding,
+                                         int tabBarHeight, int minCols,
+                                         int minRows);
 
     // Size the window needs to show the whole grid, padding and bar included.
     int contentWidth() const;

@@ -58,6 +58,19 @@ public:
     int contentWidth() const { return contentW_; }
     int contentHeight() const { return contentH_; }
 
+    // Pin the window to a user-chosen rect (edge resize or tab-bar drag).
+    // While pinned, targetRect() returns that rect instead of the placement
+    // rest; the applied rect's size is clamped to the usable screen while
+    // contentWidth()/Height() keep the requested content size, and the origin
+    // stays absolute. setSpec() clears the pin when placement or margin
+    // changes, so those settings visibly take effect; font/padding changes
+    // keep the origin and only re-snap the size.
+    PresentationFrame setUserRect(const Rect& rect, uint64_t nowMs);
+    // Live origin update for a drag; keeps the current size and creates the
+    // pin on the first call.
+    PresentationFrame setUserOrigin(int x, int y, uint64_t nowMs);
+    bool hasUserRect() const { return hasUserRect_; }
+
     // Immediate show: no-op while Showing/Visible, reverses from the current
     // interpolated frame while Hiding. An explicit show disarms any pending
     // focus-loss auto-hide.
@@ -111,6 +124,11 @@ private:
     Rect screen_{0, 0, 1920, 1080};
     int contentW_ = 960;
     int contentH_ = 480;
+    // A user-placed rect (resize or drag-move) overrides the placement rest
+    // for the rest of the session. Cleared on reset and when placement/margin
+    // changes.
+    bool hasUserRect_ = false;
+    Rect userRect_{};
     Visibility state_ = Visibility::Hidden;
     Transition transition_{};
     TransitionEnds current_{};

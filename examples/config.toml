@@ -23,7 +23,9 @@ margin = 8
 screen_padding = 16
 # Whole-window opacity (0.30-1.00); text fades with it.
 opacity = 1.0
-always_on_top = true
+# Keep the popup above other applications (default false). The popup still
+# comes to the front when summoned; with false it sinks when you click away.
+always_on_top = false
 animate = true
 duration_ms = 220
 ease = "outcubic"

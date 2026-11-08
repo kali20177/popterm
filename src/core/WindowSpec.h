@@ -16,7 +16,10 @@ struct WindowSpec {
     int heightPx = 480;
     int marginPx = 10;        // distance from the screen edge for drop-down
     int screenPaddingPx = 16; // keep some breathing room from screen edges
-    bool alwaysOnTop = true;
+    // Normal stacking by default: the popup still comes to the front when it
+    // is summoned, but clicking another app leaves it behind (and visible
+    // unless hide_on_focus_loss is set). Opt back into quake-style pinning.
+    bool alwaysOnTop = false;
     float opacity = 1.0f;
     int cornerRadiusPx = 0;   // macOS only; 0 = square corners
     bool shadow = false;      // macOS only

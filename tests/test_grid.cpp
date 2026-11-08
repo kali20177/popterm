@@ -3,6 +3,7 @@
 #include <cstdlib>
 
 #include "core/GridGeometry.h"
+#include "core/WindowHitTest.h"
 
 using namespace pt;
 
@@ -183,6 +184,62 @@ void testScrollbarRect() {
     CHECK(GridGeometry{}.scrollbarRect().w == 0);
 }
 
+// A whole-cell window size: 20 columns x 3 rows with 8x18 cells, 8 px padding
+// and a 30 px bar is 176 x 100, and the grid fitted at that size is the floor.
+void testWindowSizeForCells() {
+    const WindowSize min =
+        GridGeometry::windowSizeForCells(8, 18, 8, 30, 20, 3);
+    CHECK(min.w == 176);
+    CHECK(min.h == 100);
+
+    const GridGeometry g = GridGeometry::compute(min.w, min.h, 8, 18, 8, 30);
+    CHECK(g.cols == 20);
+    CHECK(g.rows == 3);
+
+    // Degenerate metrics clamp to one-pixel cells and zero padding.
+    const WindowSize tiny =
+        GridGeometry::windowSizeForCells(0, 0, 0, 0, 1, 1);
+    CHECK(tiny.w == 1);
+    CHECK(tiny.h == 1);
+
+    // No bar, no padding: exactly the cell grid.
+    const WindowSize bare =
+        GridGeometry::windowSizeForCells(10, 20, 0, 0, 20, 3);
+    CHECK(bare.w == 200);
+    CHECK(bare.h == 60);
+}
+
+// Resize bands: 5 pt edges, 12 pt corner squares winning where they overlap;
+// outside points and degenerate windows are normal regions.
+void testWindowHitZones() {
+    const auto zone = [](int w, int h, int x, int y) {
+        return windowHitZone(w, h, x, y, kResizeEdgePx, kResizeCornerPx);
+    };
+
+    CHECK(zone(900, 420, 2, 200) == WindowHitZone::Left);
+    CHECK(zone(900, 420, 897, 200) == WindowHitZone::Right);
+    CHECK(zone(900, 420, 450, 3) == WindowHitZone::Top);
+    CHECK(zone(900, 420, 450, 417) == WindowHitZone::Bottom);
+    CHECK(zone(900, 420, 2, 2) == WindowHitZone::TopLeft);
+    CHECK(zone(900, 420, 897, 2) == WindowHitZone::TopRight);
+    CHECK(zone(900, 420, 2, 417) == WindowHitZone::BottomLeft);
+    CHECK(zone(900, 420, 897, 417) == WindowHitZone::BottomRight);
+
+    // The corner square is wider than the edge band, but the middle of a
+    // border stays a resize band only within edgePx.
+    CHECK(zone(900, 420, 10, 10) == WindowHitZone::TopLeft);
+    CHECK(zone(900, 420, 10, 200) == WindowHitZone::None);
+    CHECK(zone(900, 420, 450, 10) == WindowHitZone::None);
+
+    CHECK(zone(900, 420, -1, 200) == WindowHitZone::None);
+    CHECK(zone(900, 420, 900, 200) == WindowHitZone::None);
+    CHECK(zone(0, 0, 0, 0) == WindowHitZone::None);
+
+    // A tiny window never lets the bands cover more than half of it.
+    CHECK(zone(8, 8, 0, 0) == WindowHitZone::TopLeft);
+    CHECK(zone(8, 8, 7, 7) == WindowHitZone::BottomRight);
+}
+
 }  // namespace
 
 int main() {
@@ -192,6 +249,8 @@ int main() {
     testCellCoordinatesClamp();
     testCellRectRoundtrip();
     testScrollbarRect();
+    testWindowSizeForCells();
+    testWindowHitZones();
 
     if (gFailures) {
         std::fprintf(stderr, "%d test(s) failed\n", gFailures);

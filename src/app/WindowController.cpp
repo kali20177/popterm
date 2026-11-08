@@ -7,11 +7,15 @@
 #include <utility>
 
 #include "core/Log.h"
+#include "core/WindowHitTest.h"
 
 namespace pt {
 namespace {
 
 constexpr Rect kFallbackScreen{0, 0, 1920, 1080};
+// Window property that hands the hit-test callback its controller. SDL3
+// removed SDL_SetWindowData in favour of per-window properties.
+constexpr const char* kHitTestProperty = "popterm.window_controller";
 
 Rect resolveScreen(const std::function<Rect()>& provider) {
     if (provider) {
@@ -41,10 +45,65 @@ bool WindowController::init(SDL_Window* window, const WindowSpec& spec) {
     opacityUnsupported_ = false;
     pc_.setScreenBounds(resolveScreen(screenBounds_));
     pc_.reset(spec);
+
+    // Resize edges for the frameless window. Cocoa ignores the RESIZE_*
+    // results and lets AppKit's native edge tracking do the work; X11 and
+    // Wayland turn them into a window-manager resize. NORMAL elsewhere: the
+    // tab bar is moved by App, not by returning DRAGGABLE.
+    SDL_SetPointerProperty(SDL_GetWindowProperties(window_), kHitTestProperty,
+                           this);
+    if (!SDL_SetWindowHitTest(
+            window_,
+            [](SDL_Window* win, const SDL_Point* area,
+               void*) -> SDL_HitTestResult {
+                const SDL_PropertiesID props = SDL_GetWindowProperties(win);
+                auto* self = static_cast<WindowController*>(
+                    SDL_GetPointerProperty(props, kHitTestProperty, nullptr));
+                if (!self || !area ||
+                    self->visibility() != Visibility::Visible) {
+                    return SDL_HITTEST_NORMAL;
+                }
+                int w = 0;
+                int h = 0;
+                if (!SDL_GetWindowSize(win, &w, &h)) {
+                    return SDL_HITTEST_NORMAL;
+                }
+                switch (windowHitZone(w, h, area->x, area->y, kResizeEdgePx,
+                                      kResizeCornerPx)) {
+                    case WindowHitZone::Left:
+                        return SDL_HITTEST_RESIZE_LEFT;
+                    case WindowHitZone::Right:
+                        return SDL_HITTEST_RESIZE_RIGHT;
+                    case WindowHitZone::Top:
+                        return SDL_HITTEST_RESIZE_TOP;
+                    case WindowHitZone::Bottom:
+                        return SDL_HITTEST_RESIZE_BOTTOM;
+                    case WindowHitZone::TopLeft:
+                        return SDL_HITTEST_RESIZE_TOPLEFT;
+                    case WindowHitZone::TopRight:
+                        return SDL_HITTEST_RESIZE_TOPRIGHT;
+                    case WindowHitZone::BottomLeft:
+                        return SDL_HITTEST_RESIZE_BOTTOMLEFT;
+                    case WindowHitZone::BottomRight:
+                        return SDL_HITTEST_RESIZE_BOTTOMRIGHT;
+                    case WindowHitZone::None:
+                        break;
+                }
+                return SDL_HITTEST_NORMAL;
+            },
+            nullptr)) {
+        logWarn("WindowController: SDL_SetWindowHitTest failed: %s",
+                SDL_GetError());
+    }
     return true;
 }
 
 void WindowController::shutdown() {
+    if (window_) {
+        SDL_SetWindowHitTest(window_, nullptr, nullptr);
+        SDL_SetPointerProperty(SDL_GetWindowProperties(window_),
+                               kHitTestProperty, nullptr);
+    }
     window_ = nullptr;
     screenBounds_ = nullptr;
     onShown = nullptr;
@@ -75,6 +134,42 @@ void WindowController::setContentSize(int w, int h) {
     syncScreenBounds();
     apply(pc_.setContentSize(std::max(1, w), std::max(1, h),
                              SDL_GetTicks()));
+}
+
+bool WindowController::enforceMinimumContentSize(SDL_Window* window, int w,
+                                                 int h) {
+    if (!window) return false;
+    w = std::max(1, w);
+    h = std::max(1, h);
+    bool ok = SDL_SetWindowMinimumSize(window, w, h);
+    // The minimum does not resize the window that is already too small (a
+    // tiny configured width/height, or a font change that grew the grid).
+    int currentW = 0;
+    int currentH = 0;
+    if (SDL_GetWindowSize(window, &currentW, &currentH) &&
+        (currentW < w || currentH < h)) {
+        ok = SDL_SetWindowSize(window, std::max(currentW, w),
+                               std::max(currentH, h)) &&
+             ok;
+    }
+    if (!ok) {
+        logWarn("WindowController: minimum size %dx%d failed: %s", w, h,
+                SDL_GetError());
+    }
+    return ok;
+}
+
+void WindowController::setUserRect(const Rect& rect) {
+    if (!window_) return;
+    syncScreenBounds();
+    apply(pc_.setUserRect(rect, SDL_GetTicks()));
+}
+
+void WindowController::moveTo(int x, int y) {
+    if (!window_) return;
+    // A drag moves an already-clamped, settled window; re-querying the display
+    // list per motion event would only add latency.
+    apply(pc_.setUserOrigin(x, y, SDL_GetTicks()));
 }
 
 int WindowController::contentWidth() const { return pc_.contentWidth(); }

@@ -489,6 +489,9 @@ Other keys:
 | `[app] hide_on_focus_loss` | `true`/`false` | hide when another window takes focus |
 | `[app] hide_delay_ms` | 0..10000 | grace period before hiding (0 = immediate) |
 | `[app] language` | `auto`/`zh`/`en` | settings language; locale spellings (`zh-CN`, `zh_CN`, `Chinese`, `en-US`, …) are accepted and stored canonically; `auto` follows the OS |
+| `[window] always_on_top` | `true`/`false` | keep the window above other apps (default `false`; the popup still comes to the front when summoned) |
+| `[window] width`, `height` | int | initial window size in points; the grid resnaps it on first paint |
+| `[window] screen_padding` | int | keep this much usable screen space around the window |
 | `[window] opacity` | 0.30..1.00 | whole-window transparency (text fades too) |
 | `[window] corner_radius` | 0..64 | rounded corners (macOS; needs a transparent window) |
 | `[window] shadow` | `true`/`false` | drop shadow (macOS) |
@@ -508,6 +511,17 @@ Other keys:
 | `[theme] file` | file path | load an external theme (Alacritty / WT JSON / iTerm2) |
 | `[theme] background`, `foreground` | `#rrggbb`/`#rrggbbaa` | base colours (override the preset; alpha is ignored) |
 | `[colors.*]` | Alacritty blocks | `[colors.primary]`, `[colors.normal]`, `[colors.bright]`, `[colors.cursor]`, `[colors.selection]` |
+
+**Resizing, moving and stacking.** The popup is resizable by dragging any
+edge or corner; it resizes the PTY live, snaps to whole character cells when
+the drag settles, and will not shrink below 20 columns × 3 rows. The size and
+position you choose last for the current run; a restart returns to
+`[window] width`/`height` and `placement`, and changing `placement` or `margin`
+re-anchors the window immediately. The whole tab strip acts as the title bar:
+a left drag past 4 points moves the window, while a shorter press is still a
+tab/close/plus/gear click. Platform caveats (Wayland placement, hidden tab
+strips, the macOS resize band) live in
+[docs/limitations.md](docs/limitations.md).
 
 ## Themes
 

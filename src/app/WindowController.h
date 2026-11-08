@@ -36,6 +36,16 @@ public:
     int contentWidth() const;
     int contentHeight() const;
 
+    // Record the minimum, then grow the window if it is below it; later user
+    // resizes respect the minimum. Static because App needs it during startup,
+    // before this adapter is initialised; call it before recomputing the grid.
+    static bool enforceMinimumContentSize(SDL_Window* window, int w, int h);
+
+    // Pin/update the rect the user chose (edge resize, or every step of a
+    // tab-bar drag). Size is clamped to the screen; the origin stays absolute.
+    void setUserRect(const Rect& rect);
+    void moveTo(int x, int y);
+
     // Returns true when the toggle started hiding the window; App then runs its
     // own hide bookkeeping (hover/press state belongs to the visible UI).
     bool toggle(bool contentReady);

@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cctype>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <filesystem>
 #include <memory>
@@ -42,6 +43,15 @@
 
 namespace pt {
 namespace {
+
+// A resizable popup below this floor is unusable; the same values drive the
+// SDL window minimum and the deferred snap.
+constexpr int kResizeMinCols = 20;
+constexpr int kResizeMinRows = 3;
+// A live edge drag is snapped once the pointer has been still for this long;
+// a running show/hide transition retries after the shorter delay.
+constexpr uint64_t kResizeSnapDelayMs = 150;
+constexpr uint64_t kResizeSnapRetryMs = 50;
 
 struct Rgb {
     uint8_t r = 0;
@@ -140,6 +150,24 @@ struct App::Impl {
     bool running_ = false;
     bool dirty_ = true;
     bool focused_ = false;
+    // The platform can position the window itself (macOS/X11); Wayland cannot,
+    // so the tab-bar drag stays disabled there.
+    bool windowMovable_ = false;
+    // Anchor for the tab-bar drag: the window origin and global mouse position
+    // taken when the threshold was crossed.
+    struct WindowDragAnchor {
+        int windowX = 0;
+        int windowY = 0;
+        float mouseX = 0.0f;
+        float mouseY = 0.0f;
+    };
+    bool draggingWindow_ = false;
+    WindowDragAnchor dragAnchor_{};
+    // A live edge drag leaves the window at an arbitrary size while it runs;
+    // snapping to whole cells waits until the drag settles. Snapping on every
+    // resize event would feed the snapped frame back to AppKit and ratchet the
+    // window away from the cursor.
+    std::optional<uint64_t> resizeSnapDeadlineMs_;
     // Single source of truth for layout; cols_/rows_ mirror it for the code
     // that still speaks in grid dimensions.
     GridGeometry grid_{};
@@ -268,6 +296,13 @@ struct App::Impl {
     void checkSdl(bool ok, bool& warned, const char* what);
     void computeGrid(int windowW, int windowH);
     void contentSize(int* outW, int* outH) const;
+    // Smallest window the resize code allows: 20 whole columns and 3 rows with
+    // the current cell metrics, padding and tab bar.
+    WindowSize minimumWindowSize() const;
+    // Nearest whole-cell size to a raw window, used by the deferred snap.
+    WindowSize nearestWindowSize(int w, int h) const;
+    // Snap the settled window to the nearest cell size (after a live drag).
+    void snapResizeToCells();
     FontSpec displayFont() const;
     bool updatePixelDensity();
     void refreshPixelDensity();
@@ -302,6 +337,13 @@ struct App::Impl {
 
     void showWindow();
     void toggleWindow();
+    // Raise a visible-but-unfocused popup without a hide/show round trip; the
+    // shared summon step for the hotkey, IPC and tray.
+    void raiseWindow();
+    // Tab-bar drag: the router reports the threshold crossing, App owns the
+    // SDL position calls and the anchor taken at that moment.
+    void beginWindowMove();
+    void cancelWindowMove();
     void setupTray();
     void updateLogicalPresentation(int windowW, int windowH);
     void syncLogicalPresentation();
@@ -480,7 +522,8 @@ int App::Impl::run(std::string_view initialCommand) {
     window_ = SDL_CreateWindow("popterm", cfg_.window.widthPx,
                                cfg_.window.heightPx,
                                SDL_WINDOW_BORDERLESS | SDL_WINDOW_HIDDEN |
-                                   SDL_WINDOW_HIGH_PIXEL_DENSITY);
+                                   SDL_WINDOW_HIGH_PIXEL_DENSITY |
+                                   SDL_WINDOW_RESIZABLE);
     if (!window_) {
         logError("SDL_CreateWindow failed: %s", SDL_GetError());
         return fail();
@@ -519,6 +562,15 @@ int App::Impl::run(std::string_view initialCommand) {
     }
     rendererReady_ = true;
     benchStage("font+atlas");
+
+    // A configured width/height below the usable minimum (or a font that grew
+    // the grid) must not leave a sliver: record the minimum and grow the
+    // window before the grid is measured.
+    {
+        const WindowSize min = minimumWindowSize();
+        WindowController::enforceMinimumContentSize(window_, min.w, min.h);
+        logInfo("window: resize minimum %dx%d points", min.w, min.h);
+    }
 
     int windowW = cfg_.window.widthPx;
     int windowH = cfg_.window.heightPx;
@@ -562,6 +614,9 @@ int App::Impl::run(std::string_view initialCommand) {
             caps.windowChrome, caps.audibleBell, caps.tray,
             caps.nativePlacement, caps.layerShell, caps.globalShortcutsPortal,
             caps.xdgActivation);
+    // Wayland cannot position a toplevel itself; keep the tab-bar drag
+    // disabled there so a small click wobble never swallows a tab click.
+    windowMovable_ = caps.nativePlacement;
 
     if (!wc_.init(window_, cfg_.window)) {
         logError("window controller init failed");
@@ -743,6 +798,15 @@ int App::Impl::run(std::string_view initialCommand) {
         // focus-loss deadline.
         if (!activeTabPtr) wc_.cancelPendingShow();
         wc_.tick(nowMs, activeTabPtr && activeTabPtr->gotOutput());
+        // The resize snap waits for the drag to settle; during a transition
+        // the platform is already changing the size, so check again shortly.
+        if (resizeSnapDeadlineMs_) {
+            if (wc_.isAnimating()) {
+                resizeSnapDeadlineMs_ = nowMs + kResizeSnapRetryMs;
+            } else if (nowMs >= *resizeSnapDeadlineMs_) {
+                snapResizeToCells();
+            }
+        }
         if (wc_.takeHideDue()) {
             // The delayed hide closes the settings panel first so the panel
             // cannot outlive the popup.
@@ -1069,7 +1133,7 @@ void App::Impl::clearWindowUiState() {
     clearTabBarHover();
     clearHoverLink();
     input_.cancelSelectionDrag();
-    input_.clearTabBarPress();
+    cancelWindowMove();
     resetClickState();
     // Key releases may never arrive while the window is hidden/focus is lost;
     // stale entries would swallow a later, legitimate release of the same key.
@@ -1186,6 +1250,72 @@ void App::Impl::computeGrid(int windowW, int windowH) {
     for (const std::unique_ptr<TerminalSession>& tab : tabs_) {
         tab->engine().setCellPixelSize(grid_.cellW, grid_.cellH);
     }
+}
+
+WindowSize App::Impl::minimumWindowSize() const {
+    // A popup smaller than a prompt plus one line of output is unusable; the
+    // same floor keeps a dragged window from collapsing into a sliver.
+    return GridGeometry::windowSizeForCells(
+        std::max(1, renderer_.cellWidth()),
+        std::max(1, renderer_.cellHeight()), cfg_.paddingPx,
+        tabBarHeight(), kResizeMinCols, kResizeMinRows);
+}
+
+WindowSize App::Impl::nearestWindowSize(int w, int h) const {
+    const int cellW = std::max(1, renderer_.cellWidth());
+    const int cellH = std::max(1, renderer_.cellHeight());
+    const int pad = std::max(0, cfg_.paddingPx);
+    const int bar = std::max(0, tabBarHeight());
+    const int cols = std::max(
+        kResizeMinCols, static_cast<int>(std::lround(
+                            static_cast<double>(w - 2 * pad) / cellW)));
+    const int rows = std::max(
+        kResizeMinRows, static_cast<int>(std::lround(
+                            static_cast<double>(h - 2 * pad - bar) / cellH)));
+    return GridGeometry::windowSizeForCells(cellW, cellH, pad, bar, cols,
+                                            rows);
+}
+
+// A live edge drag leaves the frame at an arbitrary size. Once it settles,
+// move to the nearest whole-cell size: rounding (not flooring) keeps the
+// window within half a cell of where the user dropped it.
+void App::Impl::snapResizeToCells() {
+    resizeSnapDeadlineMs_.reset();
+    if (!window_) return;
+
+    int w = 0;
+    int h = 0;
+    int x = 0;
+    int y = 0;
+    if (!SDL_GetWindowSize(window_, &w, &h) ||
+        !SDL_GetWindowPosition(window_, &x, &y)) {
+        return;
+    }
+    const WindowSize snapped = nearestWindowSize(w, h);
+    if (SDL_getenv("POPTERM_DEBUG_RESIZE")) {
+        logInfo("resize snap: raw %dx%d at %d,%d -> %dx%d", w, h, x, y,
+                snapped.w, snapped.h);
+    }
+    if (snapped.w == w && snapped.h == h) return;
+
+    wc_.setUserRect(Rect{x, y, snapped.w, snapped.h});
+
+    // The mapper only applies the size while mapped and the screen clamp can
+    // shrink it; the grid must follow the size the window actually settles at
+    // (or the rect we just pinned while hidden).
+    int finalW = snapped.w;
+    int finalH = snapped.h;
+    if (wc_.isVisible() &&
+        !SDL_GetWindowSize(window_, &finalW, &finalH)) {
+        return;
+    }
+    if (wc_.isVisible() &&
+        (finalW != snapped.w || finalH != snapped.h)) {
+        wc_.setUserRect(Rect{x, y, finalW, finalH});
+    }
+    computeGrid(finalW, finalH);
+    resizeTabs();
+    dirty_ = true;
 }
 
 // Window size in points that the current grid needs. One source of truth:
@@ -1374,10 +1504,27 @@ void App::Impl::onWindowResized(int eventW, int eventH) {
     tabBarScroll_ = 0;
     tabBarMaxScroll_ = 0;
     if (!tabs_.empty()) revealTabInBar(tabs_[active_]->id());
-    int contentW = 0;
-    int contentH = 0;
-    contentSize(&contentW, &contentH);
-    wc_.setContentSize(contentW, contentH);
+    // A programmatic resize (font/padding/placement apply, or the show
+    // animation settling) lands exactly on the controller's target; only a
+    // platform resize that leaves it means the user dragged an edge. That
+    // distinction keeps placement live for a window the user never resized.
+    const Rect target = wc_.rect();
+    const bool userResize = w != target.w || h != target.h;
+    if (userResize) {
+        int windowX = 0;
+        int windowY = 0;
+        if (SDL_GetWindowPosition(window_, &windowX, &windowY)) {
+            wc_.setUserRect(Rect{windowX, windowY, w, h});
+        } else {
+            wc_.setContentSize(w, h);
+        }
+        resizeSnapDeadlineMs_ = SDL_GetTicks() + kResizeSnapDelayMs;
+    }
+    if (SDL_getenv("POPTERM_DEBUG_RESIZE")) {
+        logInfo("resize: event %dx%d window %dx%d target %d,%d %dx%d user=%d",
+                eventW, eventH, w, h, target.x, target.y, target.w, target.h,
+                userResize ? 1 : 0);
+    }
     dirty_ = true;
 }
 
@@ -1833,6 +1980,30 @@ void App::Impl::handleKeyDown(const SDL_Event& event) {
 }
 
 void App::Impl::handleMouseMotion(const SDL_Event& event) {
+    // A tab-bar drag owns the pointer until the release: move the window by
+    // the global mouse delta and keep the router out of it.
+    if (draggingWindow_) {
+        float gx = 0.0f;
+        float gy = 0.0f;
+        const SDL_MouseButtonFlags buttons = SDL_GetGlobalMouseState(&gx, &gy);
+        if ((buttons & SDL_BUTTON_LMASK) == 0) {
+            // The release can be lost when the window moves under the pointer
+            // (or the compositor drops the grab). End the drag rather than
+            // staying stuck and swallowing the next click.
+            draggingWindow_ = false;
+            input_.clearTabBarPress();
+            return;
+        }
+        const int nx =
+            dragAnchor_.windowX +
+            static_cast<int>(std::lround(gx - dragAnchor_.mouseX));
+        const int ny =
+            dragAnchor_.windowY +
+            static_cast<int>(std::lround(gy - dragAnchor_.mouseY));
+        wc_.moveTo(nx, ny);
+        return;
+    }
+
     // Track link hover before the router decides ownership: a pointer over the
     // strip/menu/panel clears it, and one over the grid finds the URL under
     // the cell it lands on.
@@ -1849,6 +2020,24 @@ void App::Impl::handleMouseMotion(const SDL_Event& event) {
 }
 
 void App::Impl::handleMouseButton(const SDL_Event& event) {
+    // The release that ends a tab-bar drag belongs to the window move; the
+    // router already dropped the press action. Any other button event during
+    // the drag is ignored rather than starting a second interaction.
+    if (draggingWindow_) {
+        if (event.button.button == SDL_BUTTON_LEFT && !event.button.down) {
+            draggingWindow_ = false;
+            input_.clearTabBarPress();
+            dirty_ = true;
+            return;
+        }
+        if (!event.button.down) return;
+        // A new press means the release that should have ended the drag never
+        // arrived (window moved under the pointer, grab dropped). Recover and
+        // process this press normally.
+        draggingWindow_ = false;
+        input_.clearTabBarPress();
+    }
+
     // Search stays open over wheel/motion, but a click outside its panel
     // dismisses it and then behaves normally (so the same click also places the
     // cursor/selection). A click inside the panel only keeps focus there: the
@@ -2101,6 +2290,7 @@ PointerScene App::Impl::pointerScene(const TabBarOverlay& bar,
     scene.tabBar = &bar;
     scene.menu = menuMetrics();
     scene.windowVisible = wc_.visibility() == Visibility::Visible;
+    scene.windowMovable = windowMovable_;
     scene.hasTabs = !tabs_.empty();
     const TerminalSession* tab = activeTab();
     if (tab) {
@@ -2143,6 +2333,9 @@ void App::Impl::runActions(const InputActions& actions) {
                 break;
             case InputActionType::MarkDirty:
                 dirty_ = true;
+                break;
+            case InputActionType::BeginWindowMove:
+                beginWindowMove();
                 break;
             case InputActionType::ScrollTabs:
                 if (action.delta != 0) {
@@ -2429,6 +2622,11 @@ void App::Impl::handleEvent(const SDL_Event& event) {
             case SDL_EVENT_WINDOW_RESIZED:
                 onWindowResized(event.window.data1, event.window.data2);
                 break;
+            case SDL_EVENT_WINDOW_FOCUS_LOST:
+                // A tab-bar drag can start even with no live session (the
+                // strip still owns the gear/plus); do not let it stick.
+                cancelWindowMove();
+                break;
             case SDL_EVENT_WINDOW_SHOWN:
             case SDL_EVENT_WINDOW_EXPOSED:
                 dirty_ = true;
@@ -2527,6 +2725,7 @@ void App::Impl::handleEvent(const SDL_Event& event) {
                 clearPreedit();
                 closeContextMenu();
                 clearHoverLink();
+                cancelWindowMove();
                 SDL_ClearComposition(window_);
                 SDL_StopTextInput(window_);
                 SDL_SetTextInputArea(window_, nullptr, 0);
@@ -2620,6 +2819,10 @@ std::string App::Impl::configPath() const {
 
 void App::Impl::openSettings() {
     if (settingsOpen_ || !window_ || !sdlRenderer_) return;
+    // The panel takes the pointer; a tab-bar drag that was in flight (e.g.
+    // opened by a hotkey chord while the button was held) must not continue
+    // under it.
+    cancelWindowMove();
 
     const int64_t start = benchEnabled_ ? steadyNs() : 0;
     if (auto init = settings_.init(window_, sdlRenderer_, cfg_); !init) {
@@ -2717,10 +2920,19 @@ void App::Impl::applyConfig(Config next) {
     }
 
     wc_.setSpec(cfg_.window);
+    // A settings apply re-anchors the window (placement/margin) or re-snaps
+    // the grid; a snap queued by an earlier drag must not pin it again.
+    resizeSnapDeadlineMs_.reset();
     applyWindowChrome();
     registerHotkey();
 
-    // Font metrics, padding and the tab bar height may have changed the grid.
+    // Font metrics, padding and the tab bar height may have changed the grid
+    // and the resize floor. Grow a window that fell below the new minimum
+    // before measuring it.
+    {
+        const WindowSize min = minimumWindowSize();
+        WindowController::enforceMinimumContentSize(window_, min.w, min.h);
+    }
     int w = 0;
     int h = 0;
     if (SDL_GetWindowSize(window_, &w, &h)) {
@@ -2750,6 +2962,53 @@ void App::Impl::applyConfig(Config next) {
     dirty_ = true;
 }
 
+void App::Impl::raiseWindow() {
+    if (!window_) return;
+    // hide_on_focus_loss may have armed a deadline when the user clicked
+    // another app; the summon disarms it so the deadline cannot hide the
+    // window moments after it was brought forward.
+    wc_.focusGained();
+    if (!SDL_RaiseWindow(window_)) {
+        logWarn("SDL_RaiseWindow failed: %s", SDL_GetError());
+    }
+    if (platform_) platform_->activateApp();
+    dirty_ = true;
+}
+
+// The router reports the 4 pt threshold crossing; from here App owns the
+// move. Anchoring at the crossing (not at the press) means the window starts
+// where it already is and follows the cursor without a jump.
+void App::Impl::beginWindowMove() {
+    if (draggingWindow_ || !window_) return;
+    float gx = 0.0f;
+    float gy = 0.0f;
+    const SDL_MouseButtonFlags buttons = SDL_GetGlobalMouseState(&gx, &gy);
+    if (SDL_getenv("POPTERM_DEBUG_TABS")) {
+        int wx = 0;
+        int wy = 0;
+        SDL_GetWindowPosition(window_, &wx, &wy);
+        logInfo("window move: buttons=%u mouse=%.0f,%.0f window=%d,%d",
+                static_cast<unsigned>(buttons), gx, gy, wx, wy);
+    }
+    if (buttons == 0) return;
+    if (!SDL_GetWindowPosition(window_, &dragAnchor_.windowX,
+                               &dragAnchor_.windowY)) {
+        return;
+    }
+    dragAnchor_.mouseX = gx;
+    dragAnchor_.mouseY = gy;
+    draggingWindow_ = true;
+    clearTabBarHover();
+    dirty_ = true;
+}
+
+void App::Impl::cancelWindowMove() {
+    draggingWindow_ = false;
+    // The router keeps the press until release; focus loss, a hide or settings
+    // opening must not leave an armed tab click behind for the next event.
+    input_.clearTabBarPress();
+}
+
 void App::Impl::showWindow() {
     if (!ensureTab()) {
         // No shell could be created: stay hidden rather than presenting an
@@ -2759,9 +3018,17 @@ void App::Impl::showWindow() {
         return;
     }
 
+    // A visible popup that lost focus is behind another app under the default
+    // non-topmost stacking. Recall it instead of re-requesting a show, which
+    // is a no-op while Visible.
+    if (wc_.isVisible() && !focused_) {
+        raiseWindow();
+        return;
+    }
+
     // A popup that opens empty and fills in a moment later looks broken. The
     // controller waits for the shell's first output, capped so a silent
-    // command cannot keep the window hidden.
+    // command cannot keep the window hidden forever.
     const TerminalSession* tab = activeTab();
     if (!tab) {
         wc_.cancelPendingShow();
@@ -2781,6 +3048,13 @@ void App::Impl::toggleWindow() {
             return;
         }
         tab = activeTab();
+    }
+    // Visible but unfocused means the popup sits behind another app (the
+    // default non-topmost behavior): the hotkey recalls it. A focused window
+    // is already the user's target, so the hotkey keeps its hide meaning.
+    if (wc_.isVisible() && !focused_) {
+        raiseWindow();
+        return;
     }
     // The controller upgrades a queued prompt-show to an immediate show and
     // decides show vs hide from the state it just applied. A returning true

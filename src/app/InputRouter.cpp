@@ -310,6 +310,34 @@ bool InputRouter::railMove(const PointerMove& in, const PointerScene& scene,
 InputActions InputRouter::pointerMove(const PointerMove& in,
                                       const PointerScene& scene) {
     InputActions actions;
+    if (windowMoveStarted_) {
+        // App owns the window from here; the strip must not start a hover,
+        // selection or forwarding path mid-drag.
+        push(actions, InputActionType::Consume);
+        return actions;
+    }
+    if (tabBarPressArmed_) {
+        const float dx = in.x - tabBarPressX_;
+        const float dy = in.y - tabBarPressY_;
+        if (dx * dx + dy * dy >
+            kWindowMoveThresholdPx * kWindowMoveThresholdPx) {
+            tabBarPressArmed_ = false;
+            windowMoveStarted_ = true;
+            pendingTabBarActions_.clear();
+            push(actions, InputActionType::BeginWindowMove);
+            push(actions, InputActionType::MarkDirty);
+            return actions;
+        }
+        // Still a click candidate: hover follows the pointer, but the motion
+        // never reaches the terminal while the press is held.
+        if (scene.tabBar != nullptr &&
+            updateTabBarHover(*scene.tabBar, in.x, in.y,
+                              scene.windowVisible)) {
+            push(actions, InputActionType::MarkDirty);
+        }
+        push(actions, InputActionType::Consume);
+        return actions;
+    }
     if (scene.tabBar != nullptr &&
         updateTabBarHover(*scene.tabBar, in.x, in.y, scene.windowVisible)) {
         push(actions, InputActionType::MarkDirty);
@@ -359,7 +387,18 @@ InputActions InputRouter::pointerDown(const PointerButtonInput& in,
     InputActions actions;
     if (scene.tabBar != nullptr && !menuOpen_ && !selDragging_ &&
         tabBarDown(in, scene, actions)) {
+        if (scene.windowVisible && scene.windowMovable &&
+            in.button == kMouseLeft) {
+            // Hold the tab action until the release: moving past the
+            // threshold means the whole strip acts as the title bar.
+            tabBarPressArmed_ = true;
+            tabBarPressX_ = in.x;
+            tabBarPressY_ = in.y;
+            pendingTabBarActions_ = std::move(actions);
+            actions.clear();
+        }
         push(actions, InputActionType::Consume);
+        push(actions, InputActionType::MarkDirty);
         return actions;
     }
     if (!scene.hasTabs) return actions;
@@ -512,6 +551,25 @@ InputActions InputRouter::pointerDown(const PointerButtonInput& in,
 InputActions InputRouter::pointerUp(const PointerButtonInput& in,
                                     const PointerScene& scene) {
     InputActions actions;
+    // A drag that crossed the threshold belongs to the window move; the press
+    // that started it must not also fire its tab action.
+    if (windowMoveStarted_ && in.button == kMouseLeft) {
+        windowMoveStarted_ = false;
+        tabBarPressConsumed_ = false;
+        pendingTabBarActions_.clear();
+        push(actions, InputActionType::Consume);
+        return actions;
+    }
+    // A short press on the strip fires the action that was held back on the
+    // press. A drag never reaches this branch.
+    if (tabBarPressArmed_ && in.button == kMouseLeft) {
+        tabBarPressArmed_ = false;
+        tabBarPressConsumed_ = false;
+        actions = std::move(pendingTabBarActions_);
+        pendingTabBarActions_.clear();
+        push(actions, InputActionType::Consume);
+        return actions;
+    }
     // The release that belongs to a Cmd/Ctrl+click on a link is consumed even
     // if the pointer left the link (or the grid) before letting go.
     if (in.button == kMouseLeft && linkPressConsumed_) {

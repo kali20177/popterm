@@ -393,6 +393,159 @@ void testTabCrossRules() {
     CHECK(close != nullptr && close->tabId == idleItem.id);
 }
 
+// A movable tab bar holds the click until release: a small wobble is still a
+// click, a drag past 4 pt becomes a window move, and the drag never also
+// activates the tab under the press.
+void testWindowMoveThreshold() {
+    const TabBarOverlay bar = makeBar(900);
+    PointerScene scene = makeScene(bar);
+    scene.windowMovable = true;
+    InputRouter router;
+
+    const TabBarItem& second = bar.items[1];
+    const float px = static_cast<float>(second.rect.x + 2);
+    const float py = static_cast<float>(second.rect.y + 2);
+    InputActions actions = router.pointerDown(pressAt(px, py), scene);
+    CHECK(has(actions, InputActionType::Consume));
+    CHECK(!has(actions, InputActionType::ActivateTab));
+
+    // Exactly at the threshold is still a click; 4.5 pt is a drag.
+    actions = router.pointerMove(moveTo(px + 4.0f, py), scene);
+    CHECK(!has(actions, InputActionType::BeginWindowMove));
+    CHECK(has(actions, InputActionType::Consume));
+
+    actions = router.pointerMove(moveTo(px + 4.5f, py), scene);
+    CHECK(has(actions, InputActionType::BeginWindowMove));
+    CHECK(!has(actions, InputActionType::ActivateTab));
+
+    // The drag owns motion and release: nothing reaches the terminal.
+    actions = router.pointerMove(moveTo(px + 40.0f, py + 20.0f), scene);
+    CHECK(has(actions, InputActionType::Consume));
+    CHECK(!has(actions, InputActionType::ForwardMouseMove));
+
+    actions = router.pointerUp(releaseAt(px + 40.0f, py + 20.0f), scene);
+    CHECK(has(actions, InputActionType::Consume));
+    CHECK(!has(actions, InputActionType::ActivateTab));
+}
+
+// Every strip control (tab, close cross, plus, gear) keeps working: the action
+// moves from press to release and reports the same id/kind.
+void testDeferredTabClickFiresOnRelease() {
+    const TabBarOverlay bar = makeBar(900);
+    PointerScene scene = makeScene(bar);
+    scene.windowMovable = true;
+
+    const TabBarItem& second = bar.items[1];
+    const float px = static_cast<float>(second.rect.x + 2);
+    const float py = static_cast<float>(second.rect.y + 2);
+    InputRouter tabRouter;
+    InputActions actions = tabRouter.pointerDown(pressAt(px, py), scene);
+    CHECK(!has(actions, InputActionType::ActivateTab));
+    actions = tabRouter.pointerUp(releaseAt(px, py), scene);
+    const InputAction* activate = find(actions, InputActionType::ActivateTab);
+    CHECK(activate != nullptr && activate->tabId == second.id);
+    CHECK(has(actions, InputActionType::Consume));
+
+    // Close cross on the active tab.
+    const TabBarItem& active = bar.items[0];
+    CHECK(active.closeRect.w > 0);
+    const float cx = static_cast<float>(active.closeRect.x + 2);
+    const float cy = static_cast<float>(active.closeRect.y + 2);
+    InputRouter closeRouter;
+    actions = closeRouter.pointerDown(pressAt(cx, cy), scene);
+    CHECK(!has(actions, InputActionType::CloseTab));
+    actions = closeRouter.pointerUp(releaseAt(cx, cy), scene);
+    const InputAction* close = find(actions, InputActionType::CloseTab);
+    CHECK(close != nullptr && close->tabId == active.id);
+
+    // Gear and plus.
+    if (bar.gearRect.w > 0) {
+        InputRouter gearRouter;
+        const float gx = static_cast<float>(bar.gearRect.x + 2);
+        const float gy = static_cast<float>(bar.gearRect.y + 2);
+        actions = gearRouter.pointerDown(pressAt(gx, gy), scene);
+        CHECK(!has(actions, InputActionType::OpenSettings));
+        actions = gearRouter.pointerUp(releaseAt(gx, gy), scene);
+        CHECK(has(actions, InputActionType::OpenSettings));
+    }
+    if (bar.plusRect.w > 0) {
+        InputRouter plusRouter;
+        const float x = static_cast<float>(bar.plusRect.x + 2);
+        const float y = static_cast<float>(bar.plusRect.y + 2);
+        actions = plusRouter.pointerDown(pressAt(x, y), scene);
+        CHECK(!has(actions, InputActionType::NewTab));
+        actions = plusRouter.pointerUp(releaseAt(x, y), scene);
+        CHECK(has(actions, InputActionType::NewTab));
+    }
+}
+
+// The move candidacy is gated on the platform, the animation and external
+// cancellation.
+void testWindowMoveGate() {
+    const TabBarOverlay bar = makeBar(900);
+    const TabBarItem& second = bar.items[1];
+    const float px = static_cast<float>(second.rect.x + 2);
+    const float py = static_cast<float>(second.rect.y + 2);
+
+    // Not movable (Wayland): the click fires immediately and a drag never
+    // produces BeginWindowMove.
+    {
+        PointerScene scene = makeScene(bar);
+        InputRouter router;
+        InputActions actions = router.pointerDown(pressAt(px, py), scene);
+        CHECK(has(actions, InputActionType::ActivateTab));
+        actions = router.pointerMove(moveTo(px + 40.0f, py), scene);
+        CHECK(!has(actions, InputActionType::BeginWindowMove));
+    }
+
+    // Animating: bar input is swallowed and leaves no press behind.
+    {
+        PointerScene scene = makeScene(bar, true, false);
+        scene.windowMovable = true;
+        InputRouter router;
+        InputActions actions = router.pointerDown(pressAt(px, py), scene);
+        CHECK(!has(actions, InputActionType::ActivateTab));
+        actions = router.pointerMove(moveTo(px + 40.0f, py), scene);
+        CHECK(!has(actions, InputActionType::BeginWindowMove));
+        actions = router.pointerUp(releaseAt(px + 40.0f, py), scene);
+        CHECK(has(actions, InputActionType::Consume));
+        CHECK(!has(actions, InputActionType::ActivateTab));
+    }
+
+    // Hiding the window cancels an armed press: the release must not fire it.
+    {
+        PointerScene scene = makeScene(bar);
+        scene.windowMovable = true;
+        InputRouter router;
+        (void)router.pointerDown(pressAt(px, py), scene);
+        router.clearTabBarPress();
+        InputActions actions = router.pointerUp(releaseAt(px, py), scene);
+        CHECK(!has(actions, InputActionType::ActivateTab));
+    }
+
+    // Right/middle presses keep their immediate meaning: only the left button
+    // becomes a window-move candidate.
+    {
+        PointerScene scene = makeScene(bar);
+        scene.windowMovable = true;
+        InputRouter router;
+        const InputActions actions =
+            router.pointerDown(pressAt(px, py, kMouseRight), scene);
+        CHECK(!has(actions, InputActionType::BeginWindowMove));
+        CHECK(has(actions, InputActionType::Consume));
+    }
+
+    // A press on the grid is not a window-move candidate.
+    {
+        PointerScene scene = makeScene(bar);
+        scene.windowMovable = true;
+        InputRouter router;
+        const InputActions actions =
+            router.pointerDown(pressAt(400.0f, 300.0f), scene);
+        CHECK(has(actions, InputActionType::SelectionStart));
+    }
+}
+
 void testHoverTransitions() {
     const TabBarOverlay bar = makeBar(900);
     const PointerScene scene = makeScene(bar);
@@ -1170,6 +1323,9 @@ int main() {
     testDragOwnsReleaseOverStrip();
     testCancelSelectionDrag();
     testTabCrossRules();
+    testWindowMoveThreshold();
+    testDeferredTabClickFiresOnRelease();
+    testWindowMoveGate();
     testHoverTransitions();
     testDoubleClickCounting();
     testWheelOwnership();

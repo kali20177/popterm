@@ -131,6 +131,8 @@ void testInitStartsHidden(SDL_Window* window, const Capabilities& caps) {
     Harness h(window, caps);
     CHECK(h.init());
 
+    // The app creates the popup resizable; the adapter must not strip it.
+    CHECK((SDL_GetWindowFlags(window) & SDL_WINDOW_RESIZABLE) != 0);
     CHECK(h.wc.visibility() == Visibility::Hidden);
     CHECK(!h.wc.isVisible());
     CHECK(!h.wc.isAnimating());
@@ -248,6 +250,80 @@ void testContentSizeWhileVisibleResizes(SDL_Window* window,
         CHECK(w == 1200);
         CHECK(hgt == 600);
     }
+}
+
+// A user resize (or drag-move) pins the rect; later content-size changes keep
+// the origin instead of snapping back to the placement rest.
+void testUserRectAndMoveTo(SDL_Window* window, const Capabilities& caps) {
+    Harness h(window, caps);
+    CHECK(h.init());
+    h.showAndSettle();
+    CHECK(h.wc.isVisible());
+
+    h.wc.setUserRect(Rect{300, 120, 700, 400});
+    CHECK(h.wc.rect() == (Rect{300, 120, 700, 400}));
+    if (h.caps.position) {
+        int x = 0;
+        int y = 0;
+        CHECK(SDL_GetWindowPosition(window, &x, &y));
+        CHECK(x == 300);
+        CHECK(y == 120);
+    }
+    if (h.caps.size) {
+        int w = 0;
+        int hgt = 0;
+        CHECK(SDL_GetWindowSize(window, &w, &hgt));
+        CHECK(w == 700);
+        CHECK(hgt == 400);
+    }
+
+    h.wc.setContentSize(800, 500);
+    CHECK(h.wc.rect() == (Rect{300, 120, 800, 500}));
+
+    h.wc.moveTo(50, 60);
+    CHECK(h.wc.rect() == (Rect{50, 60, 800, 500}));
+    if (h.caps.position) {
+        int x = 0;
+        int y = 0;
+        CHECK(SDL_GetWindowPosition(window, &x, &y));
+        CHECK(x == 50);
+        CHECK(y == 60);
+    }
+}
+
+// The resize floor is recorded as SDL's window minimum and grows a window that
+// is already below it. Enforcing later user resizes is the platform's job; the
+// dummy driver may or may not clamp them, so this test only checks the record.
+void testMinimumContentSize(SDL_Window* window, const Capabilities& caps) {
+    int probedW = 0;
+    int probedH = 0;
+    const bool supported =
+        SDL_SetWindowMinimumSize(window, 123, 45) &&
+        SDL_GetWindowMinimumSize(window, &probedW, &probedH) &&
+        probedW == 123 && probedH == 45;
+    SDL_SetWindowMinimumSize(window, 1, 1);
+    if (!supported) {
+        std::printf(
+            "note: dummy driver does not honour window minimum size\n");
+        return;
+    }
+
+    CHECK(WindowController::enforceMinimumContentSize(window, 200, 100));
+    if (SDL_GetWindowMinimumSize(window, &probedW, &probedH)) {
+        CHECK(probedW == 200);
+        CHECK(probedH == 100);
+    }
+
+    if (caps.size) {
+        CHECK(SDL_SetWindowSize(window, 100, 50));
+        CHECK(WindowController::enforceMinimumContentSize(window, 200, 100));
+        int w = 0;
+        int hgt = 0;
+        CHECK(SDL_GetWindowSize(window, &w, &hgt));
+        CHECK(w == 200);
+        CHECK(hgt == 100);
+    }
+    SDL_SetWindowMinimumSize(window, 1, 1);
 }
 
 void testRequestShowDefersUntilContentReady(SDL_Window* window,
@@ -389,7 +465,8 @@ int main() {
     }
 
     SDL_Window* window = SDL_CreateWindow(
-        "popterm-window-tests", 960, 480, SDL_WINDOW_HIDDEN);
+        "popterm-window-tests", 960, 480,
+        SDL_WINDOW_HIDDEN | SDL_WINDOW_RESIZABLE);
     if (!window) {
         std::printf("skipped: SDL_CreateWindow failed: %s\n", SDL_GetError());
         SDL_Quit();
@@ -409,6 +486,8 @@ int main() {
     testHideSettlesHiddenOnce(window, caps);
     testToggleReportsWhetherItHides(window, caps);
     testContentSizeWhileVisibleResizes(window, caps);
+    testUserRectAndMoveTo(window, caps);
+    testMinimumContentSize(window, caps);
     testRequestShowDefersUntilContentReady(window, caps);
     testFocusLossReportsHideDueOnce(window, caps);
     testSetSpecWhileVisibleSnaps(window, caps);

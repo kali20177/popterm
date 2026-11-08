@@ -7,6 +7,8 @@ namespace pt {
 
 void PresentationController::reset(const WindowSpec& spec) {
     spec_ = spec;
+    hasUserRect_ = false;
+    userRect_ = Rect{};
     state_ = Visibility::Hidden;
     transition_ = Transition{};
     current_ = hiddenState(targetRect());
@@ -17,6 +19,8 @@ void PresentationController::reset(const WindowSpec& spec) {
 }
 
 void PresentationController::shutdown() {
+    hasUserRect_ = false;
+    userRect_ = Rect{};
     state_ = Visibility::Hidden;
     transition_ = Transition{};
     current_ = TransitionEnds{};
@@ -28,7 +32,16 @@ void PresentationController::shutdown() {
 
 PresentationFrame PresentationController::setSpec(const WindowSpec& spec,
                                                   uint64_t nowMs) {
+    // A placement or margin change is a request for a new resting spot, so it
+    // wins over a manual rect. A font/padding change arrives through
+    // setContentSize instead and keeps the user's position.
+    const bool placementMoved =
+        spec.placement != spec_.placement || spec.marginPx != spec_.marginPx;
     spec_ = spec;
+    if (placementMoved) {
+        hasUserRect_ = false;
+        userRect_ = Rect{};
+    }
 
     switch (state_) {
         case Visibility::Visible:
@@ -78,6 +91,12 @@ PresentationFrame PresentationController::setContentSize(int w, int h,
                                                          uint64_t nowMs) {
     contentW_ = std::max(1, w);
     contentH_ = std::max(1, h);
+    if (hasUserRect_) {
+        // A pinned window keeps the origin the user dragged it to; only the
+        // size follows the grid (font/padding changes, or a live resize).
+        userRect_.w = contentW_;
+        userRect_.h = contentH_;
+    }
 
     switch (state_) {
         case Visibility::Visible:
@@ -109,6 +128,27 @@ PresentationFrame PresentationController::setContentSize(int w, int h,
         }
     }
     std::unreachable();
+}
+
+PresentationFrame PresentationController::setUserRect(const Rect& rect,
+                                                      uint64_t nowMs) {
+    hasUserRect_ = true;
+    userRect_ = rect;
+    // setContentSize updates the pinned size and runs the state switch without
+    // losing the origin just stored.
+    return setContentSize(std::max(1, rect.w), std::max(1, rect.h), nowMs);
+}
+
+PresentationFrame PresentationController::setUserOrigin(int x, int y,
+                                                        uint64_t nowMs) {
+    if (!hasUserRect_) {
+        hasUserRect_ = true;
+        userRect_ = Rect{x, y, contentW_, contentH_};
+    } else {
+        userRect_.x = x;
+        userRect_.y = y;
+    }
+    return setContentSize(contentW_, contentH_, nowMs);
 }
 
 PresentationFrame PresentationController::show(uint64_t nowMs) {
@@ -242,6 +282,16 @@ void PresentationController::focusGained() {
 }
 
 Rect PresentationController::targetRect() const {
+    if (hasUserRect_) {
+        // Keep the user's absolute origin (a moved window must not jump to
+        // the pointer's display), but never let it grow past the usable area.
+        Rect r = userRect_;
+        const int maxW = std::max(1, screen_.w - 2 * spec_.screenPaddingPx);
+        const int maxH = std::max(1, screen_.h - 2 * spec_.screenPaddingPx);
+        r.w = std::clamp(r.w, 1, maxW);
+        r.h = std::clamp(r.h, 1, maxH);
+        return r;
+    }
     return computeTargetRect(spec_.placement, screen_, contentW_, contentH_,
                              spec_.marginPx, spec_.screenPaddingPx);
 }

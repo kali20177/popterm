@@ -1059,6 +1059,26 @@ void testMissingFileHasNoBackup() {
     std::filesystem::remove_all(dir);
 }
 
+// The popup stacks normally unless the file opts back into quake-style
+// pinning: a config with no always_on_top key must not float above other
+// apps. The explicit true spelling still wins, so upgrading never removes the
+// escape hatch.
+void testWindowDefaults() {
+    const std::string dir = makeTempDir("popterm-config-window-defaults");
+    const std::string path = dir + "/config.toml";
+
+    writeAll(path, "[window]\nopacity = 0.8\n");
+    const Config plain = loadConfig(path);
+    CHECK(!plain.window.alwaysOnTop);
+    CHECK(plain.window.opacity > 0.79f && plain.window.opacity < 0.81f);
+
+    writeAll(path, "[window]\nalways_on_top = true\n");
+    const Config pinned = loadConfig(path);
+    CHECK(pinned.window.alwaysOnTop);
+
+    std::filesystem::remove_all(dir);
+}
+
 // Result contract: a missing file is Ok with defaults and no warnings; a path
 // that exists but cannot be read (a directory) is Err with a message; a bad
 // entry stays Ok and carries warnings, so a broken file never stops startup.
@@ -1164,6 +1184,7 @@ int main() {
     testMigrationRangeResult();
     testMissingFileHasNoBackup();
     testLoadResultContract();
+    testWindowDefaults();
     testDeprecatedKeyWarnsOnce();
 
     if (gFailures) {

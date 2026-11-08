@@ -18,6 +18,18 @@ GridGeometry GridGeometry::compute(int windowW, int windowH, int cellW,
     return g;
 }
 
+WindowSize GridGeometry::windowSizeForCells(int cellW, int cellH, int padding,
+                                            int tabBarHeight, int minCols,
+                                            int minRows) {
+    const int cw = std::max(1, cellW);
+    const int ch = std::max(1, cellH);
+    const int pad = std::max(0, padding);
+    const int bar = std::max(0, tabBarHeight);
+    const int cols = std::max(1, minCols);
+    const int rows = std::max(1, minRows);
+    return WindowSize{cols * cw + 2 * pad, rows * ch + 2 * pad + bar};
+}
+
 int GridGeometry::contentWidth() const {
     return std::max(1, cols * cellW + 2 * padding);
 }
