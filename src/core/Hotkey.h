@@ -36,6 +36,14 @@ bool parseBindingOrFallback(std::string_view text, std::string_view fallback,
 // Human-readable rendering for logs: "Super+`".
 std::string hotkeyToString(const HotkeySpec& spec);
 
+// Builds the config spelling for a captured SDL key event: "ctrl+shift+up".
+// Modifiers are canonicalised (super+ctrl+alt+shift order) and the key uses
+// the same names parseHotkey() accepts, so the result round-trips. Returns
+// false for keys without a config token (keypad, media, ...); a capture widget
+// should keep waiting for a usable key.
+bool formatHotkeyBinding(uint32_t sdlKeycode, uint16_t sdlMods,
+                         std::string* out);
+
 // Matches an SDL key event against a parsed hotkey. sdlMods uses SDL_KMOD_*
 // bits; lock keys are ignored. A spec with key == 0 (disabled) never matches.
 bool hotkeyMatches(const HotkeySpec& spec, uint32_t sdlKeycode,

@@ -128,12 +128,66 @@ void testBindingFallback() {
     CHECK(!err.empty());
 }
 
+// The settings panel records a chord instead of asking the user to type it;
+// the recorded text must parse back to the same key and modifiers.
+void testFormatting() {
+    std::string text;
+
+    CHECK(formatHotkeyBinding(SDLK_UP, SDL_KMOD_CTRL | SDL_KMOD_SHIFT, &text));
+    CHECK(text == "ctrl+shift+up");
+    const HotkeySpec scrollUp = mustParse(text.c_str());
+    CHECK(scrollUp.key == SDLK_UP);
+    CHECK((scrollUp.mods & kModCtrl) != 0);
+    CHECK((scrollUp.mods & kModShift) != 0);
+
+    CHECK(formatHotkeyBinding(SDLK_C, SDL_KMOD_LGUI, &text));
+    CHECK(text == "super+c");
+    const HotkeySpec copy = mustParse(text.c_str());
+    CHECK(copy.key == SDLK_C);
+    CHECK((copy.mods & kModSuper) != 0);
+
+    CHECK(formatHotkeyBinding(SDLK_F1, SDL_KMOD_ALT, &text));
+    CHECK(text == "alt+f1");
+    CHECK(mustParse(text.c_str()).key == SDLK_F1);
+
+    CHECK(formatHotkeyBinding(SDLK_1, SDL_KMOD_CTRL, &text));
+    CHECK(text == "ctrl+1");
+    CHECK(mustParse(text.c_str()).key == SDLK_1);
+
+    CHECK(formatHotkeyBinding(SDLK_GRAVE, SDL_KMOD_CTRL | SDL_KMOD_ALT,
+                              &text));
+    CHECK(text == "ctrl+alt+grave");
+    CHECK(mustParse(text.c_str()).key == SDLK_GRAVE);
+
+    CHECK(formatHotkeyBinding(SDLK_MINUS, SDL_KMOD_CTRL, &text));
+    CHECK(text == "ctrl+minus");
+    CHECK(mustParse(text.c_str()).key == SDLK_MINUS);
+
+    CHECK(formatHotkeyBinding(SDLK_LEFTBRACKET, SDL_KMOD_CTRL, &text));
+    CHECK(text == "ctrl+leftbracket");
+    CHECK(mustParse(text.c_str()).key == SDLK_LEFTBRACKET);
+
+    // Canonical modifier order, independent of the SDL left/right bits.
+    CHECK(formatHotkeyBinding(SDLK_X, SDL_KMOD_RSHIFT | SDL_KMOD_LCTRL |
+                                           SDL_KMOD_LALT | SDL_KMOD_LGUI,
+                              &text));
+    CHECK(text == "super+ctrl+alt+shift+x");
+    const HotkeySpec everything = mustParse(text.c_str());
+    CHECK(everything.key == SDLK_X);
+    CHECK((everything.mods & (kModSuper | kModCtrl | kModAlt | kModShift)) ==
+          (kModSuper | kModCtrl | kModAlt | kModShift));
+
+    // A key with no config token is rejected so the capture keeps waiting.
+    CHECK(!formatHotkeyBinding(SDLK_KP_1, SDL_KMOD_CTRL, &text));
+}
+
 }  // namespace
 
 int main() {
     testParsing();
     testMatching();
     testBindingFallback();
+    testFormatting();
 
     if (gFailures) {
         std::fprintf(stderr, "%d test(s) failed\n", gFailures);

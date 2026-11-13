@@ -166,7 +166,79 @@ uint16_t canonicalMods(uint16_t mods) {
     return out;
 }
 
+// The config spelling of one non-modifier key. Only names parseHotkey()
+// accepts are emitted; keypad and media keys have no token yet and make the
+// capture keep waiting.
+bool bindingKeyToken(uint32_t key, std::string* out) {
+    struct Named {
+        uint32_t key;
+        const char* name;
+    };
+    static constexpr Named kNamed[] = {
+        {SDLK_GRAVE, "grave"},         {SDLK_SPACE, "space"},
+        {SDLK_ESCAPE, "escape"},       {SDLK_RETURN, "return"},
+        {SDLK_TAB, "tab"},             {SDLK_BACKSPACE, "backspace"},
+        {SDLK_MINUS, "minus"},         {SDLK_EQUALS, "equal"},
+        {SDLK_PLUS, "plus"},           {SDLK_LEFTBRACKET, "leftbracket"},
+        {SDLK_RIGHTBRACKET, "rightbracket"},
+        {SDLK_BACKSLASH, "backslash"}, {SDLK_SEMICOLON, "semicolon"},
+        {SDLK_APOSTROPHE, "apostrophe"},
+        {SDLK_COMMA, "comma"},         {SDLK_PERIOD, "period"},
+        {SDLK_SLASH, "slash"},         {SDLK_UP, "up"},
+        {SDLK_DOWN, "down"},           {SDLK_LEFT, "left"},
+        {SDLK_RIGHT, "right"},         {SDLK_HOME, "home"},
+        {SDLK_END, "end"},             {SDLK_PAGEUP, "pageup"},
+        {SDLK_PAGEDOWN, "pagedown"},   {SDLK_INSERT, "insert"},
+        {SDLK_DELETE, "delete"},       {SDLK_PRINTSCREEN, "printscreen"},
+    };
+    for (const Named& named : kNamed) {
+        if (key == named.key) {
+            *out = named.name;
+            return true;
+        }
+    }
+    if (key >= SDLK_A && key <= SDLK_Z) {
+        *out = std::string(1, static_cast<char>('a' + (key - SDLK_A)));
+        return true;
+    }
+    if (key >= SDLK_0 && key <= SDLK_9) {
+        *out = std::string(1, static_cast<char>('0' + (key - SDLK_0)));
+        return true;
+    }
+    if (key >= SDLK_F1 && key <= SDLK_F12) {
+        *out = "f" + std::to_string(key - SDLK_F1 + 1);
+        return true;
+    }
+    // F13..F24 live after the navigation scancodes, not next to F1..F12.
+    if (key >= SDLK_F13 && key <= SDLK_F24) {
+        *out = "f" + std::to_string(13 + (key - SDLK_F13));
+        return true;
+    }
+    return false;
+}
+
 }  // namespace
+
+bool formatHotkeyBinding(uint32_t sdlKeycode, uint16_t sdlMods,
+                         std::string* out) {
+    if (!out) return false;
+    std::string token;
+    if (!bindingKeyToken(sdlKeycode, &token)) return false;
+
+    const uint16_t mods = canonicalMods(sdlMods);
+    std::string text;
+    auto add = [&](const char* part) {
+        if (!text.empty()) text += '+';
+        text += part;
+    };
+    if (mods & SDL_KMOD_GUI) add("super");
+    if (mods & SDL_KMOD_CTRL) add("ctrl");
+    if (mods & SDL_KMOD_ALT) add("alt");
+    if (mods & SDL_KMOD_SHIFT) add("shift");
+    add(token.c_str());
+    *out = text;
+    return true;
+}
 
 bool hotkeyMatches(const HotkeySpec& spec, uint32_t sdlKeycode,
                    uint16_t sdlMods) {

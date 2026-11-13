@@ -22,6 +22,7 @@
 #include "app/ConfigSchema.h"
 #include "app/FontCatalog.h"
 #include "app/ThemeSelection.h"
+#include "core/Hotkey.h"
 #include "core/Locale.h"
 #include "core/Log.h"
 
@@ -40,6 +41,24 @@ void copyTo(char* dst, size_t cap, const std::string& src) {
 bool isTextWidget(SettingsWidget widget) {
     return widget == SettingsWidget::Input ||
            widget == SettingsWidget::Hotkey;
+}
+
+// Modifier keys only prepare a hotkey capture; the next non-modifier key is
+// the one that completes the chord.
+bool isModifierKey(SDL_Keycode key) {
+    switch (key) {
+        case SDLK_LCTRL:
+        case SDLK_RCTRL:
+        case SDLK_LSHIFT:
+        case SDLK_RSHIFT:
+        case SDLK_LALT:
+        case SDLK_RALT:
+        case SDLK_LGUI:
+        case SDLK_RGUI:
+            return true;
+        default:
+            return false;
+    }
 }
 
 // Cached family row: the lower-case keys are built once per scan for the
@@ -163,6 +182,13 @@ struct SettingsWindow::Impl {
     // first Esc itself, so the panel only closes on the next one.
     bool pendingClose = false;
 
+    // Hotkey capture: the row being recorded, plus the binding that
+    // processEvent() captured for the next draw to install (processEvent has
+    // no Config draft pointer).
+    int captureIndex = -1;
+    int capturedIndex = -1;
+    std::string capturedText;
+
     // Candidate font families, scanned once per panel open, and the filter
     // text of the font dropdown.
     std::vector<FontRow> fontFiles;
@@ -210,6 +236,9 @@ struct SettingsWindow::Impl {
         }
         status.clear();
         pendingClose = false;
+        captureIndex = -1;
+        capturedIndex = -1;
+        capturedText.clear();
         fontFilter[0] = '\0';
     }
 
@@ -304,11 +333,56 @@ struct SettingsWindow::Impl {
                 }
                 break;
             }
-            case SettingsWidget::Input:
-            case SettingsWidget::Hotkey: {
+            case SettingsWidget::Input: {
                 std::array<char, 512>& value = buffer(key);
                 ImGui::InputText(id.c_str(), value.data(), value.size());
                 changed = ImGui::IsItemDeactivatedAfterEdit();
+                break;
+            }
+            case SettingsWidget::Hotkey: {
+                const int index = static_cast<int>(configKeyIndex(key));
+                std::array<char, 512>& value = buffer(key);
+                if (capturedIndex == index) {
+                    copyTo(value.data(), value.size(), capturedText);
+                    capturedIndex = -1;
+                    capturedText.clear();
+                    changed = true;
+                }
+
+                const bool capturing = captureIndex == index;
+                std::string label;
+                if (capturing) {
+                    label = chinese ? "请按下组合键…（Esc 取消）"
+                                    : "Press keys... (Esc cancels)";
+                } else if (value[0] == '\0') {
+                    label = chinese ? "未设置（点击设置）"
+                                    : "Not set (click to set)";
+                } else {
+                    label = value.data();
+                    HotkeySpec spec;
+                    if (parseHotkey(value.data(), &spec, nullptr)) {
+                        label = hotkeyToString(spec);
+                    }
+                }
+
+                const ImGuiStyle& style = ImGui::GetStyle();
+                const std::string clearLabel = chinese ? "清除" : "Clear";
+                const float clearWidth =
+                    ImGui::CalcTextSize(clearLabel.c_str()).x +
+                    style.FramePadding.x * 2.0f;
+                const float bindWidth =
+                    std::max(80.0f, ImGui::GetContentRegionAvail().x -
+                                        clearWidth - style.ItemSpacing.x);
+                if (ImGui::Button(label.c_str(), ImVec2(bindWidth, 0)) &&
+                    !capturing) {
+                    captureIndex = index;
+                }
+                ImGui::SameLine();
+                if (ImGui::Button(clearLabel.c_str())) {
+                    value[0] = '\0';
+                    captureIndex = -1;
+                    changed = true;
+                }
                 break;
             }
             case SettingsWidget::FontPicker:
@@ -619,9 +693,9 @@ struct SettingsWindow::Impl {
                 std::string(T("Shortcuts", "快捷键")) + "###shortcuts";
             if (ImGui::BeginTabItem(shortcutsTab.c_str())) {
                 ImGui::TextDisabled(
-                    "%s", T("Syntax: ctrl+shift+up, super+c, alt+f1. "
-                            "Empty disables.",
-                            "语法：ctrl+shift+up、super+c、alt+f1；留空表示禁用。"));
+                    "%s", T("Click a field, then press the combination. "
+                            "Esc cancels; Clear disables.",
+                            "点击字段后按下组合键；Esc 取消；清除表示禁用。"));
                 ImGui::Spacing();
                 result.changed =
                     drawTab(*cfg, SettingsTab::Shortcuts, zh) || result.changed;
@@ -731,6 +805,38 @@ SettingsWindow::FrameResult SettingsWindow::frame(
 
 void SettingsWindow::processEvent(const SDL_Event& event) {
     if (!impl_ || !impl_->initialized) return;
+
+    if (event.type == SDL_EVENT_WINDOW_FOCUS_LOST) {
+        // A capture cannot complete while another app owns the keyboard.
+        impl_->captureIndex = -1;
+    } else if (impl_->captureIndex >= 0) {
+        if (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN) {
+            // A click elsewhere cancels the capture; let the click act.
+            impl_->captureIndex = -1;
+        } else if (event.type == SDL_EVENT_KEY_DOWN) {
+            if (event.key.repeat) return;
+            if (event.key.key == SDLK_ESCAPE) {
+                impl_->captureIndex = -1;
+                return;
+            }
+            if (isModifierKey(event.key.key)) return;
+            std::string binding;
+            if (formatHotkeyBinding(static_cast<uint32_t>(event.key.key),
+                                    static_cast<uint16_t>(event.key.mod),
+                                    &binding)) {
+                impl_->capturedIndex = impl_->captureIndex;
+                impl_->capturedText = std::move(binding);
+                impl_->captureIndex = -1;
+            }
+            // Swallow the key either way: an unusable key must not reach
+            // ImGui's navigation (or the terminal behind the panel).
+            return;
+        } else if (event.type == SDL_EVENT_KEY_UP ||
+                   event.type == SDL_EVENT_TEXT_INPUT ||
+                   event.type == SDL_EVENT_TEXT_EDITING) {
+            return;
+        }
+    }
 
     // Handle Esc before ImGui: an active InputText (or the keyboard
     // navigation layer) would otherwise swallow it, so the panel could not

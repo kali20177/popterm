@@ -162,11 +162,14 @@ environment. Build and usage instructions live in the root
   plane-15 Material Design icons, plus mixed CJK).
 - The settings panel is available in English and Chinese, can be dragged by
   its title bar and resized, and applies and persists each committed change
-  immediately (no Apply/Cancel step); `Close` or Esc closes it. `Cmd/Ctrl+,`
-  and other modifier combos could not be verified with synthetic key events
-  (macOS reports modifiers as 0 for injected events); the menu item and
-  `popterm --settings` were verified end-to-end, as were live font-file
-  selection, font-size apply, and terminal typing after closing the panel.
+  immediately (no Apply/Cancel step); `Close` or Esc closes it. Shortcut rows
+  record the next chord (Esc cancels the capture, `Clear` disables the
+  binding); chord formatting and its parse round-trip are covered by
+  `popterm_hotkey_tests`. `Cmd/Ctrl+,` and other modifier combos could not be
+  verified with synthetic key events (macOS reports modifiers as 0 for
+  injected events); the menu item and `popterm --settings` were verified
+  end-to-end, as were live font-file selection, font-size apply, and terminal
+  typing after closing the panel.
 - ImGui is only used for the settings overlay; the terminal grid never goes
   through it (see the design red line).
 - The PTY owns `TERM` (`xterm-256color`), `COLORTERM` and `TERM_PROGRAM`

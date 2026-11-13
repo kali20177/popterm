@@ -140,10 +140,13 @@ switches immediately, and `[app] language = "auto"` follows the OS locale. A
 CJK font is merged into the UI atlas so Chinese labels never render as boxes.
 
 Each change patches only the keys that changed, in place: comments, ordering
-and keys the UI does not know about are preserved. Esc works even while a text
-field is focused (an open dropdown consumes the first Esc itself). Choosing
-**Custom** in the Theme dropdown detaches the current colours from a preset or
-theme file without changing them; reload reproduces exactly those colours.
+and keys the UI does not know about are preserved. Shortcut rows record the
+chord instead of asking you to type it: click a row, press the combination,
+and Esc cancels the capture; **Clear** disables the binding. Esc also closes
+the panel when no capture is pending (an open dropdown consumes the first Esc
+itself). Choosing **Custom** in the Theme dropdown detaches the current colours
+from a preset or theme file without changing them; reload reproduces exactly
+those colours.
 
 The panel is built with [Dear ImGui](https://github.com/ocornut/imgui) using its
 SDL3/SDLRenderer3 backends and fetched at configure time from the Gitee mirror
