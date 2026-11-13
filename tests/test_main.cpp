@@ -54,8 +54,9 @@ void testDropDownStartsAboveScreen() {
     CHECK(target.x == (1920 - 960) / 2);
     CHECK(target.y == 25 + 8);
 
-    const TransitionEnds hidden =
-        computeHiddenState(PlacementMode::DropDownTop, target, screen, 8, 1.0f);
+    const TransitionEnds hidden = computeHiddenState(
+        PlacementMode::DropDownTop, target, screen, 8, 1.0f,
+        AnimationStyle::Auto, 1.0f);
     CHECK(hidden.rect.y + hidden.rect.h <= screen.y);
     CHECK(hidden.opacity == 0.0f);
 }
@@ -69,10 +70,12 @@ void testSlideSides() {
     CHECK(left.x == 12);
     CHECK(right.x == 1920 - 800 - 12);
 
-    const TransitionEnds l =
-        computeHiddenState(PlacementMode::SlideFromLeft, left, screen, 12, 1.0f);
-    const TransitionEnds r =
-        computeHiddenState(PlacementMode::SlideFromRight, right, screen, 12, 1.0f);
+    const TransitionEnds l = computeHiddenState(
+        PlacementMode::SlideFromLeft, left, screen, 12, 1.0f,
+        AnimationStyle::Auto, 1.0f);
+    const TransitionEnds r = computeHiddenState(
+        PlacementMode::SlideFromRight, right, screen, 12, 1.0f,
+        AnimationStyle::Auto, 1.0f);
     CHECK(l.rect.x + l.rect.w <= 0);
     CHECK(r.rect.x >= screen.w);
 }
@@ -87,6 +90,36 @@ void testClampToScreen() {
     CHECK(t.y >= screen.y);
 }
 
+// Explicit slide is renderer-level: the rect never moves, only the scene
+// offset encodes the placement's direction.
+void testSlideStyleDirections() {
+    const Rect screen{0, 0, 1920, 1080};
+    const Rect target{480, 200, 960, 480};
+
+    const TransitionEnds top =
+        computeHiddenState(PlacementMode::DropDownTop, target, screen, 8, 1.0f,
+                           AnimationStyle::Slide, 1.0f);
+    const TransitionEnds bottom =
+        computeHiddenState(PlacementMode::SlideFromBottom, target, screen, 8,
+                           1.0f, AnimationStyle::Slide, 1.0f);
+    const TransitionEnds left =
+        computeHiddenState(PlacementMode::SlideFromLeft, target, screen, 8,
+                           1.0f, AnimationStyle::Slide, 1.0f);
+    const TransitionEnds right =
+        computeHiddenState(PlacementMode::SlideFromRight, target, screen, 8,
+                           1.0f, AnimationStyle::Slide, 1.0f);
+
+    CHECK(top.rect == target);
+    CHECK(top.slideY == -1.0f);
+    CHECK(bottom.rect == target);
+    CHECK(bottom.slideY == 1.0f);
+    CHECK(left.rect == target);
+    CHECK(left.slideX == -1.0f);
+    CHECK(right.rect == target);
+    CHECK(right.slideX == 1.0f);
+    CHECK(top.opacity == 0.0f);
+}
+
 void testTransitionProgress() {
     AnimationSpec spec;
     spec.enabled = true;
@@ -94,8 +127,8 @@ void testTransitionProgress() {
     spec.ease = Ease::Linear;
 
     Transition tr;
-    tr.begin(Rect{0, -100, 100, 100}, 0.0f, Rect{0, 0, 100, 100}, 1.0f, 1000,
-             spec);
+    tr.begin(TransitionEnds{Rect{0, -100, 100, 100}, 0.0f, 1.0f},
+             TransitionEnds{Rect{0, 0, 100, 100}, 1.0f, 1.0f}, 1000, spec);
 
     tr.update(1000);
     CHECK(tr.progress() == 0.0f);
@@ -210,6 +243,7 @@ int main() {
     testCenteredTarget();
     testDropDownStartsAboveScreen();
     testSlideSides();
+    testSlideStyleDirections();
     testClampToScreen();
     testTransitionProgress();
     testCodepointWidth();

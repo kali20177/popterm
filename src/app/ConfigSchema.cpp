@@ -39,6 +39,14 @@ void easeSet(Config& cfg, int value) {
     cfg.window.animation.ease = static_cast<Ease>(value);
 }
 
+int animationStyleGet(const Config& cfg) {
+    return std::to_underlying(cfg.window.animation.style);
+}
+
+void animationStyleSet(Config& cfg, int value) {
+    cfg.window.animation.style = static_cast<AnimationStyle>(value);
+}
+
 int cursorStyleGet(const Config& cfg) { return cfg.cursorShape; }
 
 void cursorStyleSet(Config& cfg, int value) { cfg.cursorShape = value; }
@@ -75,6 +83,14 @@ constexpr ConfigEnumValue kEaseValues[] = {
     {"outquint", 2, "outquint", "outquint"},
     {"inoutcubic", 3, "inoutcubic", "inoutcubic"},
     {"outback", 4, "outback", "outback"},
+};
+
+constexpr ConfigEnumValue kAnimationValues[] = {
+    {"auto", 0, "Auto", "自动"},
+    {"fade", 1, "Fade", "淡入淡出"},
+    {"scale", 2, "Scale", "缩放"},
+    {"slide", 3, "Slide", "滑入"},
+    {"wipe", 4, "Wipe", "擦除"},
 };
 
 constexpr ConfigEnumValue kCursorValues[] = {
@@ -474,7 +490,7 @@ constexpr ConfigKey kConfigKeys[] = {
      .maxValue = 1,
      .valueError = "expected a number in [0, 1] for {name}",
      .tab = SettingsTab::Window,
-     .panelOrder = 8,
+     .panelOrder = 9,
      .widget = SettingsWidget::SliderFloat,
      .labelEn = "Opacity",
      .labelZh = "透明度",
@@ -489,7 +505,7 @@ constexpr ConfigKey kConfigKeys[] = {
      .windowBoolField = &WindowSpec::alwaysOnTop,
      .valueError = "expected true/false for {name}",
      .tab = SettingsTab::Window,
-     .panelOrder = 7,
+     .panelOrder = 8,
      .widget = SettingsWidget::Checkbox,
      .labelEn = "Always on top",
      .labelZh = "置顶"},
@@ -504,6 +520,21 @@ constexpr ConfigKey kConfigKeys[] = {
      .labelEn = "Animate",
      .labelZh = "动画"},
     {.section = "window",
+     .key = "animation",
+     .kind = ConfigValueKind::Enum,
+     .enumGet = animationStyleGet,
+     .enumSet = animationStyleSet,
+     .enumValues = kAnimationValues,
+     .enumCount = countOf(kAnimationValues),
+     .valueError = "invalid {name} (auto|fade|scale|slide|wipe)",
+     .tab = SettingsTab::Window,
+     .panelOrder = 4,
+     .widget = SettingsWidget::Combo,
+     .labelEn = "Animation",
+     .labelZh = "动画风格",
+     .tooltipEn = "How the popup appears; auto follows the placement.",
+     .tooltipZh = "弹出动作；auto 跟随弹出位置。"},
+    {.section = "window",
      .key = "duration_ms",
      .kind = ConfigValueKind::Int,
      .animationIntField = &AnimationSpec::durationMs,
@@ -511,7 +542,7 @@ constexpr ConfigKey kConfigKeys[] = {
      .maxValue = 10000,
      .valueError = "expected a non-negative integer for {name}",
      .tab = SettingsTab::Window,
-     .panelOrder = 4,
+     .panelOrder = 5,
      .widget = SettingsWidget::SliderInt,
      .labelEn = "Duration (ms)",
      .labelZh = "时长（毫秒）",
@@ -534,7 +565,7 @@ constexpr ConfigKey kConfigKeys[] = {
      .maxValue = 64,
      .valueError = "expected 0..64 for {name}",
      .tab = SettingsTab::Window,
-     .panelOrder = 5,
+     .panelOrder = 6,
      .widget = SettingsWidget::SliderInt,
      .labelEn = "Corner radius",
      .labelZh = "圆角半径",
@@ -546,7 +577,7 @@ constexpr ConfigKey kConfigKeys[] = {
      .windowBoolField = &WindowSpec::shadow,
      .valueError = "expected true/false for {name}",
      .tab = SettingsTab::Window,
-     .panelOrder = 6,
+     .panelOrder = 7,
      .widget = SettingsWidget::Checkbox,
      .labelEn = "Shadow",
      .labelZh = "阴影"},
@@ -1152,7 +1183,7 @@ constexpr bool hasThemeColor(Color Theme::*member) {
     return false;
 }
 
-static_assert(std::size(kConfigKeys) == 72,
+static_assert(std::size(kConfigKeys) == 73,
               "update the config schema table-size check when adding a key");
 
 static_assert(hasRootMember(&Config::configVersion));
@@ -1197,6 +1228,15 @@ static_assert(hasWindowMember(&WindowSpec::shadow));
 
 static_assert(hasAnimationMember(&AnimationSpec::durationMs));
 static_assert(hasAnimationMember(&AnimationSpec::enabled));
+// The enum hook table must stay in step with AnimationStyle: the spellings
+// live in kAnimationValues, the ordinals in the enum.
+static_assert(std::size(kAnimationValues) == 5,
+              "animation table must cover every AnimationStyle");
+static_assert(std::to_underlying(AnimationStyle::Auto) == 0 &&
+              std::to_underlying(AnimationStyle::Fade) == 1 &&
+              std::to_underlying(AnimationStyle::Scale) == 2 &&
+              std::to_underlying(AnimationStyle::Slide) == 3 &&
+              std::to_underlying(AnimationStyle::Wipe) == 4);
 
 static_assert(hasFontMember(&FontSpec::px));
 static_assert(hasFontMember(&FontSpec::lineHeight));

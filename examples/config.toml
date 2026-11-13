@@ -27,6 +27,12 @@ opacity = 1.0
 # comes to the front when summoned; with false it sinks when you click away.
 always_on_top = false
 animate = true
+# How the popup appears: auto | fade | scale | slide | wipe.
+# auto follows placement (centre scales, edges slide the window); the others
+# are fixed motions and only need `placement` for the resting spot. `slide`
+# moves the content inside the window, so it works on macOS and Wayland too;
+# without window alpha the fade covers the content with the theme background.
+animation = "auto"
 duration_ms = 220
 ease = "outcubic"
 # macOS only: rounded corners make the window transparent outside the radius.

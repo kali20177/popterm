@@ -17,6 +17,14 @@ namespace pt {
 
 enum class Visibility { Hidden, Showing, Visible, Hiding };
 
+// What the window's platform can actually do. Probed once while the window is
+// hidden and constant afterwards, so a failed call can never change the motion
+// mid-transition.
+struct PresentationCapabilities {
+    bool windowAlpha = true;     // SDL_SetWindowOpacity works
+    bool windowPosition = true;  // the app may place a toplevel (not Wayland)
+};
+
 // How long a requested show waits for the shell's first output before opening
 // the popup anyway. Prompt frameworks repaint a few hundred ms after spawn; an
 // empty flash before that looks broken, but a silent command must not keep the
@@ -29,6 +37,11 @@ inline constexpr uint64_t kPromptWaitMs = 1200;
 struct PresentationFrame {
     Rect rect{};                 // window geometry (SDL coordinates)
     float opacity = 0.0f;        // window opacity
+    float reveal = 1.0f;         // 0..1, Wipe clip fraction; 1 for other styles
+    float slideX = 0.0f;         // content offset as a fraction of the width
+    float slideY = 0.0f;         // content offset as a fraction of the height
+    float contentCover = 0.0f;   // 0..1, background cover when window alpha is
+                                 // unavailable; 0 otherwise
     bool mapped = false;         // window belongs on screen now
     bool apply = false;          // rect/opacity changed and must be pushed
     bool becameVisible = false;  // show settled -> fire onShown
@@ -43,6 +56,13 @@ public:
     // does not need to repeat them.
     void reset(const WindowSpec& spec);
     void shutdown();
+
+    // Platform capability input. Probed by the adapter while the window is
+    // hidden; changing it only re-derives the resting state.
+    void setCapabilities(const PresentationCapabilities& caps);
+    const PresentationCapabilities& capabilities() const {
+        return capabilities_;
+    }
 
     // Retargets an in-flight transition from its current interpolated state;
     // snaps while Visible (a resize must not look like a slide).
@@ -116,11 +136,16 @@ public:
 private:
     Rect targetRect() const;
     TransitionEnds hiddenState(const Rect& target) const;
+    bool hasFadeComponent() const;
+    void fillVisual(PresentationFrame& out) const;
     void startShow(uint64_t nowMs);
     void startHide(uint64_t nowMs);
+    // Re-aim an in-flight transition from its current interpolated state.
+    void retarget(uint64_t nowMs, const TransitionEnds& to);
     PresentationFrame frame(bool apply) const;
 
     WindowSpec spec_{};
+    PresentationCapabilities capabilities_{};
     Rect screen_{0, 0, 1920, 1080};
     int contentW_ = 960;
     int contentH_ = 480;

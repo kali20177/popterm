@@ -57,8 +57,10 @@ public:
     // Drop a queued prompt-wait show (e.g. there is no session to show).
     void cancelPendingShow();
 
-    // Advance animation. Call once per frame with SDL_GetTicks().
-    void tick(uint64_t nowMs, bool contentReady);
+    // Advance animation. Call once per frame with SDL_GetTicks(). The returned
+    // frame carries the reveal/cover values the renderer needs for the
+    // render-level styles.
+    PresentationFrame tick(uint64_t nowMs, bool contentReady);
 
     // Focus-loss auto-hide. The controller records the deadline; the adapter
     // exposes it through takeHideDue() so App can close settings before hiding.
@@ -76,6 +78,9 @@ public:
 
     Rect rect() const { return pc_.rect(); }
     float opacity() const { return pc_.opacity(); }
+    const PresentationCapabilities& capabilities() const {
+        return pc_.capabilities();
+    }
 
     // Called after the hide animation finished (window already hidden).
     std::function<void()> onHidden;

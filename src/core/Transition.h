@@ -24,6 +24,28 @@ enum class PlacementMode {
     SlideFromRight,
 };
 
+// How a show/hide transition moves. Placement still decides where the window
+// rests; the style only decides how it gets there. Auto keeps the historical
+// per-placement motion, so an existing config looks unchanged.
+enum class AnimationStyle {
+    Auto,    // placement decides: centre scales, edges slide (legacy default)
+    Fade,    // alpha only, geometry fixed
+    Scale,   // shrink around the target centre, plus fade
+    Slide,   // slide in from the placement's edge, plus fade
+    Wipe,    // clip reveal from the top, no alpha or geometry change
+};
+
+inline const char* animationStyleName(AnimationStyle style) {
+    switch (style) {
+        case AnimationStyle::Auto: return "auto";
+        case AnimationStyle::Fade: return "fade";
+        case AnimationStyle::Scale: return "scale";
+        case AnimationStyle::Slide: return "slide";
+        case AnimationStyle::Wipe: return "wipe";
+    }
+    std::unreachable();
+}
+
 enum class Ease {
     Linear,
     OutCubic,
@@ -117,30 +139,78 @@ inline Rect computeTargetRect(PlacementMode mode, const Rect& screen, int w,
     return clampToScreen(r, screen, padding);
 }
 
-// Starting rect/opacity for the "show" animation (and the ending state for
-// "hide", played backwards).
+// Scale-in endpoint: 2% inset on each side, around the target's centre.
+inline Rect scaledRect(const Rect& target) {
+    const int dx = static_cast<int>(target.w * 0.02f);
+    const int dy = static_cast<int>(target.h * 0.02f);
+    return Rect{target.x + dx, target.y + dy, target.w - 2 * dx,
+                target.h - 2 * dy};
+}
+
+// Starting rect/opacity/reveal/slide for the "show" animation (and the ending
+// state for "hide", played backwards). reveal is 1 for every style except
+// Wipe; slideX/slideY are fractions of the content size used by Slide.
 struct TransitionEnds {
     Rect  rect;
     float opacity = 1.0f;
+    float reveal = 1.0f;
+    float slideX = 0.0f;
+    float slideY = 0.0f;
 };
 
 inline TransitionEnds computeHiddenState(PlacementMode mode, const Rect& target,
                                          const Rect& screen, int margin,
-                                         float slideFraction) {
+                                         float slideFraction,
+                                         AnimationStyle style,
+                                         float visibleOpacity) {
     TransitionEnds out{};
     out.opacity = 0.0f;
+    out.reveal = 1.0f;
     out.rect = target;
 
+    if (style == AnimationStyle::Wipe) {
+        // The clip does the hiding; the window stays at its resting alpha.
+        out.opacity = visibleOpacity;
+        out.reveal = 0.0f;
+        return out;
+    }
+    if (style == AnimationStyle::Fade) {
+        return out;
+    }
+    if (style == AnimationStyle::Scale) {
+        out.rect = scaledRect(target);
+        return out;
+    }
+    if (style == AnimationStyle::Slide) {
+        // Renderer-level slide: the window stays at its target and the scene
+        // is offset in from the placement's edge. AppKit clamps a partially
+        // off-screen window, so moving the window does not work on macOS.
+        switch (mode) {
+            case PlacementMode::Center:
+            case PlacementMode::CursorScreen:
+            case PlacementMode::DropDownTop:
+                out.slideY = -1.0f;
+                break;
+            case PlacementMode::SlideFromBottom:
+                out.slideY = 1.0f;
+                break;
+            case PlacementMode::SlideFromLeft:
+                out.slideX = -1.0f;
+                break;
+            case PlacementMode::SlideFromRight:
+                out.slideX = 1.0f;
+                break;
+        }
+        return out;
+    }
+
+    // Auto keeps the historical per-placement motion.
     switch (mode) {
         case PlacementMode::Center:
-        case PlacementMode::CursorScreen: {
+        case PlacementMode::CursorScreen:
             // Slight scale-in around the centre, plus fade.
-            const int dx = static_cast<int>(target.w * 0.02f);
-            const int dy = static_cast<int>(target.h * 0.02f);
-            out.rect = Rect{target.x + dx, target.y + dy, target.w - 2 * dx,
-                            target.h - 2 * dy};
+            out.rect = scaledRect(target);
             break;
-        }
         case PlacementMode::DropDownTop:
             out.rect.y = screen.y - target.h - margin -
                          static_cast<int>(target.h * (slideFraction - 1.0f));
@@ -169,14 +239,15 @@ struct AnimationSpec {
     int   durationMs = 180;
     Ease  ease = Ease::OutCubic;
     float slideFraction = 1.0f;  // 1.0 = start fully outside the screen
+    AnimationStyle style = AnimationStyle::Auto;
 };
 
 class Transition {
 public:
-    void begin(const Rect& from, float fromOpacity, const Rect& to,
-               float toOpacity, uint64_t nowMs, const AnimationSpec& spec) {
-        from_ = TransitionEnds{from, fromOpacity};
-        to_ = TransitionEnds{to, toOpacity};
+    void begin(const TransitionEnds& from, const TransitionEnds& to,
+               uint64_t nowMs, const AnimationSpec& spec) {
+        from_ = from;
+        to_ = to;
         startMs_ = nowMs;
         durationMs_ = spec.enabled ? std::max(0, spec.durationMs) : 0;
         ease_ = spec.ease;
@@ -196,6 +267,18 @@ public:
     Rect rect() const { return lerpRect(from_.rect, to_.rect, easeValue(ease_, progress())); }
     float opacity() const {
         return lerpFloat(from_.opacity, to_.opacity, easeValue(ease_, progress()));
+    }
+    float reveal() const {
+        return lerpFloat(from_.reveal, to_.reveal, easeValue(ease_, progress()));
+    }
+    float slideX() const {
+        return lerpFloat(from_.slideX, to_.slideX, easeValue(ease_, progress()));
+    }
+    float slideY() const {
+        return lerpFloat(from_.slideY, to_.slideY, easeValue(ease_, progress()));
+    }
+    TransitionEnds ends() const {
+        return TransitionEnds{rect(), opacity(), reveal(), slideX(), slideY()};
     }
 
 private:

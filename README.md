@@ -24,8 +24,9 @@ hotkey. The current build covers:
 - Global hotkey: Carbon `RegisterEventHotKey` on macOS, `XGrabKey` on X11. No
   Accessibility permission required.
 - Placement modes with animated transitions: `center`, `cursor-screen`,
-  `dropdown-top`, `bottom`, `left`, `right`. Opacity, corner radius and shadow
-  (macOS) are configurable.
+  `dropdown-top`, `bottom`, `left`, `right`. The motion is selectable
+  independently (`auto`, `fade`, `scale`, `slide`, `wipe`). Opacity, corner
+  radius and shadow (macOS) are configurable.
 - Menu-bar tray on macOS (`NSStatusItem`). The Linux tray uses a
   StatusNotifierItem when `dbus-1` is found at configure time; without it the
   tray is a documented no-op and the hotkey/IPC path is unchanged.
@@ -481,11 +482,28 @@ Animation knobs (`[window]`):
 | key | values | meaning |
 |---|---|---|
 | `placement` | `center`, `cursor-screen`, `dropdown-top`, `bottom`, `left`, `right` | where the window rests |
-| `animate` | `true`/`false` | enable the transition |
+| `animate` | `true`/`false` | master switch; `false` ignores the style |
+| `animation` | `auto`, `fade`, `scale`, `slide`, `wipe` | how the popup appears (default `auto`) |
 | `duration_ms` | int | 0 = instant |
 | `ease` | `linear`, `outcubic`, `outquint`, `inoutcubic`, `outback` | easing curve |
 | `margin` | int | distance from the screen edge (drop-down) |
 | `opacity` | 0..1 | window opacity |
+
+`placement` chooses where the window rests; `animation` chooses how it gets
+there. `auto` keeps the historical per-placement motion, so an unchanged
+config looks the same. `fade` moves only the window alpha, `scale` shrinks in
+around the target centre, `slide` slides the content in from the placement's
+edge (centred placements come in from the top) without moving the window, and
+`wipe` reveals the content with a renderer clip, without moving or fading the
+window.
+
+All styles share `duration_ms` and `ease`; there are no per-style knobs and no
+separate enter/exit timing. `auto` still moves the window for edge placements;
+AppKit clamps a partially off-screen window, so on macOS that legacy motion
+reads as a fade. `slide` and `wipe` are renderer-level and work on every
+platform. Where per-window alpha is unavailable, the fade becomes a cover in
+the theme background colour, so the window rectangle appears at once. The
+current style and both window capabilities are logged once at startup.
 
 Adding a placement is a two-step change in `src/core/Transition.h`
 (`PlacementMode` + the target/hidden-state switches); the state machine in

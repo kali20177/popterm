@@ -280,6 +280,12 @@ struct App::Impl {
     bool warnedPresent_ = false;
     bool warnedDrawColor_ = false;
     bool warnedTextInput_ = false;
+    bool warnedClip_ = false;
+    bool warnedViewport_ = false;
+
+    // Last window frame from WindowController::tick. The renderer reads the
+    // reveal/cover fields for the render-level animation styles.
+    PresentationFrame presentationFrame_{};
 
     // Backstop only. run() owns deterministic release (see the comment on
     // cleanup()); this destructor exists for early returns and for callers
@@ -803,7 +809,8 @@ int App::Impl::run(std::string_view initialCommand) {
         // closed; the controller's tick owns the prompt wait and the
         // focus-loss deadline.
         if (!activeTabPtr) wc_.cancelPendingShow();
-        wc_.tick(nowMs, activeTabPtr && activeTabPtr->gotOutput());
+        presentationFrame_ = wc_.tick(nowMs,
+                                      activeTabPtr && activeTabPtr->gotOutput());
         // The resize snap waits for the drag to settle; during a transition
         // the platform is already changing the size, so check again shortly.
         if (resizeSnapDeadlineMs_) {
@@ -3193,6 +3200,43 @@ void App::Impl::renderFrame() {
     checkSdl(SDL_SetRenderDrawBlendMode(sdlRenderer_, SDL_BLENDMODE_BLEND),
              warnedBlend_, "SDL_SetRenderDrawBlendMode");
 
+    // Render-level animation styles. Wipe clips the whole scene to the
+    // revealed band; a platform without window alpha covers the scene with
+    // the theme background instead of fading the window. These are transition
+    // frames only, so a settled frame pays nothing.
+    const float reveal = std::clamp(presentationFrame_.reveal, 0.0f, 1.0f);
+    const bool clipped = reveal < 1.0f;
+    if (clipped) {
+        SDL_Rect clip{0, 0, w, static_cast<int>(h * reveal)};
+        checkSdl(SDL_SetRenderClipRect(sdlRenderer_, &clip), warnedClip_,
+                 "SDL_SetRenderClipRect");
+    }
+
+    // Slide is a renderer-level content move: the window is already at its
+    // target, so shifting the viewport slides the whole scene in from the
+    // placement's edge without AppKit clamping it.
+    const bool sliding = presentationFrame_.slideX != 0.0f ||
+                         presentationFrame_.slideY != 0.0f;
+    SDL_Rect savedViewport{};
+    bool viewportShifted = false;
+    if (sliding) {
+        int outW = 0;
+        int outH = 0;
+        if (SDL_GetRenderOutputSize(sdlRenderer_, &outW, &outH) && outW > 0 &&
+            outH > 0 && SDL_GetRenderViewport(sdlRenderer_, &savedViewport)) {
+            const SDL_Rect shifted{
+                static_cast<int>(std::lround(presentationFrame_.slideX * outW)),
+                static_cast<int>(std::lround(presentationFrame_.slideY * outH)),
+                outW, outH};
+            if (SDL_SetRenderViewport(sdlRenderer_, &shifted)) {
+                viewportShifted = true;
+            } else if (!warnedViewport_) {
+                warnedViewport_ = true;
+                logWarn("SDL_SetRenderViewport failed: %s", SDL_GetError());
+            }
+        }
+    }
+
     // The last tab may be gone (hide animation) or settings may be open with
     // no session at all: draw the background first, then the settings panel,
     // instead of returning before it.
@@ -3347,9 +3391,33 @@ void App::Impl::renderFrame() {
         renderer_.draw(scene);
     }
 
+    // Restore the clip and viewport before the settings panel: the panel is
+    // not part of the window transition and must not be clipped or shifted.
+    // An unrestored state would leak into the panel and the next frame.
+    if (clipped) {
+        checkSdl(SDL_SetRenderClipRect(sdlRenderer_, nullptr), warnedClip_,
+                 "SDL_SetRenderClipRect");
+    }
+    if (viewportShifted) {
+        checkSdl(SDL_SetRenderViewport(sdlRenderer_, &savedViewport),
+                 warnedViewport_, "SDL_SetRenderViewport");
+    }
+
     SettingsWindow::FrameResult settingsResult;
     if (settingsOpen_) {
         settingsResult = settings_.frame(&settingsDraft_, configPath());
+    }
+    if (presentationFrame_.contentCover > 0.0f) {
+        const float cover =
+            std::clamp(presentationFrame_.contentCover, 0.0f, 1.0f);
+        checkSdl(SDL_SetRenderDrawColor(
+                     sdlRenderer_, background.r, background.g, background.b,
+                     static_cast<Uint8>(cover * 255.0f + 0.5f)),
+                 warnedDrawColor_, "SDL_SetRenderDrawColor");
+        const SDL_FRect full{0.0f, 0.0f, static_cast<float>(w),
+                             static_cast<float>(h)};
+        checkSdl(SDL_RenderFillRect(sdlRenderer_, &full), warnedDrawColor_,
+                 "SDL_RenderFillRect");
     }
 
     // Clear the repaint request before presenting. The actions below run

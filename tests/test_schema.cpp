@@ -159,7 +159,7 @@ Config changedFor(const Config& base, const ConfigKey& key,
 
 void testTableShape() {
     const auto keys = configKeys();
-    CHECK(std::size(keys) == 72);
+    CHECK(std::size(keys) == 73);
     for (std::size_t i = 0; i < keys.size(); ++i) {
         CHECK(keys[i].section != nullptr && *keys[i].section != '\0');
         CHECK(keys[i].key != nullptr && *keys[i].key != '\0');
@@ -353,6 +353,9 @@ void testCompleteness() {
             [](Config& c) { c.window.placement = PlacementMode::Center; });
     diffHas("window.ease",
             [](Config& c) { c.window.animation.ease = Ease::OutBack; });
+    diffHas("window.animation", [](Config& c) {
+        c.window.animation.style = AnimationStyle::Wipe;
+    });
     diffHas("term.cursor_style", [](Config& c) { c.cursorShape = 3; });
     diffHas("term.bell", [](Config& c) { c.bell = BellMode::Audible; });
     diffHas("theme.background",
@@ -377,7 +380,7 @@ void testCompleteness() {
         CHECK(key.labelZh != nullptr);
     }
     CHECK(settingsKeys(SettingsTab::Appearance).size() == 6);
-    CHECK(settingsKeys(SettingsTab::Window).size() == 11);
+    CHECK(settingsKeys(SettingsTab::Window).size() == 12);
     CHECK(settingsKeys(SettingsTab::Terminal).size() == 5);
     CHECK(settingsKeys(SettingsTab::Behavior).size() == 3);
     CHECK(settingsKeys(SettingsTab::Shortcuts).size() == 15);
@@ -410,6 +413,33 @@ void testRailShowRow() {
     const Config bad = loadConfig(path, &err);
     CHECK(!err.empty());
     CHECK(bad.railShow == true);
+    std::remove(path.c_str());
+    std::remove((path + ".bak").c_str());
+}
+
+// The animation style is one enum row: default auto, Window-tab combo, right
+// after Animate. Pinned so a table edit cannot silently move it.
+void testAnimationRow() {
+    const ConfigKey* key = findConfigKey("window", "animation");
+    CHECK(key != nullptr);
+    if (!key) return;
+    CHECK(key->kind == ConfigValueKind::Enum);
+    CHECK(key->defaultValueText() == "\"auto\"");
+    CHECK(key->enumCount == 5);
+    CHECK(key->widget == SettingsWidget::Combo);
+    CHECK(key->tab == SettingsTab::Window);
+    CHECK(key->panelOrder == 4);
+    CHECK(key->labelEn != nullptr && key->labelZh != nullptr);
+
+    const std::string path = "/tmp/popterm-schema-animation.toml";
+    writeAll(path, "[window]\nanimation = \"wipe\"\n");
+    const Config wipe = loadConfig(path, nullptr);
+    CHECK(wipe.window.animation.style == AnimationStyle::Wipe);
+    writeAll(path, "[window]\nanimation = \"spin\"\n");
+    std::string err;
+    const Config bad = loadConfig(path, &err);
+    CHECK(!err.empty());
+    CHECK(bad.window.animation.style == AnimationStyle::Auto);
     std::remove(path.c_str());
     std::remove((path + ".bak").c_str());
 }
@@ -542,9 +572,9 @@ void testPanelMetadata() {
 
     const std::vector<std::string> window{
         "window.placement",  "window.width",      "window.height",
-        "window.animate",    "window.duration_ms", "window.corner_radius",
-        "window.shadow",     "window.always_on_top", "window.opacity",
-        "tabs.show",         "tabs.height"};
+        "window.animate",    "window.animation",  "window.duration_ms",
+        "window.corner_radius", "window.shadow",  "window.always_on_top",
+        "window.opacity",    "tabs.show",         "tabs.height"};
     CHECK(names(SettingsTab::Window) == window);
 
     const std::vector<std::string> shortcuts{
@@ -596,6 +626,7 @@ int main() {
     testInvalidValues();
     testCompleteness();
     testRailShowRow();
+    testAnimationRow();
     testPanelMetadata();
     testTomlScanner();
     testScannerIntegration();

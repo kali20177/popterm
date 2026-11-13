@@ -54,6 +54,13 @@ PresentationController fresh(const WindowSpec& spec = makeSpec()) {
     return pc;
 }
 
+WindowSpec makeStyledSpec(AnimationStyle style, PlacementMode placement) {
+    WindowSpec spec = makeSpec();
+    spec.animation.style = style;
+    spec.placement = placement;
+    return spec;
+}
+
 void testToggleReversesMidShow() {
     PresentationController pc = fresh();
 
@@ -542,6 +549,315 @@ void testZeroDurationSettlesImmediately() {
     CHECK(pc.visibility() == Visibility::Hidden);
 }
 
+// Fade keeps the target rect from the first frame and only moves alpha.
+void testFadeStyleKeepsTargetRect() {
+    PresentationController pc =
+        fresh(makeStyledSpec(AnimationStyle::Fade,
+                             PlacementMode::DropDownTop));
+
+    PresentationFrame f = pc.requestShow(0, true);
+    CHECK(f.mapped);
+    CHECK(f.rect == kTarget);
+    CHECK(near(f.opacity, 0.0f));
+    CHECK(near(f.reveal, 1.0f));
+
+    f = pc.tick(50, true);
+    CHECK(f.rect == kTarget);
+    CHECK(near(f.opacity, 0.5f));
+    CHECK(near(f.reveal, 1.0f));
+
+    f = pc.tick(100, true);
+    CHECK(f.becameVisible);
+    CHECK(f.rect == kTarget);
+    CHECK(near(f.opacity, 1.0f));
+    CHECK(near(f.reveal, 1.0f));
+}
+
+// Scale shrinks around the target centre even when placement is directional.
+void testScaleStyleShrinksAroundTarget() {
+    PresentationController pc =
+        fresh(makeStyledSpec(AnimationStyle::Scale,
+                             PlacementMode::DropDownTop));
+
+    PresentationFrame f = pc.requestShow(0, true);
+    CHECK(f.mapped);
+    CHECK(f.rect == (Rect{499, 17, 922, 462}));
+    CHECK(near(f.opacity, 0.0f));
+
+    f = pc.tick(100, true);
+    CHECK(f.becameVisible);
+    CHECK(f.rect == kTarget);
+    CHECK(near(f.opacity, 1.0f));
+}
+
+// Auto keeps the historical centre scale-in, so old configs look the same.
+void testAutoCenterStillScales() {
+    PresentationController pc =
+        fresh(makeStyledSpec(AnimationStyle::Auto, PlacementMode::Center));
+
+    const PresentationFrame f = pc.requestShow(0, true);
+    CHECK(f.mapped);
+    CHECK(f.rect == (Rect{499, 209, 922, 462}));
+    CHECK(near(f.opacity, 0.0f));
+}
+
+// Slide is a renderer-level content move: the window rect stays at the target
+// and the scene comes in from the placement's edge.
+void testSlideStyleSlidesContentFromTop() {
+    PresentationController pc =
+        fresh(makeStyledSpec(AnimationStyle::Slide, PlacementMode::Center));
+
+    PresentationFrame f = pc.requestShow(0, true);
+    CHECK(f.rect == (Rect{480, 200, 960, 480}));
+    CHECK(near(f.slideY, -1.0f));
+    CHECK(near(f.slideX, 0.0f));
+    CHECK(near(f.opacity, 0.0f));
+
+    f = pc.tick(50, true);
+    CHECK(f.rect == (Rect{480, 200, 960, 480}));
+    CHECK(near(f.slideY, -0.5f));
+    CHECK(near(f.opacity, 0.5f));
+
+    f = pc.tick(100, true);
+    CHECK(f.becameVisible);
+    CHECK(f.rect == (Rect{480, 200, 960, 480}));
+    CHECK(near(f.slideY, 0.0f));
+}
+
+// Wipe reveals through the clip only: geometry and alpha stay at rest.
+void testWipeStyleRevealsInPlace() {
+    PresentationController pc =
+        fresh(makeStyledSpec(AnimationStyle::Wipe,
+                             PlacementMode::DropDownTop));
+
+    PresentationFrame f = pc.requestShow(0, true);
+    CHECK(f.mapped);
+    CHECK(f.rect == kTarget);
+    CHECK(near(f.opacity, 1.0f));
+    CHECK(near(f.reveal, 0.0f));
+
+    f = pc.tick(50, true);
+    CHECK(f.rect == kTarget);
+    CHECK(near(f.opacity, 1.0f));
+    CHECK(near(f.reveal, 0.5f));
+
+    f = pc.tick(100, true);
+    CHECK(f.becameVisible);
+    CHECK(near(f.reveal, 1.0f));
+}
+
+// Hide plays the wipe backwards and settles fully clipped.
+void testWipeStyleHidesInReverse() {
+    PresentationController pc =
+        fresh(makeStyledSpec(AnimationStyle::Wipe,
+                             PlacementMode::DropDownTop));
+    pc.requestShow(0, true);
+    pc.tick(100, true);
+    CHECK(pc.isVisible());
+
+    PresentationFrame f = pc.hide(200);
+    CHECK(f.mapped);
+    f = pc.tick(250, true);
+    CHECK(near(f.reveal, 0.5f));
+    CHECK(f.rect == kTarget);
+
+    f = pc.tick(300, true);
+    CHECK(f.becameHidden);
+    CHECK(near(f.reveal, 0.0f));
+    CHECK(!f.mapped);
+}
+
+// Slide no longer depends on window positioning: the content offset is the
+// same on every platform, and only the fade falls back without window alpha.
+void testSlideIgnoresPositionCapability() {
+    PresentationController pc =
+        fresh(makeStyledSpec(AnimationStyle::Slide,
+                             PlacementMode::DropDownTop));
+    pc.setCapabilities(PresentationCapabilities{true, false});
+
+    PresentationFrame f = pc.requestShow(0, true);
+    CHECK(f.rect == kTarget);
+    CHECK(near(f.slideY, -1.0f));
+    CHECK(near(f.opacity, 0.0f));
+
+    f = pc.tick(50, true);
+    CHECK(near(f.slideY, -0.5f));
+    CHECK(near(f.opacity, 0.5f));
+
+    f = pc.tick(100, true);
+    CHECK(f.becameVisible);
+    CHECK(near(f.slideY, 0.0f));
+}
+
+void testSlideWithoutWindowAlphaKeepsOffsets() {
+    PresentationController pc =
+        fresh(makeStyledSpec(AnimationStyle::Slide,
+                             PlacementMode::DropDownTop));
+    pc.setCapabilities(PresentationCapabilities{false, false});
+
+    PresentationFrame f = pc.requestShow(0, true);
+    CHECK(near(f.opacity, 1.0f));
+    CHECK(near(f.contentCover, 1.0f));
+    CHECK(near(f.slideY, -1.0f));
+
+    f = pc.tick(50, true);
+    CHECK(near(f.contentCover, 0.5f));
+    CHECK(near(f.slideY, -0.5f));
+}
+
+// Without per-window alpha the fade moves to a content cover and the window
+// stays at its configured opacity.
+void testFadeWithoutWindowAlphaUsesContentCover() {
+    PresentationController pc =
+        fresh(makeStyledSpec(AnimationStyle::Fade,
+                             PlacementMode::DropDownTop));
+    pc.setCapabilities(PresentationCapabilities{false, false});
+
+    PresentationFrame f = pc.requestShow(0, true);
+    CHECK(f.mapped);
+    CHECK(f.rect == kTarget);
+    CHECK(near(f.opacity, 1.0f));
+    CHECK(near(f.contentCover, 1.0f));
+
+    f = pc.tick(50, true);
+    CHECK(near(f.opacity, 1.0f));
+    CHECK(near(f.contentCover, 0.5f));
+
+    f = pc.tick(100, true);
+    CHECK(f.becameVisible);
+    CHECK(near(f.contentCover, 0.0f));
+    CHECK(near(f.opacity, 1.0f));
+
+    f = pc.hide(200);
+    CHECK(f.mapped);
+    f = pc.tick(250, true);
+    CHECK(near(f.contentCover, 0.5f));
+    f = pc.tick(300, true);
+    CHECK(f.becameHidden);
+    CHECK(near(f.contentCover, 1.0f));
+}
+
+// A configured window opacity below 1 must not leave a permanent cover.
+void testContentCoverRespectsConfiguredOpacity() {
+    WindowSpec spec = makeStyledSpec(AnimationStyle::Fade,
+                                     PlacementMode::DropDownTop);
+    spec.opacity = 0.4f;
+    PresentationController pc = fresh(spec);
+    pc.setCapabilities(PresentationCapabilities{false, true});
+
+    PresentationFrame f = pc.requestShow(0, true);
+    CHECK(near(f.contentCover, 1.0f));
+    CHECK(near(f.opacity, 0.4f));
+
+    f = pc.tick(50, true);
+    // Halfway through the alpha ramp: 0.2 of 0.4 -> half a cover.
+    CHECK(near(f.contentCover, 0.5f));
+
+    f = pc.tick(100, true);
+    CHECK(near(f.contentCover, 0.0f));
+    CHECK(near(f.opacity, 0.4f));
+}
+
+// Scale keeps its geometry when alpha is unavailable; only the fade moves.
+void testScaleWithoutWindowAlphaKeepsGeometry() {
+    PresentationController pc =
+        fresh(makeStyledSpec(AnimationStyle::Scale,
+                             PlacementMode::DropDownTop));
+    pc.setCapabilities(PresentationCapabilities{false, true});
+
+    PresentationFrame f = pc.requestShow(0, true);
+    CHECK(f.rect == (Rect{499, 17, 922, 462}));
+    CHECK(near(f.opacity, 1.0f));
+    CHECK(near(f.contentCover, 1.0f));
+
+    f = pc.tick(50, true);
+    CHECK(near(f.contentCover, 0.5f));
+
+    f = pc.tick(100, true);
+    CHECK(f.rect == kTarget);
+    CHECK(near(f.contentCover, 0.0f));
+}
+
+// Wipe is a pure renderer effect and never degrades.
+void testWipeIgnoresCapabilities() {
+    PresentationController pc =
+        fresh(makeStyledSpec(AnimationStyle::Wipe,
+                             PlacementMode::DropDownTop));
+    pc.setCapabilities(PresentationCapabilities{false, false});
+
+    PresentationFrame f = pc.requestShow(0, true);
+    CHECK(f.rect == kTarget);
+    CHECK(near(f.opacity, 1.0f));
+    CHECK(near(f.contentCover, 0.0f));
+    CHECK(near(f.reveal, 0.0f));
+
+    f = pc.tick(50, true);
+    CHECK(near(f.reveal, 0.5f));
+    CHECK(near(f.contentCover, 0.0f));
+}
+
+// Auto keeps its window motion but moves the fade to the cover layer when the
+// platform has no per-window alpha.
+void testAutoWithoutWindowAlphaUsesCover() {
+    PresentationController pc =
+        fresh(makeStyledSpec(AnimationStyle::Auto,
+                             PlacementMode::DropDownTop));
+    pc.setCapabilities(PresentationCapabilities{false, true});
+
+    PresentationFrame f = pc.requestShow(0, true);
+    CHECK(f.rect == kHidden);
+    CHECK(near(f.opacity, 1.0f));
+    CHECK(near(f.contentCover, 1.0f));
+
+    f = pc.tick(100, true);
+    CHECK(f.becameVisible);
+    CHECK(f.rect == kTarget);
+    CHECK(near(f.contentCover, 0.0f));
+}
+
+// Slide reverses from the interpolated offset without a jump.
+void testSlideReversesMidShow() {
+    PresentationController pc =
+        fresh(makeStyledSpec(AnimationStyle::Slide,
+                             PlacementMode::DropDownTop));
+    pc.requestShow(0, true);
+    PresentationFrame f = pc.tick(50, true);
+    CHECK(near(f.slideY, -0.5f));
+
+    f = pc.toggle(50, true);
+    CHECK(pc.visibility() == Visibility::Hiding);
+    CHECK(near(f.slideY, -0.5f));
+
+    f = pc.tick(100, true);
+    CHECK(near(f.slideY, -0.75f));
+
+    f = pc.tick(150, true);
+    CHECK(f.becameHidden);
+    CHECK(f.rect == kTarget);
+    CHECK(near(f.slideY, -1.0f));
+}
+
+// Wipe settles on a single tick when the animation has no duration.
+void testWipeZeroDurationSettles() {
+    WindowSpec spec = makeStyledSpec(AnimationStyle::Wipe,
+                                     PlacementMode::DropDownTop);
+    spec.animation.durationMs = 0;
+    PresentationController pc = fresh(spec);
+
+    PresentationFrame f = pc.requestShow(0, true);
+    CHECK(f.mapped);
+    CHECK(near(f.reveal, 0.0f));
+
+    f = pc.tick(0, true);
+    CHECK(f.becameVisible);
+    CHECK(near(f.reveal, 1.0f));
+
+    pc.hide(0);
+    f = pc.tick(0, true);
+    CHECK(f.becameHidden);
+    CHECK(near(f.reveal, 0.0f));
+}
+
 void testSteadyStateNoOps() {
     PresentationController pc = fresh();
 
@@ -602,6 +918,21 @@ int main() {
     testResetClearsUserRect();
     testDisabledAnimationSettlesImmediately();
     testZeroDurationSettlesImmediately();
+    testFadeStyleKeepsTargetRect();
+    testScaleStyleShrinksAroundTarget();
+    testAutoCenterStillScales();
+    testSlideStyleSlidesContentFromTop();
+    testWipeStyleRevealsInPlace();
+    testWipeStyleHidesInReverse();
+    testSlideIgnoresPositionCapability();
+    testSlideWithoutWindowAlphaKeepsOffsets();
+    testAutoWithoutWindowAlphaUsesCover();
+    testSlideReversesMidShow();
+    testWipeZeroDurationSettles();
+    testFadeWithoutWindowAlphaUsesContentCover();
+    testContentCoverRespectsConfiguredOpacity();
+    testScaleWithoutWindowAlphaKeepsGeometry();
+    testWipeIgnoresCapabilities();
     testSteadyStateNoOps();
 
     if (gFailures) {

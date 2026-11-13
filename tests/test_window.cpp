@@ -414,6 +414,22 @@ void testSetSpecWhileVisibleSnaps(SDL_Window* window,
     }
 }
 
+// tick() returns the frame it just applied; the renderer reads its reveal and
+// contentCover fields for the render-level styles.
+void testTickReturnsPresentationFrame(SDL_Window* window,
+                                      const Capabilities& caps) {
+    Harness h(window, caps);
+    CHECK(h.init());
+
+    h.wc.show();
+    const PresentationFrame f = h.wc.tick(SDL_GetTicks(), true);
+    CHECK(f.mapped);
+    CHECK(f.becameVisible);
+    CHECK(f.rect == kTarget);
+    CHECK(near(f.reveal, 1.0f));
+    CHECK(near(f.contentCover, 0.0f));
+}
+
 void testShutdownClearsCallbacks(SDL_Window* window,
                                  const Capabilities& caps) {
     Harness h(window, caps);
@@ -491,6 +507,7 @@ int main() {
     testRequestShowDefersUntilContentReady(window, caps);
     testFocusLossReportsHideDueOnce(window, caps);
     testSetSpecWhileVisibleSnaps(window, caps);
+    testTickReturnsPresentationFrame(window, caps);
     testShutdownClearsCallbacks(window, caps);
 
     SDL_DestroyWindow(window);

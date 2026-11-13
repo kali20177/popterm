@@ -25,6 +25,28 @@ Rect resolveScreen(const std::function<Rect()>& provider) {
     return kFallbackScreen;
 }
 
+// Probe the two window-level capabilities while the window is still hidden.
+// Call results, not driver names, decide alpha (Wayland supports it when the
+// compositor exposes wp_alpha_modifier_v1). Positioning is the one exception:
+// the protocol forbids placing a toplevel, so Wayland is always a no.
+PresentationCapabilities probeCapabilities(SDL_Window* window,
+                                           const WindowSpec& spec) {
+    PresentationCapabilities caps;
+    caps.windowAlpha = SDL_SetWindowOpacity(window, spec.opacity);
+
+    const char* driver = SDL_GetCurrentVideoDriver();
+    caps.windowPosition =
+        driver == nullptr || SDL_strcmp(driver, "wayland") != 0;
+    if (caps.windowPosition) {
+        int x = 0;
+        int y = 0;
+        caps.windowPosition =
+            SDL_GetWindowPosition(window, &x, &y) &&
+            SDL_SetWindowPosition(window, x, y);
+    }
+    return caps;
+}
+
 }  // namespace
 
 WindowController::WindowController() = default;
@@ -45,6 +67,15 @@ bool WindowController::init(SDL_Window* window, const WindowSpec& spec) {
     opacityUnsupported_ = false;
     pc_.setScreenBounds(resolveScreen(screenBounds_));
     pc_.reset(spec);
+
+    // Both probes happen before the window is ever shown, so they cannot
+    // flicker or move a visible popup.
+    const PresentationCapabilities caps = probeCapabilities(window, spec);
+    pc_.setCapabilities(caps);
+    logInfo("animation: style %s, window alpha %s, window position %s",
+            animationStyleName(spec.animation.style),
+            caps.windowAlpha ? "yes" : "no",
+            caps.windowPosition ? "yes" : "no");
 
     // Resize edges for the frameless window. Cocoa ignores the RESIZE_*
     // results and lets AppKit's native edge tracking do the work; X11 and
@@ -208,8 +239,8 @@ void WindowController::hide() {
 
 void WindowController::cancelPendingShow() { pc_.cancelPendingShow(); }
 
-void WindowController::tick(uint64_t nowMs, bool contentReady) {
-    if (!window_) return;
+PresentationFrame WindowController::tick(uint64_t nowMs, bool contentReady) {
+    if (!window_) return {};
     // The provider walks the display list, so consult it only when the state
     // machine can use the area: a queued show may start, or an animation may
     // settle. An idle hidden window costs one branch per frame.
@@ -219,6 +250,7 @@ void WindowController::tick(uint64_t nowMs, bool contentReady) {
     if (frame.becameVisible && onShown) onShown();
     if (frame.becameHidden && onHidden) onHidden();
     if (frame.hideDue) hideDue_ = true;
+    return frame;
 }
 
 void WindowController::focusLost(uint64_t nowMs, int delayMs) {
@@ -293,16 +325,18 @@ void WindowController::applyGeometry(const Rect& rect, float opacity) {
 
     int x = 0;
     int y = 0;
-    if (SDL_GetWindowPosition(window_, &x, &y)) {
-        if (x != rect.x || y != rect.y) {
-            if (!SDL_SetWindowPosition(window_, rect.x, rect.y)) {
-                logWarn("WindowController: SDL_SetWindowPosition failed: %s",
-                        SDL_GetError());
+    if (pc_.capabilities().windowPosition) {
+        if (SDL_GetWindowPosition(window_, &x, &y)) {
+            if (x != rect.x || y != rect.y) {
+                if (!SDL_SetWindowPosition(window_, rect.x, rect.y)) {
+                    logWarn("WindowController: SDL_SetWindowPosition failed: %s",
+                            SDL_GetError());
+                }
             }
+        } else {
+            logWarn("WindowController: SDL_GetWindowPosition failed: %s",
+                    SDL_GetError());
         }
-    } else {
-        logWarn("WindowController: SDL_GetWindowPosition failed: %s",
-                SDL_GetError());
     }
 
     const float clamped = std::clamp(opacity, 0.0f, 1.0f);

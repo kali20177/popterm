@@ -54,22 +54,12 @@ PresentationFrame PresentationController::setSpec(const WindowSpec& spec,
             // Keep the in-flight direction but retarget it from the current
             // interpolated state, so a settings change cannot make the window
             // jump.
-            transition_.update(nowMs);
-            const TransitionEnds from{transition_.rect(),
-                                      transition_.opacity()};
-            current_ = from;
-            transition_.begin(from.rect, from.opacity, targetRect(),
-                              spec_.opacity, nowMs, spec_.animation);
+            retarget(nowMs, TransitionEnds{targetRect(), spec_.opacity});
             return frame(false);
         }
         case Visibility::Hiding: {
             const TransitionEnds hidden = hiddenState(targetRect());
-            transition_.update(nowMs);
-            const TransitionEnds from{transition_.rect(),
-                                      transition_.opacity()};
-            current_ = from;
-            transition_.begin(from.rect, from.opacity, hidden.rect,
-                              hidden.opacity, nowMs, spec_.animation);
+            retarget(nowMs, hidden);
             return frame(false);
         }
     }
@@ -108,22 +98,12 @@ PresentationFrame PresentationController::setContentSize(int w, int h,
             current_ = hiddenState(targetRect());
             return frame(false);
         case Visibility::Showing: {
-            transition_.update(nowMs);
-            const TransitionEnds from{transition_.rect(),
-                                      transition_.opacity()};
-            current_ = from;
-            transition_.begin(from.rect, from.opacity, targetRect(),
-                              spec_.opacity, nowMs, spec_.animation);
+            retarget(nowMs, TransitionEnds{targetRect(), spec_.opacity});
             return frame(false);
         }
         case Visibility::Hiding: {
             const TransitionEnds hidden = hiddenState(targetRect());
-            transition_.update(nowMs);
-            const TransitionEnds from{transition_.rect(),
-                                      transition_.opacity()};
-            current_ = from;
-            transition_.begin(from.rect, from.opacity, hidden.rect,
-                              hidden.opacity, nowMs, spec_.animation);
+            retarget(nowMs, hidden);
             return frame(false);
         }
     }
@@ -244,7 +224,7 @@ PresentationFrame PresentationController::tick(uint64_t nowMs,
     PresentationFrame out;
     if (state_ == Visibility::Showing) {
         transition_.update(nowMs);
-        current_ = TransitionEnds{transition_.rect(), transition_.opacity()};
+        current_ = transition_.ends();
         if (!transition_.running()) {
             // Settle exactly on the target; rounding can leave a pixel or two.
             current_ = TransitionEnds{targetRect(), spec_.opacity};
@@ -254,7 +234,7 @@ PresentationFrame PresentationController::tick(uint64_t nowMs,
         out.apply = true;
     } else if (state_ == Visibility::Hiding) {
         transition_.update(nowMs);
-        current_ = TransitionEnds{transition_.rect(), transition_.opacity()};
+        current_ = transition_.ends();
         if (!transition_.running()) {
             state_ = Visibility::Hidden;
             current_ = hiddenState(targetRect());
@@ -265,7 +245,7 @@ PresentationFrame PresentationController::tick(uint64_t nowMs,
     }
 
     out.rect = current_.rect;
-    out.opacity = current_.opacity;
+    fillVisual(out);
     out.mapped = state_ != Visibility::Hidden;
     out.hideDue = hideDue;
     return out;
@@ -298,7 +278,42 @@ Rect PresentationController::targetRect() const {
 
 TransitionEnds PresentationController::hiddenState(const Rect& target) const {
     return computeHiddenState(spec_.placement, target, screen_, spec_.marginPx,
-                              spec_.animation.slideFraction);
+                              spec_.animation.slideFraction,
+                              spec_.animation.style, spec_.opacity);
+}
+
+bool PresentationController::hasFadeComponent() const {
+    return spec_.animation.style != AnimationStyle::Wipe;
+}
+
+void PresentationController::fillVisual(PresentationFrame& out) const {
+    out.reveal = current_.reveal;
+    out.slideX = current_.slideX;
+    out.slideY = current_.slideY;
+    if (hasFadeComponent() && !capabilities_.windowAlpha) {
+        // The window cannot fade, so the content is covered by a background
+        // layer while the window itself stays at the configured opacity.
+        out.opacity = spec_.opacity;
+        const float progress =
+            spec_.opacity > 0.0f
+                ? std::clamp(current_.opacity / spec_.opacity, 0.0f, 1.0f)
+                : 1.0f;
+        out.contentCover = 1.0f - progress;
+    } else {
+        out.opacity = current_.opacity;
+        out.contentCover = 0.0f;
+    }
+}
+
+void PresentationController::setCapabilities(
+    const PresentationCapabilities& caps) {
+    capabilities_ = caps;
+}
+
+void PresentationController::retarget(uint64_t nowMs, const TransitionEnds& to) {
+    transition_.update(nowMs);
+    current_ = transition_.ends();
+    transition_.begin(current_, to, nowMs, spec_.animation);
 }
 
 void PresentationController::startShow(uint64_t nowMs) {
@@ -311,15 +326,14 @@ void PresentationController::startShow(uint64_t nowMs) {
         // jump. current_ tracks the last tick; ask the Transition once more for
         // the state at this instant.
         transition_.update(nowMs);
-        from.rect = transition_.rect();
-        from.opacity = transition_.opacity();
+        from = transition_.ends();
     } else if (state_ == Visibility::Hidden) {
         from = hidden;
     }
 
     state_ = Visibility::Showing;
     current_ = from;
-    transition_.begin(from.rect, from.opacity, target, spec_.opacity, nowMs,
+    transition_.begin(from, TransitionEnds{target, spec_.opacity}, nowMs,
                       spec_.animation);
 }
 
@@ -330,20 +344,18 @@ void PresentationController::startHide(uint64_t nowMs) {
     TransitionEnds from = current_;
     if (state_ == Visibility::Showing) {
         transition_.update(nowMs);
-        from.rect = transition_.rect();
-        from.opacity = transition_.opacity();
+        from = transition_.ends();
     }
 
     state_ = Visibility::Hiding;
     current_ = from;
-    transition_.begin(from.rect, from.opacity, hidden.rect, hidden.opacity,
-                      nowMs, spec_.animation);
+    transition_.begin(from, hidden, nowMs, spec_.animation);
 }
 
 PresentationFrame PresentationController::frame(bool apply) const {
     PresentationFrame out;
     out.rect = current_.rect;
-    out.opacity = current_.opacity;
+    fillVisual(out);
     out.mapped = state_ != Visibility::Hidden;
     out.apply = apply;
     return out;
