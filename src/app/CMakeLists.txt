@@ -1,17 +1,19 @@
 # The application directory produces two libraries.
 #
-#   popterm_config  - Config, ConfigSchema and ThemeSelection. No SDL and no
-#                     ImGui: settings logic and its tests live here.
+#   popterm_config  - Config, ConfigSchema, FontCatalog and ThemeSelection.
+#                     No SDL and no ImGui: settings logic and its tests live
+#                     here.
 #   popterm_app     - App, input routing, presentation and window controllers,
 #                     TerminalSession and single-instance IPC.
 #
 # The split is what keeps the dependency graph acyclic: SettingsWindow (ui)
-# consumes ConfigSchema/ThemeSelection, while App consumes SettingsWindow. A
-# single app library would make ui -> app -> ui a cycle.
+# consumes ConfigSchema/FontCatalog/ThemeSelection, while App consumes
+# SettingsWindow. A single app library would make ui -> app -> ui a cycle.
 
 add_library(popterm_config STATIC
     Config.cpp
     ConfigSchema.cpp
+    FontCatalog.cpp
     ThemeSelection.cpp
 )
 add_library(popterm::config ALIAS popterm_config)

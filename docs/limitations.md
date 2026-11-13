@@ -152,14 +152,21 @@ environment. Build and usage instructions live in the root
   end-to-end path from an OS key event to the action still needs GUI injection.
 - Nerd Font icons come from auto-discovered `*NerdFont*Mono*Regular*` files in
   the user and system font folders; there is still no family-name lookup, so a
-  font installed in a non-standard location needs `[font] path`. Verified with
-  JetBrainsMono NFM and CaskaydiaMono NFM (Powerline tiling, devicons, Font
-  Awesome and plane-15 Material Design icons, plus mixed CJK).
-- The settings panel is available in English and Chinese and applies on
-  **Apply & Save** (no live preview). `Cmd/Ctrl+,` and other modifier combos
-  could not be verified with synthetic key events (macOS reports modifiers as 0
-  for injected events); the menu item and `popterm --settings` were verified
-  end-to-end, as was Apply/Cancel writing and discarding `font.size`.
+  font installed in a non-standard location needs `[font] path`. The settings
+  font dropdown scans the same standard folders (plus the usual Linux font
+  roots) and shows one row per family: extensions and `Regular`/`Bold`/
+  `Italic` suffixes are stripped and the regular file is stored (the
+  rasterizer loads the sibling style faces itself). A path outside those
+  folders stays selectable as a custom row. Verified with JetBrainsMono NFM
+  and CaskaydiaMono NFM (Powerline tiling, devicons, Font Awesome and
+  plane-15 Material Design icons, plus mixed CJK).
+- The settings panel is available in English and Chinese, can be dragged by
+  its title bar and resized, and applies and persists each committed change
+  immediately (no Apply/Cancel step); `Close` or Esc closes it. `Cmd/Ctrl+,`
+  and other modifier combos could not be verified with synthetic key events
+  (macOS reports modifiers as 0 for injected events); the menu item and
+  `popterm --settings` were verified end-to-end, as were live font-file
+  selection, font-size apply, and terminal typing after closing the panel.
 - ImGui is only used for the settings overlay; the terminal grid never goes
   through it (see the design red line).
 - The PTY owns `TERM` (`xterm-256color`), `COLORTERM` and `TERM_PROGRAM`

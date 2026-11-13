@@ -22,6 +22,7 @@
 #include "app/InputRouter.h"
 #include "app/SingleInstance.h"
 #include "app/TerminalSession.h"
+#include "app/ThemeSelection.h"
 #include "app/WindowController.h"
 #include "core/Bench.h"
 #include "core/GridGeometry.h"
@@ -357,6 +358,8 @@ struct App::Impl {
     void handleTextEditing(const SDL_Event& event);
     void clearPreedit();
     void updateTextInputArea();
+    // Re-enables SDL text input for the terminal once nothing else owns it.
+    void startTextInput();
     void closeContextMenu();
     MenuMetrics menuMetrics() const;
     // The rail overlay is frame-local (the marks span is only valid until the
@@ -381,7 +384,10 @@ struct App::Impl {
     void applyWindowChrome();
     void openSettings();
     void closeSettings();
-    void applySettings();
+    // Validates the panel draft, patches the config file and applies it live.
+    // Returns false when nothing was applied; the panel stays open with the
+    // error visible.
+    bool applySettings();
     void applyConfig(Config next);
     std::string configPath() const;
     void handleCommand(std::string_view command);
@@ -2179,6 +2185,17 @@ void App::Impl::updateTextInputArea() {
     }
 }
 
+// SDL text input is a window-level flag, not a per-focus state. ImGui's SDL3
+// backend switches it off whenever its active text field is deactivated, so
+// anything that hands the keyboard back to the terminal has to re-enable it.
+void App::Impl::startTextInput() {
+    if (!window_ || !focused_) return;
+    if (SDL_TextInputActive(window_)) return;
+    if (!SDL_StartTextInput(window_)) {
+        logWarn("SDL_StartTextInput failed: %s", SDL_GetError());
+    }
+}
+
 // Panel inputs for the router. Labels can change while the menu is open (a
 // language reload): recomputing here keeps rendering and hit-testing in step.
 MenuMetrics App::Impl::menuMetrics() const {
@@ -2571,10 +2588,7 @@ void App::Impl::handleEvent(const SDL_Event& event) {
                 if (TerminalSession* tab = activeTab()) {
                     tab->engine().focusEvent(true);
                 }
-                if (!SDL_TextInputActive(window_) &&
-                    !SDL_StartTextInput(window_)) {
-                    logWarn("SDL_StartTextInput failed: %s", SDL_GetError());
-                }
+                startTextInput();
                 dirty_ = true;
                 break;
             case SDL_EVENT_WINDOW_FOCUS_LOST:
@@ -2717,10 +2731,7 @@ void App::Impl::handleEvent(const SDL_Event& event) {
             focused_ = event.type == SDL_EVENT_WINDOW_FOCUS_GAINED;
             engine().focusEvent(focused_);
             if (focused_) {
-                if (!SDL_TextInputActive(window_) &&
-                    !SDL_StartTextInput(window_)) {
-                    logWarn("SDL_StartTextInput failed: %s", SDL_GetError());
-                }
+                startTextInput();
             } else {
                 clearPreedit();
                 closeContextMenu();
@@ -2863,31 +2874,47 @@ void App::Impl::closeSettings() {
     // keeping it resident for the whole process. The next open lazily builds a
     // fresh context; the SDL3 backend supports init/shutdown cycling.
     settings_.shutdown();
+    // ImGui stops SDL text input when the focused field loses focus, which is
+    // exactly what closing the panel does. The window-level flag stays off
+    // until restarted, so the terminal would get key events but no
+    // SDL_EVENT_TEXT_INPUT: Enter works, typed text does not.
+    startTextInput();
     dirty_ = true;
     // Settings may be the only content left after the last tab closed.
     if (tabs_.empty() && wc_.visibility() != Visibility::Hidden) hideWindow();
 }
 
-void App::Impl::applySettings() {
+bool App::Impl::applySettings() {
     const std::string path = configPath();
+    // Use the language the user is editing in, not the still-active one:
+    // switching to Chinese and failing must say so in Chinese.
+    const UiLanguage language = resolveUiLanguage(settingsDraft_.language);
+    const std::string problem =
+        validateSettings(&settingsDraft_, language == UiLanguage::Chinese,
+                         path);
+    if (!problem.empty()) {
+        settings_.setStatus(problem);
+        dirty_ = true;
+        return false;
+    }
+
     const auto updates = settingsDraft_.diff(settingsSnapshot_);
     if (!updates.empty()) {
         if (auto patched = Config::patchFile(path, updates); !patched) {
-            // Use the language the user is editing in, not the still-active
-            // one: switching to Chinese and failing the save must say so in
-            // Chinese.
             settings_.setStatus(
-                std::string(tr(resolveUiLanguage(settingsDraft_.language),
-                               "Save failed: ", "保存失败：")) +
+                std::string(tr(language, "Save failed: ", "保存失败：")) +
                 patched.error().message);
             dirty_ = true;
-            return;
+            return false;
         }
+        settingsSnapshot_ = settingsDraft_;
+        applyConfig(settingsDraft_);
+        logInfo("settings applied to %s (%zu change%s)", path.c_str(),
+                updates.size(), updates.size() == 1 ? "" : "s");
     }
-    applyConfig(settingsDraft_);
-    closeSettings();
-    logInfo("settings saved to %s (%zu change%s)", path.c_str(), updates.size(),
-            updates.size() == 1 ? "" : "s");
+    settings_.setStatus({});
+    dirty_ = true;
+    return true;
 }
 
 void App::Impl::applyConfig(Config next) {
@@ -3320,26 +3347,37 @@ void App::Impl::renderFrame() {
         renderer_.draw(scene);
     }
 
-    SettingsWindow::Action settingsAction = SettingsWindow::Action::None;
+    SettingsWindow::FrameResult settingsResult;
     if (settingsOpen_) {
-        settingsAction = settings_.frame(&settingsDraft_, configPath());
+        settingsResult = settings_.frame(&settingsDraft_, configPath());
     }
 
     // Clear the repaint request before presenting. The actions below run
-    // after the present and set dirty_ again (Cancel/Esc closes the panel; a
-    // theme-only Apply re-renders the already-visible panel). Clearing it at
-    // the end of the frame would discard that request and leave the old frame
-    // on screen whenever no blink timer forces a redraw.
+    // after the present and set dirty_ again (a live apply re-renders the
+    // panel, closing it repaints the terminal). Clearing it at the end of the
+    // frame would discard that request and leave the old frame on screen
+    // whenever no blink timer forces a redraw.
     dirty_ = false;
     checkSdl(SDL_RenderPresent(sdlRenderer_), warnedPresent_,
              "SDL_RenderPresent");
     renderedFirstFrame_ = true;
 
     // Apply after presenting so the frame the user clicked stays intact even
-    // when applying changes the font atlas or window geometry.
-    if (settingsAction == SettingsWindow::Action::Apply) {
-        applySettings();
-    } else if (settingsAction == SettingsWindow::Action::Cancel) {
+    // when applying changes the font atlas or window geometry. A failed apply
+    // keeps the panel open so its error stays visible.
+    if (settingsResult.changed && settingsOpen_) {
+        if (!applySettings()) settingsResult.close = false;
+    }
+    if (settingsResult.close) {
+        // A text field that was still focused when Close/Esc arrived has
+        // already been merged into the draft by writeBack(), but ImGui only
+        // reports its deactivation on the next frame, which the panel will
+        // not see. Flush it here so closing never drops a typed edit.
+        if (settingsOpen_ &&
+            !settingsDraft_.diff(settingsSnapshot_).empty() &&
+            !applySettings()) {
+            logWarn("settings: uncommitted edit discarded on close");
+        }
         closeSettings();
     }
 

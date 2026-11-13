@@ -8,6 +8,8 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
+#include <cfloat>
 #include <cmath>
 #include <cstddef>
 #include <cstdio>
@@ -18,6 +20,7 @@
 #include <vector>
 
 #include "app/ConfigSchema.h"
+#include "app/FontCatalog.h"
 #include "app/ThemeSelection.h"
 #include "core/Locale.h"
 #include "core/Log.h"
@@ -36,8 +39,23 @@ void copyTo(char* dst, size_t cap, const std::string& src) {
 // through seed()/writeBack().
 bool isTextWidget(SettingsWidget widget) {
     return widget == SettingsWidget::Input ||
-           widget == SettingsWidget::Hotkey ||
-           widget == SettingsWidget::FontPath;
+           widget == SettingsWidget::Hotkey;
+}
+
+// Cached family row: the lower-case keys are built once per scan for the
+// dropdown filter.
+struct FontRow {
+    std::string path;
+    std::string family;
+    std::string lowerFamily;
+    std::string lowerPath;
+};
+
+std::string lowerAscii(std::string text) {
+    for (char& c : text) {
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    return text;
 }
 
 ImVec4 toImVec4(uint32_t v) {
@@ -140,10 +158,15 @@ struct SettingsWindow::Impl {
     SDL_Renderer* renderer = nullptr;
     bool initialized = false;
     std::string status;
-    // Esc / Cmd+S are latched from processEvent() before ImGui sees the key,
-    // so they work while a text field owns the keyboard.
-    bool pendingCancel = false;
-    bool pendingApply = false;
+    // Esc is latched from processEvent() before ImGui sees the key, so an
+    // active text field cannot swallow it. An open combo popup consumes the
+    // first Esc itself, so the panel only closes on the next one.
+    bool pendingClose = false;
+
+    // Candidate font families, scanned once per panel open, and the filter
+    // text of the font dropdown.
+    std::vector<FontRow> fontFiles;
+    std::array<char, 128> fontFilter{};
 
     // Text edits live in fixed buffers (ImGui owns the editing state). One
     // buffer per string descriptor keeps seed()/writeBack() table loops
@@ -186,8 +209,8 @@ struct SettingsWindow::Impl {
             }
         }
         status.clear();
-        pendingCancel = false;
-        pendingApply = false;
+        pendingClose = false;
+        fontFilter[0] = '\0';
     }
 
     void writeBack(Config* cfg) {
@@ -209,20 +232,24 @@ struct SettingsWindow::Impl {
         }
     }
 
-    void drawRow(Config& cfg, const ConfigKey& key, bool chinese) {
+    // Returns true when a user edit should be applied. Sliders and text
+    // fields write into the draft every frame but only commit when editing
+    // ends; checkboxes and dropdowns commit on the frame they change.
+    bool drawRow(Config& cfg, const ConfigKey& key, bool chinese) {
         // The active theme-file row only exists while a file is in use.
         if (key.widget == SettingsWidget::ThemeFileInfo &&
             cfg.themeFile.empty()) {
-            return;
+            return false;
         }
         const char* label = chinese ? key.labelZh : key.labelEn;
         if (label) rowLabel(label);
         const std::string id = "##" + configKeyName(key);
 
+        bool changed = false;
         switch (key.widget) {
             case SettingsWidget::Checkbox: {
                 if (bool* value = configBoolField(cfg, key)) {
-                    ImGui::Checkbox(id.c_str(), value);
+                    changed = ImGui::Checkbox(id.c_str(), value);
                 }
                 break;
             }
@@ -231,6 +258,7 @@ struct SettingsWindow::Impl {
                     ImGui::SliderInt(id.c_str(), value,
                                      static_cast<int>(key.uiMin),
                                      static_cast<int>(key.uiMax));
+                    changed = ImGui::IsItemDeactivatedAfterEdit();
                 }
                 break;
             }
@@ -239,6 +267,7 @@ struct SettingsWindow::Impl {
                     ImGui::SliderFloat(id.c_str(), value,
                                        static_cast<float>(key.uiMin),
                                        static_cast<float>(key.uiMax), "%.2f");
+                    changed = ImGui::IsItemDeactivatedAfterEdit();
                 }
                 break;
             }
@@ -251,6 +280,7 @@ struct SettingsWindow::Impl {
                                          static_cast<int>(key.uiMax))) {
                         *value = mb * 1024 * 1024;
                     }
+                    changed = ImGui::IsItemDeactivatedAfterEdit();
                 }
                 break;
             }
@@ -270,6 +300,7 @@ struct SettingsWindow::Impl {
                 }
                 if (ImGui::Combo(id.c_str(), &selected, items.data(), count)) {
                     key.enumSet(cfg, key.enumValues[selected].value);
+                    changed = true;
                 }
                 break;
             }
@@ -277,17 +308,14 @@ struct SettingsWindow::Impl {
             case SettingsWidget::Hotkey: {
                 std::array<char, 512>& value = buffer(key);
                 ImGui::InputText(id.c_str(), value.data(), value.size());
+                changed = ImGui::IsItemDeactivatedAfterEdit();
                 break;
             }
-            case SettingsWidget::FontPath: {
-                std::array<char, 512>& value = buffer(key);
-                const char* hint = chinese ? key.hintZh : key.hintEn;
-                ImGui::InputTextWithHint(id.c_str(), hint ? hint : "",
-                                         value.data(), value.size());
+            case SettingsWidget::FontPicker:
+                changed = fontCombo(cfg, chinese);
                 break;
-            }
             case SettingsWidget::ThemePicker:
-                themeCombo(&cfg, chinese ? "自定义" : "Custom");
+                changed = themeCombo(&cfg, chinese ? "自定义" : "Custom");
                 break;
             case SettingsWidget::ThemeFileInfo: {
                 const std::string name =
@@ -303,9 +331,11 @@ struct SettingsWindow::Impl {
         if (tooltip && ImGui::IsItemHovered()) {
             ImGui::SetTooltip("%s", tooltip);
         }
+        return changed;
     }
 
-    void drawTab(Config& cfg, SettingsTab tab, bool chinese) {
+    bool drawTab(Config& cfg, SettingsTab tab, bool chinese) {
+        bool changed = false;
         SettingsGroup group = SettingsGroup::None;
         for (const ConfigKey* key : settingsKeys(tab)) {
             if (key->group != group) {
@@ -314,8 +344,9 @@ struct SettingsWindow::Impl {
                     ImGui::SeparatorText(label);
                 }
             }
-            drawRow(cfg, *key, chinese);
+            changed = drawRow(cfg, *key, chinese) || changed;
         }
+        return changed;
     }
 
     bool loadFont(const Config& cfg) {
@@ -388,7 +419,101 @@ struct SettingsWindow::Impl {
         return loaded;
     }
 
-    void themeCombo(Config* cfg, const char* customLabel) {
+    void scanFonts() {
+        const std::vector<FontFamily> families = discoverFontFamilies();
+        fontFiles.clear();
+        fontFiles.reserve(families.size());
+        for (const FontFamily& family : families) {
+            fontFiles.push_back(FontRow{family.path, family.family,
+                                        lowerAscii(family.family),
+                                        lowerAscii(family.path)});
+        }
+        logInfo("settings: %zu font families discovered", fontFiles.size());
+    }
+
+    // Pinned rows stay visible while filtering; only the scanned families are
+    // narrowed down.
+    bool fontCombo(Config& cfg, bool chinese) {
+        const char* defaultLabel =
+            chinese ? "系统默认（自动检测）" : "System default (auto)";
+        std::string preview = defaultLabel;
+        std::string currentFamily;
+        if (!cfg.font.path.empty()) {
+            currentFamily = fontFamilyName(cfg.font.path);
+            preview = currentFamily;
+        }
+        const std::string lowerCurrent = lowerAscii(currentFamily);
+
+        bool changed = false;
+        if (!ImGui::BeginCombo("##font.path", preview.c_str())) return false;
+
+        if (ImGui::IsWindowAppearing()) {
+            fontFilter[0] = '\0';
+            // Put the caret in the filter so opening the list is enough to
+            // narrow it down; the selected row stays reachable with the mouse.
+            ImGui::SetKeyboardFocusHere();
+        }
+        ImGui::SetNextItemWidth(-1.0f);
+        ImGui::InputTextWithHint("##font.filter",
+                                 chinese ? "输入以筛选" : "Filter",
+                                 fontFilter.data(), fontFilter.size());
+        ImGui::Separator();
+
+        auto row = [&](const std::string& label, const std::string& path,
+                       bool selected) {
+            ImGui::PushID(path.c_str());
+            if (ImGui::Selectable(label.c_str(), selected) &&
+                cfg.font.path != path) {
+                cfg.font.path = path;
+                changed = true;
+            }
+            if (!path.empty() && ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("%s", path.c_str());
+            }
+            ImGui::PopID();
+        };
+
+        row(defaultLabel, "", cfg.font.path.empty());
+
+        // A family from outside the scanned folders (custom install, older
+        // config) stays visible and selected instead of vanishing from the
+        // list.
+        bool currentScanned = false;
+        if (!cfg.font.path.empty()) {
+            for (const FontRow& entry : fontFiles) {
+                if (entry.lowerFamily == lowerCurrent) {
+                    currentScanned = true;
+                    break;
+                }
+            }
+        }
+        if (!cfg.font.path.empty() && !currentScanned) {
+            row(currentFamily + (chinese ? "（自定义）" : " (custom)"),
+                cfg.font.path, true);
+        }
+
+        const std::string needle = lowerAscii(fontFilter.data());
+        bool matched = false;
+        for (const FontRow& entry : fontFiles) {
+            if (!needle.empty() &&
+                entry.lowerFamily.find(needle) == std::string::npos &&
+                entry.lowerPath.find(needle) == std::string::npos) {
+                continue;
+            }
+            matched = true;
+            row(entry.family, entry.path,
+                lowerCurrent == entry.lowerFamily);
+        }
+        if (!needle.empty() && !matched) {
+            ImGui::TextDisabled("%s",
+                                chinese ? "没有匹配的字体"
+                                        : "No matching fonts");
+        }
+        ImGui::EndCombo();
+        return changed;
+    }
+
+    bool themeCombo(Config* cfg, const char* customLabel) {
         // The selection/apply rules live in app/ThemeSelection so the panel
         // and the tests share exactly one implementation.
         const std::vector<ThemeChoice> choices = themeChoices(customLabel);
@@ -398,36 +523,25 @@ struct SettingsWindow::Impl {
             items.push_back(choice.label.c_str());
         }
         int selected = themeSelection(*cfg);
-        if (ImGui::Combo("##theme", &selected, items.data(),
-                         static_cast<int>(items.size())) &&
-            selected >= 0 && selected < static_cast<int>(choices.size())) {
-            selectThemeChoice(
-                cfg, choices[static_cast<std::size_t>(selected)].preset);
+        if (!ImGui::Combo("##theme", &selected, items.data(),
+                          static_cast<int>(items.size()))) {
+            return false;
         }
+        if (selected < 0 || selected >= static_cast<int>(choices.size())) {
+            return false;
+        }
+        selectThemeChoice(cfg,
+                          choices[static_cast<std::size_t>(selected)].preset);
+        return true;
     }
 
-    Action draw(Config* cfg, const std::string& configPath) {
+    FrameResult draw(Config* cfg, const std::string& configPath) {
         applyStyle(cfg->theme);
 
         const ImGuiViewport* vp = ImGui::GetMainViewport();
         ImGui::GetBackgroundDrawList()->AddRectFilled(
             vp->Pos, ImVec2(vp->Pos.x + vp->Size.x, vp->Pos.y + vp->Size.y),
-            IM_COL32(0, 0, 0, 150));
-
-        const ImVec2 size(std::min(vp->WorkSize.x - 32.0f, 880.0f),
-                          std::min(vp->WorkSize.y - 32.0f, 560.0f));
-        ImGui::SetNextWindowPos(
-            ImVec2(vp->WorkPos.x + (vp->WorkSize.x - size.x) * 0.5f,
-                   vp->WorkPos.y + (vp->WorkSize.y - size.y) * 0.5f),
-            ImGuiCond_Always);
-        ImGui::SetNextWindowSize(size, ImGuiCond_Always);
-
-        Action action = Action::None;
-        ImGui::Begin(
-            "popterm settings", nullptr,
-            ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
-                ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoCollapse |
-                ImGuiWindowFlags_NoSavedSettings);
+            IM_COL32(0, 0, 0, 110));
 
         const UiLanguage language = resolveUiLanguage(cfg->language);
         const bool zh = language == UiLanguage::Chinese;
@@ -435,11 +549,32 @@ struct SettingsWindow::Impl {
             return zh ? zhText : en;
         };
 
+        // Movable and resizable so the terminal stays visible while a live
+        // setting (especially font size) is adjusted. Position and size are
+        // only forced when the window appears, so drags and resizes stick for
+        // the rest of the open session.
+        const ImVec2 size(std::min(vp->WorkSize.x - 32.0f, 600.0f),
+                          std::min(vp->WorkSize.y - 32.0f, 520.0f));
+        const ImVec2 minSize(
+            std::min(480.0f, std::max(1.0f, vp->WorkSize.x - 32.0f)),
+            std::min(300.0f, std::max(1.0f, vp->WorkSize.y - 32.0f)));
+        ImGui::SetNextWindowPos(
+            ImVec2(vp->WorkPos.x + (vp->WorkSize.x - size.x) * 0.5f,
+                   vp->WorkPos.y + (vp->WorkSize.y - size.y) * 0.5f),
+            ImGuiCond_Appearing);
+        ImGui::SetNextWindowSize(size, ImGuiCond_Appearing);
+        ImGui::SetNextWindowSizeConstraints(minSize,
+                                            ImVec2(FLT_MAX, FLT_MAX));
+
+        FrameResult result;
+        const std::string title =
+            std::string(T("popterm settings", "popterm 设置")) +
+            "###popterm.settings";
+        ImGui::Begin(title.c_str(), nullptr,
+                     ImGuiWindowFlags_NoCollapse |
+                         ImGuiWindowFlags_NoSavedSettings);
+
         ImGui::TextUnformatted(T("Settings", "设置"));
-        ImGui::SameLine();
-        ImGui::TextDisabled(
-            "%s",
-            T("Esc cancels - Cmd/Ctrl+S applies", "Esc 取消 - Cmd/Ctrl+S 应用"));
         ImGui::Separator();
 
         const float footerH = ImGui::GetFrameHeightWithSpacing() + 6.0f;
@@ -456,25 +591,28 @@ struct SettingsWindow::Impl {
             const std::string appearanceTab =
                 std::string(T("Appearance", "外观")) + "###appearance";
             if (ImGui::BeginTabItem(appearanceTab.c_str())) {
-                drawTab(*cfg, SettingsTab::Appearance, zh);
+                result.changed = drawTab(*cfg, SettingsTab::Appearance, zh);
                 ImGui::EndTabItem();
             }
             const std::string windowTab =
                 std::string(T("Window", "窗口")) + "###window";
             if (ImGui::BeginTabItem(windowTab.c_str())) {
-                drawTab(*cfg, SettingsTab::Window, zh);
+                result.changed =
+                    drawTab(*cfg, SettingsTab::Window, zh) || result.changed;
                 ImGui::EndTabItem();
             }
             const std::string terminalTab =
                 std::string(T("Terminal", "终端")) + "###terminal";
             if (ImGui::BeginTabItem(terminalTab.c_str())) {
-                drawTab(*cfg, SettingsTab::Terminal, zh);
+                result.changed =
+                    drawTab(*cfg, SettingsTab::Terminal, zh) || result.changed;
                 ImGui::EndTabItem();
             }
             const std::string behaviorTab =
                 std::string(T("Behavior", "行为")) + "###behavior";
             if (ImGui::BeginTabItem(behaviorTab.c_str())) {
-                drawTab(*cfg, SettingsTab::Behavior, zh);
+                result.changed =
+                    drawTab(*cfg, SettingsTab::Behavior, zh) || result.changed;
                 ImGui::EndTabItem();
             }
             const std::string shortcutsTab =
@@ -485,7 +623,8 @@ struct SettingsWindow::Impl {
                             "Empty disables.",
                             "语法：ctrl+shift+up、super+c、alt+f1；留空表示禁用。"));
                 ImGui::Spacing();
-                drawTab(*cfg, SettingsTab::Shortcuts, zh);
+                result.changed =
+                    drawTab(*cfg, SettingsTab::Shortcuts, zh) || result.changed;
                 ImGui::EndTabItem();
             }
             ImGui::EndTabBar();
@@ -496,43 +635,28 @@ struct SettingsWindow::Impl {
         if (!status.empty()) {
             ImGui::TextColored(ImVec4(0.95f, 0.45f, 0.45f, 1.0f), "%s",
                                status.c_str());
-        } else {
-            ImGui::TextDisabled("%s",
-                                T("Cmd/Ctrl+S to apply", "Cmd/Ctrl+S 应用"));
+            ImGui::SameLine();
         }
-        ImGui::SameLine();
-        const float buttonsWidth = 240.0f;
-        ImGui::SetCursorPosX(std::max(ImGui::GetCursorPosX(),
-                                      ImGui::GetWindowWidth() - buttonsWidth));
-        if (ImGui::Button(T("Apply & Save", "应用并保存"), ImVec2(140, 0))) {
-            action = Action::Apply;
-        }
-        ImGui::SameLine();
-        if (ImGui::Button(T("Cancel", "取消"), ImVec2(88, 0))) {
-            action = Action::Cancel;
+        const float closeWidth = 88.0f;
+        ImGui::SetCursorPosX(
+            std::max(ImGui::GetCursorPosX(),
+                     ImGui::GetWindowWidth() - closeWidth -
+                         ImGui::GetStyle().WindowPadding.x));
+        if (ImGui::Button(T("Close", "关闭"), ImVec2(closeWidth, 0))) {
+            result.close = true;
         }
 
-        // Latched in processEvent() so an active InputText cannot swallow
-        // them. An open combo popup consumes the first Esc itself, so the
-        // panel only cancels on the next one.
-        if (pendingCancel) {
-            pendingCancel = false;
-            action = Action::Cancel;
-        } else if (pendingApply) {
-            pendingApply = false;
-            action = Action::Apply;
+        // Latched in processEvent() so an active InputText cannot swallow it.
+        // An open combo popup consumes the first Esc itself, so the panel only
+        // closes on the next one.
+        if (pendingClose) {
+            pendingClose = false;
+            result.close = true;
         }
 
         writeBack(cfg);
-        if (action == Action::Apply) {
-            const std::string problem = validateSettings(cfg, zh, configPath);
-            if (!problem.empty()) {
-                status = problem;
-                action = Action::None;
-            }
-        }
         ImGui::End();
-        return action;
+        return result;
     }
 };
 
@@ -559,6 +683,7 @@ Result<void> SettingsWindow::init(SDL_Window* window, SDL_Renderer* renderer,
     ImGui::StyleColorsDark();
     applyStyle(cfg.theme);
     impl_->loadFont(cfg);
+    impl_->scanFonts();
 
     if (!ImGui_ImplSDL3_InitForSDLRenderer(window, renderer)) {
         ImGui::DestroyContext();
@@ -589,41 +714,35 @@ void SettingsWindow::open(const Config& cfg) {
     if (impl_) impl_->seed(cfg);
 }
 
-SettingsWindow::Action SettingsWindow::frame(Config* draft,
-                                             const std::string& configPath) {
-    if (!impl_ || !impl_->initialized || !draft) return Action::None;
+SettingsWindow::FrameResult SettingsWindow::frame(
+    Config* draft, const std::string& configPath) {
+    if (!impl_ || !impl_->initialized || !draft) return FrameResult{};
 
     ImGui_ImplSDL3_NewFrame();
     ImGui_ImplSDLRenderer3_NewFrame();
     ImGui::NewFrame();
 
-    const Action action = impl_->draw(draft, configPath);
+    const FrameResult result = impl_->draw(draft, configPath);
     ImGui::Render();
     ImGui_ImplSDLRenderer3_RenderDrawData(ImGui::GetDrawData(),
                                           impl_->renderer);
-    return action;
+    return result;
 }
 
 void SettingsWindow::processEvent(const SDL_Event& event) {
     if (!impl_ || !impl_->initialized) return;
 
-    // Handle the panel shortcuts before ImGui: an active InputText (or the
-    // keyboard navigation layer) would otherwise consume them, so Esc could
-    // not cancel and Cmd/Ctrl+S could not apply while a field was focused.
-    if (event.type == SDL_EVENT_KEY_DOWN && !event.key.repeat) {
-        const SDL_Keymod mod = event.key.mod;
-        if (event.key.key == SDLK_ESCAPE) {
-            const ImGuiPopupFlags anyPopup =
-                ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel;
-            // Let ImGui close an open combo/dropdown with the first Esc; the
-            // next one cancels the panel.
-            if (!ImGui::IsPopupOpen(nullptr, anyPopup)) {
-                impl_->pendingCancel = true;
-                return;
-            }
-        } else if (event.key.key == SDLK_S &&
-                   (mod & (SDL_KMOD_CTRL | SDL_KMOD_GUI)) != 0) {
-            impl_->pendingApply = true;
+    // Handle Esc before ImGui: an active InputText (or the keyboard
+    // navigation layer) would otherwise swallow it, so the panel could not
+    // close while a field was focused.
+    if (event.type == SDL_EVENT_KEY_DOWN && !event.key.repeat &&
+        event.key.key == SDLK_ESCAPE) {
+        const ImGuiPopupFlags anyPopup =
+            ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel;
+        // Let ImGui close an open combo/dropdown with the first Esc; the next
+        // one closes the panel.
+        if (!ImGui::IsPopupOpen(nullptr, anyPopup)) {
+            impl_->pendingClose = true;
             return;
         }
     }

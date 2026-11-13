@@ -558,14 +558,16 @@ constexpr ConfigKey kConfigKeys[] = {
      .fontStringField = &FontSpec::path,
      .tab = SettingsTab::Appearance,
      .panelOrder = 0,
-     .widget = SettingsWidget::FontPath,
+     .widget = SettingsWidget::FontPicker,
      .labelEn = "Font file",
      .labelZh = "字体文件",
-     .hintEn = "system default / Nerd Font Mono path",
-     .hintZh = "系统默认 / Nerd Font Mono 路径",
-     .tooltipEn = "Empty = system monospace. Point this at a Nerd Font Mono "
-                  "file for icons.",
-     .tooltipZh = "留空使用系统等宽字体；Nerd Font Mono 文件可显示图标。"},
+     .hintEn = "system default / installed font file",
+     .hintZh = "系统默认 / 已安装的字体文件",
+     .tooltipEn = "Empty = system monospace. The list holds font files found "
+                  "in the system and user font folders; a Nerd Font Mono file "
+                  "shows icons.",
+     .tooltipZh = "留空使用系统等宽字体；列表来自系统与用户字体目录，"
+                  "Nerd Font Mono 文件可显示图标。"},
     {.section = "font",
      .key = "size",
      .kind = ConfigValueKind::Int,

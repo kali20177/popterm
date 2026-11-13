@@ -125,19 +125,25 @@ Any other keystroke returns the viewport to the live screen. `scrollback_bytes
 `Cmd/Ctrl+,`, the context menu's **Settings** item, or `popterm --settings`
 opens an in-window settings panel as an overlay. It edits the same options as
 the file (font, theme, placement/size/animation, **opacity**, scrollback,
-cursor, bell, focus behaviour, language, keybindings) and applies them when you
-press **Apply & Save**. The panel is available in English and Chinese: the
-Language dropdown switches immediately, and `[app] language = "auto"` follows
-the OS locale. A CJK font is merged into the UI atlas so Chinese labels never
-render as boxes.
+cursor, bell, focus behaviour, language, keybindings). Every committed change
+is validated, applied immediately and patched into the config file, so there
+is no Apply step: **Close** (or **Esc**) closes the panel and never reverts a
+change. The panel has a title bar: drag it aside and resize it so the terminal
+stays visible while a live setting (especially font size or theme) changes.
+The font row is a filterable dropdown with one entry per family found in the
+system and user font folders; style files (`Regular`, `Bold`, `Italic`, ...)
+and extensions are not listed, because the rasterizer loads the family's
+bold/italic faces itself. The empty choice is the system monospace font; a
+font installed outside those folders can still be set with `[font] path` in
+the file. The panel is available in English and Chinese: the Language dropdown
+switches immediately, and `[app] language = "auto"` follows the OS locale. A
+CJK font is merged into the UI atlas so Chinese labels never render as boxes.
 
-Saving patches only the keys that changed, in place: comments, ordering and
-keys the UI does not know about are preserved. **Cancel** closes without
-writing or applying anything; **Esc** does the same and works even while a
-text field is focused (an open dropdown consumes the first Esc itself).
-`Cmd/Ctrl+S` applies even while editing a field. Choosing **Custom** in the
-Theme dropdown detaches the current colours from a preset or theme file
-without changing them; reload reproduces exactly those colours.
+Each change patches only the keys that changed, in place: comments, ordering
+and keys the UI does not know about are preserved. Esc works even while a text
+field is focused (an open dropdown consumes the first Esc itself). Choosing
+**Custom** in the Theme dropdown detaches the current colours from a preset or
+theme file without changing them; reload reproduces exactly those colours.
 
 The panel is built with [Dear ImGui](https://github.com/ocornut/imgui) using its
 SDL3/SDLRenderer3 backends and fetched at configure time from the Gitee mirror

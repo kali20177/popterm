@@ -76,7 +76,7 @@ enum class SettingsWidget {
     SliderFloat,
     Combo,        // enum value table (enumValues)
     Hotkey,       // text field validated by the panel
-    FontPath,     // text field with hint text and a tooltip
+    FontPicker,   // dropdown of font files found in the font folders
     ScrollbackMb, // int stored as bytes, edited in megabytes
     ThemePicker,  // the preset combo (edits theme.name/theme.file/colours)
     ThemeFileInfo, // read-only "active theme file" row

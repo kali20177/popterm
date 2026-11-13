@@ -3,8 +3,9 @@
 // ImGui is initialised lazily the first time the panel opens, so the resident
 // terminal's cold start never touches it. The app calls shutdown() when the
 // panel closes, releasing the (CJK-sized) font atlas; the next open builds a
-// fresh context. The panel only edits a Config draft; the app decides when to
-// apply and persist it.
+// fresh context. The panel edits a Config draft and reports each committed
+// edit; the app validates, persists and applies it immediately. Closing the
+// panel never reverts anything.
 #pragma once
 
 #include <memory>
@@ -22,7 +23,12 @@ namespace pt {
 
 class SettingsWindow {
 public:
-    enum class Action { None, Apply, Cancel };
+    // One frame's user actions. `changed` means the draft was edited and is
+    // ready to validate/save/apply; `close` means the panel should be closed.
+    struct FrameResult {
+        bool changed = false;
+        bool close = false;
+    };
 
     SettingsWindow();
     ~SettingsWindow();
@@ -39,9 +45,8 @@ public:
     // Starts an editing session: seeds the text buffers from `cfg`.
     void open(const Config& cfg);
 
-    // Builds the UI, renders it on top of the last terminal frame, and
-    // returns the user's choice.
-    Action frame(Config* draft, const std::string& configPath);
+    // Builds the UI and renders it on top of the last terminal frame.
+    FrameResult frame(Config* draft, const std::string& configPath);
 
     void processEvent(const SDL_Event& event);
 
