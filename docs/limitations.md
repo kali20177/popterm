@@ -86,7 +86,10 @@ environment. Build and usage instructions live in the root
   moved (Linux window managers still provide Super/Alt+drag). The resized or
   moved rect lasts for the current process only; a restart returns to
   `[window] width`/`height` plus `placement`, and changing `placement` or
-  `margin` re-anchors the window immediately.
+  `margin` re-anchors the window immediately. A summon pulls a window that was
+  dragged partly off-screen fully back into the usable area; a live drag is not
+  clamped, so the window can still follow the pointer outside the screen until
+  it is dismissed and summoned again.
 - `[window] always_on_top` defaults to `false`: the popup comes to the front
   when summoned, but clicking another app leaves it behind (and visible unless
   `hide_on_focus_loss` is set). Existing configs without the key change

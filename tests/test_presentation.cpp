@@ -858,6 +858,37 @@ void testWipeZeroDurationSettles() {
     CHECK(near(f.reveal, 0.0f));
 }
 
+// A pinned rect dragged off-screen is pulled fully back into the usable area
+// when the window is summoned, so the tab-bar controls stay reachable.
+void testShowClampsPinnedRectIntoView() {
+    PresentationController pc = fresh();
+
+    PresentationFrame f = pc.setUserRect(Rect{1800, 900, 500, 300}, 0);
+    CHECK(!f.mapped);
+    CHECK(pc.hasUserRect());
+
+    f = pc.requestShow(0, true);
+    CHECK(f.mapped);
+    f = pc.tick(100, true);
+    CHECK(f.becameVisible);
+    CHECK(f.rect == (Rect{1420, 780, 500, 300}));
+}
+
+// A drag keeps the absolute origin; only a summon pulls it back.
+void testSummonClampsVisiblePinnedRect() {
+    PresentationController pc = fresh();
+    pc.requestShow(0, true);
+    pc.tick(100, true);
+    CHECK(pc.isVisible());
+
+    pc.setUserRect(Rect{1800, 900, 500, 300}, 200);
+    CHECK(pc.rect() == (Rect{1800, 900, 500, 300}));
+
+    const PresentationFrame f = pc.show(300);
+    CHECK(f.apply);
+    CHECK(f.rect == (Rect{1420, 780, 500, 300}));
+}
+
 void testSteadyStateNoOps() {
     PresentationController pc = fresh();
 
@@ -933,6 +964,8 @@ int main() {
     testContentCoverRespectsConfiguredOpacity();
     testScaleWithoutWindowAlphaKeepsGeometry();
     testWipeIgnoresCapabilities();
+    testShowClampsPinnedRectIntoView();
+    testSummonClampsVisiblePinnedRect();
     testSteadyStateNoOps();
 
     if (gFailures) {

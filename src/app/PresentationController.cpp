@@ -140,6 +140,12 @@ PresentationFrame PresentationController::show(uint64_t nowMs) {
     hideDeadlineSet_ = false;
     hideDeadlineMs_ = 0;
     if (state_ == Visibility::Showing || state_ == Visibility::Visible) {
+        // A summon on an already visible window still brings a pinned rect
+        // that was dragged off-screen fully back.
+        if (state_ == Visibility::Visible && clampUserRectToScreen()) {
+            current_ = TransitionEnds{targetRect(), spec_.opacity};
+            return frame(true);
+        }
         return frame(false);
     }
     startShow(nowMs);
@@ -261,8 +267,7 @@ void PresentationController::focusGained() {
     hideDeadlineMs_ = 0;
 }
 
-Rect PresentationController::targetRect() const {
-    if (hasUserRect_) {
+Rect PresentationController::targetRect() const {    if (hasUserRect_) {
         // Keep the user's absolute origin (a moved window must not jump to
         // the pointer's display), but never let it grow past the usable area.
         Rect r = userRect_;
@@ -274,6 +279,14 @@ Rect PresentationController::targetRect() const {
     }
     return computeTargetRect(spec_.placement, screen_, contentW_, contentH_,
                              spec_.marginPx, spec_.screenPaddingPx);
+}
+
+bool PresentationController::clampUserRectToScreen() {
+    if (!hasUserRect_) return false;
+    const Rect clamped = clampToScreen(userRect_, screen_, 0);
+    if (clamped == userRect_) return false;
+    userRect_ = clamped;
+    return true;
 }
 
 TransitionEnds PresentationController::hiddenState(const Rect& target) const {
@@ -317,6 +330,7 @@ void PresentationController::retarget(uint64_t nowMs, const TransitionEnds& to) 
 }
 
 void PresentationController::startShow(uint64_t nowMs) {
+    clampUserRectToScreen();
     const Rect target = targetRect();
     const TransitionEnds hidden = hiddenState(target);
 

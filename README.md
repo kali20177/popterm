@@ -544,7 +544,9 @@ edge or corner; it resizes the PTY live, snaps to whole character cells when
 the drag settles, and will not shrink below 20 columns × 3 rows. The size and
 position you choose last for the current run; a restart returns to
 `[window] width`/`height` and `placement`, and changing `placement` or `margin`
-re-anchors the window immediately. The whole tab strip acts as the title bar:
+re-anchors the window immediately. Summoning the popup pulls a window that was
+dragged partly off-screen fully back into the usable area, so the tab-bar
+controls stay reachable. The whole tab strip acts as the title bar:
 a left drag past 4 points moves the window, while a shorter press is still a
 tab/close/plus/gear click. Platform caveats (Wayland placement, hidden tab
 strips, the macOS resize band) live in

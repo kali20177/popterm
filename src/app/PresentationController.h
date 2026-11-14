@@ -135,6 +135,10 @@ public:
 
 private:
     Rect targetRect() const;
+    // Pull a pinned rect fully back into the usable screen. Called when a show
+    // starts, not while dragging: a live drag must follow the pointer even if
+    // it leaves the screen.
+    bool clampUserRectToScreen();
     TransitionEnds hiddenState(const Rect& target) const;
     bool hasFadeComponent() const;
     void fillVisual(PresentationFrame& out) const;
