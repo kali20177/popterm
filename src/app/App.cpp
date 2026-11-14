@@ -3200,14 +3200,14 @@ void App::Impl::renderFrame() {
     checkSdl(SDL_SetRenderDrawBlendMode(sdlRenderer_, SDL_BLENDMODE_BLEND),
              warnedBlend_, "SDL_SetRenderDrawBlendMode");
 
-    // Render-level animation styles. Wipe clips the whole scene to the
-    // revealed band; a platform without window alpha covers the scene with
-    // the theme background instead of fading the window. These are transition
-    // frames only, so a settled frame pays nothing.
+    // Render-level animation styles. Wipe reveals the scene left to right by
+    // clipping to the revealed columns; a platform without window alpha covers
+    // the scene with the theme background instead of fading the window. These
+    // are transition frames only, so a settled frame pays nothing.
     const float reveal = std::clamp(presentationFrame_.reveal, 0.0f, 1.0f);
     const bool clipped = reveal < 1.0f;
     if (clipped) {
-        SDL_Rect clip{0, 0, w, static_cast<int>(h * reveal)};
+        SDL_Rect clip{0, 0, static_cast<int>(w * reveal), h};
         checkSdl(SDL_SetRenderClipRect(sdlRenderer_, &clip), warnedClip_,
                  "SDL_SetRenderClipRect");
     }

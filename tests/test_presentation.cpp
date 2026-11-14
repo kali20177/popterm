@@ -581,7 +581,7 @@ void testScaleStyleShrinksAroundTarget() {
 
     PresentationFrame f = pc.requestShow(0, true);
     CHECK(f.mapped);
-    CHECK(f.rect == (Rect{499, 17, 922, 462}));
+    CHECK(f.rect == (Rect{528, 32, 864, 432}));
     CHECK(near(f.opacity, 0.0f));
 
     f = pc.tick(100, true);
@@ -766,7 +766,7 @@ void testScaleWithoutWindowAlphaKeepsGeometry() {
     pc.setCapabilities(PresentationCapabilities{false, true});
 
     PresentationFrame f = pc.requestShow(0, true);
-    CHECK(f.rect == (Rect{499, 17, 922, 462}));
+    CHECK(f.rect == (Rect{528, 32, 864, 432}));
     CHECK(near(f.opacity, 1.0f));
     CHECK(near(f.contentCover, 1.0f));
 

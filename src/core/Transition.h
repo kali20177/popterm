@@ -32,7 +32,7 @@ enum class AnimationStyle {
     Fade,    // alpha only, geometry fixed
     Scale,   // shrink around the target centre, plus fade
     Slide,   // slide in from the placement's edge, plus fade
-    Wipe,    // clip reveal from the top, no alpha or geometry change
+    Wipe,    // clip reveal left to right, no alpha or geometry change
 };
 
 inline const char* animationStyleName(AnimationStyle style) {
@@ -139,10 +139,12 @@ inline Rect computeTargetRect(PlacementMode mode, const Rect& screen, int w,
     return clampToScreen(r, screen, padding);
 }
 
-// Scale-in endpoint: 2% inset on each side, around the target's centre.
-inline Rect scaledRect(const Rect& target) {
-    const int dx = static_cast<int>(target.w * 0.02f);
-    const int dy = static_cast<int>(target.h * 0.02f);
+// Scale-in endpoint around the target's centre. Auto's centre placement keeps
+// the historical 2% inset; the explicit scale style uses 5% so the motion is
+// clearly readable next to a plain fade.
+inline Rect scaledRect(const Rect& target, float inset) {
+    const int dx = static_cast<int>(target.w * inset);
+    const int dy = static_cast<int>(target.h * inset);
     return Rect{target.x + dx, target.y + dy, target.w - 2 * dx,
                 target.h - 2 * dy};
 }
@@ -178,7 +180,7 @@ inline TransitionEnds computeHiddenState(PlacementMode mode, const Rect& target,
         return out;
     }
     if (style == AnimationStyle::Scale) {
-        out.rect = scaledRect(target);
+        out.rect = scaledRect(target, 0.05f);
         return out;
     }
     if (style == AnimationStyle::Slide) {
@@ -209,7 +211,7 @@ inline TransitionEnds computeHiddenState(PlacementMode mode, const Rect& target,
         case PlacementMode::Center:
         case PlacementMode::CursorScreen:
             // Slight scale-in around the centre, plus fade.
-            out.rect = scaledRect(target);
+            out.rect = scaledRect(target, 0.02f);
             break;
         case PlacementMode::DropDownTop:
             out.rect.y = screen.y - target.h - margin -

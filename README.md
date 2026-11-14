@@ -492,10 +492,10 @@ Animation knobs (`[window]`):
 `placement` chooses where the window rests; `animation` chooses how it gets
 there. `auto` keeps the historical per-placement motion, so an unchanged
 config looks the same. `fade` moves only the window alpha, `scale` shrinks in
-around the target centre, `slide` slides the content in from the placement's
-edge (centred placements come in from the top) without moving the window, and
-`wipe` reveals the content with a renderer clip, without moving or fading the
-window.
+around the target centre from 90%, `slide` slides the content in from the
+placement's edge (centred placements come in from the top) without moving the
+window, and `wipe` reveals the content left to right with a renderer clip,
+without moving or fading the window.
 
 All styles share `duration_ms` and `ease`; there are no per-style knobs and no
 separate enter/exit timing. `auto` still moves the window for edge placements;
