@@ -17,7 +17,7 @@ popterm 的目标是“单二进制 + 少量系统库”，所以依赖升级必
 
 ## 配置期强制检查
 
-版本下限不是只写在文档里：`cmake` 配置阶段会校验，缺失或过旧直接 `FATAL_ERROR`，并打印平台安装提示（macOS 用 brew，Debian/Ubuntu 用 apt 或源码构建）。修改版本时 `README.md`、本文件、`cmake/Dependencies.cmake` 与 `third_party/CMakeLists.txt` 必须同步。
+版本下限不是只写在文档里：`cmake` 配置阶段会校验，缺失或过旧直接 `FATAL_ERROR`，并打印平台安装提示（macOS 用 brew，Debian/Ubuntu 用 apt 或源码构建）。修改版本时 `docs/building.md`、本文件、`cmake/Dependencies.cmake` 与 `third_party/CMakeLists.txt` 必须同步。
 
 | 依赖 | 下限 | 检查位置 / 方式 |
 |---|---|---|
@@ -69,9 +69,9 @@ sixel 解码器，只产出 RGBA8888；SDL 侧只使用现有的 `SDL_CreateText
 
 ### SDL3 / FreeType / Xlib
 
-1. 先改 README 的最低版本与构建说明，再改代码；同步更新 `cmake/Dependencies.cmake` 的 `find_package` / `pkg_check_modules` 版本约束（配置期实际执行的是它），X11 的硬依赖检查在 `src/platform/CMakeLists.txt`。
+1. 先改本文件的版本下限和 `docs/building.md` 的安装说明，再改代码；同步更新 `cmake/Dependencies.cmake` 的 `find_package` / `pkg_check_modules` 版本约束（配置期实际执行的是它），X11 的硬依赖检查在 `src/platform/CMakeLists.txt`。
 2. 在 macOS（Homebrew）和 Linux（发行版包）各跑一次完整 ctest + 实机启动。
-3. 如果用到新的 SDL3 API，确认最低版本仍然满足；否则同步提高 README 和 CI 镜像版本。
+3. 如果用到新的 SDL3 API，确认最低版本仍然满足；否则同步提高本文件、`docs/building.md` 和 CI 镜像版本。
 
 ## 可选/未启用的平台依赖（Wayland 降级、Linux 托盘）
 
@@ -104,7 +104,7 @@ DBusMenu 信号、watcher 重启后的重新注册）。
 ## 升级检查清单
 
 - [ ] `cmake --build --preset release` 与 `cmake --build --preset asan`
-- [ ] `ctest --preset release` 与 `ctest --preset asan`（27/27，含
+- [ ] `ctest --preset release` 与 `ctest --preset asan` 全绿（含
       `popterm_shaping_tests`；有/无 HarfBuzz 两种构型都要跑）
 - [ ] `./build/popterm_bench_pty` 无失败、无残留进程
 - [ ] 实机 `--restart` 后能弹出并退出（`--quit`）

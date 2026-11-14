@@ -1,0 +1,220 @@
+# 配置 popterm
+
+带注释的完整示例在 [`examples/config.toml`](../examples/config.toml)。命令和
+终端按键见 [usage.md](usage.md)。
+
+## 配置文件从哪里读
+
+1. `--config <path>`
+2. `POPTERM_CONFIG`
+3. macOS：`~/Library/Application Support/popterm/config.toml`
+4. Linux：`$XDG_CONFIG_HOME/popterm/config.toml`，未设置则为
+   `~/.config/popterm/config.toml`
+
+写回都是原地修改：注释、键的顺序，以及界面不认识的键都会保留。`--reload` 和
+IPC 的 reload 命令会让常驻实例重新读取文件；没有文件监听。
+
+## 窗口与动画
+
+| 键 | 取值 | 含义 |
+|---|---|---|
+| `placement` | `center`、`cursor-screen`、`dropdown-top`、`bottom`、`left`、`right` | 窗口落在哪 |
+| `animate` | `true` / `false` | 总开关；`false` 时忽略风格 |
+| `animation` | `auto`、`fade`、`scale`、`slide`、`wipe`、`crt` | 怎么出现（默认 `auto`） |
+| `duration_ms` | int | 0 表示瞬间 |
+| `ease` | `linear`、`outcubic`、`outquint`、`inoutcubic`、`outback` | 缓动曲线 |
+| `margin` | int | 距屏幕边缘的距离（下拉用） |
+| `opacity` | 0..1 | 窗口透明度；设置面板的滑块只覆盖 0.30..1.00 |
+
+`placement` 决定窗口停在哪，`animation` 决定它怎么到那儿。`auto` 保持历来的
+按落点动作，所以不改配置的话观感与从前一致。
+
+- `fade` 只改窗口透明度。
+- `scale` 以目标中心为锚从 90% 放大进来，同时淡入。
+- `slide` 把内容从落点对应的边缘移入，居中落点从上方进；窗口本身不动。
+- `wipe` 从左往右揭示整窗，未揭示的部分是透明的，露出桌面。
+- `crt` 在动画期间显示一张假画面而不是终端：从窗口中央的一条扫描线长到满高，
+  被横向撕开，最后由白闪过曝溶解成真实画面。整个窗口（含设置面板）都盖在假
+  画面下面，直到白闪散去。被扭曲的是合成出来的图，所以不需要离屏纹理或着色器。
+  它也是唯一不等待 shell 首次输出就出现的风格，因为那张假画面正是用来盖住这段
+  等待的。
+
+所有风格共用 `duration_ms` 和 `ease`，没有按风格拆分的参数，也没有独立的入场和
+退场时长。
+
+`auto` 对边缘落点仍然移动窗口。AppKit 会把部分越界的窗口拉回屏幕内，所以 macOS
+上这套旧动作看起来就是淡入。`slide` 的内容偏移和 `wipe` 的裁剪都在渲染层完成。
+`wipe` 需要透明窗口（macOS 自带，Linux 取决于合成器）；没有透明时未揭示的部分
+是黑的。`crt` 同样清成透明，所以撑开中的扫描线上下是桌面，不支持透明时那部分是
+黑色。
+
+拿不到逐窗口透明度时，`auto`、`fade`、`scale`、`slide` 的淡入会退化成用主题
+背景色盖住内容，窗口矩形直接整块出现。启动日志会记下当前风格和两项窗口能力。
+
+新增一种落点要改两处：`src/core/Transition.h` 里的枚举值，以及目标和隐藏状态
+的 switch。`src/app/PresentationController.cpp` 的状态机和 SDL 适配层不用动。
+
+## 其他键
+
+| 键 | 取值 | 含义 |
+|---|---|---|
+| `[app] hide_on_focus_loss` | `true` / `false` | 别的窗口拿到焦点时隐藏（默认 `false`） |
+| `[app] hide_delay_ms` | 0..10000 | 隐藏前的宽限期（0 表示立即） |
+| `[app] prewarm` | `true` / `false` | 启动时就拉起 shell，让第一次唤出更快（默认 `true`）；`false` 把这份开销推到第一次唤出 |
+| `[app] language` | `auto` / `zh` / `en` | 设置面板语言；`zh-CN`、`zh_CN`、`Chinese`、`en-US` 这类区域写法也接受并存成规范形式，`auto` 跟随系统 |
+| `[app] quit_on_shell_exit` | `true` / `false` | `true` 时 shell 退出就退出整个程序；`false`（默认）只收起窗口，保留热键和常驻进程 |
+| `[app] config_version` | int | 迁移时写入的版本号，不要手改 |
+| `[window] always_on_top` | `true` / `false` | 让窗口压在其他应用上面（默认 `false`；被唤出时仍会到前台） |
+| `[window] width`、`height` | int | 初始窗口大小，单位 pt；首次绘制时网格会重新吸附 |
+| `[window] screen_padding` | int | 窗口四周保留多少可用屏幕空间 |
+| `[window] corner_radius` | 0..64 | 圆角（macOS；需要透明窗口） |
+| `[window] shadow` | `true` / `false` | 投影（macOS） |
+| `[term] shell` | 命令或 `""` | 要拉起的 shell；空则用 `$SHELL` |
+| `[term] scrollback_bytes` | int | 历史预算，默认 8 MiB；0 关闭滚动历史 |
+| `[term] cursor_style` | `block` / `underline` / `bar` | 默认光标；应用发的 DECSCUSR 优先 |
+| `[term] cursor_blink` | `true` / `false` | 光标闪烁 |
+| `[term] bell` | `visual` / `audible` / `off` | BEL 怎么处理 |
+| `[misc] padding` | 0..10000 | 终端网格四周的内边距，单位 pt（默认 8） |
+| `[keys] hotkey` | 组合键 | 全局显隐热键（默认 `super+grave`） |
+| `[keys] scroll_up`、`scroll_down`、`page_up`、`page_down`、`scroll_top`、`scroll_bottom`、`copy`、`paste`、`search`、`settings`、`new_tab`、`close_tab`、`next_tab`、`prev_tab` | 组合键或 `""` | 终端快捷键（空即关闭） |
+| `[tabs] show` | `true` / `false` | 显示 tab 条（右端就是设置齿轮） |
+| `[tabs] height` | 0..200 | 条带高度，单位 pt；0 表示按字体行高 |
+| `[rail] show` | `true` / `false` | 滚动条旁的命令标记条，配合 OSC 133 shell 集成；固定行距的阶梯，失败命令标红 |
+| `[font] path` | 文件路径 | 显式指定字体文件；字体不在标准目录里，或要让 Nerd Font 当主字体时才需要 |
+| `[font] size`、`line_height` | int、float | 字号与行距 |
+| `[theme] name` | 预设 slug | 基础主题，带完整 16 色板（默认 `catppuccin-mocha`） |
+| `[theme] file` | 文件路径 | 加载外部主题（Alacritty、Windows Terminal JSON、iTerm2） |
+| `[theme] background`、`foreground`、`cursor`、`selection` | `#rrggbb` / `#rrggbbaa` | 基础颜色；覆盖预设，alpha 被忽略 |
+| `[theme] palette` | 16 个颜色 | ANSI 色板覆盖；第 16 个之后的条目会被忽略 |
+| `[colors.*]` | Alacritty 块 | `[colors.primary]`、`[colors.normal]`、`[colors.bright]`、`[colors.cursor]`、`[colors.selection]` |
+
+## 主题
+
+`[theme] name` 从内置配色里选一套，同时带上完整的 16 色 ANSI 色板：
+
+`catppuccin-mocha`、`catppuccin-latte`、`nord`、`solarized-dark`、
+`gruvbox-dark`、`tokyo-night`。
+
+显式写的 `background`/`foreground`/`cursor`/`selection`/`palette` 和 Alacritty
+的 `[colors.*]` 块会覆盖预设，不管它们出现在文件的哪个位置：粘进来的一段颜色块
+就是一次手动覆盖。选中 `theme.name` 或 `theme.file` 时，设置面板还会把前 16 个
+色板颜色写回文件，这样切换预设不会被更早导入的色板在下次加载时覆盖。基础主题
+变化时，四个基础颜色遵循同样的规则，所以选「自定义」会保留屏幕上当前的颜色，
+而不是弹回默认预设。在面板里选一个预设还会清掉 `theme.file`。
+
+优先级是 `theme.name`，然后 `theme.file`，最后是显式写的 `[theme]` 和
+`[colors.*]`。加载失败的文件从不被当作生效：`theme.file` 保持为空，预设或默认
+主题继续用。
+
+`theme.palette` 可以分行写：
+
+```toml
+[theme]
+palette = [
+  "#45475a",
+  "#f38ba8",  # 注释没问题
+  # ...
+]
+```
+
+写坏的键会被跳过并记日志，文件其余部分照常生效。可编辑的色板就是 16 个 ANSI
+颜色：第 16 个之后的条目会记一条警告后忽略，不保存，也不会塞进 256 色的解析槽。
+
+### 直接粘贴 Alacritty 主题
+
+`alacritty-theme` 收藏里的颜色块可以原样使用：
+
+```toml
+[colors.primary]
+background = "#1e1e2e"
+foreground = "#cdd6f4"
+
+[colors.normal]
+black = "#45475a"
+red = "#f38ba8"
+# ... green/yellow/blue/magenta/cyan/white
+
+[colors.bright]
+black = "#585b70"
+# ...
+
+[colors.cursor]
+cursor = "#f5e0dc"     # "text" 也接受，会被忽略
+
+[colors.selection]
+background = "#585b70"
+```
+
+### 外部主题文件
+
+`[theme] file = "~/themes/nord.toml"` 可以加载 Alacritty TOML、Windows Terminal
+的配色 JSON，或 iTerm2 的 `.itermcolors`。相对路径按配置文件所在目录解析，
+`~` 和 `~user` 会展开。格式先按文件扩展名判断（目录名里的点不算），再按内容
+判断；UTF-8 BOM 会被忽略。Windows Terminal 文件至少要有一套配色；如果是完整
+的 `settings.json`、`"schemes"` 下有好几套，就指定一套：
+
+```sh
+popterm --import-theme settings.json --scheme "One Half Dark"
+```
+
+一个颜色都认不出来的文件会被拒绝，而不是悄悄换掉当前主题。
+
+### 导入到配置里
+
+```sh
+popterm --import-theme ~/Downloads/Nord.itermcolors
+popterm --import-theme ~/Downloads/tokyo-night.json
+popterm --import-theme ~/Downloads/settings.json --scheme "One Half Dark"
+```
+
+导入会原地修改 `[theme]`，保留注释、行内注释、CRLF 换行和不认识的键。没有常驻
+实例时导入也照样成功。如果有实例在监听，随后的 reload 走与 `--reload` 相同的
+`hello` 握手，所以说法不同的守护进程会被连协议版本一起报出来，需要用
+`popterm --restart` 重启，而不是给它发一条它可能读错的命令。协议 2 起，握手还会
+带上常驻实例实际加载的配置文件。当它与刚被修改的文件不一致时，导入会跳过这次
+无意义的 reload，报出两个路径，并建议
+`popterm --restart --config <patched-file>`，或者去改常驻实例用的那份文件。
+协议 2 之前的守护进程报不出自己的配置文件，必须重启一次。
+`--import-theme` 后面没有非空路径算用法错误（退出码 2）。
+
+## 字体
+
+没有 `[font] path` 时，程序按顺序探测下面的路径，用第一个存在的：
+
+| 平台 | 主字体候选 | 回退（按字形查找） |
+|---|---|---|
+| macOS | `/System/Library/Fonts/Menlo.ttc`、`SFNSMono.ttf`、`Supplemental/Andale Mono.ttf` | Hiragino Sans GB、Arial Unicode、Apple Symbols、Apple Color Emoji |
+| Linux | `/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf`、`.../liberation/LiberationMono-Regular.ttf`、`.../noto/NotoSansMono-Regular.ttf` | Noto Sans CJK（三种布局）、DejaVu Sans、Noto Color Emoji、Symbola |
+
+这份列表是按路径写死的，不走 fontconfig。发行版把字体装在别处（Fedora 的
+`dejavu-sans-mono-fonts`、Arch、NixOS）时，需要写 `[font] path`。启动日志会
+打印最终解析到的字面，例如：
+
+```
+font: Menlo-Regular at 14px -> cell 8x18, ascent 13.0 (raster 1.00x, 16 faces, 4 bold, 2 italic)
+```
+
+粗体和斜体优先用家族自带的字面：`.ttc` 里的集合字体，或主字体旁边的同族文件
+（`DejaVuSansMono-Bold.ttf`、`LiberationMono-Bold.ttf`、`Arial Narrow Bold.ttf`）。
+只有家族没有对应字面时才做合成加粗（1px 横向重描），多数 CJK 回退字体属于这种
+情况。
+
+### Nerd Fonts
+
+Nerd Font 的图标放在 Unicode 私有区，只有打过补丁的字体才有。`~/Library/Fonts`
+和 `/Library/Fonts`（Linux 上是 `/usr/share/fonts`、`/usr/local/share/fonts`、
+`~/.local/share/fonts`）下的 Nerd Font **Mono** 文件会被自动发现，并插到回退链
+最前面，所以 `lsd`/`eza` 图标、Powerline 分隔符、devicons、Font Awesome 和
+Material Design 图标不用配置就能显示。
+
+把 `[font] path` 指向 Nerd Font 可以用它当主字体，度量也来自它：
+
+```toml
+[font]
+path = "/Users/you/Library/Fonts/JetBrainsMonoNerdFontMono-Regular.ttf"
+size = 16
+```
+
+Mono 变体把每个图标都放在一格之内。等宽的「Propo」变体也能用，但宽图标会被缩到
+一格。用 Nerd Font 当主字体时，CJK 和彩色 emoji 回退照常工作。字形允许少量溢出
+（Powerline 分隔符比格子宽 1px、高几个像素），这样拼接出来的状态栏没有缝隙。

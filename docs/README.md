@@ -1,19 +1,23 @@
-# popterm documentation
+# popterm 文档
 
-| document | kind | owns |
+| 文档 | 类别 | 写什么 |
 |---|---|---|
-| [performance.md](performance.md) | reference | cold start, wake-up latency, PTY spawn and teardown, memory, terminal comparisons |
-| [limitations.md](limitations.md) | reference | unimplemented behaviour, platform caveats, paths not verified end-to-end |
-| [dependencies.md](dependencies.md) | reference and runbook | version floors, configure-time checks, upgrade checklist |
-| [upgrade-strategy.md](upgrade-strategy.md) | normative | app, config, theme, IPC and dependency upgrade rules |
-| [命令标记条-规格.md](命令标记条-规格.md) | spec | OSC 133 command marker rail: semantics, geometry, interaction, three-PR rollout |
-| [窗口缩放与层级-规格.md](窗口缩放与层级-规格.md) | spec | resizable / movable / non-topmost window: stacking, native resize, grid snap, tab-bar drag, platform limits |
-| [窗口动画-规格.md](窗口动画-规格.md) | spec | show/hide animation styles: fade, scale, slide, wipe, crt, capability probes and platform degradation |
-| [architecture-refactor.md](architecture-refactor.md) | historical | the 2026 refactor record, invariants and verification |
-| [跨平台弹出式终端-设计方案.md](跨平台弹出式终端-设计方案.md) | historical design | architecture baseline, trade-offs and interface sketches |
+| [usage.md](usage.md) | 参考 | 命令、按键、设置面板、Wayland 降级、shell 集成 |
+| [configuration.md](configuration.md) | 参考 | 全部配置键、动画风格、主题、字体 |
+| [building.md](building.md) | 操作手册 | 依赖的实际用法、preset、模块与源码布局 |
+| [packaging.md](packaging.md) | 操作手册 | dmg 与 deb 打包、apt 草图、自动更新 |
+| [performance.md](performance.md) | 参考 | 冷启动、唤醒延迟、PTY 创建与回收、内存、与其他终端的对比 |
+| [limitations.md](limitations.md) | 参考 | 未实现的行为、平台限制、没做端到端验证的路径 |
+| [dependencies.md](dependencies.md) | 参考兼操作手册 | 版本下限、配置期检查、升级清单 |
+| [upgrade-strategy.md](upgrade-strategy.md) | 规范性 | 应用、配置、主题、IPC 与依赖的升级规则 |
+| [命令标记条-规格.md](命令标记条-规格.md) | 规格 | OSC 133 命令标记条的语义、几何、交互与三段式上线 |
+| [窗口缩放与层级-规格.md](窗口缩放与层级-规格.md) | 规格 | 可缩放、可移动、非置顶窗口：层级、原生缩放、整格吸附、tab 栏拖动、平台限制 |
+| [窗口动画-规格.md](窗口动画-规格.md) | 规格 | 登场与退场动画风格：auto、fade、scale、slide、wipe、crt；能力探测与平台降级 |
+| [architecture-refactor.md](architecture-refactor.md) | 历史 | 2026 年那次重构的记录、不变式与验证 |
+| [跨平台弹出式终端-设计方案.md](跨平台弹出式终端-设计方案.md) | 历史设计 | 架构基线、取舍与接口草图 |
 
-Agent instructions live in [AGENTS.md](../AGENTS.md).
+给 agent 的说明在 [AGENTS.md](../AGENTS.md)。根 [README](../README.md) 只做入口，
+其余内容都从这里进去。
 
-Build, usage, configuration and packaging commands live in the root
-[README](../README.md). Measured numbers live only in `performance.md`; the
-authoritative version floors and upgrade checks live in `dependencies.md`.
+实测数字只写在 `performance.md`；版本下限和升级检查只写在 `dependencies.md`；
+已知缺口只写在 `limitations.md`。

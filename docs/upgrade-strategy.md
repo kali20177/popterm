@@ -28,8 +28,8 @@
   签名。`POPTERM_NOTARY_PROFILE` 设置后才提交 `notarytool`、staple 并
   `spctl --assess`。`packaging/linux/build-deb.sh` 生成
   `dist/popterm_<version>_<arch>.deb`，包含 `/usr/bin/popterm`、desktop 文件、
-  systemd user unit 和文档。完整命令、环境变量与 apt 仓库草图见 README 的
-  “Packaging / 打包”。
+  systemd user unit 和文档。完整命令、环境变量与 apt 仓库草图见
+  `docs/packaging.md`。
 - **Sparkle（可选，未集成）**：接入需要 HTTPS
   appcast、Info.plist 的 `SUFeedURL` / `SUPublicEDKey`、Developer ID 签名 +
   公证的发布包，以及 EdDSA 签名的更新包；未签名或 ad-hoc 开发构建不得指向
@@ -147,7 +147,7 @@ tools/bench-startup.sh --warmup 1 --runs 10 --binary build/popterm.app
 | P0（已完成） | 版本号单一来源；依赖清单 | `--version`、Info.plist、CMake 一致；`docs/dependencies.md` 存在 |
 | P1a（已完成） | IPC `hello` 握手（protocol 2，携带配置路径） | 旧 daemon 只回 `ok` 或 protocol 1 时 `--show/--toggle/--settings/--reload` 提示 `--restart`；`quit/hide` 不受影响；`--import-theme` 的 reload 走同一门控，且 daemon 配置路径不同时只报告两个路径、不发送 `reload` |
 | P1b（已完成） | `[app] config_version` + 迁移链 | 无版本号/旧版本配置先备份 `config.toml.bak` 再迁移到 v1，并把 `config_version` 写回原文件（下一次不再备份）；新版本文件只警告并尽力加载；无法解析的版本值保留 warning、按当前版本处理且不备份；弃用键每次加载警告一次 |
-| P2a（已完成） | 打包脚本：macOS `.dmg`（ad-hoc/Developer ID 签名，可选公证）；Linux `.deb` + desktop 文件 + systemd user unit | `packaging/macos/package.sh`、`packaging/linux/build-deb.sh` 存在且 `bash -n` 通过；本机可用 ad-hoc 签名产出 dmg 并通过 `hdiutil verify`；README “Packaging / 打包” 有完整命令 |
+| P2a（已完成） | 打包脚本：macOS `.dmg`（ad-hoc/Developer ID 签名，可选公证）；Linux `.deb` + desktop 文件 + systemd user unit | `packaging/macos/package.sh`、`packaging/linux/build-deb.sh` 存在且 `bash -n` 通过；本机可用 ad-hoc 签名产出 dmg 并通过 `hdiutil verify`；`docs/packaging.md` 有完整命令 |
 | P2b（需要发布凭据/基础设施） | Developer ID 签名 + 公证；apt 仓库（reprepro/aptly） | 用真实 Developer ID 和 notarytool profile 产出通过 `spctl --assess` 的 dmg；apt 仓库可被 `apt install` |
 | P2c（可选，暂缓） | Sparkle 自动更新 | 有签名 appcast 与 `SUPublicEDKey`，更新包经 EdDSA 签名；未签名开发构建不自动更新 |
 | P2d（未开始） | CI 矩阵 | 三平台构建通过 |

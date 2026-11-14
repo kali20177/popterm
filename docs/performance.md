@@ -1,117 +1,106 @@
-# Performance
+# 性能
 
-This document owns the measured numbers: cold start, wake-up latency, PTY
-spawn and teardown, memory, and comparisons with other terminals. Build and
-usage instructions live in the [README](../README.md); the stage-by-stage
-startup baseline is below.
+这份文档只管实测数字：冷启动、唤醒延迟、PTY 创建与回收、内存，以及与其他终端的
+对比。命令见 [usage.md](usage.md)；逐阶段的启动基线如下。
 
-## Latency summary
+## 延迟概览
 
-| metric | value |
+| 指标 | 数值 |
 |---|---|
-| wake-up to first frame | ~12-23 ms |
-| show to fully visible | ~235-245 ms, including the 220 ms animation |
-| settings open (`--settings` or the gear) | ~55-60 ms extra for the ImGui context and font atlas (including the CJK merge), paid on every open because the context is destroyed on close |
-| cold start, default config | see Baseline below |
+| 唤醒到首帧 | 约 12-23ms |
+| 唤出到完全可见 | 约 235-245ms，其中动画按 `examples/config.toml` 的 220ms |
+| 打开设置（`--settings` 或齿轮） | 约 55-60ms，用于建 ImGui 上下文和字体图集（含 CJK 合并）；每次打开都付，因为关闭时上下文被销毁 |
+| 冷启动，默认配置 | 见下面的基线 |
 
-## Memory and binary footprint
+## 内存与二进制体积
 
-| metric | value |
+| 指标 | 数值 |
 |---|---|
-| binary | ~1.4 MB (SDL3 and FreeType are dynamic; ImGui is statically linked) |
-| physical footprint | ~23 MB idle before the settings panel is ever opened; ~27 MB with a full 8 MB scrollback and fallback fonts. The panel adds its ~25 MB ImGui CJK atlas while open and releases it on close |
-| threads | 3 (main, I/O, child reaper) |
+| 二进制 | 约 1.4MB（SDL3 和 FreeType 是动态库；ImGui 静态链接） |
+| 物理占用 | 从未打开设置面板时约 23MB；带满 8MB 滚动历史和回退字体约 27MB。面板打开期间额外占用约 25MB 的 ImGui CJK 图集，关闭即释放 |
+| 线程 | 3 个（主线程、I/O、子进程回收） |
 
-The memory figures come from Activity Monitor on the same Release build. They
-move with the installed fallback fonts and with `scrollback_bytes`.
+内存数字取自同一份 Release 构建的「活动监视器」。它会随安装的回退字体和
+`scrollback_bytes` 变化。
 
-## Cold start benchmark
+## 冷启动基准
 
-`tools/bench-startup.sh` is the repeatable cold-start check. It launches the
-app with `POPTERM_BENCH=1`, waits for the first frame and the shell prompt,
-quits through the normal `--quit` IPC command, and prints min / median / max
-per `bench:` stage. Each run uses its own `TMPDIR` (and `XDG_RUNTIME_DIR` on
-Linux) and a copied config, so it never talks to a real popterm instance and
-leaves no process or temporary directory behind.
+`tools/bench-startup.sh` 是可重复的冷启动检查。它用 `POPTERM_BENCH=1` 启动应用，
+等首帧和 shell 提示符，通过正常的 `--quit` IPC 命令退出，然后打印每个 `bench:`
+阶段的 min / median / max。每次运行用自己的 `TMPDIR`（Linux 上还有
+`XDG_RUNTIME_DIR`）和一份复制出来的配置，所以不会碰到真实的 popterm 实例，也不
+留下进程或临时目录。
 
 ```bash
-# Default: 5 measured runs, build/popterm.app on macOS, examples/config.toml
+# 默认：测 5 次，macOS 上用 build/popterm.app 和 examples/config.toml
 tools/bench-startup.sh
 
-# CI / regression style: discard the cold first run, then measure
+# CI / 回归用法：丢掉冷启动的第一次，再测量
 tools/bench-startup.sh --warmup 1 --runs 10
 
-# Fail the run when the median process-to-first-frame exceeds 200 ms
+# 中位 process-to-first-frame 超过 200ms 就让本次运行失败
 tools/bench-startup.sh --warmup 1 --runs 5 --budget-ms 200
 
-# App-init-bound floor: same config, but shell = "/bin/sh" (no user rc)
+# 应用初始化下限：同样的配置，但 shell = "/bin/sh"（不加载用户 rc）
 tools/bench-startup.sh --fast-prompt --warmup 1 --runs 5
 
-# A specific build and config
+# 指定构建和配置
 tools/bench-startup.sh --binary build-asan/popterm.app --runs 5 \
     --config /tmp/fixed-config.toml
 
-# Keep the per-run stderr logs for inspection
+# 保留每次运行的 stderr 日志以便排查
 tools/bench-startup.sh --keep-logs /tmp/popterm-bench-logs
 ```
 
-`--runs`, `--binary` and `--budget-ms` are the main options; `--help` lists
-the rest. Without `--budget-ms` there is no pass/fail threshold: the script
-exits non-zero only if a measured run never logs a first frame. With
-`--budget-ms <n>` it compares the median `process -> first frame` (falling
-back to `first frame` on binaries that do not log the process-entry value)
-and exits 1 with a `bench-startup: budget exceeded` line when it is over.
-It is not a ctest target: timing on shared/CI machines is too noisy and would
-be flaky.
+`--runs`、`--binary` 和 `--budget-ms` 是主要参数，`--help` 列出其余。不给
+`--budget-ms` 就没有通过/失败阈值：只有某次被测运行始终没打出首帧时脚本才返回
+非零。给了 `--budget-ms <n>` 时，它比对中位 `process -> first frame`（不打进程
+入口值的二进制退回用 `first frame`），超标就退出码 1 并打印
+`bench-startup: budget exceeded`。它不是 ctest 目标：共享机器和 CI 上计时噪声太
+大，必然不稳。
 
-## Stage meanings
+## 各阶段含义
 
-| stage | what it covers |
+| 阶段 | 覆盖什么 |
 |---|---|
-| `process -> run` | top of `main()` to the entry of `App::run()`: argument parsing and child-reaper startup. Logged together with the first frame |
-| `config.load` | locate and parse `config.toml` (defaults on error) |
-| `config.paths` | canonicalise and advertise the loaded config path for the IPC hello. Runs **after** the prewarm spawn and before `listen()` |
-| `config.lang` | resolve the UI language (macOS `CFLocale`/`CFPreferences`). Runs **after** the prewarm spawn and before any rendering |
-| `config.keys` | parse the `[keys]` bindings. Runs **after** the prewarm spawn and before the event loop |
-| `pty` | single-instance probe plus spawning the shell on its PTY. The probe deliberately stays before the spawn |
-| `spawn at` | absolute time from `App::run()` to the shell-spawn call |
-| `sdl-init` | `SDL_Init(SDL_INIT_VIDEO \| SDL_INIT_EVENTS)`; on macOS this creates `NSApplication` and the Cocoa video driver |
-| `window+gfx` | hidden borderless window, always-on-top, text input, `SDL_CreateRenderer`, vsync, pixel density |
-| `font+atlas` | font discovery, FreeType face, glyph atlas, renderer init |
-| `engine` | grid geometry, logical presentation size, resize the prewarmed tab to the real grid |
-| `ipc+hotkey` | platform layer, window controller/chrome, global hotkey, single-instance socket. The tray is **not** in this stage |
-| `tray setup` | `NSStatusItem` + menu construction; now after the first presented frame (or the first idle turn on a hidden start) |
-| `shell prompt` | first byte from the prewarmed shell, timestamped when the loop's I/O pump sees it |
-| `process -> first frame` | top of `main()` to a completed `SDL_RenderPresent` |
-| `first frame` | `App::run()` start to a completed `SDL_RenderPresent`, including any wait for the shell prompt |
-| `show -> first frame` | from the initial show request. At startup this includes the prompt wait; for a wake-up with a warm prompt it is the real show latency |
-| `show -> fully visible` | from the show request until the show animation settles (default 220 ms animation) |
+| `process -> run` | `main()` 顶部到 `App::run()` 入口：参数解析和子进程回收器启动。与首帧一起打日志 |
+| `config.load` | 定位并解析 `config.toml`（出错则用默认值） |
+| `config.paths` | 规范化为 IPC hello 公布配置路径。在 prewarm 拉起**之后**、`listen()` 之前执行 |
+| `config.lang` | 解析界面语言（macOS 的 `CFLocale`/`CFPreferences`）。在 prewarm 之后、任何渲染之前执行 |
+| `config.keys` | 解析 `[keys]` 绑定。在 prewarm 之后、进入事件循环之前执行 |
+| `pty` | 单实例探测，以及在 PTY 上拉起 shell。探测有意保持在拉起之前 |
+| `spawn at` | 从 `App::run()` 到调用拉起 shell 的绝对时间 |
+| `sdl-init` | `SDL_Init(SDL_INIT_VIDEO \| SDL_INIT_EVENTS)`；macOS 上这一步会建 `NSApplication` 和 Cocoa 视频驱动 |
+| `window+gfx` | 隐藏的无边框窗口（只有配置了才置顶）、文本输入、`SDL_CreateRenderer`、vsync、像素密度 |
+| `font+atlas` | 字体发现、FreeType 字面、字形图集、渲染器初始化 |
+| `engine` | 网格几何、逻辑呈现尺寸、把 prewarm 的 tab 调到真实网格 |
+| `ipc+hotkey` | 平台层、窗口控制器与窗口装饰、全局热键、单实例 socket。托盘**不在**这个阶段 |
+| `tray setup` | `NSStatusItem` 加菜单构建；现在放在首帧呈现之后（隐藏启动时放在第一个空闲回合） |
+| `shell prompt` | prewarmed shell 输出的第一个字节，在事件循环的 I/O 泵看到时打时间戳 |
+| `process -> first frame` | `main()` 顶部到一次完成的 `SDL_RenderPresent` |
+| `first frame` | `App::run()` 开始到一次完成的 `SDL_RenderPresent`，含等待 shell 提示符的时间 |
+| `show -> first frame` | 从最初的 show 请求算起。启动时含等待提示符；提示符已经就绪的唤醒场景下，这就是真实的唤出延迟 |
+| `show -> fully visible` | 从 show 请求到登场动画结束（示例配置 220ms，内置默认 180ms） |
 
-The stage timestamps start at `App::run()`. `process -> run` and
-`process -> first frame` start at the top of `main()` instead, so they also
-include argument parsing and the child-reaper startup; the difference between
-the two first-frame values is typically 0.1-0.2 ms. The dynamic loader and
-code-signature validation before `main()` are outside both measurements, so
-wall-clock launch time is still a few milliseconds more than
-`process -> first frame` on a cold launch.
+阶段时间戳从 `App::run()` 起算。`process -> run` 和 `process -> first frame` 例外，
+它们从 `main()` 顶部起算，所以还包括参数解析和子进程回收器启动；两个首帧值通常
+相差 0.1-0.2ms。`main()` 之前的动态加载和代码签名校验都不在这两个测量里，所以冷
+启动的实际墙钟时间比 `process -> first frame` 还要多几毫秒。
 
-`config.paths`, `config.lang` and `config.keys` are not needed to start the
-shell, so they execute after the prewarm `newSession()` call. Their values are
-still measured individually; only their position in the sequence changed.
-`pty` therefore covers the single-instance probe plus the spawn itself.
+`config.paths`、`config.lang` 和 `config.keys` 对启动 shell 不是必需的，所以它们
+在 prewarm 的 `newSession()` 之后执行。各自的数值仍然单独测量，只是顺序变了。
+因此 `pty` 现在覆盖单实例探测加上拉起本身。
 
-## Baseline
+## 基线
 
-Measured on Darwin 27.2.0 arm64 (Apple Silicon), AppleClang C++23, CMake
-Release (`-O3`), SDL3/FreeType from Homebrew, ad-hoc signed `.app`. 6 runs
-(1 warmup discarded, 5 measured), warm page cache, default
-`examples/config.toml` (`zsh`, `prewarm = true`). This host is a development
-machine, not a benchmark rig: treat the numbers as a regression baseline for
-this machine and expect different absolute values on other hardware/OS builds.
-Run-to-run spread is roughly ±2-4 ms. Font discovery depends on the installed
-fonts; for cross-machine comparisons pin `[font] path` in the benchmark config.
+测于 Darwin 27.2.0 arm64（Apple Silicon）、AppleClang C++23、CMake Release
+（`-O3`）、Homebrew 的 SDL3/FreeType、ad-hoc 签名的 `.app`。6 次运行（丢弃 1 次
+预热，测 5 次），页面缓存已热，默认 `examples/config.toml`（`zsh`、
+`prewarm = true`）。这台机器是开发机不是测试台：把这些数字当作本机的回归基线，
+在其他硬件或系统构建上绝对数值会不同。跑与跑之间的波动大约 ±2-4ms。字体发现
+取决于装了什么字体；要跨机器比较，就在基准配置里固定 `[font] path`。
 
-| stage | min (ms) | median (ms) | max (ms) |
+| 阶段 | min (ms) | median (ms) | max (ms) |
 |---|---:|---:|---:|
 | process -> run | 0.1 | 0.1 | 0.2 |
 | config.load | 0.8 | 0.8 | 0.9 |
@@ -119,48 +108,44 @@ fonts; for cross-machine comparisons pin `[font] path` in the benchmark config.
 | config.lang | 2.8 | 2.9 | 3.0 |
 | config.keys | 0.0 | 0.0 | 0.0 |
 | pty | 9.6 | 9.6 | 9.7 |
-| spawn at (absolute) | 0.8 | 0.8 | 0.9 |
+| spawn at (绝对值) | 0.8 | 0.8 | 0.9 |
 | sdl-init | 55.9 | 56.7 | 58.5 |
 | window+gfx | 19.4 | 19.8 | 20.9 |
 | font+atlas | 2.1 | 2.1 | 2.3 |
 | engine | 0.1 | 0.1 | 0.1 |
 | ipc+hotkey | 0.8 | 0.8 | 0.8 |
-| tray setup (after first frame) | 8.0 | 8.2 | 8.3 |
+| tray setup（首帧之后） | 8.0 | 8.2 | 8.3 |
 | shell prompt | 160.2 | 160.9 | 163.3 |
 | **process -> first frame** | **164.2** | **165.1** | **167.5** |
 | first frame (App::run) | 164.1 | 165.0 | 167.3 |
 | show -> first frame | 71.3 | 72.4 | 72.6 |
 | show -> fully visible | 291.0 | 296.2 | 305.0 |
 
-Run 1 of a fresh process is usually the same as later runs once the binary's
-pages are cached. **A rebuild changes that**: the first launch after linking
-pays code-signature/page-cache costs (`SDL_Init` alone was ~446 ms in an
-earlier run), so benchmark with `--warmup 1` after a rebuild.
+新进程的第 1 次运行，在二进制页面已经缓存之后通常和后面几次一样。**重新编译会
+打破这一点**：链接后的第一次启动要付代码签名和页面缓存的钱（早前一次运行里
+`SDL_Init` 单独就花了约 446ms），所以重新构建后用 `--warmup 1` 再测。
 
-The app's own init path is ~94 ms: `SDL_Init` ~57 ms, window/renderer
-~20 ms, PTY spawn ~10 ms, config ~4 ms, font atlas ~2 ms, engine and IPC
-~1 ms. The first frame then waits for the prewarmed shell to emit its prompt:
-on this host zsh takes ~161 ms. Different prompt frameworks move the first
-frame, not popterm.
+应用自己的初始化约 94ms：`SDL_Init` 约 57ms、窗口与渲染器约 20ms、PTY 拉起约
+10ms、配置约 4ms、字体图集约 2ms、引擎和 IPC 约 1ms。之后首帧要等 prewarmed
+shell 吐出提示符：这台机器上 zsh 要约 161ms。换提示符框架改变的是首帧，不是
+popterm。
 
-### Profiles: default is shell-rc-bound, fast prompt is init-bound
+### 两种配置：默认受 shell rc 制约，快速提示符受初始化制约
 
-The default profile uses `examples/config.toml` (`shell = "/bin/zsh"`), so
-~161 ms of the ~165 ms first frame is the user's zsh + `.zshrc` + prompt
-setup. That number is **shell-rc-bound**; it says little about popterm.
+默认配置用 `examples/config.toml`（`shell = "/bin/zsh"`），所以约 165ms 首帧里有
+约 161ms 是用户的 zsh、`.zshrc` 和提示符设置。这个数字**受 shell rc 制约**，说明
+不了 popterm 本身。
 
-`--fast-prompt` copies the config and replaces its `[term] shell` with
-`/bin/sh`, which starts without user rc files:
+`--fast-prompt` 会复制配置并把 `[term] shell` 换成 `/bin/sh`，它不加载用户 rc：
 
 ```bash
 tools/bench-startup.sh --fast-prompt --warmup 1 --runs 5
 ```
 
-That is the **app-init-bound floor** for the same binary: ~107.3 ms median
-first frame (`process -> first frame` ~107.4 ms), with the shell prompt at
-~102.8 ms. The ~58 ms difference from the default profile is shell
-configuration, not popterm. A fake shell that prints immediately and sleeps
-gives the hard floor without any shell startup at all:
+这是同一个二进制的**应用初始化下限**：首帧中位约 107.3ms（`process -> first
+frame` 约 107.4ms），shell 提示符约 102.8ms。与默认配置约 58ms 的差距是 shell
+配置，不是 popterm。用一个立刻打印然后挂起的假 shell，可以量到完全不含 shell
+启动的硬下限：
 
 ```bash
 printf '#!/bin/sh\nprintf "ready\\n"\nsleep 30\n' > /tmp/fastshell.sh
@@ -170,151 +155,128 @@ sed 's|shell = "/bin/zsh"|shell = "/tmp/fastshell.sh"|' \
 tools/bench-startup.sh --config /tmp/instant-prompt.toml --warmup 1 --runs 5
 ```
 
-With an immediate prompt the floor is **~106.8 ms median (104.6-108.5 ms)**:
-~94 ms of init plus ~13 ms from the show request to the first present. The
-remaining init is almost entirely SDL3/Cocoa (`SDL_Init` ~57 ms,
-window+renderer ~20 ms); terminal-specific work (PTY ~10 ms, font atlas
-~2 ms, engine 0.1 ms) is ~12 ms.
+提示符立刻可用时，下限是**中位约 106.8ms（104.6-108.5ms）**：约 94ms 初始化，加
+约 13ms 从 show 请求到第一次 present。剩下的初始化几乎全是 SDL3/Cocoa
+（`SDL_Init` 约 57ms，窗口与渲染器约 20ms）；终端特有的工作（PTY 约 10ms、字体
+图集约 2ms、引擎 0.1ms）合计约 12ms。
 
-### Shell-spawn ordering (this pass)
+### 拉起 shell 的顺序（本轮改动）
 
-`resolveUiLanguage` (~2.9 ms median on macOS: `CFLocaleCopyPreferredLanguages`
-+ `CFLocaleCopyCurrent` + `CFPreferences`), the config-path canonicalisation
-(<0.1 ms) and `loadBindings` (<0.1 ms) used to run before the prewarm
-`newSession()`. They are needed for UI text, IPC hello and key events, not to
-start the shell, so they now run immediately after the spawn and before SDL
-init. The single-instance probe stays before the spawn, and `cfg_` is fully
-loaded before it.
+`resolveUiLanguage`（macOS 上中位约 2.9ms：`CFLocaleCopyPreferredLanguages` 加
+`CFLocaleCopyCurrent` 加 `CFPreferences`）、配置路径规范化（不到 0.1ms）和
+`loadBindings`（不到 0.1ms）以前跑在 prewarm 的 `newSession()` 之前。它们只用于
+界面文案、IPC hello 和按键事件，启动 shell 并不需要，所以现在紧接着拉起之后、
+在 SDL 初始化之前执行。单实例探测仍在拉起之前，`cfg_` 在它之前已经完整加载。
 
-Before/after on the same host and session (5 measured + 1 warmup, default
-config):
+同一台机器、同一会话的前后对比（测 5 次加 1 次预热，默认配置）：
 
-| | before | after | delta |
+| | 改动前 | 改动后 | 差值 |
 |---|---:|---:|---:|
-| spawn at (App::run -> spawn) median | 3.7 ms | 0.8 ms | **-2.9 ms** |
-| first frame (App::run) median | 165.9 ms | 165.0 ms | -0.9 ms |
-| process -> first frame median | 166.0 ms | 165.1 ms | -0.9 ms |
-| shell prompt median | 162.0 ms | 160.9 ms | -1.1 ms |
-| pty stage median | 9.7 ms | 9.6 ms | ~0 |
+| spawn at（App::run 到拉起）中位 | 3.7ms | 0.8ms | **-2.9ms** |
+| first frame (App::run) 中位 | 165.9ms | 165.0ms | -0.9ms |
+| process -> first frame 中位 | 166.0ms | 165.1ms | -0.9ms |
+| shell prompt 中位 | 162.0ms | 160.9ms | -1.1ms |
+| pty 阶段中位 | 9.7ms | 9.6ms | ~0 |
 
-The spawn gain is consistent (~2.9 ms in every A/B pair). The end-to-end
-first-frame gain is ~1 ms and inside this host's ±2-3 ms run-to-run spread,
-because shell startup itself varies by several ms; it never regressed in the
-interleaved A/B runs. No user-visible behaviour changed: same shell, same
-environment, same failure messages.
+拉起的收益是稳定的（每组 A/B 都是约 2.9ms）。端到端首帧的收益约 1ms，落在这台
+机器 ±2-3ms 的跑间波动之内，因为 shell 启动本身就有几毫秒起伏；在交替的 A/B 运行
+里它从未变差。用户可见行为没有变化：同一个 shell、同一套环境、同样的失败信息。
 
-## Earlier startup changes (tray + prompt wait)
+## 更早的启动改动（托盘与提示符等待）
 
-Two changes affect only timing:
+有两项只影响计时的改动：
 
-1. **Tray after the first frame.** `setupTray()` used to run before the loop.
-   `NSStatusItem` + menu construction costs ~8 ms and is not needed to paint.
-   It now runs at the end of the loop turn that presents the first frame, or
-   on the first idle turn when the popup starts hidden (no frame pending, so
-   the menu is never late). Hotkey and IPC registration stay eager.
-   Isolated cost: `ipc+hotkey` drops from ~9.1 ms to ~0.8 ms; a new
-   `tray setup` line (~8.1 ms) appears after the first frame.
+1. **托盘放到首帧之后。** `setupTray()` 以前在循环之前运行。`NSStatusItem` 和
+   菜单构建花约 8ms，而绘制并不需要它。现在它跑在呈现首帧的那一轮循环末尾；隐藏
+   启动时跑在第一个空闲回合（此时没有待画的帧，所以菜单不会迟到）。热键和 IPC 的
+   注册仍然保持尽早。单独看：`ipc+hotkey` 从约 9.1ms 降到约 0.8ms，首帧之后多出
+   一行约 8.1ms 的 `tray setup`。
+2. **提示符等待的 tick。** 窗口隐藏时事件循环用 50ms 超时。排在 shell 首次输出
+   后面的 show 正是这个状态，而 I/O 泵在事件等待之后才跑，所以首帧可能比提示符
+   晚最多 50ms。现在 `wc_.isPendingShow()` 会选 1ms 超时；等待仍受既有的 1.2 秒
+   提示符截止时间限制，之后回到正常的 16/50ms tick。这消除了旧数字里的量化
+   （首帧 168-223ms，双峰分布），也是真实提示符下改善的大头。
 
-2. **Prompt-wait tick.** The event loop used a 50 ms timeout while the window
-   was hidden. A show queued behind the shell's first output is exactly that
-   state, and the I/O pump runs after the event wait, so the first frame could
-   lag the prompt by up to 50 ms. `wc_.isPendingShow()` now selects a 1 ms
-   timeout; the wait is bounded by the existing 1.2 s prompt deadline and then
-   returns to the normal 16/50 ms tick. This removed the quantization visible
-   in the old numbers (first frame 168-223 ms, bimodal) and is the larger part
-   of the improvement under a real prompt.
+同一台机器、同一会话的前后对比（各 5 次，默认配置）：
 
-Measured before/after on the same host and session (5 runs each, default
-config):
-
-| | before | after | delta |
+| | 改动前 | 改动后 | 差值 |
 |---|---:|---:|---:|
-| first frame median | 217.9 ms | 162.9 ms | **-55.0 ms** |
-| first frame min-max | 168.5-222.6 ms | 161.8-168.7 ms | spread collapsed |
-| ipc+hotkey median | 9.1 ms | 0.8 ms | -8.3 ms |
-| tray setup | (inside ipc+hotkey) | 7.9 ms after first frame | moved |
+| 首帧中位 | 217.9ms | 162.9ms | **-55.0ms** |
+| 首帧 min-max | 168.5-222.6ms | 161.8-168.7ms | 波动收窄 |
+| ipc+hotkey 中位 | 9.1ms | 0.8ms | -8.3ms |
+| tray setup | （含在 ipc+hotkey 里） | 首帧后 7.9ms | 移位 |
 
-With an immediate prompt the before/after is ~113.8 ms → ~103.7 ms median
-(~10 ms), which is the tray move plus the removal of the 50 ms wait
-quantization (the immediate prompt is already available when the loop starts).
+提示符立刻可用时，前后是从约 113.8ms 到约 103.7ms 中位（约 10ms），就是托盘移位
+加上去掉 50ms 等待的量化（提示符在循环开始时已经在了）。
 
-### Candidates that were not moved
+### 没有移走的候选
 
-Temporary probes on the same build measured these before deciding (single-run
-values, so treat the sub-millisecond entries as upper bounds):
+决定之前，在同一份构建上用临时探针量过下面这些（单次运行值，亚毫秒的条目当作
+上界看）：
 
-| candidate | cost | decision |
+| 候选 | 成本 | 决定 |
 |---|---:|---|
-| `applyWindowChrome` (rounded corners/shadow) | 0.4 ms | keep eager: corners/shadows would be visibly wrong for the first frame |
-| `SDL_StartTextInput` | 0.2 ms | keep eager: no IME in flight at startup, but below the 1-2 ms threshold |
-| first `updateTextInputArea` | < 0.01 ms | keep: the call is a comparison plus at most one SDL call |
-| `registerHotkey` | 0.1 ms | keep eager: required before the loop |
-| `single_.listen` | 0.1 ms | keep eager: IPC must be live before the loop |
-| window creation / renderer / font atlas | ~19 + ~2 ms | cannot defer: needed to paint |
+| `applyWindowChrome`（圆角、投影） | 0.4ms | 保持尽早：否则首帧的圆角和投影明显不对 |
+| `SDL_StartTextInput` | 0.2ms | 保持尽早：启动时并没有输入法在途，但也没到 1-2ms 的门槛 |
+| 第一次 `updateTextInputArea` | < 0.01ms | 保持：一次比较，最多一次 SDL 调用 |
+| `registerHotkey` | 0.1ms | 保持尽早：进入循环前必需 |
+| `single_.listen` | 0.1ms | 保持尽早：IPC 必须在进入循环前就绪 |
+| 窗口创建 / 渲染器 / 字体图集 | 约 19 + 约 2ms | 无法推迟：绘制需要 |
 
-The rule used: only move work that is invisible for a frame **and** costs at
-least 1-2 ms. The tray was the only item that passed both tests.
+用的规则是：只搬走那一帧看不见、**并且**至少值 1-2ms 的工作。托盘是唯一同时满足
+两条的。
 
-## Why a native backend is out of scope
+## 为什么不做原生后端
 
-The remaining cold-start time is not terminal emulation work:
+剩下的冷启动时间不是终端模拟的工作：
 
-- ~76 ms is SDL3/Cocoa initialization and window/renderer creation (`SDL_Init`
-  ~57 ms, hidden window + renderer ~20 ms). The SDL video driver creates
-  `NSApplication`, the hidden window and a Metal-backed renderer before
-  anything can be painted. Config, PTY, font atlas and grid add ~16 ms.
-- On the default config, the first frame then waits for the prewarmed shell
-  prompt (~161 ms here). That is the user's zsh/prompt configuration, not
-  popterm; `prewarm = true` already overlaps the spawn with SDL init, and the
-  1.2 s `kPromptWaitMs` deadline prevents a silent shell from hiding the popup
-  forever.
-- Terminal-specific work after that is ~12 ms (PTY prewarm, font atlas, grid).
+- 约 76ms 是 SDL3/Cocoa 初始化以及窗口与渲染器创建（`SDL_Init` 约 57ms，隐藏
+  窗口加渲染器约 20ms）。SDL 视频驱动在能画任何东西之前先建 `NSApplication`、
+  隐藏窗口和 Metal 后端渲染器。配置、PTY、字体图集和网格再加约 16ms。
+- 默认配置下，之后首帧还要等 prewarmed shell 的提示符（这台机器约 161ms）。那是
+  用户的 zsh 和提示符配置，不是 popterm；`prewarm = true` 已经把拉起和 SDL 初始化
+  重叠了，而 1.2 秒的 `kPromptWaitMs` 截止时间保证沉默的 shell 不会让窗口永远
+  不出现。
+- 终端特有的工作在那之后约 12ms（PTY prewarm、字体图集、网格）。
 
-Going meaningfully below ~100 ms would require replacing SDL's
-window/event/renderer layer with direct AppKit + Metal, and probably its own
-font atlas and GPU submission path. That is a platform/render rewrite, not a
-startup refactor, and is out of scope for v1. The comparison with Ghostty and
-other terminals is in "Startup vs other terminals" below.
+想把时间压到约 100ms 以下，得用直接调 AppKit + Metal 的实现替掉 SDL 的窗口、事件
+和渲染层，多半还要自己写字体图集和 GPU 提交路径。那是平台和渲染层的重写，不是
+启动优化，v1 不做。与 Ghostty 等终端的对比见下一节。
 
-## PTY spawn and tab teardown
+## PTY 创建与 tab 回收
 
-`popterm_bench_pty` measures the spawn and teardown paths without SDL
-(`cmake --build build --target popterm_bench_pty`, then run it). Numbers below
-are 3 runs, `-O3`, same machine; the "before" column was compiled from
-`c1b36c6` (the commit before the re-exec helper):
+`popterm_bench_pty` 在没有 SDL 的情况下测量创建和回收路径（先
+`cmake --build build --target popterm_bench_pty`，再运行它）。下面是 3 次运行、
+`-O3`、同一台机器的数字；「改动前」一列来自 `c1b36c6`（重新执行辅助进程之前的
+那次提交）：
 
-| phase | before (`fork`, blocking) | after (helper + reaper) |
+| 阶段 | 改动前（`fork`，阻塞） | 改动后（辅助进程 + 回收器） |
 |---|---|---|
-| spawn (mean) | 2.85 ms | 4.22 ms |
-| spawn with a concurrent allocating thread | 1.77 ms | 3.02 ms |
-| close tab, child exits on SIGHUP | 10.9 ms UI block | 0.02 ms |
-| close tab, child ignores SIGHUP | 174.4 ms UI block | 0.04 ms (reaped off-thread at ~171 ms) |
+| 创建（均值） | 2.85ms | 4.22ms |
+| 有并发分配线程时的创建 | 1.77ms | 3.02ms |
+| 关 tab，子进程收到 SIGHUP 退出 | 界面阻塞 10.9ms | 0.02ms |
+| 关 tab，子进程忽略 SIGHUP | 界面阻塞 174.4ms | 0.04ms（约 171ms 时在别的线程回收） |
 
-The helper costs ~1.4 ms per spawn (one extra exec). It removes `fork()` from
-a multithreaded process and avoids the Darwin file-action ordering trap when
-opening a controlling terminal. Tab close no longer blocks the UI; the 150 ms
-SIGHUP grace and SIGKILL escalation happen on the reaper thread.
+辅助进程让每次创建多花约 1.4ms（多一次 exec），换来的是：多线程进程里不再有
+`fork()`，也避开了在 Darwin 上打开控制终端时的文件动作顺序陷阱。关 tab 不再阻塞
+界面；150ms 的 SIGHUP 宽限和 SIGKILL 升级都在回收线程上完成。
 
-## Startup vs other terminals
+## 与其他终端的启动对比
 
-Reported numbers vary 3-5x with hardware and methodology, so treat them as
-orders of magnitude:
+各家报告的数字随硬件和方法差 3-5 倍，只看数量级：
 
-- **Ghostty on macOS**: community benchmarks report ~45-95 ms; it uses a native
-  AppKit + Metal shell rather than a cross-platform toolkit.
-- **Ghostty on Linux (GTK)**: the maintainers put normal cold start at
-  300-500 ms, almost all of it GTK initialization that Ghostty "can do nothing
-  about" ([discussion #8475](https://github.com/ghostty-org/ghostty/discussions/8475),
-  [single-instance docs](https://ghostty.org/docs/help/gtk-single-instance)).
-- **Alacritty / foot / st**: roughly 50-100 ms on Linux in several independent
-  comparisons; Alacritty is usually the fastest mainstream terminal.
-- **popterm**: ~165 ms process entry to first frame on macOS arm64 with the
-  default zsh prompt (~107 ms with `--fast-prompt`, an immediate `/bin/sh`),
-  of which ~94 ms is app init including ~76 ms of SDL3/Cocoa. It is about 2x
-  Ghostty-macOS and several times faster than GTK Ghostty, but it will not
-  reach native-AppKit numbers without replacing SDL on macOS.
+- **Ghostty（macOS）**：社区基准约 45-95ms；它用的是原生 AppKit + Metal 外壳，
+  不是跨平台工具包。
+- **Ghostty（Linux，GTK）**：维护者说正常冷启动 300-500ms，几乎全是 GTK 初始化，
+  Ghostty 对此「无能为力」（[讨论 #8475](https://github.com/ghostty-org/ghostty/discussions/8475)、
+  [单实例文档](https://ghostty.org/docs/help/gtk-single-instance)）。
+- **Alacritty / foot / st**：在几份独立对比里，Linux 上大致 50-100ms；Alacritty
+  通常是最快的主流终端。
+- **popterm**：macOS arm64、默认 zsh 提示符下，进程入口到首帧约 165ms
+  （`--fast-prompt` 立即起 `/bin/sh` 时约 107ms），其中约 94ms 是应用初始化，
+  含约 76ms 的 SDL3/Cocoa。大约是 Ghostty-macOS 的两倍，比 GTK 版 Ghostty 快
+  数倍，但不替换 macOS 上的 SDL 就到不了原生 AppKit 的水平。
 
-For a resident hotkey terminal the number that matters is wake-up latency
-(~12-23 ms to first frame), which is already in the same class as the fastest
-terminals. `prewarm = true` (the default) spawns the shell at startup and keeps
-it warm; `prewarm = false` defers that cost to the first summon.
+对常驻热键终端来说，真正的指标是唤醒延迟（到首帧约 12-23ms），这已经和最快的
+终端同一档。`prewarm = true`（默认）在启动时就拉起 shell 并保持温热；
+`prewarm = false` 把这笔开销推到第一次唤出。

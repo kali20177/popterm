@@ -1,206 +1,141 @@
-# Limitations and known gaps
+# 已知限制与缺口
 
-This document lists what the current build does not implement, platform
-caveats, and paths that were not verified end-to-end in the development
-environment. Build and usage instructions live in the root
-[README](../README.md).
+这份文档列出当前构建没有实现的行为、平台限制，以及在开发环境里没做端到端验证的
+路径。命令见 [usage.md](usage.md)，构建见 [building.md](building.md)。
 
-- Wayland is detected at runtime (`SDL_GetCurrentVideoDriver()` plus
-  `WAYLAND_DISPLAY`). A plain Wayland toplevel reports
-  `nativePlacement=false`, `layerShell=false`, `globalShortcutsPortal=false` and
-  `hotkey=false`; `xdgActivation=true` because SDL3's Wayland backend uses
-  xdg-activation for `SDL_RaiseWindow`. X11 and XWayland report
-  `nativePlacement=true` and attempt `XGrabKey`. See
-  [Wayland (Linux)](../README.md#wayland-linux) in the README for the fallbacks;
-  layer-shell and the portal are not implemented yet.
-- The tray is optional per build/platform. macOS always ships the NSStatusItem
-  (the bundle is `LSUIElement`, so the menu bar is its only presence). On Linux
-  the StatusNotifierItem compiles only when `pkg-config` finds `dbus-1`;
-  libdbus-1 is never a required dependency. A build without it logs one line
-  when the app first asks for the icon and reports `capabilities().tray=false`.
-  GNOME additionally needs an AppIndicator/SNI extension to show SNI items.
-- PTY creation uses a re-exec helper: `posix_spawn(self, "--pty-helper", ...)`
-  starts a fresh process, that process calls `setsid()` and opens the slave,
-  then `execve()`s the shell, so the pid stays valid and no `fork()` happens in
-  a multithreaded process. **Any executable that links `Pty` must dispatch
-  `isPtyHelperInvocation()`/`runPtyHelper()` at the top of `main`** (`popterm`,
-  `popterm_pty_tests` and `popterm_bench_pty` do). A
-  `POPTERM_PTY_HELPER_DEPTH` recursion guard turns a forgotten dispatch into a
-  single spawn failure instead of recursive self-exec that exhausts the process
-  table.
-- Closing a tab (or the last shell exiting) closes the master and hands the
-  child to `ChildReaper`: SIGHUP immediately, SIGKILL after a 150 ms grace if
-  needed, reaped on a dedicated thread, so no zombie survives and the UI never
-  blocks on teardown.
-- Text is rasterised at the window's backing-store density (measured from
-  `SDL_GetWindowSizeInPixels` / `SDL_GetWindowSize`, clamped to 1-4×): 1x
-  displays get 1x bitmaps, Retina/HiDPI gets 2x bitmaps drawn into the same
-  logical grid. Startup logs the measured ratio and the resolved face
-  (`display: raster density …`, `font: … -> cell …`). The sync path is covered
-  by `popterm_font_tests` and a forced-density render, but no physical 2x
-  display was available for a visual check.
-- Bold uses the font file's designed bold face when it has one; only fonts
-  without one (most CJK fallbacks) get the synthetic embolden.
-- A shell that exits closes the popup: the window hides and the next hotkey
-  press spawns a fresh shell, so `exit`/`q`-to-exit behaves like a normal
-  terminal instead of leaving a dead window on screen. With several tabs only
-  that tab closes; the popup hides when the last one goes. Set
-  `[app] quit_on_shell_exit = true` to quit the whole process instead (the
-  resident daemon and its hotkey die with it).
-- Each tab owns a shell and its own scrollback budget, so memory grows with
-  the number of open tabs (`scrollback_bytes` is per tab).
-- The settings panel merges a CJK font (≈ simplified-common range) into the
-  ImGui atlas so it can switch between English and Chinese at runtime. The
-  context and atlas are created when the panel opens and destroyed when it
-  closes (including Cancel, Esc, focus-loss hide and app shutdown), so the
-  ~25 MB RGBA8888 atlas is only resident while the panel is on screen. The
-  next open pays the atlas build again; cold start and the terminal grid never
-  pay it.
-- `Config::diff` rewrites `theme.palette` (the first 16 colours only) when the
-  preset name or theme file changes, and when the custom palette itself
-  differs. It also emits the four base colours on a name/file change, because
-  reload starts from the default preset and a Custom theme has no preset to
-  restore them. This lets a preset switch overwrite an older imported palette,
-  while explicit `[colors.*]` blocks in the file still win on load by design.
-  Selecting a preset in the settings panel also clears `theme.file` so an
-  external scheme cannot override it after reload; selecting Custom clears both
-  `theme.name` and `theme.file` and keeps the current colours.
-- Kitty/sixel graphics are a deliberate v1 subset. Kitty: raw `f=24`/`f=32`
-  payloads, `a=t`/`a=T`, chunked `m=` transmissions and `a=d` deletes. Sixel:
-  `#n;2;r;g;b` palettes, repeats, raster attributes and transparent background.
-  PNG (`f=100`), file/shared-memory transmission (`t=f`/`t=t`/`t=s`), zlib
-  (`o=z`), animation frames, per-placement placement ids and the kitty keyboard
-  protocol are not implemented; each unsupported feature logs once. Placements
-  are anchored to live-screen cells when the payload is parsed and are cleared
-  by a full ED (CSI 2 J), RIS, an alternate-screen switch and a grid resize;
-  they do not follow scrollback and are hidden while the viewport is scrolled
-  up. Image data is capped at 8192x8192 and 64 MiB total, placements at 256
-  (oldest evicted), and the renderer's texture cache at 32 MiB / 64 textures.
-- Window resizing, moving and stacking have platform limits. macOS uses an
-  8-point transparent edge overlay to widen AppKit's native resize band; the
-  outer 8 points of the window resize, including the top strip above the tabs.
-  X11/Wayland use SDL hit-test bands (5 px edges, 12 px corners, normal
-  everywhere else). Wayland cannot position a toplevel from the app, so the
-  tab-bar drag is disabled there and tab clicks stay press-based; the compositor
-  still handles resize. `[tabs] show = false` removes the only in-app drag
-  handle: on macOS the window then cannot be moved (Linux window managers still
-  provide Super/Alt+drag). The resized or moved rect lasts for the current
-  process only; a restart returns to `[window] width`/`height` plus
-  `placement`, and changing `placement` or `margin` re-anchors the window
-  immediately. A summon pulls a window that was dragged partly off-screen fully
-  back into that window's own display (never into the screen under the pointer,
-  so a popup pinned on a second monitor stays there); a live drag is not
-  clamped, so the window can still follow the pointer outside the screen until
-  it is dismissed and summoned again.
-- `[window] always_on_top` defaults to `false`: the popup comes to the front
-  when summoned, but clicking another app leaves it behind (and visible unless
-  `hide_on_focus_loss` is set). Existing configs without the key change
-  behaviour after upgrade; set `always_on_top = true` to keep the old
-  quake-style pinning.
-- Whole-window opacity uses the compositor's per-window alpha; text fades with
-  the background. Background-only transparency is not implemented.
-- Animation styles have platform limits. `slide`'s content offset and `wipe`'s
-  clip are renderer-level. `wipe` clears the window to transparent and reveals
-  the desktop through the clip, so it needs a transparent window: macOS supports
-  it, X11 needs a compositing manager, and Wayland depends on the compositor's
-  alpha support. Without transparency the unrevealed strip is black, but the
-  wipe still runs. `crt` clears to transparent the same way, so the area above
-  and below its expanding scanline shows the desktop, or black where
-  transparency is unavailable; it needs neither window alpha nor window
-  positioning. `auto` keeps the historical window movement for edge
-  placements, but AppKit clamps a partially off-screen window to the screen, so
-  on macOS that motion reads as a fade; this is pre-existing behaviour, not a
-  new degradation. Wayland cannot place a toplevel at all, so `auto`'s edge
-  motion does not move there either. `fade`, `scale` and `slide` fade the
-  window, which needs per-window alpha; when the compositor does not provide
-  `wp_alpha_modifier_v1`, the fade becomes a cover in the theme background
-  colour, so the window rectangle appears at once and the desktop cannot show
-  through. Whether GNOME/Mutter provides `wp_alpha_modifier_v1` is not
-  guaranteed. The startup log records the active style and both capabilities;
-  the settings panel shows no platform warning, and the degraded path is not an
-  error.
-- With `prewarm = true` (the default) the shell is spawned before SDL
-  initialises, and a requested show waits for its first output (capped at
-  1.2 s) so the popup never opens as an empty rectangle while the prompt
-  framework loads. Warm start: popup + prompt in ~250 ms. `animation = "crt"`
-  is the one exception: it opens immediately, because its placeholder picture is
-  what covers the wait; if the shell is still silent when the animation ends,
-  the window rests on the empty terminal background.
-- A settled window is rendered 1:1: the SDL logical size is kept equal to the
-  window size whenever the show/hide animation is not running. Any mismatch
-  makes SDL rescale the frame, which resamples every glyph and looks soft.
-- `SDL_SetWindowOpacity` semantics vary by compositor; keep `opacity = 1.0` for
-  a fully opaque window.
-- Keyboard input was verified through libvterm encoding unit tests; end-to-end
-  keystroke injection needs a GUI session with Accessibility permission.
-- Scrollback viewport, selection and copy/paste are covered by
-  `popterm_term_tests` (`scrollback_bytes` byte accounting, soft-wrap joining,
-  wide-cell preservation, sticky scrolling, alternate screen).
-- The scrollbar is covered by `popterm_scrollbar_tests` (thumb proportions and
-  the 16 px floor, offset 0 at the bottom / oldest at the top, track-click and
-  inverse mappings, zero history and degenerate tracks) and
-  `popterm_input_tests` (drag ownership, hover, release swallowed off-bar and
-  no forwarding to a mouse-reporting application).
-- In-terminal search is implemented in `ScreenView::search()`/`revealRow()` and
-  covered by `popterm_term_tests`: ASCII letters fold case, other codepoints
-  compare exactly, a match never spans a line break (including a soft wrap),
-  wide-cell right halves are skipped, and results are capped at 10,000. The
-  field opens with an empty query (the last query is not restored), takes
-  committed SDL text input only (IME preedit is not previewed in the bar), and
-  a click outside the panel closes it before the click reaches the grid.
-- Font fallback and colour emoji are covered by `popterm_font_tests`. The
-  fallback chain is a platform default (Hiragino/Arial Unicode/Apple Color
-  Emoji on macOS, Noto CJK/Noto Color Emoji on Linux); `FontSpec::fallbackPaths`
-  is the extension point, but no config key exposes it yet.
-- Grapheme clusters are shaped **per cell**: libvterm merges a base codepoint
-  with its combining marks (and a ZWJ) into one `VTermScreenCell`, the engine
-  exposes that sequence through `ScreenView::cellCluster()`, and the renderer
-  shapes it with HarfBuzz when the build has it, layering marks with FreeType
-  otherwise. Covered by `popterm_term_tests` (live cells, wide bases, ZWJ,
-  cache invalidation on feed/resize/scroll/alternate screen, scrollback
-  survival, copy fidelity), `popterm_shaping_tests` (cache-key distinctness,
-  glyph-index rasterisation, shaped vs layered paths) and
-  `popterm_painter_tests` (truncation never splits base from marks). Still
-  missing: run-level shaping (Arabic/Indic joining across cells), bidi
-  reordering, and cross-cell ZWJ emoji ligatures. libvterm ends a cluster at
-  the first non-combining codepoint, so `👩‍💻` occupies two wide cells and each
-  cell is shaped on its own. Colour ZWJ sequences therefore depend on what the
-  font provides for the in-cell sequence. Search still matches the base
-  codepoint only.
-- The IME path (preedit overlay, candidate-window positioning, start/stop on
-  focus) is implemented and the preedit overlay was verified from a rendered
-  frame, but a real Input Method session was not driven end-to-end in this
-  environment (needs an input source plus GUI automation).
-- The context menu is rendered and hit-tested in-app; its Copy/Paste actions
-  share the keyboard paths (`copySelection` / `pasteClipboard`), but mouse
-  clicks were not injected end-to-end in this environment.
-- Window rounding/shadow are macOS-only (`NSWindow` layer); on Linux the
-  compositor owns both, and `corner_radius` / `shadow` are ignored.
-- Keybinding parsing and matching are covered by `popterm_hotkey_tests`; the
-  end-to-end path from an OS key event to the action still needs GUI injection.
-- Nerd Font icons come from auto-discovered `*NerdFont*Mono*Regular*` files in
-  the user and system font folders; there is still no family-name lookup, so a
-  font installed in a non-standard location needs `[font] path`. The settings
-  font dropdown scans the same standard folders (plus the usual Linux font
-  roots) and shows one row per family: extensions and `Regular`/`Bold`/
-  `Italic` suffixes are stripped and the regular file is stored (the
-  rasterizer loads the sibling style faces itself). A path outside those
-  folders stays selectable as a custom row. Verified with JetBrainsMono NFM
-  and CaskaydiaMono NFM (Powerline tiling, devicons, Font Awesome and
-  plane-15 Material Design icons, plus mixed CJK).
-- The settings panel is available in English and Chinese, can be dragged by
-  its title bar and resized, and applies and persists each committed change
-  immediately (no Apply/Cancel step); `Close` or Esc closes it. Shortcut rows
-  record the next chord (Esc cancels the capture, `Clear` disables the
-  binding); chord formatting and its parse round-trip are covered by
-  `popterm_hotkey_tests`. `Cmd/Ctrl+,` and other modifier combos could not be
-  verified with synthetic key events (macOS reports modifiers as 0 for
-  injected events); the menu item and `popterm --settings` were verified
-  end-to-end, as were live font-file selection, font-size apply, and terminal
-  typing after closing the panel.
-- ImGui is only used for the settings overlay; the terminal grid never goes
-  through it (see the design red line).
-- The PTY owns `TERM` (`xterm-256color`), `COLORTERM` and `TERM_PROGRAM`
-  (`popterm`); the launcher's values are ignored, so starting popterm from a
-  `TERM=dumb`/tmux/screen shell cannot change the child shell's prompt or
-  colour behaviour.
+- Wayland 在运行时判断（`SDL_GetCurrentVideoDriver()` 加 `WAYLAND_DISPLAY`）。纯
+  Wayland 的 toplevel 会报 `nativePlacement=false`、`layerShell=false`、
+  `globalShortcutsPortal=false`、`hotkey=false`；`xdgActivation=true`，因为 SDL3
+  的 Wayland 后端用 xdg-activation 实现 `SDL_RaiseWindow`。X11 和 XWayland 报
+  `nativePlacement=true`，并尝试 `XGrabKey`。兜底方案见
+  [Wayland（Linux）](usage.md#wayland-linux)；layer-shell 和 portal 都还没实现。
+- 托盘按构建和平台可选。macOS 始终带 NSStatusItem（bundle 是 `LSUIElement`，
+  菜单栏是它唯一的入口）。Linux 上只有 `pkg-config` 找到 `dbus-1` 时才编译
+  StatusNotifierItem 后端；libdbus-1 从不是必需依赖。没有它的构建会在第一次要
+  图标时记一行日志，并报 `capabilities().tray=false`。GNOME 还需要
+  AppIndicator/SNI 扩展才能显示 SNI 图标。
+- PTY 通过重新执行自身创建：`posix_spawn(self, "--pty-helper", ...)` 起一个新
+  进程，那个进程调用 `setsid()`、打开 slave，然后 `execve()` 成 shell，所以 pid
+  始终有效，也不会在多线程进程里 `fork()`。**任何链接了 `Pty` 的可执行文件都必须
+  在 `main` 顶部派发 `isPtyHelperInvocation()`/`runPtyHelper()`**（`popterm`、
+  `popterm_pty_tests`、`popterm_bench_pty` 都这么做）。`POPTERM_PTY_HELPER_DEPTH`
+  递归保护会把漏掉的派发变成一次 spawn 失败，而不是让进程表被递归自执行耗尽。
+- 关闭 tab（或最后一个 shell 退出）会关闭 master，并把子进程交给
+  `ChildReaper`：立即发 SIGHUP，150ms 宽限后还在就发 SIGKILL，在专用线程里回收。
+  所以不会留下僵尸进程，界面也不会卡在回收上。
+- 文字按窗口后备存储的密度光栅化（用 `SDL_GetWindowSizeInPixels` /
+  `SDL_GetWindowSize` 测得，钳到 1 到 4 倍）：1x 屏用 1x 位图，Retina/HiDPI 用
+  2x 位图，但都画进同一套逻辑网格。启动日志会打印测得的比例和最终字面
+  （`display: raster density …`、`font: … -> cell …`）。同步路径由
+  `popterm_font_tests` 和一次强制密度的渲染覆盖，但没有物理 2x 屏可做目视验收。
+- 字体自带粗体字面时用自带的；只有没有粗体的字体（多数 CJK 回退）才做合成加粗。
+- shell 退出会收起窗口：窗口隐藏，下次按热键重新拉起一个 shell，所以 `exit`
+  或 `q` 退出的行为跟普通终端一样，不会留一个死窗口在屏幕上。开了多个 tab 时
+  只关掉那个 tab，最后一个关掉时窗口隐藏。设 `[app] quit_on_shell_exit = true`
+  改成退出整个进程（常驻守护进程和热键一起消失）。
+- 每个 tab 有自己的 shell 和自己的滚动历史预算，所以内存随打开的 tab 数增长
+  （`scrollback_bytes` 是每个 tab 的）。
+- 设置面板把一份 CJK 字体（约等于简体常用字范围）合并进 ImGui 图集，以便运行时
+  在中英文之间切换。上下文和图集在面板打开时创建、关闭时销毁（包括「取消」、
+  Esc、失焦隐藏和程序退出），所以那块约 25MB 的 RGBA8888 图集只在面板显示期间
+  驻留。下次打开要重新构建图集；冷启动和终端网格从不承担这份开销。
+- 预设名或主题文件变化时，`Config::diff` 会重写 `theme.palette`（只写前 16 个
+  颜色），自定义色板本身变了也会写。因为重新加载时从默认预设起步，而自定义主题
+  没有预设可以恢复这些颜色，所以换名或换文件时它还会把四个基础颜色一起写出去。
+  这样切换预设可以覆盖更早导入的色板，而文件里显式写的 `[colors.*]` 块在加载时
+  仍然优先。在设置面板里选预设还会清掉 `theme.file`，免得外部配色在重载后压过
+  预设；选「自定义」则同时清掉 `theme.name` 和 `theme.file`，并保留当前颜色。
+- Kitty/sixel 图形是有意做的 v1 子集。Kitty：`f=24`/`f=32` 原始负载、`a=t`/`a=T`、
+  分块 `m=` 传输、`a=d` 删除。Sixel：`#n;2;r;g;b` 调色板、重复、raster attributes
+  和透明背景。PNG（`f=100`）、文件与共享内存传输（`t=f`/`t=t`/`t=s`）、zlib
+  （`o=z`）、动画帧、逐 placement id 和 kitty 键盘协议都没实现，每个不支持的特性
+  只记一次日志。placement 在解析时锚定到实时屏幕的格子，遇到整屏擦除（CSI 2 J）、
+  RIS、切到备用屏幕和网格尺寸变化都会被清掉；它们不跟随滚动历史，视口滚上去时
+  隐藏。图片数据上限 8192x8192、总计 64 MiB，placement 上限 256 个（最早的先
+  淘汰），渲染器的纹理缓存上限 32 MiB / 64 张。
+- 窗口缩放、移动和层级有平台限制。macOS 用一个透明浮层加宽 AppKit 原生的缩放
+  带：8pt 的边带、14pt 的角，包含 tab 上方的顶部条。X11/Wayland 用 SDL 的命中
+  测试带（5px 边、12px 角，其余正常）。Wayland 不允许应用给 toplevel 定位，所以
+  那里禁用 tab 栏拖动，tab 点击保持按下即生效；缩放仍由合成器处理。
+  `[tabs] show = false` 会去掉唯一的应用内拖动手柄：macOS 上窗口就没法移动了
+  （Linux 的窗口管理器还提供 Super/Alt 拖动）。调整过的尺寸和位置只在本次进程内
+  有效；重启回到 `[window]` 的 `width`/`height` 加 `placement`，改 `placement`
+  或 `margin` 会立刻重新落位。唤出时，被拖到屏幕外的窗口会被拉回它自己所在的那块
+  显示器（从不拉回指针所在的屏幕，所以留在副屏上的窗口不会跑掉）；拖动过程中不
+  处理，窗口可以跟着指针离开屏幕，直到收起后再唤出。
+- `[window] always_on_top` 默认 `false`：被唤出时窗口到前台，但点了别的应用就会
+  落到后面（除非设了 `hide_on_focus_loss`，否则仍然可见）。没有这个键的旧配置
+  升级后行为会变；想要过去那种始终置顶，写 `always_on_top = true`。
+- 整窗透明走合成器的逐窗口 alpha，文字会跟着背景一起淡。只让背景透明没有实现。
+- 动画风格有平台限制。`slide` 的内容偏移和 `wipe` 的裁剪在渲染层完成。`wipe` 把
+  窗口清成透明，通过裁剪露出桌面，所以需要透明窗口：macOS 支持，X11 需要合成器，
+  Wayland 取决于合成器的 alpha 支持。没有透明时未揭示的那条是黑的，但擦除照常
+  播放。`crt` 同样清成透明，所以撑开中的扫描线上下是桌面，不支持透明时是黑色；
+  它既不依赖窗口 alpha，也不依赖窗口定位。`auto` 对边缘落点仍然移动窗口，但
+  AppKit 会把部分越界的窗口拉回屏幕内，所以 macOS 上这套动作看起来就是淡入；
+  这是既有行为，不是新增的降级。Wayland 根本不能给 toplevel 定位，所以 `auto`
+  的边缘移动在那里也不动。`fade`、`scale`、`slide` 都会改变窗口透明度，需要逐
+  窗口 alpha；合成器不提供 `wp_alpha_modifier_v1` 时，淡入退化成用主题背景色
+  盖住内容，窗口矩形直接整块出现，桌面透不出来。GNOME/Mutter 是否提供
+  `wp_alpha_modifier_v1` 没有保证。启动日志会记下当前风格和两项能力；设置面板
+  不显示平台警告，降级路径也不算错误。
+- `prewarm = true`（默认）时，shell 在 SDL 初始化之前就被拉起，而唤出请求会等它
+  第一次输出（最多 1.2 秒），这样 prompt 框架加载期间不会先弹出一个空矩形。热启动
+  下窗口加 prompt 约 250ms。`animation = "crt"` 是唯一的例外：它立刻出现，因为
+  那张假画面正是用来盖住这段等待的；动画结束时 shell 还没出声，窗口就停在空的
+  终端背景上。
+- 静止的窗口按 1:1 渲染：没有动画在跑时，SDL 逻辑尺寸与窗口尺寸保持一致。任何不
+  一致都会让 SDL 重新缩放整帧，每个字形都被重采样，看起来发虚。
+- `SDL_SetWindowOpacity` 的语义随合成器变化；要完全不透明就保持
+  `opacity = 1.0`。
+- 键盘输入通过 libvterm 的编码单测验证；端到端注入按键需要一个带辅助功能权限的
+  GUI 会话。
+- 滚动历史视口、选择和复制粘贴由 `popterm_term_tests` 覆盖（`scrollback_bytes`
+  的字节记账、软换行拼接、宽字符保持、粘性滚动、备用屏幕）。
+- 滚动条由 `popterm_scrollbar_tests` 覆盖（滑块比例与 16px 下限、到底为偏移 0 /
+  顶部为最早、轨道点击与反向映射、零历史和退化轨道），`popterm_input_tests`
+  覆盖拖动归属、悬停、在条外松手被吞掉、以及不把事件转发给开了鼠标上报的应用。
+- 终端内搜索实现在 `ScreenView::search()`/`revealRow()`，由
+  `popterm_term_tests` 覆盖：ASCII 字母忽略大小写，其他码点精确比较，匹配永不
+  跨行（含软换行），宽字符的右半边跳过，结果上限 10,000 条。搜索框打开时查询为
+  空（不恢复上次的查询），只接收 SDL 提交后的文本输入（输入法预编辑不会在栏里
+  预览），点在面板外会先关掉它再让点击落到网格上。
+- 字体回退与彩色 emoji 由 `popterm_font_tests` 覆盖。回退链是平台默认（macOS 上
+  Hiragino/Arial Unicode/Apple Color Emoji，Linux 上 Noto CJK/Noto Color
+  Emoji）；`FontSpec::fallbackPaths` 是扩展点，但没有配置键暴露它。
+- 字素簇按**每格**整形：libvterm 把基字符和它的组合标记（以及 ZWJ）合并进一个
+  `VTermScreenCell`，引擎通过 `ScreenView::cellCluster()` 暴露这串序列，构建里
+  有 HarfBuzz 就用它整形，否则用 FreeType 分层叠标记。覆盖范围：
+  `popterm_term_tests`（实时格、宽基字符、ZWJ、feed/resize/scroll/备用屏幕时的
+  缓存失效、滚动历史存活、复制保真）、`popterm_shaping_tests`（缓存键互异、字形
+  索引光栅化、整形与分层两条路径）、`popterm_painter_tests`（截断不会把基字符和
+  标记拆开）。仍然缺：run 级整形（阿拉伯/印度语系跨格连写）、bidi 重排、跨格
+  ZWJ emoji 连字。libvterm 在第一个非组合码点处结束一个字素簇，所以 `👩‍💻`
+  占两个宽格，每格各自整形；彩色 ZWJ 序列因此取决于字体是否提供格内那个序列。
+  搜索仍然只匹配基字符。
+- 输入法路径（预编辑浮层、候选窗定位、随焦点启停）已实现，预编辑浮层在渲染出的
+  帧上验证过，但这个环境里没有跑通真实输入法会话（需要输入源和 GUI 自动化）。
+- 上下文菜单由应用自己绘制和命中测试；复制/粘贴动作与键盘路径共用
+  （`copySelection` / `pasteClipboard`），但鼠标点击在这个环境里没有做端到端
+  注入。
+- 窗口圆角与投影仅 macOS 支持（`NSWindow` 图层）；Linux 上两者归合成器管，
+  `corner_radius` 和 `shadow` 被忽略。
+- 快捷键的解析和匹配由 `popterm_hotkey_tests` 覆盖；从系统按键事件到动作的端到端
+  路径仍需要 GUI 注入。
+- Nerd Font 图标来自用户和系统字体目录里自动发现的 `*NerdFont*Mono*Regular*`
+  文件；仍然没有按家族名查找，装在非标准位置的字体需要 `[font] path`。设置面板
+  的字体下拉框扫描同样的标准目录（加上 Linux 常见的字体根），每个家族一行：
+  扩展名和 `Regular`/`Bold`/`Italic` 后缀会被去掉，保存的是常规字面（光栅化器
+  自己会加载同族样式）。这些目录之外的路径会作为自定义行保留可选。用
+  JetBrainsMono NFM 和 CaskaydiaMono NFM 验证过（Powerline 拼接、devicons、
+  Font Awesome、plane-15 Material Design 图标，以及混合 CJK）。
+- 设置面板提供中文和英文，可以拖标题栏、可以缩放，每次提交的改动立即生效并写盘
+  （没有应用/取消这一步）；「关闭」或 Esc 收起它。快捷键行捕获下一个组合（Esc
+  取消捕获，「清除」关闭绑定）；组合的格式化和解析往返由 `popterm_hotkey_tests`
+  覆盖。`Cmd/Ctrl+,` 这类带修饰键的组合没法用合成按键事件验证（macOS 给注入
+  事件报的修饰位是 0）；菜单项和 `popterm --settings` 做过端到端验证，关闭面板
+  后的实时字体文件选择、字号生效和终端打字也验证过。
+- ImGui 只用于设置浮层；终端网格从不经过它（见设计红线）。
+- PTY 自己拥有 `TERM`（`xterm-256color`）、`COLORTERM` 和 `TERM_PROGRAM`
+  （`popterm`），启动者的取值被忽略，所以从 `TERM=dumb` 或 tmux/screen 里启动
+  popterm 不会改变子 shell 的提示符或颜色行为。

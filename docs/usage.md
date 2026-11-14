@@ -1,0 +1,184 @@
+# 使用 popterm
+
+配置键、主题和字体在 [configuration.md](configuration.md)。平台限制在
+[limitations.md](limitations.md)。
+
+## 命令
+
+| 参数 | 作用 |
+|---|---|
+| （无参数） | 启动，或复用已在运行的常驻实例 |
+| `--toggle` | 显示或隐藏正在运行的实例 |
+| `--show`、`--hide` | 显示或隐藏正在运行的实例 |
+| `--settings` | 打开设置面板 |
+| `--reload` | 让正在运行的实例重新读取配置 |
+| `--restart` | 让正在运行的实例退出，然后启动当前这个二进制 |
+| `--quit` | 退出正在运行的实例 |
+| `--import-theme <file>` | 把 Alacritty、Windows Terminal 或 iTerm2 主题导入配置并重载，见 [configuration.md](configuration.md) |
+| `--scheme <name>` | 从含多套配色的 `settings.json` 里指定一套 |
+| `--config <path>` | 指定配置文件，作用同 `POPTERM_CONFIG` |
+| `--log-level <n>` | 日志级别：0 错误、1 警告、2 信息、3 调试 |
+| `--version` | 打印版本 |
+| `--help`、`-h` | 打印这份列表 |
+
+常驻实例一直跑着它启动时那个二进制。`--show` 和 `--toggle` 通过 Unix socket
+的 IPC 端点跟它说话，不会加载重新编译的副本。重新构建后用 `--restart`：它让旧
+进程退出，再启动当前二进制。
+
+同时只能有一个常驻进程。再直接启动一个只会打一行
+`another popterm instance is running` 然后退出，不会抢占 socket。
+
+环境变量：
+
+| 变量 | 作用 |
+|---|---|
+| `POPTERM_CONFIG` | 配置文件路径，作用同 `--config` |
+| `POPTERM_LOG` | 日志级别：0 错误、1 警告、2 信息、3 调试 |
+| `POPTERM_XWAYLAND` | 仅 Linux：设为 `1` 强制走 X11 驱动，见 [Wayland](#wayland-linux) |
+| `POPTERM_BENCH` | 设为 `1` 打印各阶段耗时，见 [performance.md](performance.md) |
+
+热键由程序自己抓取：macOS 用 Carbon `RegisterEventHotKey`，X11 用 `XGrabKey`。
+macOS 上不需要辅助功能权限。默认绑定是 `super+grave`（macOS 上就是 Cmd 加 Tab
+上方那个键），示例配置里用的是 `ctrl+alt+grave`。见
+[configuration.md](configuration.md) 的 `[keys] hotkey`。
+
+## 终端按键
+
+下表的键盘动作都是默认值，可以在 `[keys]` 里改。鼠标动作（滚轮、滚动条、右键、
+tab 栏点击）是固定的。
+
+| 输入 | 动作 |
+|---|---|
+| 滚轮 | 滚动历史；在备用屏幕且应用未开启鼠标上报时，发送上/下方向键 |
+| 拖动滚动条 / 点击它的轨道 | 在历史里跳转（仅在有历史且不在备用屏幕时显示） |
+| `Ctrl+Shift+Up` / `Ctrl+Shift+Down` | 上下滚动一行（`scroll_up` / `scroll_down`） |
+| `Shift+PageUp` / `Shift+PageDown` | 上下滚动一页（`page_up` / `page_down`） |
+| `Ctrl+Shift+Home` / `Ctrl+Shift+End` | 跳到最早的历史 / 回到实时画面（`scroll_top` / `scroll_bottom`） |
+| `Cmd+F` / `Ctrl+Shift+F` | 搜索历史和实时画面（`search`）；回车与 Shift+回车上下一个，Esc 或同一组合键关闭 |
+| 拖动、双击、三击 | 选择范围、单词、整行 |
+| `Cmd+click` / `Ctrl+click` | 打开指针下的 URL（http、https、ftp、file、裸 `www.`）；普通点击仍然是选择，按住 Shift 保留旧行为 |
+| `Cmd+C` / `Ctrl+Shift+C` | 复制选区（`copy`） |
+| `Cmd+V` / `Ctrl+Shift+V` | 粘贴（`paste`） |
+| 右键 | 上下文菜单（复制 / 粘贴 / 设置）；全屏应用占住鼠标时用 Shift+右键 |
+| `Cmd+,` / `Ctrl+,` | 打开设置面板（`settings`） |
+| 点击 tab / `×` / `+` | 切换、关闭、新建 tab（条带在终端网格上方） |
+| tab 条上滚动滚轮 | 条带放不下时横向滚动 |
+| `Cmd+T` / `Ctrl+Shift+T` | 新建 tab（`new_tab`） |
+| `Cmd+W` / `Ctrl+Shift+W` | 关闭当前 tab（`close_tab`） |
+| `Ctrl+Tab` / `Ctrl+Shift+Tab` | 下一个 / 上一个 tab（`next_tab` / `prev_tab`） |
+
+复制和粘贴在 macOS 上默认是 `super+c` / `super+v`，其他平台是
+`ctrl+shift+c` / `ctrl+shift+v`。绑定写成空字符串即关闭该动作。`settings`
+打开设置面板（macOS `super+comma`，其他平台 `ctrl+comma`）；`search` 打开搜索
+栏（macOS `super+f`，其他平台 `ctrl+shift+f`）。
+
+按其他任何键都会把视口拉回实时画面。在 `[term]` 里设
+`scrollback_bytes = 0` 则关闭历史。
+
+## 设置面板
+
+用 `Cmd/Ctrl+,`、上下文菜单的「设置」，或 `popterm --settings` 打开。它是窗口
+内的浮层，编辑的就是文件里那些选项：字体、主题、落点/尺寸/动画、透明度、
+滚动历史、光标、响铃、失焦行为、语言和快捷键。
+
+面板没有「应用」这一步。每次改动都会先校验，立即生效，并原地写回配置文件，
+所以「关闭」或 Esc 只是关掉面板，从不回滚任何改动。面板有自己的标题栏：可以拖
+到一边、调整大小，让终端在你改字号或主题这类实时设置时仍然可见。
+
+字体一行是可筛选的下拉框，系统字体目录和用户字体目录里每个字体家族一条。样式
+文件（`Regular`、`Bold`、`Italic` 等）和扩展名不会列出，因为光栅化器自己会找
+这个家族的粗体和斜体。选空就是系统等宽字体；装在别处的字体仍然可以用
+`[font] path` 指定。
+
+面板提供中文和英文。语言下拉框切换后立即生效，`[app] language = "auto"` 跟随
+系统区域设置。CJK 字体会合并进 UI 图集，中文标签不会显示成方块。
+
+快捷键一行不再要求你手打组合：点这一行，按下组合键即可，Esc 取消捕获。
+「清除」关闭该绑定。没有在捕获时，Esc 也会关闭面板；展开的下拉框会先吃掉第一次
+Esc。
+
+在主题下拉框里选「自定义」会把当前颜色从预设或主题文件上摘下来，但不改变颜色
+本身，重新加载后仍是这些颜色。
+
+面板用 [Dear ImGui](https://github.com/ocornut/imgui) 的 SDL3/SDLRenderer3 后端
+实现。ImGui 上下文在打开面板时创建，关闭时销毁，所以常驻终端和它的空闲内存
+占用里都不含 UI 图集。构建细节见 [building.md](building.md)。
+
+## 缩放、移动与层级
+
+拖任意边或角都能缩放：macOS 抓外圈 8pt 的边带、14pt 的角，X11/Wayland 用 5px
+边、12px 角。PTY 会实时跟着改尺寸，松手后网格吸附到整格，窗口最小不会小于
+20 列 × 3 行。
+
+你最后一次调整的尺寸和位置只在本次运行内有效。重启后回到 `[window]` 的
+`width`/`height` 和 `placement`；改 `placement` 或 `margin` 会立刻重新落位。
+唤出时，如果窗口之前被拖到屏幕外，会被拉回它自己所在的那块显示器，而不是指针
+所在的屏幕，所以留在副屏上的窗口不会跑到主屏来。这样 tab 栏上的按钮始终够得着。
+
+整条 tab 条就是标题栏：左键拖动超过 4pt 就移动窗口，短按仍然是 tab、关闭、加号
+或齿轮的点击。
+
+平台差异（Wayland 落点、隐藏 tab 条、macOS 缩放带）见
+[limitations.md](limitations.md)。
+
+## Wayland（Linux）
+
+Wayland 没有核心的全局热键协议，普通 toplevel 也不能自己决定落点。在纯 Wayland
+下，窗口位置由合成器决定，下拉和滑入这两种落点会退化成合成器的行为。popterm 在
+启动时检测 SDL 视频驱动，并把当前能力打印出来。
+
+降级顺序如下：
+
+1. **wlr-layer-shell 落点**（计划中，未实现）。KDE Plasma、Sway、Hyprland 可以
+   放置 overlay surface；GNOME Mutter 不支持。
+2. **GlobalShortcuts portal**（计划中，未实现）。走 D-Bus 的
+   `org.freedesktop.portal.GlobalShortcuts`，可用性随桌面版本变化。
+3. **桌面快捷键加 IPC**（始终可用）。在桌面的自定义快捷键里绑定
+   `popterm --toggle`；GNOME 的位置是「设置 → 键盘 → 自定义快捷键」。
+4. **XWayland 兜底**（需要手动开启）：
+
+   ```bash
+   POPTERM_XWAYLAND=1 popterm
+   ```
+
+   在启动前设置，它会把 `SDL_HINT_VIDEO_DRIVER` 强制成 `x11`（XWayland），
+   恢复原生落点和 `XGrabKey` 热键。代价是输入法从 Wayland text-input-v3 退回
+   XIM。这个变量在 Linux 以外会被忽略，且只影响新启动的常驻实例；要替换正在
+   跑的实例，用 `POPTERM_XWAYLAND=1 popterm --restart`。
+
+纯 Wayland 下，启动日志会有一行可操作的提示，说明这些兜底路径。已经走 X11
+兜底时，日志会改为打印选中的 X11 驱动。
+
+## Shell 集成（OSC 133）
+
+加载 shell 集成后，popterm 会在滚动条旁边的独立一列显示命令标记条：每条命令
+一个标记，固定 10px 行距，整体垂直居中；视口顶部那条命令高亮为当前位置，失败的
+命令标红。命令数超过可见高度时，用滚轮在阶梯内滚动，当前命令保持居中。悬停某个
+标记会预览命令文本、最多三行输出和退出状态；点击跳到那条命令。
+
+标记条只在检测到标记、至少有两条命令、且可滚动历史超过一屏时出现；在备用屏幕
+（vim、htop 之类）下始终隐藏。`[rail] show = false` 可以永久关掉它。
+
+按你的 shell 加载对应片段：
+
+```bash
+# ~/.zshrc
+source /path/to/popterm/examples/shell-integration/popterm-integration.zsh
+```
+
+```bash
+# ~/.bashrc
+source /path/to/popterm/examples/shell-integration/popterm-integration.bash
+```
+
+片段围绕每条交互命令发出四个 OSC 133 事件（提示符开始/结束、命令开始、命令
+结束并带上退出码），用 `POPTERM_SHELL_INTEGRATED` 防止在嵌套 shell 里重复注册，
+并在不覆盖原有内容的前提下扩展 `PROMPT_COMMAND`。序列细节见
+[`examples/shell-integration/README.md`](../examples/shell-integration/README.md)。
+
+验证方法：加载片段后跑几条能让屏幕滚动的命令（一次构建、一个大目录列表），再
+跑一条失败的，比如 `sh -c 'exit 3'`。标记条会显示成一条居中的紧凑阶梯，每条
+命令一行，失败那条是红色。悬停能看到命令文本、输出末尾和状态，点击会跳过去。
+
+如果 shell 本身已经在发 OSC 133，比如 VS Code 的 shell integration 或 WezTerm、
+iTerm2 的脚本，不需要任何片段就能用。

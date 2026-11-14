@@ -80,17 +80,28 @@ popterm_core  -> （无项目内依赖）
 - 可恢复失败用 `Result<T>`，fd 用 `UniqueFd`，不要回到 `bool + 出参` 和裸
   `close()`。
 - 不新增依赖，除非同时更新 `cmake/Dependencies.cmake`、`docs/dependencies.md`
-  和 README 的最低版本说明。
+  和 `docs/building.md` 的安装说明。
 - 不要直接改 `third_party/libvterm`：升级流程见 `docs/dependencies.md`。
 
 ## 文档
 
-- `docs/README.md` 是文档索引。
-- 构建、用法、配置和打包写在根 `README.md`。
-- 性能数字只写在 `docs/performance.md`。
-- 版本下限和升级检查只写在 `docs/dependencies.md`。
+- 项目文档一律用中文写：根 `README.md`、`docs/` 下所有文件、示例旁的说明。代码
+  标识、命令、配置键、文件路径保持原样，不翻译。
+- 根 `README.md` 只做入口：一段说明、快速开始、能力清单、文档索引。参考内容不要
+  往 README 里堆。
+- `docs/README.md` 是文档索引，每份文档只写自己那一类：
+  - `docs/usage.md`：命令、按键、设置面板、Wayland、shell 集成。
+  - `docs/configuration.md`：配置键、动画风格、主题、字体。
+  - `docs/building.md`：依赖、preset、模块与源码布局。
+  - `docs/packaging.md`：dmg、deb、apt、自动更新。
+- 性能数字只写在 `docs/performance.md`；版本下限和升级检查只写在
+  `docs/dependencies.md`；已知缺口只写在 `docs/limitations.md`。同一个事实只
+  在一处写全，其他地方链接过去。
 - 架构重构记录和设计方案是历史文档，更新时不要改写成当前行为手册；当前行为以
-  README 和代码为准。
+  README、docs 和代码为准。
+- 中文写人话：英文语序直译和没解释的英文术语（pin、clamp、seam 之类）都要换成
+  中文说法，第一次出现时说明一次。读者看不懂的句子直接删，不要靠加注释补救。
+- 改文档时顺手核对代码：文档说「有」就去看实现，说「默认」就去读 schema。
 
 ## 常用命令
 
