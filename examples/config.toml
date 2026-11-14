@@ -83,6 +83,8 @@ show = true
 height = 0
 
 [term]
+# zsh ships with macOS. On Linux either point this at an installed shell
+# (for example /bin/bash) or delete the line to use $SHELL.
 shell = "/bin/zsh"
 # Scrollback budget in bytes; 0 disables history. Lines are stored with
 # trailing blanks trimmed, so this is a cap rather than a line count.

@@ -189,7 +189,12 @@ void killAndReapChild(pid_t pid) {
 // and may allocate).
 std::string resolveExecutable(const std::string& shell,
                               const std::vector<std::string>& env) {
-    if (shell.contains('/')) return shell;
+    // An explicit path is checked here too: without this the helper reaches
+    // execve() and the caller only sees "exec failed", which hides a typo in
+    // the configured shell (for example /bin/zsh on a Debian box).
+    if (shell.contains('/')) {
+        return ::access(shell.c_str(), X_OK) == 0 ? shell : std::string();
+    }
     std::string path;
     for (const std::string& entry : env) {
         if (entry.starts_with("PATH=")) {
@@ -569,7 +574,7 @@ Result<void> Pty::spawn(const PtyOptions& options) {
     // posix_spawnp/execvp search the caller's PATH, not the envp passed here.
     const std::string exePath = resolveExecutable(shell, envStore);
     if (exePath.empty()) {
-        return fail("shell not found on PATH: " + shell);
+        return fail("shell not found or not executable: " + shell);
     }
 
     auto pid = spawnViaHelper(master.get(), slaveName, args, exePath, envp,

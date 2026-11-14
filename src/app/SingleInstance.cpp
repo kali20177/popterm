@@ -290,16 +290,23 @@ SendOutcome SingleInstance::sendCompatibleCommand(
 
 namespace {
 
-// Canonical form for comparing config file paths. weakly_canonical() resolves
-// the existing prefix (including symlinks) and normalises the rest lexically,
-// so it also works for a config file that does not exist yet.
+// Canonical form for comparing config file paths. absolute() runs first
+// because libstdc++'s weakly_canonical() returns a *relative* path when no
+// component exists yet ("a" stays "a" while "./a" becomes /cwd/a); with the
+// absolute form both sides resolve the existing prefix and normalise the rest
+// lexically, so a config file that does not exist yet still compares equal.
 std::filesystem::path normalizedConfigPath(const std::string& path) {
     std::error_code ec;
-    std::filesystem::path normalized =
-        std::filesystem::weakly_canonical(path, ec);
+    std::filesystem::path absolute = std::filesystem::absolute(path, ec);
     if (ec) {
         ec.clear();
-        normalized = std::filesystem::path(path).lexically_normal();
+        absolute = std::filesystem::path(path);
+    }
+    std::filesystem::path normalized =
+        std::filesystem::weakly_canonical(absolute, ec);
+    if (ec) {
+        ec.clear();
+        normalized = absolute.lexically_normal();
     }
     return normalized;
 }

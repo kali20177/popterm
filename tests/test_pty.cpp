@@ -749,10 +749,27 @@ void testSpawnBudgetDeadlineMath() {
 }
 
 void testFailedExecLeavesNoChild() {
+    // The shell path exists and is executable, but execve() still fails here
+    // (the shebang interpreter does not exist). The helper reports ready and
+    // then fails, so this exercises the second wait of the shared budget.
+    char tmpl[] = "/tmp/popterm-badshell-XXXXXX";
+    char* dir = ::mkdtemp(tmpl);
+    CHECK(dir != nullptr);
+    if (!dir) return;
+
+    const std::string script = std::string(dir) + "/popterm-bad-shell";
+    FILE* file = std::fopen(script.c_str(), "w");
+    CHECK(file != nullptr);
+    if (file) {
+        std::fputs("#!/nonexistent/popterm-interpreter\n", file);
+        std::fclose(file);
+        CHECK(::chmod(script.c_str(), 0755) == 0);
+    }
+
     Pty pty;
     std::string err;
     PtyOptions options;
-    options.shell = "/nonexistent/popterm-test-shell";
+    options.shell = script;
     const auto start = std::chrono::steady_clock::now();
     const bool ok = spawnOk(pty, options, &err);
     const auto elapsedMs =
@@ -761,8 +778,6 @@ void testFailedExecLeavesNoChild() {
             .count();
     CHECK(!ok);
     CHECK(!err.empty());
-    // The helper reports ready before exec fails, so this exercises the
-    // second wait of the shared budget.
     CHECK(err.find("exec failed") != std::string::npos);
     // Generous wall-clock bound: 2x the budget tolerates scheduling noise
     // under ASan. The constant check above pins the actual budget; a tight
@@ -777,6 +792,9 @@ void testFailedExecLeavesNoChild() {
     const pid_t r = ::waitpid(-1, &status, WNOHANG);
     CHECK(r == -1);
     CHECK(errno == ECHILD);
+
+    ::unlink(script.c_str());
+    ::rmdir(dir);
 }
 
 void testMissingShellIsRejected() {
@@ -788,6 +806,20 @@ void testMissingShellIsRejected() {
     CHECK(!ok);
     CHECK(!err.empty());
     CHECK(pty.fd() == -1);
+
+    // An explicit path that does not exist is rejected before the helper
+    // starts, and the message names the shell instead of the helper's generic
+    // "exec failed" (a /bin/zsh config on a box without zsh used to land
+    // there).
+    Pty pty2;
+    std::string err2;
+    PtyOptions explicitPath;
+    explicitPath.shell = "/nonexistent/popterm-test-shell";
+    const bool ok2 = spawnOk(pty2, explicitPath, &err2);
+    CHECK(!ok2);
+    CHECK(err2.find("not found or not executable") != std::string::npos);
+    CHECK(pty2.fd() == -1);
+    CHECK(pty2.pid() <= 0);
 }
 
 // A binary that links Pty but forgets to dispatch --pty-helper would recurse

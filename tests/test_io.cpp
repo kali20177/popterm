@@ -345,17 +345,34 @@ void testExitForRemovedChannelIsDropped() {
 // queued. >1 MiB is the interesting case: the ordinary per-wake cap must not
 // truncate the tail once the peer is gone.
 void testHangupDrainsLargeBacklog() {
-    constexpr size_t kBacklogBytes = 2 * 1024 * 1024;
-
     int sv[2] = {-1, -1};
     CHECK(::socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
     // Let the writer queue the whole payload before the IoThread starts, so
-    // the first poll reports POLLIN|POLLHUP with >1 MiB waiting.
+    // the first poll reports POLLIN|POLLHUP with the backlog waiting.
     int bufSize = 4 * 1024 * 1024;
     CHECK(::setsockopt(sv[0], SOL_SOCKET, SO_RCVBUF, &bufSize,
                        sizeof(bufSize)) == 0);
     CHECK(::setsockopt(sv[1], SOL_SOCKET, SO_SNDBUF, &bufSize,
                        sizeof(bufSize)) == 0);
+    // Linux clamps both buffers to net.core.rmem_max/wmem_max (212992 bytes by
+    // default), so the kernel would never accept the 4 MiB request there and a
+    // fixed 2 MiB payload would deadlock the writer. Size the backlog from what
+    // the kernel actually granted; the buffer grants report twice the usable
+    // space, hence the halving.
+    auto granted = [](int fd, int option) {
+        int value = 0;
+        socklen_t length = sizeof(value);
+        return ::getsockopt(fd, SOL_SOCKET, option, &value, &length) == 0
+                   ? static_cast<size_t>(value)
+                   : 0u;
+    };
+    const size_t sendBuffer = granted(sv[1], SO_SNDBUF);
+    const size_t recvBuffer = granted(sv[0], SO_RCVBUF);
+    // Three quarters of the smaller buffer leaves headroom for socket overhead,
+    // so the writer queues everything without blocking.
+    const size_t usable = std::min(sendBuffer, recvBuffer) / 2 * 3 / 4;
+    const size_t kBacklogBytes =
+        std::max<size_t>(64 * 1024, std::min<size_t>(2 * 1024 * 1024, usable));
     // A buffer-sizing surprise must fail the test, not hang in the writer.
     struct timeval tv {};
     tv.tv_sec = 5;

@@ -255,6 +255,20 @@ void applySyntheticBold(uint8_t* pixels, int w, int h) {
     }
 }
 
+bool isColorFace(FT_Face face) {
+    return face != nullptr && FT_HAS_COLOR(face) != 0;
+}
+
+// Codepoints whose default presentation is the colour emoji. The emoji font
+// also maps text codepoints such as '0', '#' and '©' (keycap bases and symbol
+// fallbacks), so this decision cannot be made per face: a plain "0" must keep
+// the monospace face. DejaVu Sans carries monochrome outlines for some of
+// these pictographs, which is why the colour face has to win for the ranges
+// below even though it sits later in the fallback chain.
+bool prefersColorGlyph(uint32_t cp) {
+    return cp >= 0x1F000 || (cp >= 0x2600 && cp <= 0x27BF);
+}
+
 }  // namespace
 
 struct FontProvider::Impl {
@@ -262,6 +276,7 @@ struct FontProvider::Impl {
         FT_Face face = nullptr;
         bool sized = false;
         uint32_t style = 0;  // 1 = bold, 2 = italic (glyph style bits)
+        bool color = false;  // FT_FACE_FLAG_COLOR (CBDT/COLR/SVG emoji)
     };
 
     FT_Library library = nullptr;
@@ -391,7 +406,8 @@ struct FontProvider::Impl {
         }
 
         for (FT_Face face : opened) {
-            faces.push_back(FaceEntry{face, false, styleOf(face)});
+            faces.push_back(
+                FaceEntry{face, false, styleOf(face), isColorFace(face)});
         }
 
         // Distributions ship bold/italic as separate files (DejaVuSansMono[-Bold]
@@ -443,7 +459,7 @@ struct FontProvider::Impl {
                 continue;
             }
             present |= style;
-            faces.push_back(FaceEntry{face, false, style});
+            faces.push_back(FaceEntry{face, false, style, isColorFace(face)});
         }
     }
 
@@ -588,6 +604,17 @@ bool rasterizeFace(FT_Face face, uint32_t cp, int maxWidthPx, int maxHeightPx,
 }
 
     const FaceEntry* faceFor(uint32_t cp) const {
+        // Emoji first: DejaVu Sans has monochrome outlines for 😀 and friends
+        // and sits before the colour face in the Linux fallback chain.
+        if (prefersColorGlyph(cp)) {
+            for (const FaceEntry& entry : faces) {
+                if (entry.color &&
+                    FT_Get_Char_Index(entry.face, static_cast<FT_ULong>(cp)) !=
+                        0) {
+                    return &entry;
+                }
+            }
+        }
         for (const FaceEntry& entry : faces) {
             if (FT_Get_Char_Index(entry.face, static_cast<FT_ULong>(cp)) != 0) {
                 return &entry;
@@ -601,6 +628,17 @@ bool rasterizeFace(FT_Face face, uint32_t cp, int maxWidthPx, int maxHeightPx,
     // when bold was requested). Shaping and glyph-index rasterisation both go
     // through this, so a glyph id always lands on the face that shaped it.
     const FaceEntry* styleFace(uint32_t cp, uint32_t style) const {
+        // A colour emoji has no bold/italic faces: for emoji codepoints the
+        // colour face wins and the caller synthesises the style.
+        if (prefersColorGlyph(cp)) {
+            for (const FaceEntry& entry : faces) {
+                if (entry.color &&
+                    FT_Get_Char_Index(entry.face, static_cast<FT_ULong>(cp)) !=
+                        0) {
+                    return &entry;
+                }
+            }
+        }
         const FaceEntry* fallback = nullptr;
         for (const FaceEntry& entry : faces) {
             if (!entry.face) continue;
@@ -734,6 +772,20 @@ bool FontProvider::rasterize(uint32_t cp, uint32_t style, int maxWidthPx,
     if (!out) return false;
     *out = GlyphBitmap{};
     if (!impl_ || impl_->faces.empty()) return false;
+
+    // Colour emoji first for emoji codepoints: DejaVu Sans has monochrome
+    // outlines for some pictographs and would otherwise shadow the colour
+    // glyph when it comes earlier in the fallback chain.
+    if (prefersColorGlyph(cp)) {
+        for (const Impl::FaceEntry& entry : impl_->faces) {
+            if (!entry.face || !entry.color) continue;
+            const bool synthesizeBold = (style & 1u) && !(entry.style & 1u);
+            if (impl_->rasterizeFace(entry.face, cp, maxWidthPx, maxHeightPx,
+                                     synthesizeBold, out)) {
+                return true;
+            }
+        }
+    }
 
     // Two passes: an exact style match first (the bold face of a .ttc renders
     // bold properly), then any face that has the glyph, emboldened by hand.
