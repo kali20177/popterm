@@ -5,7 +5,7 @@
 # Keeping the seam separate lets test_platform exercise capability defaults and
 # startup decisions without pulling a GUI toolkit into the test binary.
 
-add_library(popterm_platform STATIC PlatformStartup.cpp)
+add_library(popterm_platform STATIC PlatformStartup.cpp DisplayBounds.cpp)
 add_library(popterm::platform ALIAS popterm_platform)
 
 target_link_libraries(popterm_platform

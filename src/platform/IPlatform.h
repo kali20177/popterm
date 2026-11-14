@@ -7,6 +7,7 @@
 
 #include "core/Hotkey.h"
 #include "core/Types.h"
+#include "platform/DisplayBounds.h"
 
 struct SDL_Window;
 
@@ -107,6 +108,14 @@ public:
     // Usable area (excludes menu bar / Dock / taskbar) of the screen under the
     // pointer, falling back to the primary screen.
     virtual Rect activeScreenUsableBounds() { return {}; }
+
+    // Usable area of the display that holds most of `rect`. A pinned window
+    // lives on its own display: clamping it into the screen under the pointer
+    // would drag a popup pinned on a second monitor back to the first. A rect
+    // on no display at all falls back to the pointer's display.
+    virtual Rect usableBoundsForRect(const Rect& rect) {
+        return displayUsableBoundsContaining(rect);
+    }
 
     // Brings the application/window to the front.
     virtual void activateApp() {}

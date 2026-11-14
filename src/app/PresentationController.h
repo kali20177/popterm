@@ -42,6 +42,7 @@ struct PresentationFrame {
     float slideY = 0.0f;         // content offset as a fraction of the height
     float contentCover = 0.0f;   // 0..1, background cover when window alpha is
                                  // unavailable; 0 otherwise
+    CrtFrame crt{};              // Crt style only: placeholder picture params
     bool mapped = false;         // window belongs on screen now
     bool apply = false;          // rect/opacity changed and must be pushed
     bool becameVisible = false;  // show settled -> fire onShown
@@ -74,6 +75,15 @@ public:
     // the new area immediately.
     void setScreenBounds(const Rect& screen);
 
+    // Usable area of the display the pin lives on, pushed by the adapter
+    // together with the active screen. A pin is an absolute rect, so a summon
+    // must pull it back into its own display, never into the screen under the
+    // pointer. An empty rect means "use the active screen".
+    void setPinnedScreenBounds(const Rect& screen);
+    // The absolute pinned rect, even while hidden. The adapter uses it to pick
+    // the pin's display.
+    Rect pinnedRect() const { return userRect_; }
+
     PresentationFrame setContentSize(int w, int h, uint64_t nowMs);
     int contentWidth() const { return contentW_; }
     int contentHeight() const { return contentH_; }
@@ -98,15 +108,19 @@ public:
 
     // User-requested show. When contentReady is false the show is deferred for
     // up to kPromptWaitMs or until tick() sees contentReady, whichever comes
-    // first. A request while already Showing/Visible is a no-op, but every
-    // explicit request disarms a pending focus-loss auto-hide.
+    // first. Crt is the exception: its placeholder picture is exactly what
+    // covers the wait, so it opens immediately. A request while already
+    // Showing/Visible is a no-op, but every explicit request disarms a pending
+    // focus-loss auto-hide.
     PresentationFrame requestShow(uint64_t nowMs, bool contentReady);
 
     // Hidden/Hiding -> show, Showing/Visible -> hide. A queued prompt-wait
     // show is upgraded to an immediate show: the second press means "now".
     PresentationFrame toggle(uint64_t nowMs, bool contentReady);
 
-    // no-op while Hidden/Hiding; also cancels a queued prompt-wait show.
+    // no-op while Hidden/Hiding; also cancels a queued prompt-wait show. Crt
+    // has no hide animation (its placeholder has no meaningful reverse), so
+    // hiding settles in this call.
     PresentationFrame hide(uint64_t nowMs);
 
     // Drop a queued prompt-wait show without touching the current animation
@@ -150,6 +164,8 @@ private:
     WindowSpec spec_{};
     PresentationCapabilities capabilities_{};
     Rect screen_{0, 0, 1920, 1080};
+    // Empty unless the adapter reported the display the pin lives on.
+    Rect pinnedScreen_{};
     int contentW_ = 960;
     int contentH_ = 480;
     // A user-placed rect (resize or drag-move) overrides the placement rest
@@ -166,6 +182,10 @@ private:
     // mock clock at zero).
     bool hideDeadlineSet_ = false;
     uint64_t hideDeadlineMs_ = 0;
+    // Crt pattern source: the seed is fixed when the show starts (one pattern
+    // per summon) and the frame index advances with every animated tick.
+    uint32_t crtSeed_ = 1;
+    uint32_t crtFrame_ = 0;
 };
 
 }  // namespace pt

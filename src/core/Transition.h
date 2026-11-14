@@ -7,6 +7,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <utility>
@@ -33,6 +34,8 @@ enum class AnimationStyle {
     Scale,   // shrink around the target centre, plus fade
     Slide,   // slide in from the placement's edge, plus fade
     Wipe,    // transparent clip reveal left to right, no alpha animation
+    Crt,     // CRT power-on: a placeholder picture tears, expands from a
+             // scanline, then a white flash dissolves it into the scene
 };
 
 inline const char* animationStyleName(AnimationStyle style) {
@@ -42,6 +45,7 @@ inline const char* animationStyleName(AnimationStyle style) {
         case AnimationStyle::Scale: return "scale";
         case AnimationStyle::Slide: return "slide";
         case AnimationStyle::Wipe: return "wipe";
+        case AnimationStyle::Crt: return "crt";
     }
     std::unreachable();
 }
@@ -91,6 +95,134 @@ inline Rect lerpRect(const Rect& a, const Rect& b, float t) {
 
 inline float lerpFloat(float a, float b, float t) {
     return a + (b - a) * t;
+}
+
+// ---------------------------------------------------------------------------
+// CRT power-on style
+//
+// The frame is a placeholder, not the terminal: a synthetic picture made of
+// theme-coloured bands on the theme background. It expands from a single
+// horizontal scanline, tears sideways, and is finally burnt out by a white
+// flash that lets the real scene underneath show through. Everything below is
+// a pure function of the summon's seed, the frame index and the eased progress,
+// so the state machine stays SDL-free and a test can reproduce a frame exactly.
+// ---------------------------------------------------------------------------
+inline constexpr int kCrtBandCount = 12;
+// Longest sideways displacement of a torn band, as a fraction of the width.
+inline constexpr float kCrtMaxShift = 0.055f;
+// Share of a band's height painted as a bright slice.
+inline constexpr float kCrtBarShare = 0.42f;
+
+struct CrtBand {
+    float y = 0.0f;   // top edge, fraction of the window height
+    float h = 0.0f;   // height, fraction of the window height
+    float dx = 0.0f;  // sideways displacement, -1..1 of kCrtMaxShift
+};
+
+struct CrtFrame {
+    bool active = false;
+    float tube = 0.0f;   // revealed height around the centre line, 0..1
+    float tear = 0.0f;   // tear strength, 0..1 (already folded into bands[].dx)
+    float cover = 0.0f;  // placeholder layer alpha, 0..1
+    float flash = 0.0f;  // white overlay alpha, 0..1
+    uint32_t seed = 0;
+    std::array<CrtBand, kCrtBandCount> bands{};
+};
+
+// splitmix-style finisher: cheap, well mixed, and reproducible everywhere.
+inline uint32_t crtHash(uint32_t x) {
+    x ^= x >> 16;
+    x *= 0x7feb352du;
+    x ^= x >> 15;
+    x *= 0x846ca68bu;
+    x ^= x >> 16;
+    return x;
+}
+
+// 0..1 from a seed and a stream index.
+inline float crtRand(uint32_t seed, uint32_t index) {
+    return static_cast<float>(crtHash(seed + index * 0x9e3779b9u) >> 8) *
+           (1.0f / 16777216.0f);
+}
+
+// q is the eased progress (0..1). The phases are fractions of it:
+//   0.00 - 0.35  the picture grows from the centre line to full height
+//   0.30 - 0.70  the sideways tear decays to nothing
+//   0.35 - 0.55  the white flash burns in to full overexposure
+//   0.55 - 1.00  the placeholder dissolves under the fading flash
+inline CrtFrame computeCrtFrame(uint32_t seed, uint32_t frameIndex, float q) {
+    CrtFrame out;
+    out.active = true;
+    out.seed = seed;
+    q = std::clamp(q, 0.0f, 1.0f);
+
+    out.tube = std::clamp(q / 0.35f, 0.0f, 1.0f);
+    // Full strength from the first visible area, gone before the picture
+    // settles: a tear that fades in would read as a wobble, not as damage.
+    out.tear = std::clamp(1.0f - (q - 0.30f) / 0.40f, 0.0f, 1.0f);
+
+    const float coverT = std::clamp((q - 0.55f) / 0.45f, 0.0f, 1.0f);
+    out.cover = 1.0f - coverT;
+    // No white while the picture is still opening and tearing; it burns in as
+    // the tube completes, peaks at 0.55, then outlives the placeholder a little
+    // so the reveal reads as a bloom instead of a cut.
+    if (q < 0.35f) {
+        out.flash = 0.0f;
+    } else if (q < 0.55f) {
+        out.flash = (q - 0.35f) / 0.20f;
+    } else {
+        out.flash = std::pow(out.cover, 0.75f);
+    }
+
+    // Uneven band boundaries from the summon's seed: equal slices would look
+    // like a wobble. Every interior edge keeps at least a third of a regular
+    // slice of room, so bands can never cross or collapse.
+    constexpr float step = 1.0f / static_cast<float>(kCrtBandCount);
+    constexpr float minShare = 0.35f;
+    std::array<float, kCrtBandCount + 1> edge{};
+    edge[0] = 0.0f;
+    edge[kCrtBandCount] = 1.0f;
+    for (int i = 1; i < kCrtBandCount; ++i) {
+        const float jitter =
+            (crtRand(seed, static_cast<uint32_t>(i)) - 0.5f) * step * 0.7f;
+        const float lo = edge[i - 1] + step * minShare;
+        const float hi = 1.0f - step * minShare *
+                                    static_cast<float>(kCrtBandCount - i);
+        edge[i] = std::clamp(static_cast<float>(i) * step + jitter, lo,
+                             std::max(lo, hi));
+    }
+
+    // Which bands tear is a property of the summon; how far they move changes
+    // every frame, which is what makes the tear look alive.
+    const uint32_t frameSalt = seed ^ (frameIndex * 0x85ebca6bu);
+    for (int i = 0; i < kCrtBandCount; ++i) {
+        CrtBand& band = out.bands[i];
+        band.y = edge[i];
+        band.h = edge[i + 1] - edge[i];
+        const float alive =
+            crtRand(seed, 100 + static_cast<uint32_t>(i)) < 0.55f ? 1.0f : 0.0f;
+        band.dx = (crtRand(frameSalt, static_cast<uint32_t>(i)) * 2.0f - 1.0f) *
+                  out.tear * alive;
+    }
+    return out;
+}
+
+// The vertical band the placeholder is drawn inside: it grows from the centre
+// line to the full window, never thinner than two pixels.
+inline Rect crtTubeBand(float tube, int w, int h) {
+    const int height = std::max(
+        2, static_cast<int>(std::lround(std::clamp(tube, 0.0f, 1.0f) * h)));
+    return Rect{0, (h - height) / 2, w, height};
+}
+
+// One bright slice of the placeholder picture, in window coordinates.
+inline Rect crtBarRect(const CrtBand& band, int w, int h) {
+    const int bandTop = static_cast<int>(std::lround(band.y * h));
+    const int bandHeight = static_cast<int>(std::lround(band.h * h));
+    const int barHeight =
+        std::max(1, static_cast<int>(std::lround(band.h * h * kCrtBarShare)));
+    const int dx = static_cast<int>(std::lround(band.dx * kCrtMaxShift * w));
+    return Rect{dx, bandTop + (bandHeight - barHeight) / 2, w, barHeight};
 }
 
 // Clamp a desired window size into the usable screen area. `padding` bounds the
@@ -174,6 +306,12 @@ inline TransitionEnds computeHiddenState(PlacementMode mode, const Rect& target,
         // The window keeps its alpha; the transparent clip reveals the desktop.
         out.opacity = visibleOpacity;
         out.reveal = 0.0f;
+        return out;
+    }
+    if (style == AnimationStyle::Crt) {
+        // The placeholder picture does the reveal; geometry and window alpha
+        // stay at their resting values from the first frame.
+        out.opacity = visibleOpacity;
         return out;
     }
     if (style == AnimationStyle::Fade) {

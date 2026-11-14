@@ -87,8 +87,9 @@ environment. Build and usage instructions live in the root
   provide Super/Alt+drag). The resized or moved rect lasts for the current
   process only; a restart returns to `[window] width`/`height` plus
   `placement`, and changing `placement` or `margin` re-anchors the window
-  immediately. A summon pulls a window that was
-  dragged partly off-screen fully back into the usable area; a live drag is not
+  immediately. A summon pulls a window that was dragged partly off-screen fully
+  back into that window's own display (never into the screen under the pointer,
+  so a popup pinned on a second monitor stays there); a live drag is not
   clamped, so the window can still follow the pointer outside the screen until
   it is dismissed and summoned again.
 - `[window] always_on_top` defaults to `false`: the popup comes to the front
@@ -103,7 +104,10 @@ environment. Build and usage instructions live in the root
   the desktop through the clip, so it needs a transparent window: macOS supports
   it, X11 needs a compositing manager, and Wayland depends on the compositor's
   alpha support. Without transparency the unrevealed strip is black, but the
-  wipe still runs. `auto` keeps the historical window movement for edge
+  wipe still runs. `crt` clears to transparent the same way, so the area above
+  and below its expanding scanline shows the desktop, or black where
+  transparency is unavailable; it needs neither window alpha nor window
+  positioning. `auto` keeps the historical window movement for edge
   placements, but AppKit clamps a partially off-screen window to the screen, so
   on macOS that motion reads as a fade; this is pre-existing behaviour, not a
   new degradation. Wayland cannot place a toplevel at all, so `auto`'s edge
@@ -118,7 +122,10 @@ environment. Build and usage instructions live in the root
 - With `prewarm = true` (the default) the shell is spawned before SDL
   initialises, and a requested show waits for its first output (capped at
   1.2 s) so the popup never opens as an empty rectangle while the prompt
-  framework loads. Warm start: popup + prompt in ~250 ms.
+  framework loads. Warm start: popup + prompt in ~250 ms. `animation = "crt"`
+  is the one exception: it opens immediately, because its placeholder picture is
+  what covers the wait; if the shell is still silent when the animation ends,
+  the window rests on the empty terminal background.
 - A settled window is rendered 1:1: the SDL logical size is kept equal to the
   window size whenever the show/hide animation is not running. Any mismatch
   makes SDL rescale the frame, which resamples every glyph and looks soft.

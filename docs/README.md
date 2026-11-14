@@ -8,7 +8,7 @@
 | [upgrade-strategy.md](upgrade-strategy.md) | normative | app, config, theme, IPC and dependency upgrade rules |
 | [命令标记条-规格.md](命令标记条-规格.md) | spec | OSC 133 command marker rail: semantics, geometry, interaction, three-PR rollout |
 | [窗口缩放与层级-规格.md](窗口缩放与层级-规格.md) | spec | resizable / movable / non-topmost window: stacking, native resize, grid snap, tab-bar drag, platform limits |
-| [窗口动画-规格.md](窗口动画-规格.md) | spec | show/hide animation styles: fade, scale, slide, wipe, capability probes and platform degradation |
+| [窗口动画-规格.md](窗口动画-规格.md) | spec | show/hide animation styles: fade, scale, slide, wipe, crt, capability probes and platform degradation |
 | [architecture-refactor.md](architecture-refactor.md) | historical | the 2026 refactor record, invariants and verification |
 | [跨平台弹出式终端-设计方案.md](跨平台弹出式终端-设计方案.md) | historical design | architecture baseline, trade-offs and interface sketches |
 

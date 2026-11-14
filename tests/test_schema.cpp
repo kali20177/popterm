@@ -425,7 +425,7 @@ void testAnimationRow() {
     if (!key) return;
     CHECK(key->kind == ConfigValueKind::Enum);
     CHECK(key->defaultValueText() == "\"auto\"");
-    CHECK(key->enumCount == 5);
+    CHECK(key->enumCount == 6);
     CHECK(key->widget == SettingsWidget::Combo);
     CHECK(key->tab == SettingsTab::Window);
     CHECK(key->panelOrder == 4);
@@ -435,6 +435,9 @@ void testAnimationRow() {
     writeAll(path, "[window]\nanimation = \"wipe\"\n");
     const Config wipe = loadConfig(path, nullptr);
     CHECK(wipe.window.animation.style == AnimationStyle::Wipe);
+    writeAll(path, "[window]\nanimation = \"crt\"\n");
+    const Config crt = loadConfig(path, nullptr);
+    CHECK(crt.window.animation.style == AnimationStyle::Crt);
     writeAll(path, "[window]\nanimation = \"spin\"\n");
     std::string err;
     const Config bad = loadConfig(path, &err);

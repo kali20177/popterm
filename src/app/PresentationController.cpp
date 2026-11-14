@@ -9,6 +9,7 @@ void PresentationController::reset(const WindowSpec& spec) {
     spec_ = spec;
     hasUserRect_ = false;
     userRect_ = Rect{};
+    pinnedScreen_ = Rect{};
     state_ = Visibility::Hidden;
     transition_ = Transition{};
     current_ = hiddenState(targetRect());
@@ -21,6 +22,7 @@ void PresentationController::reset(const WindowSpec& spec) {
 void PresentationController::shutdown() {
     hasUserRect_ = false;
     userRect_ = Rect{};
+    pinnedScreen_ = Rect{};
     state_ = Visibility::Hidden;
     transition_ = Transition{};
     current_ = TransitionEnds{};
@@ -75,6 +77,10 @@ void PresentationController::setScreenBounds(const Rect& screen) {
         // transition.
         current_ = hiddenState(targetRect());
     }
+}
+
+void PresentationController::setPinnedScreenBounds(const Rect& screen) {
+    pinnedScreen_ = (screen.w > 0 && screen.h > 0) ? screen : Rect{};
 }
 
 PresentationFrame PresentationController::setContentSize(int w, int h,
@@ -161,8 +167,10 @@ PresentationFrame PresentationController::requestShow(uint64_t nowMs,
         hideDeadlineMs_ = 0;
         return frame(false);
     }
-    if (contentReady) {
-        // show() also clears any pending focus-loss deadline.
+    if (contentReady || spec_.animation.style == AnimationStyle::Crt) {
+        // show() also clears any pending focus-loss deadline. Crt opens on the
+        // first press: its placeholder picture is what covers the shell's
+        // startup, so waiting for output would only delay the show for nothing.
         return show(nowMs);
     }
     hideDeadlineSet_ = false;
@@ -196,6 +204,18 @@ PresentationFrame PresentationController::hide(uint64_t nowMs) {
 
     if (state_ == Visibility::Hidden || state_ == Visibility::Hiding) {
         return frame(false);
+    }
+    if (spec_.animation.style == AnimationStyle::Crt) {
+        // The placeholder picture has no meaningful reverse, so this style has
+        // no hide animation: the window is gone in the same call. frame(false)
+        // already reports mapped == false; becameHidden is what makes the
+        // adapter run its hide bookkeeping without waiting for a tick.
+        state_ = Visibility::Hidden;
+        transition_ = Transition{};
+        current_ = hiddenState(targetRect());
+        PresentationFrame out = frame(false);
+        out.becameHidden = true;
+        return out;
     }
     startHide(nowMs);
     return frame(false);
@@ -231,6 +251,17 @@ PresentationFrame PresentationController::tick(uint64_t nowMs,
     if (state_ == Visibility::Showing) {
         transition_.update(nowMs);
         current_ = transition_.ends();
+        if (transition_.running() &&
+            spec_.animation.style == AnimationStyle::Crt) {
+            // The placeholder is a function of the eased progress, not a lerp
+            // of the resting endpoints. Both layer alphas follow the configured
+            // window opacity so a translucent popup stays translucent.
+            out.crt = computeCrtFrame(
+                crtSeed_, crtFrame_++,
+                easeValue(spec_.animation.ease, transition_.progress()));
+            out.crt.cover *= spec_.opacity;
+            out.crt.flash *= spec_.opacity;
+        }
         if (!transition_.running()) {
             // Settle exactly on the target; rounding can leave a pixel or two.
             current_ = TransitionEnds{targetRect(), spec_.opacity};
@@ -267,12 +298,16 @@ void PresentationController::focusGained() {
     hideDeadlineMs_ = 0;
 }
 
-Rect PresentationController::targetRect() const {    if (hasUserRect_) {
+Rect PresentationController::targetRect() const {
+    if (hasUserRect_) {
         // Keep the user's absolute origin (a moved window must not jump to
-        // the pointer's display), but never let it grow past the usable area.
+        // the pointer's display), but never let it grow past the usable area of
+        // the display it actually lives on.
+        const Rect& screen =
+            pinnedScreen_.w > 0 ? pinnedScreen_ : screen_;
         Rect r = userRect_;
-        const int maxW = std::max(1, screen_.w - 2 * spec_.screenPaddingPx);
-        const int maxH = std::max(1, screen_.h - 2 * spec_.screenPaddingPx);
+        const int maxW = std::max(1, screen.w - 2 * spec_.screenPaddingPx);
+        const int maxH = std::max(1, screen.h - 2 * spec_.screenPaddingPx);
         r.w = std::clamp(r.w, 1, maxW);
         r.h = std::clamp(r.h, 1, maxH);
         return r;
@@ -283,7 +318,12 @@ Rect PresentationController::targetRect() const {    if (hasUserRect_) {
 
 bool PresentationController::clampUserRectToScreen() {
     if (!hasUserRect_) return false;
-    const Rect clamped = clampToScreen(userRect_, screen_, 0);
+    // The pin is an absolute rect and belongs to its own display: using the
+    // active (pointer) screen here would drag a popup pinned on a second
+    // monitor back to the first one on the next summon.
+    const Rect& screen =
+        pinnedScreen_.w > 0 ? pinnedScreen_ : screen_;
+    const Rect clamped = clampToScreen(userRect_, screen, 0);
     if (clamped == userRect_) return false;
     userRect_ = clamped;
     return true;
@@ -301,6 +341,11 @@ void PresentationController::fillVisual(PresentationFrame& out) const {
     out.slideY = current_.slideY;
     if (spec_.animation.style == AnimationStyle::Wipe) {
         // The transparent clip does the reveal; the window never fades.
+        out.opacity = spec_.opacity;
+        out.contentCover = 0.0f;
+    } else if (spec_.animation.style == AnimationStyle::Crt) {
+        // The placeholder layer carries the whole visual change; the window
+        // keeps its configured alpha and never needs a cover fallback.
         out.opacity = spec_.opacity;
         out.contentCover = 0.0f;
     } else if (!capabilities_.windowAlpha) {
@@ -326,6 +371,14 @@ void PresentationController::setCapabilities(
 void PresentationController::retarget(uint64_t nowMs, const TransitionEnds& to) {
     transition_.update(nowMs);
     current_ = transition_.ends();
+    if (spec_.animation.style == AnimationStyle::Crt &&
+        state_ == Visibility::Showing) {
+        // Crt is driven by the eased progress, not by the resting endpoints:
+        // restarting the transition would snap the placeholder back to its
+        // 2-pixel scanline. Keep the running clock; the settle path already
+        // lands on the fresh target rect and opacity.
+        return;
+    }
     transition_.begin(current_, to, nowMs, spec_.animation);
 }
 
@@ -347,6 +400,10 @@ void PresentationController::startShow(uint64_t nowMs) {
 
     state_ = Visibility::Showing;
     current_ = from;
+    // One tear pattern per summon: the seed comes from the clock so every
+    // summon looks different, but a whole animation is reproducible from it.
+    crtSeed_ = static_cast<uint32_t>(nowMs * 2654435761ull) | 1u;
+    crtFrame_ = 0;
     transition_.begin(from, TransitionEnds{target, spec_.opacity}, nowMs,
                       spec_.animation);
 }

@@ -91,6 +91,7 @@ constexpr ConfigEnumValue kAnimationValues[] = {
     {"scale", 2, "Scale", "缩放"},
     {"slide", 3, "Slide", "滑入"},
     {"wipe", 4, "Wipe", "擦除"},
+    {"crt", 5, "CRT", "CRT 开机"},
 };
 
 constexpr ConfigEnumValue kCursorValues[] = {
@@ -526,7 +527,7 @@ constexpr ConfigKey kConfigKeys[] = {
      .enumSet = animationStyleSet,
      .enumValues = kAnimationValues,
      .enumCount = countOf(kAnimationValues),
-     .valueError = "invalid {name} (auto|fade|scale|slide|wipe)",
+     .valueError = "invalid {name} (auto|fade|scale|slide|wipe|crt)",
      .tab = SettingsTab::Window,
      .panelOrder = 4,
      .widget = SettingsWidget::Combo,
@@ -1230,13 +1231,14 @@ static_assert(hasAnimationMember(&AnimationSpec::durationMs));
 static_assert(hasAnimationMember(&AnimationSpec::enabled));
 // The enum hook table must stay in step with AnimationStyle: the spellings
 // live in kAnimationValues, the ordinals in the enum.
-static_assert(std::size(kAnimationValues) == 5,
+static_assert(std::size(kAnimationValues) == 6,
               "animation table must cover every AnimationStyle");
 static_assert(std::to_underlying(AnimationStyle::Auto) == 0 &&
               std::to_underlying(AnimationStyle::Fade) == 1 &&
               std::to_underlying(AnimationStyle::Scale) == 2 &&
               std::to_underlying(AnimationStyle::Slide) == 3 &&
-              std::to_underlying(AnimationStyle::Wipe) == 4);
+              std::to_underlying(AnimationStyle::Wipe) == 4 &&
+              std::to_underlying(AnimationStyle::Crt) == 5);
 
 static_assert(hasFontMember(&FontSpec::px));
 static_assert(hasFontMember(&FontSpec::lineHeight));

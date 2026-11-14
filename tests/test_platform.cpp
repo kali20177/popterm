@@ -359,6 +359,21 @@ void testXWaylandHintSelectsX11() {
 
 }  // namespace
 
+// A pinned window belongs to the display it covers most, so deciding that needs
+// no video driver. The pointer's display is only the fallback when the rect is
+// on no display at all.
+void testBestDisplayIndex() {
+    const Rect displays[] = {{0, 0, 1920, 1080}, {1920, 0, 2560, 1440}};
+    CHECK(bestDisplayIndex(Rect{1000, 100, 500, 300}, displays) == 0);
+    CHECK(bestDisplayIndex(Rect{2000, 200, 500, 300}, displays) == 1);
+    // Straddling both: 120px of it on the first display, 280px on the second.
+    CHECK(bestDisplayIndex(Rect{1800, 0, 400, 300}, displays) == 1);
+    CHECK(bestDisplayIndex(Rect{1920, 0, 100, 100}, displays) == 1);
+    // Off every display: the caller falls back to the pointer's screen.
+    CHECK(bestDisplayIndex(Rect{-5000, -5000, 100, 100}, displays) == -1);
+    CHECK(bestDisplayIndex(Rect{}, std::span<const Rect>{}) == -1);
+}
+
 int main() {
     testCapabilitiesDefaultFalse();
     testCapabilitiesCanBeSet();

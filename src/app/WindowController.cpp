@@ -161,6 +161,11 @@ void WindowController::setScreenBoundsProvider(
     screenBounds_ = std::move(provider);
 }
 
+void WindowController::setUserRectScreenProvider(
+    std::function<Rect(const Rect&)> provider) {
+    userRectScreen_ = std::move(provider);
+}
+
 void WindowController::setContentSize(int w, int h) {
     syncScreenBounds();
     apply(pc_.setContentSize(std::max(1, w), std::max(1, h),
@@ -210,24 +215,31 @@ int WindowController::contentHeight() const { return pc_.contentHeight(); }
 bool WindowController::toggle(bool contentReady) {
     if (!window_) return false;
     syncScreenBounds();
+    refreshPinnedScreenBounds();
     const Visibility before = pc_.visibility();
     apply(pc_.toggle(SDL_GetTicks(), contentReady));
     // A toggle hides only from Showing/Visible. From Hiding it reverses back to
     // showing, possibly queued behind the prompt wait, and must not be reported
-    // as a hide.
-    return before != Visibility::Hiding &&
-           pc_.visibility() == Visibility::Hiding;
+    // as a hide. A style with no hide animation settles straight to Hidden
+    // (Crt), so that case counts as a hide too.
+    const Visibility after = pc_.visibility();
+    const bool wasOn =
+        before == Visibility::Showing || before == Visibility::Visible;
+    return wasOn &&
+           (after == Visibility::Hiding || after == Visibility::Hidden);
 }
 
 void WindowController::show() {
     if (!window_) return;
     syncScreenBounds();
+    refreshPinnedScreenBounds();
     apply(pc_.show(SDL_GetTicks()));
 }
 
 void WindowController::requestShow(bool contentReady) {
     if (!window_) return;
     syncScreenBounds();
+    refreshPinnedScreenBounds();
     apply(pc_.requestShow(SDL_GetTicks(), contentReady));
 }
 
@@ -247,8 +259,6 @@ PresentationFrame WindowController::tick(uint64_t nowMs, bool contentReady) {
     if (pc_.isAnimating() || pc_.isPendingShow()) syncScreenBounds();
     const PresentationFrame frame = pc_.tick(nowMs, contentReady);
     apply(frame);
-    if (frame.becameVisible && onShown) onShown();
-    if (frame.becameHidden && onHidden) onHidden();
     if (frame.hideDue) hideDue_ = true;
     return frame;
 }
@@ -269,6 +279,14 @@ void WindowController::syncScreenBounds() {
     pc_.setScreenBounds(resolveScreen(screenBounds_));
 }
 
+void WindowController::refreshPinnedScreenBounds() {
+    // Only the calls that may pull a pin back ask for its display: the display
+    // list is an AppKit allocation, and an animated frame cannot change it.
+    pc_.setPinnedScreenBounds(userRectScreen_ && pc_.hasUserRect()
+                                  ? userRectScreen_(pc_.pinnedRect())
+                                  : Rect{});
+}
+
 void WindowController::apply(const PresentationFrame& frame) {
     if (!window_) return;
 
@@ -282,16 +300,19 @@ void WindowController::apply(const PresentationFrame& frame) {
             }
         }
         if (frame.apply) applyGeometry(frame.rect, frame.opacity);
-        return;
-    }
-
-    if (appliedVisible_) {
+    } else if (appliedVisible_) {
         if (!SDL_HideWindow(window_)) {
             logWarn("WindowController: SDL_HideWindow failed: %s",
                     SDL_GetError());
         }
         appliedVisible_ = false;
     }
+
+    // Edge callbacks live here so every entry point (show, hide, toggle, tick)
+    // reports them exactly once. A style whose hide settles inside the call
+    // that started it (Crt) needs this as much as an animated one.
+    if (frame.becameVisible && onShown) onShown();
+    if (frame.becameHidden && onHidden) onHidden();
 }
 
 void WindowController::applyGeometry(const Rect& rect, float opacity) {

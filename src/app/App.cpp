@@ -347,6 +347,9 @@ struct App::Impl {
     // Raise a visible-but-unfocused popup without a hide/show round trip; the
     // shared summon step for the hotkey, IPC and tray.
     void raiseWindow();
+    // Raise a visible-but-unfocused popup and pull a pin that drifted off its
+    // display back into view, exactly like a summon from hidden.
+    void recallWindow();
     // Tab-bar drag: the router reports the threshold crossing, App owns the
     // SDL position calls and the anchor taken at that moment.
     void beginWindowMove();
@@ -436,6 +439,8 @@ struct App::Impl {
     int cellX(float windowX) const;
     int cellY(float windowY) const;
     void renderFrame();
+    // Crt style: the placeholder picture over the scene.
+    void paintCrtPlaceholder(int w, int h, const CrtFrame& crt);
 };
 
 int App::Impl::run(std::string_view initialCommand) {
@@ -637,6 +642,9 @@ int App::Impl::run(std::string_view initialCommand) {
     }
     wc_.setScreenBoundsProvider([this] {
         return platform_ ? platform_->activeScreenUsableBounds() : Rect{};
+    });
+    wc_.setUserRectScreenProvider([this](const Rect& pin) {
+        return platform_ ? platform_->usableBoundsForRect(pin) : Rect{};
     });
 
     wc_.setContentSize(contentW, contentH);
@@ -2997,6 +3005,14 @@ void App::Impl::applyConfig(Config next) {
     dirty_ = true;
 }
 
+void App::Impl::recallWindow() {
+    // show() on a visible window is a no-op except for the summon clamp: it
+    // pulls a pinned rect that drifted off its display back into view, which
+    // is what "the popup came back" has to mean for an off-screen window.
+    wc_.show();
+    raiseWindow();
+}
+
 void App::Impl::raiseWindow() {
     if (!window_) return;
     // hide_on_focus_loss may have armed a deadline when the user clicked
@@ -3057,7 +3073,7 @@ void App::Impl::showWindow() {
     // non-topmost stacking. Recall it instead of re-requesting a show, which
     // is a no-op while Visible.
     if (wc_.isVisible() && !focused_) {
-        raiseWindow();
+        recallWindow();
         return;
     }
 
@@ -3088,7 +3104,7 @@ void App::Impl::toggleWindow() {
     // default non-topmost behavior): the hotkey recalls it. A focused window
     // is already the user's target, so the hotkey keeps its hide meaning.
     if (wc_.isVisible() && !focused_) {
-        raiseWindow();
+        recallWindow();
         return;
     }
     // The controller upgrades a queued prompt-show to an immediate show and
@@ -3172,6 +3188,47 @@ void App::Impl::reloadConfig() {
     logInfo("config reloaded from %s", path.c_str());
 }
 
+// The Crt placeholder: the theme background with bright slices, then the white
+// flash. The base fill is opaque at cover == 1, so the terminal cannot leak
+// through before the dissolve; a configured opacity below 1 makes the whole
+// layer translucent exactly like the settled window.
+void App::Impl::paintCrtPlaceholder(int w, int h, const CrtFrame& crt) {
+    const Rgb background = unpackRgb(cfg_.theme.resolve(cfg_.theme.defaultBg));
+    const Rgb foreground = unpackRgb(cfg_.theme.resolve(cfg_.theme.defaultFg));
+    const auto alpha = [](float a) {
+        return static_cast<Uint8>(std::clamp(a, 0.0f, 1.0f) * 255.0f + 0.5f);
+    };
+    const SDL_FRect full{0.0f, 0.0f, static_cast<float>(w),
+                         static_cast<float>(h)};
+    checkSdl(SDL_SetRenderDrawColor(sdlRenderer_, background.r, background.g,
+                                    background.b, alpha(crt.cover)),
+             warnedDrawColor_, "SDL_SetRenderDrawColor");
+    checkSdl(SDL_RenderFillRect(sdlRenderer_, &full), warnedDrawColor_,
+             "SDL_RenderFillRect");
+
+    const Uint8 barAlpha = alpha(crt.cover * 0.45f);
+    checkSdl(SDL_SetRenderDrawColor(sdlRenderer_, foreground.r, foreground.g,
+                                    foreground.b, barAlpha),
+             warnedDrawColor_, "SDL_SetRenderDrawColor");
+    for (const CrtBand& band : crt.bands) {
+        const Rect bar = crtBarRect(band, w, h);
+        const SDL_FRect rect{static_cast<float>(bar.x),
+                             static_cast<float>(bar.y),
+                             static_cast<float>(bar.w),
+                             static_cast<float>(bar.h)};
+        checkSdl(SDL_RenderFillRect(sdlRenderer_, &rect), warnedDrawColor_,
+                 "SDL_RenderFillRect");
+    }
+
+    if (crt.flash > 0.0f) {
+        checkSdl(SDL_SetRenderDrawColor(sdlRenderer_, 255, 255, 255,
+                                        alpha(crt.flash)),
+                 warnedDrawColor_, "SDL_SetRenderDrawColor");
+        checkSdl(SDL_RenderFillRect(sdlRenderer_, &full), warnedDrawColor_,
+                 "SDL_RenderFillRect");
+    }
+}
+
 void App::Impl::renderFrame() {
     syncLogicalPresentation();
 
@@ -3195,10 +3252,13 @@ void App::Impl::renderFrame() {
     // so read a nested entry as a raw index.
     const Rgb background = unpackRgb(cfg_.theme.resolve(cfg_.theme.defaultBg));
     // A wipe clears to transparent so the unrevealed columns show the desktop;
-    // every other frame clears to the theme background.
+    // the Crt picture does the same above and below its expanding band. Every
+    // other frame clears to the theme background.
     const float reveal = std::clamp(presentationFrame_.reveal, 0.0f, 1.0f);
     const bool clipped = reveal < 1.0f;
-    if (clipped) {
+    const CrtFrame& crt = presentationFrame_.crt;
+    const bool crtActive = crt.active;
+    if (clipped || crtActive) {
         checkSdl(SDL_SetRenderDrawColor(sdlRenderer_, 0, 0, 0, 0),
                  warnedDrawColor_, "SDL_SetRenderDrawColor");
     } else {
@@ -3224,6 +3284,16 @@ void App::Impl::renderFrame() {
                              static_cast<float>(h)};
         checkSdl(SDL_RenderFillRect(sdlRenderer_, &full), warnedDrawColor_,
                  "SDL_RenderFillRect");
+    }
+
+    // Crt expands a vertical band from the centre line; the transparent clear
+    // above leaves the rest of the window showing the desktop, so the popup
+    // reads as a tube that has not lit up yet.
+    if (crtActive) {
+        const Rect band = crtTubeBand(crt.tube, w, h);
+        const SDL_Rect clip{band.x, band.y, band.w, band.h};
+        checkSdl(SDL_SetRenderClipRect(sdlRenderer_, &clip), warnedClip_,
+                 "SDL_SetRenderClipRect");
     }
 
     // Slide is a renderer-level content move: the window is already at its
@@ -3407,8 +3477,10 @@ void App::Impl::renderFrame() {
 
     // Restore the clip and viewport before the settings panel: the panel is
     // not part of the window transition and must not be clipped or shifted.
-    // An unrestored state would leak into the panel and the next frame.
-    if (clipped) {
+    // An unrestored state would leak into the panel and the next frame. Crt is
+    // the exception: its placeholder covers the whole window, panel included,
+    // so the clip lives until the placeholder is painted.
+    if (clipped && !crtActive) {
         checkSdl(SDL_SetRenderClipRect(sdlRenderer_, nullptr), warnedClip_,
                  "SDL_SetRenderClipRect");
     }
@@ -3420,6 +3492,13 @@ void App::Impl::renderFrame() {
     SettingsWindow::FrameResult settingsResult;
     if (settingsOpen_) {
         settingsResult = settings_.frame(&settingsDraft_, configPath());
+    }
+    // Drawn after the panel because the placeholder owns the whole window: the
+    // fake picture is what the summon shows, panel and all.
+    if (crtActive) {
+        paintCrtPlaceholder(w, h, crt);
+        checkSdl(SDL_SetRenderClipRect(sdlRenderer_, nullptr), warnedClip_,
+                 "SDL_SetRenderClipRect");
     }
     if (presentationFrame_.contentCover > 0.0f) {
         const float cover =

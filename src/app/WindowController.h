@@ -30,6 +30,9 @@ public:
 
     // The active screen's usable area (excludes menu bar / taskbar / dock).
     void setScreenBoundsProvider(std::function<Rect()> provider);
+    // Usable area of the display that holds the given rect. A pinned window is
+    // pulled back into its own display, not into the screen under the pointer.
+    void setUserRectScreenProvider(std::function<Rect(const Rect&)> provider);
 
     // Content size derived from the renderer metrics.
     void setContentSize(int w, int h);
@@ -89,12 +92,16 @@ public:
 
 private:
     void syncScreenBounds();
+    // Push the usable area of the pin's own display; called by the entry
+    // points that may pull a pinned rect back on screen.
+    void refreshPinnedScreenBounds();
     void apply(const PresentationFrame& frame);
     void applyGeometry(const Rect& rect, float opacity);
 
     SDL_Window* window_ = nullptr;
     PresentationController pc_{};
     std::function<Rect()> screenBounds_;
+    std::function<Rect(const Rect&)> userRectScreen_;
     bool appliedVisible_ = false;
     bool hideDue_ = false;
     // One-way capability latches: once SDL rejects raising the window or

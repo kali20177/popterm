@@ -25,7 +25,7 @@ hotkey. The current build covers:
   Accessibility permission required.
 - Placement modes with animated transitions: `center`, `cursor-screen`,
   `dropdown-top`, `bottom`, `left`, `right`. The motion is selectable
-  independently (`auto`, `fade`, `scale`, `slide`, `wipe`). Opacity, corner
+  independently (`auto`, `fade`, `scale`, `slide`, `wipe`, `crt`). Opacity, corner
   radius and shadow (macOS) are configurable.
 - Menu-bar tray on macOS (`NSStatusItem`). The Linux tray uses a
   StatusNotifierItem when `dbus-1` is found at configure time; without it the
@@ -483,7 +483,7 @@ Animation knobs (`[window]`):
 |---|---|---|
 | `placement` | `center`, `cursor-screen`, `dropdown-top`, `bottom`, `left`, `right` | where the window rests |
 | `animate` | `true`/`false` | master switch; `false` ignores the style |
-| `animation` | `auto`, `fade`, `scale`, `slide`, `wipe` | how the popup appears (default `auto`) |
+| `animation` | `auto`, `fade`, `scale`, `slide`, `wipe`, `crt` | how the popup appears (default `auto`) |
 | `duration_ms` | int | 0 = instant |
 | `ease` | `linear`, `outcubic`, `outquint`, `inoutcubic`, `outback` | easing curve |
 | `margin` | int | distance from the screen edge (drop-down) |
@@ -497,12 +497,22 @@ placement's edge (centred placements come in from the top) without moving the
 window, and `wipe` wipes the window itself left to right: the unrevealed part
 is transparent and shows the desktop.
 
+`crt` plays a fake picture instead of the terminal for the length of the
+animation: it grows from a single scanline at the window's centre, tears
+sideways, then a white flash dissolves it into the real scene. The whole window
+(every panel included) is covered until the flash clears, which makes it the
+one style that shows immediately instead of waiting for the shell's first
+output. Because the picture it distorts is synthetic, it needs no renderer
+target or shader; every other style is unchanged.
+
 All styles share `duration_ms` and `ease`; there are no per-style knobs and no
 separate enter/exit timing. `auto` still moves the window for edge placements;
 AppKit clamps a partially off-screen window, so on macOS that legacy motion
 reads as a fade. `slide`'s content offset and `wipe`'s clip are renderer-level;
 `wipe` needs a transparent window (macOS, or a Linux compositor that supports
-transparency) and otherwise shows black in the unrevealed strip. Where
+transparency) and otherwise shows black in the unrevealed strip. `crt` clears to
+transparent in the same way, so above and below its expanding scanline shows the
+desktop; without transparency that area is black while the animation still runs. Where
 per-window alpha is unavailable, the fade used by `fade`, `scale` and `slide`
 becomes a cover in the theme background colour, so the window rectangle appears
 at once. The
@@ -549,8 +559,9 @@ the drag settles, and will not shrink below 20 columns × 3 rows. The size and
 position you choose last for the current run; a restart returns to
 `[window] width`/`height` and `placement`, and changing `placement` or `margin`
 re-anchors the window immediately. Summoning the popup pulls a window that was
-dragged partly off-screen fully back into the usable area, so the tab-bar
-controls stay reachable. The whole tab strip acts as the title bar:
+dragged partly off-screen fully back into that window's own display (not the
+screen under the pointer, so a popup pinned on a second monitor stays there), so
+the tab-bar controls stay reachable. The whole tab strip acts as the title bar:
 a left drag past 4 points moves the window, while a shorter press is still a
 tab/close/plus/gear click. Platform caveats (Wayland placement, hidden tab
 strips, the macOS resize band) live in

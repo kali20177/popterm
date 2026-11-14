@@ -27,11 +27,14 @@ opacity = 1.0
 # comes to the front when summoned; with false it sinks when you click away.
 always_on_top = false
 animate = true
-# How the popup appears: auto | fade | scale | slide | wipe.
+# How the popup appears: auto | fade | scale | slide | wipe | crt.
 # auto follows placement (centre scales, edges slide the window); the others
 # are fixed motions and only need `placement` for the resting spot. `slide`
 # moves the content inside the window, so it works on macOS and Wayland too;
 # without window alpha the fade covers the content with the theme background.
+# `crt` shows a torn placeholder picture that a white flash dissolves into the
+# terminal; it is the only style that does not wait for the shell's first
+# output, because that picture is what covers the wait.
 animation = "auto"
 duration_ms = 220
 ease = "outcubic"

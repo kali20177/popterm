@@ -1,0 +1,53 @@
+#include "platform/DisplayBounds.h"
+
+#include <SDL3/SDL.h>
+
+#include <vector>
+
+namespace pt {
+namespace {
+
+Rect usableBoundsOf(SDL_DisplayID display) {
+    SDL_Rect bounds{};
+    if (display == 0 || !SDL_GetDisplayUsableBounds(display, &bounds)) {
+        return Rect{};
+    }
+    // SDL coordinates share their origin with SDL_SetWindowPosition, which is
+    // the space the window controller works in.
+    return Rect{bounds.x, bounds.y, bounds.w, bounds.h};
+}
+
+SDL_DisplayID displayUnderPointer() {
+    float mouseX = 0.0f;
+    float mouseY = 0.0f;
+    SDL_GetGlobalMouseState(&mouseX, &mouseY);
+    const SDL_Point point = {static_cast<int>(mouseX), static_cast<int>(mouseY)};
+    SDL_DisplayID display = SDL_GetDisplayForPoint(&point);
+    return display != 0 ? display : SDL_GetPrimaryDisplay();
+}
+
+}  // namespace
+
+Rect displayUsableBoundsContaining(const Rect& rect) {
+    int count = 0;
+    SDL_DisplayID* displays = SDL_GetDisplays(&count);
+    if (!displays || count <= 0) {
+        if (displays) SDL_free(displays);
+        return Rect{};
+    }
+
+    std::vector<Rect> usable(static_cast<std::size_t>(count));
+    for (int i = 0; i < count; ++i) {
+        usable[static_cast<std::size_t>(i)] = usableBoundsOf(displays[i]);
+    }
+    const int best = bestDisplayIndex(rect, usable);
+    const SDL_DisplayID bestDisplay =
+        best >= 0 ? displays[best] : SDL_DisplayID{0};
+    SDL_free(displays);
+
+    if (bestDisplay != 0) return usableBoundsOf(bestDisplay);
+    // The rect is on no display: give the caller somewhere usable to land.
+    return usableBoundsOf(displayUnderPointer());
+}
+
+}  // namespace pt

@@ -892,6 +892,326 @@ void testSummonClampsVisiblePinnedRect() {
     CHECK(f.rect == (Rect{1420, 780, 500, 300}));
 }
 
+// Crt keeps the window at its resting geometry and alpha from the first frame:
+// everything the user sees is the placeholder layer.
+void testCrtKeepsGeometryAndAlpha() {
+    PresentationController pc =
+        fresh(makeStyledSpec(AnimationStyle::Crt,
+                             PlacementMode::DropDownTop));
+
+    PresentationFrame f = pc.requestShow(0, true);
+    CHECK(f.mapped);
+    CHECK(f.rect == kTarget);
+    CHECK(near(f.opacity, 1.0f));
+    CHECK(near(f.reveal, 1.0f));
+    CHECK(!f.crt.active);  // the first rendered frame comes from the tick
+
+    f = pc.tick(0, true);
+    CHECK(f.rect == kTarget);
+    CHECK(near(f.opacity, 1.0f));
+    CHECK(f.crt.active);
+    CHECK(near(f.crt.tube, 0.0f));  // starts as a single scanline
+    CHECK(near(f.crt.cover, 1.0f));  // and fully covers the scene
+    CHECK(near(f.crt.flash, 0.0f));  // the white comes later, not at once
+}
+
+// The three phases are fractions of the eased progress: expand, tear, dissolve.
+void testCrtPhases() {
+    PresentationController pc =
+        fresh(makeStyledSpec(AnimationStyle::Crt,
+                             PlacementMode::DropDownTop));
+    pc.requestShow(0, true);
+
+    PresentationFrame f = pc.tick(18, true);  // q = 0.18
+    CHECK(near(f.crt.tube, 0.18f / 0.35f));
+    CHECK(near(f.crt.cover, 1.0f));
+    CHECK(near(f.crt.tear, 1.0f));
+    CHECK(near(f.crt.flash, 0.0f));  // the picture is still opening
+
+    f = pc.tick(35, true);  // q = 0.35: full height
+    CHECK(near(f.crt.tube, 1.0f));
+    CHECK(near(f.crt.tear, 0.875f));
+    CHECK(near(f.crt.flash, 0.0f));
+
+    f = pc.tick(55, true);  // q = 0.55: the flash peaks as the picture holds
+    CHECK(near(f.crt.cover, 1.0f));
+    CHECK(near(f.crt.flash, 1.0f));
+    CHECK(near(f.crt.tear, 0.375f));
+
+    f = pc.tick(65, true);  // q = 0.65: the placeholder dissolves
+    CHECK(f.crt.cover < 1.0f && f.crt.cover > 0.0f);
+    CHECK(f.crt.flash > f.crt.cover);  // the white lingers past the picture
+
+    f = pc.tick(100, true);
+    CHECK(f.becameVisible);
+    CHECK(!f.crt.active);  // settled frames are the real terminal again
+    CHECK(pc.isVisible());
+}
+
+// A whole animation is reproducible from the seed it started with, and two
+// summons pick different patterns.
+void testCrtPatternIsSeeded() {
+    const WindowSpec spec =
+        makeStyledSpec(AnimationStyle::Crt, PlacementMode::DropDownTop);
+    PresentationController a = fresh(spec);
+    PresentationController b = fresh(spec);
+    a.requestShow(1234, false);
+    b.requestShow(1234, false);
+
+    PresentationFrame fa = a.tick(1234, false);
+    const uint32_t seed = fa.crt.seed;
+    CHECK(seed != 0);
+    PresentationFrame fb = b.tick(1234, false);
+    CHECK(fb.crt.seed == seed);
+    for (int i = 0; i < kCrtBandCount; ++i) {
+        CHECK(near(fa.crt.bands[i].y, fb.crt.bands[i].y));
+        CHECK(near(fa.crt.bands[i].h, fb.crt.bands[i].h));
+        CHECK(near(fa.crt.bands[i].dx, fb.crt.bands[i].dx));
+    }
+
+    // The seed is fixed for the whole summon, the displacement is not.
+    PresentationFrame later = a.tick(1240, false);
+    CHECK(later.crt.seed == seed);
+    bool moved = false;
+    for (int i = 0; i < kCrtBandCount; ++i) {
+        if (!near(later.crt.bands[i].dx, fa.crt.bands[i].dx)) moved = true;
+    }
+    CHECK(moved);
+
+    PresentationController c = fresh(spec);
+    const PresentationFrame fc = c.requestShow(1235, false);
+    PresentationFrame ft = c.tick(1235, false);
+    CHECK(ft.crt.seed != seed);
+    (void)fc;
+}
+
+// Crt opens on the first press: the placeholder is what covers the shell's
+// startup, so there is nothing to wait for.
+void testCrtIgnoresPromptWait() {
+    PresentationController pc =
+        fresh(makeStyledSpec(AnimationStyle::Crt,
+                             PlacementMode::DropDownTop));
+
+    const PresentationFrame f = pc.requestShow(1000, false);
+    CHECK(pc.visibility() == Visibility::Showing);
+    CHECK(!pc.isPendingShow());
+    CHECK(f.mapped);
+
+    // Same through the toggle path.
+    PresentationController t =
+        fresh(makeStyledSpec(AnimationStyle::Crt,
+                             PlacementMode::DropDownTop));
+    t.toggle(1000, false);
+    CHECK(t.visibility() == Visibility::Showing);
+    CHECK(!t.isPendingShow());
+}
+
+// The placeholder has no meaningful reverse: hiding is immediate, mid-show too.
+void testCrtHidesImmediately() {
+    PresentationController pc =
+        fresh(makeStyledSpec(AnimationStyle::Crt,
+                             PlacementMode::DropDownTop));
+    pc.requestShow(0, true);
+    pc.tick(40, true);
+    CHECK(pc.visibility() == Visibility::Showing);
+
+    PresentationFrame f = pc.hide(50);
+    CHECK(f.becameHidden);
+    CHECK(!f.mapped);
+    CHECK(!f.apply);
+    CHECK(pc.visibility() == Visibility::Hidden);
+
+    // Toggle mid-show takes the same path.
+    PresentationController t =
+        fresh(makeStyledSpec(AnimationStyle::Crt,
+                             PlacementMode::DropDownTop));
+    t.requestShow(0, true);
+    t.tick(40, true);
+    f = t.toggle(50, true);
+    CHECK(f.becameHidden);
+    CHECK(t.visibility() == Visibility::Hidden);
+}
+
+// Both layer alphas follow the configured window opacity, so a translucent
+// popup stays translucent for the whole summon.
+void testCrtRespectsOpacity() {
+    WindowSpec spec = makeStyledSpec(AnimationStyle::Crt,
+                                     PlacementMode::DropDownTop);
+    spec.opacity = 0.5f;
+    PresentationController pc = fresh(spec);
+
+    PresentationFrame f = pc.requestShow(0, true);
+    CHECK(near(f.opacity, 0.5f));
+    f = pc.tick(0, true);
+    CHECK(near(f.opacity, 0.5f));
+    CHECK(near(f.crt.cover, 0.5f));
+    CHECK(near(f.crt.flash, 0.0f));
+
+    f = pc.tick(55, true);  // the white peak is scaled by the same opacity
+    CHECK(near(f.opacity, 0.5f));
+    CHECK(near(f.crt.flash, 0.5f));
+
+    f = pc.tick(65, true);
+    CHECK(near(f.opacity, 0.5f));
+    CHECK(f.crt.cover < 0.5f);
+}
+
+// animate = false and duration 0 both skip the placeholder entirely.
+void testCrtDisabledAndZeroDuration() {
+    WindowSpec disabled = makeStyledSpec(AnimationStyle::Crt,
+                                         PlacementMode::DropDownTop);
+    disabled.animation.enabled = false;
+    PresentationController a = fresh(disabled);
+    a.requestShow(0, true);
+    PresentationFrame f = a.tick(0, true);
+    CHECK(f.becameVisible);
+    CHECK(!f.crt.active);
+
+    WindowSpec instant = makeStyledSpec(AnimationStyle::Crt,
+                                        PlacementMode::DropDownTop);
+    instant.animation.durationMs = 0;
+    PresentationController b = fresh(instant);
+    b.requestShow(0, true);
+    f = b.tick(0, true);
+    CHECK(f.becameVisible);
+    CHECK(!f.crt.active);
+    CHECK(b.isVisible());
+}
+
+// The pure frame function: phase boundaries, band sanity and the helpers the
+// renderer maps into rectangles.
+void testCrtFrameMath() {
+    const CrtFrame start = computeCrtFrame(7, 0, 0.0f);
+    CHECK(near(start.tube, 0.0f));
+    CHECK(near(start.tear, 1.0f));
+    CHECK(near(start.cover, 1.0f));
+    CHECK(near(start.flash, 0.0f));
+
+    const CrtFrame open = computeCrtFrame(7, 0, 0.35f);
+    CHECK(near(open.tube, 1.0f));
+
+    const CrtFrame mid = computeCrtFrame(7, 0, 0.5f);
+    CHECK(near(mid.tear, 0.5f));
+
+    const CrtFrame settledTear = computeCrtFrame(7, 0, 0.7f);
+    CHECK(near(settledTear.tear, 0.0f));
+
+    const CrtFrame end = computeCrtFrame(7, 0, 1.0f);
+    CHECK(near(end.cover, 0.0f));
+    CHECK(near(end.flash, 0.0f));
+
+    // Bands tile the window without overlapping and never collapse.
+    float covered = 0.0f;
+    for (int i = 0; i < kCrtBandCount; ++i) {
+        const CrtBand& band = end.bands[i];
+        CHECK(band.h > 0.0f);
+        CHECK(band.y >= 0.0f && band.y < 1.0f);
+        if (i > 0) {
+            CHECK(near(band.y, end.bands[i - 1].y + end.bands[i - 1].h));
+        }
+        // Displacement stays inside the stated amplitude.
+        CHECK(band.dx >= -1.0f && band.dx <= 1.0f);
+        covered += band.h;
+    }
+    CHECK(near(covered, 1.0f));
+
+    // The tube band is centred, never thinner than two pixels, and full height
+    // once expanded.
+    const Rect line = crtTubeBand(0.0f, 960, 480);
+    CHECK(line.h == 2);
+    CHECK(line.y == 239);
+    CHECK(line.w == 960);
+    CHECK(crtTubeBand(0.5f, 960, 480) == (Rect{0, 120, 960, 240}));
+    CHECK(crtTubeBand(1.0f, 960, 480) == (Rect{0, 0, 960, 480}));
+
+    // A slice sits inside its band and cannot leave the window by more than the
+    // configured shift.
+    for (int i = 0; i < kCrtBandCount; ++i) {
+        const Rect bar = crtBarRect(start.bands[i], 1000, 600);
+        CHECK(bar.h > 0);
+        CHECK(bar.y >= 0 && bar.y + bar.h <= 600);
+        CHECK(bar.x >= static_cast<int>(-kCrtMaxShift * 1000) - 1);
+        CHECK(bar.w == 1000);
+    }
+}
+
+// A pin is an absolute rect and lives on its own display: summoning with the
+// pointer on another screen must not drag it across.
+void testPinnedRectStaysOnItsOwnDisplay() {
+    PresentationController pc = fresh();
+    pc.setUserRect(Rect{2000, 200, 500, 300}, 0);
+    // The pin sits on a second display to the right of the active one.
+    pc.setPinnedScreenBounds(Rect{1920, 0, 1920, 1080});
+
+    pc.requestShow(0, true);
+    const PresentationFrame f = pc.tick(100, true);
+    CHECK(f.becameVisible);
+    CHECK(f.rect == (Rect{2000, 200, 500, 300}));
+}
+
+// Without a reported pin display the active screen stays the only reference, so
+// the pre-existing "pull it back into view" behaviour is preserved.
+void testPinnedRectFallsBackToActiveScreen() {
+    PresentationController pc = fresh();
+    pc.setUserRect(Rect{2000, 200, 500, 300}, 0);
+
+    pc.requestShow(0, true);
+    const PresentationFrame f = pc.tick(100, true);
+    CHECK(f.becameVisible);
+    CHECK(f.rect == (Rect{1420, 200, 500, 300}));
+}
+
+// A settings change mid-summon must not restart the placeholder: Crt is driven
+// by the eased progress, so re-basing it would snap back to the scanline.
+void testCrtRetargetKeepsProgress() {
+    const WindowSpec spec =
+        makeStyledSpec(AnimationStyle::Crt, PlacementMode::DropDownTop);
+    PresentationController pc = fresh(spec);
+    pc.requestShow(0, true);
+    PresentationFrame f = pc.tick(50, true);
+    CHECK(near(f.crt.tube, 1.0f));
+    CHECK(near(f.crt.tear, 0.5f));
+
+    WindowSpec next = spec;
+    next.opacity = 0.6f;
+    pc.setSpec(next, 50);
+
+    f = pc.tick(51, true);
+    CHECK(near(f.crt.tube, 1.0f));  // still expanded, not a fresh scanline
+    CHECK(near(f.opacity, 0.6f));
+    CHECK(near(f.crt.cover, 0.6f));  // the layer follows the new opacity
+
+    // The same holds for a content-size change mid-summon.
+    f = pc.setContentSize(1200, 600, 51);
+    f = pc.tick(52, true);
+    CHECK(near(f.crt.tube, 1.0f));
+}
+
+// Crt draws its own layer and never moves the window, so it needs neither
+// window alpha nor window positioning: the frames are identical either way.
+void testCrtIgnoresCapabilities() {
+    const WindowSpec spec =
+        makeStyledSpec(AnimationStyle::Crt, PlacementMode::DropDownTop);
+    PresentationController none = fresh(spec);
+    none.setCapabilities(PresentationCapabilities{false, false});
+    none.requestShow(0, false);
+    const PresentationFrame a = none.tick(50, true);
+
+    PresentationController both = fresh(spec);
+    both.setCapabilities(PresentationCapabilities{true, true});
+    both.requestShow(0, false);
+    const PresentationFrame b = both.tick(50, true);
+
+    CHECK(near(a.opacity, b.opacity));
+    CHECK(near(a.contentCover, 0.0f));
+    CHECK(near(b.contentCover, 0.0f));
+    CHECK(near(a.reveal, 1.0f));
+    CHECK(a.rect == b.rect);
+    CHECK(near(a.crt.tube, b.crt.tube));
+    CHECK(near(a.crt.cover, b.crt.cover));
+    CHECK(near(a.crt.flash, b.crt.flash));
+}
+
 void testSteadyStateNoOps() {
     PresentationController pc = fresh();
 
@@ -969,6 +1289,18 @@ int main() {
     testWipeIgnoresCapabilities();
     testShowClampsPinnedRectIntoView();
     testSummonClampsVisiblePinnedRect();
+    testCrtKeepsGeometryAndAlpha();
+    testCrtPhases();
+    testCrtPatternIsSeeded();
+    testCrtIgnoresPromptWait();
+    testCrtHidesImmediately();
+    testCrtRespectsOpacity();
+    testCrtDisabledAndZeroDuration();
+    testCrtFrameMath();
+    testPinnedRectStaysOnItsOwnDisplay();
+    testPinnedRectFallsBackToActiveScreen();
+    testCrtRetargetKeepsProgress();
+    testCrtIgnoresCapabilities();
     testSteadyStateNoOps();
 
     if (gFailures) {
