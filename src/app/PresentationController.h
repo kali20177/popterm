@@ -140,7 +140,6 @@ private:
     // it leaves the screen.
     bool clampUserRectToScreen();
     TransitionEnds hiddenState(const Rect& target) const;
-    bool hasFadeComponent() const;
     void fillVisual(PresentationFrame& out) const;
     void startShow(uint64_t nowMs);
     void startHide(uint64_t nowMs);

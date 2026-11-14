@@ -97,13 +97,17 @@ environment. Build and usage instructions live in the root
   quake-style pinning.
 - Whole-window opacity uses the compositor's per-window alpha; text fades with
   the background. Background-only transparency is not implemented.
-- Animation styles have platform limits. `slide` and `wipe` are renderer-level
-  and work everywhere. `auto` keeps the historical window movement for edge
+- Animation styles have platform limits. `slide`'s content offset and `wipe`'s
+  clip are renderer-level. `wipe` clears the window to transparent and reveals
+  the desktop through the clip, so it needs a transparent window: macOS supports
+  it, X11 needs a compositing manager, and Wayland depends on the compositor's
+  alpha support. Without transparency the unrevealed strip is black, but the
+  wipe still runs. `auto` keeps the historical window movement for edge
   placements, but AppKit clamps a partially off-screen window to the screen, so
   on macOS that motion reads as a fade; this is pre-existing behaviour, not a
   new degradation. Wayland cannot place a toplevel at all, so `auto`'s edge
-  motion does not move there either. `fade`, `scale` and the fade part of
-  `slide` need per-window alpha; when the compositor does not provide
+  motion does not move there either. `fade`, `scale` and `slide` fade the
+  window, which needs per-window alpha; when the compositor does not provide
   `wp_alpha_modifier_v1`, the fade becomes a cover in the theme background
   colour, so the window rectangle appears at once and the desktop cannot show
   through. Whether GNOME/Mutter provides `wp_alpha_modifier_v1` is not

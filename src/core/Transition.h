@@ -32,7 +32,7 @@ enum class AnimationStyle {
     Fade,    // alpha only, geometry fixed
     Scale,   // shrink around the target centre, plus fade
     Slide,   // slide in from the placement's edge, plus fade
-    Wipe,    // clip reveal left to right, no alpha or geometry change
+    Wipe,    // transparent clip reveal left to right, no alpha animation
 };
 
 inline const char* animationStyleName(AnimationStyle style) {
@@ -150,8 +150,8 @@ inline Rect scaledRect(const Rect& target, float inset) {
 }
 
 // Starting rect/opacity/reveal/slide for the "show" animation (and the ending
-// state for "hide", played backwards). reveal is 1 for every style except
-// Wipe; slideX/slideY are fractions of the content size used by Slide.
+// state for "hide", played backwards). Wipe keeps the window alpha and uses
+// the transparent clip; Slide adds a content offset.
 struct TransitionEnds {
     Rect  rect;
     float opacity = 1.0f;
@@ -171,7 +171,7 @@ inline TransitionEnds computeHiddenState(PlacementMode mode, const Rect& target,
     out.rect = target;
 
     if (style == AnimationStyle::Wipe) {
-        // The clip does the hiding; the window stays at its resting alpha.
+        // The window keeps its alpha; the transparent clip reveals the desktop.
         out.opacity = visibleOpacity;
         out.reveal = 0.0f;
         return out;

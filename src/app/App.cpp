@@ -535,7 +535,8 @@ int App::Impl::run(std::string_view initialCommand) {
                                cfg_.window.heightPx,
                                SDL_WINDOW_BORDERLESS | SDL_WINDOW_HIDDEN |
                                    SDL_WINDOW_HIGH_PIXEL_DENSITY |
-                                   SDL_WINDOW_RESIZABLE);
+                                   SDL_WINDOW_RESIZABLE |
+                                   SDL_WINDOW_TRANSPARENT);
     if (!window_) {
         logError("SDL_CreateWindow failed: %s", SDL_GetError());
         return fail();
@@ -3193,23 +3194,36 @@ void App::Impl::renderFrame() {
     // the local resolver this replaced stopped after a single palette hop and
     // so read a nested entry as a raw index.
     const Rgb background = unpackRgb(cfg_.theme.resolve(cfg_.theme.defaultBg));
-    checkSdl(SDL_SetRenderDrawColor(sdlRenderer_, background.r, background.g,
-                                    background.b, 255),
-             warnedDrawColor_, "SDL_SetRenderDrawColor");
+    // A wipe clears to transparent so the unrevealed columns show the desktop;
+    // every other frame clears to the theme background.
+    const float reveal = std::clamp(presentationFrame_.reveal, 0.0f, 1.0f);
+    const bool clipped = reveal < 1.0f;
+    if (clipped) {
+        checkSdl(SDL_SetRenderDrawColor(sdlRenderer_, 0, 0, 0, 0),
+                 warnedDrawColor_, "SDL_SetRenderDrawColor");
+    } else {
+        checkSdl(SDL_SetRenderDrawColor(sdlRenderer_, background.r,
+                                       background.g, background.b, 255),
+                 warnedDrawColor_, "SDL_SetRenderDrawColor");
+    }
     checkSdl(SDL_RenderClear(sdlRenderer_), warnedClear_, "SDL_RenderClear");
     checkSdl(SDL_SetRenderDrawBlendMode(sdlRenderer_, SDL_BLENDMODE_BLEND),
              warnedBlend_, "SDL_SetRenderDrawBlendMode");
 
-    // Render-level animation styles. Wipe reveals the scene left to right by
-    // clipping to the revealed columns; a platform without window alpha covers
-    // the scene with the theme background instead of fading the window. These
-    // are transition frames only, so a settled frame pays nothing.
-    const float reveal = std::clamp(presentationFrame_.reveal, 0.0f, 1.0f);
-    const bool clipped = reveal < 1.0f;
+    // Render-level animation styles. Wipe reveals the scene left to right; the
+    // transparent clear above leaves the unrevealed part showing the desktop.
     if (clipped) {
         SDL_Rect clip{0, 0, static_cast<int>(w * reveal), h};
         checkSdl(SDL_SetRenderClipRect(sdlRenderer_, &clip), warnedClip_,
                  "SDL_SetRenderClipRect");
+        // Paint the theme background only inside the revealed band.
+        checkSdl(SDL_SetRenderDrawColor(sdlRenderer_, background.r,
+                                       background.g, background.b, 255),
+                 warnedDrawColor_, "SDL_SetRenderDrawColor");
+        const SDL_FRect full{0.0f, 0.0f, static_cast<float>(w),
+                             static_cast<float>(h)};
+        checkSdl(SDL_RenderFillRect(sdlRenderer_, &full), warnedDrawColor_,
+                 "SDL_RenderFillRect");
     }
 
     // Slide is a renderer-level content move: the window is already at its

@@ -624,7 +624,7 @@ void testSlideStyleSlidesContentFromTop() {
     CHECK(near(f.slideY, 0.0f));
 }
 
-// Wipe reveals through the clip only: geometry and alpha stay at rest.
+// Wipe keeps geometry and alpha at rest; the transparent clip reveals.
 void testWipeStyleRevealsInPlace() {
     PresentationController pc =
         fresh(makeStyledSpec(AnimationStyle::Wipe,
@@ -643,6 +643,7 @@ void testWipeStyleRevealsInPlace() {
 
     f = pc.tick(100, true);
     CHECK(f.becameVisible);
+    CHECK(near(f.opacity, 1.0f));
     CHECK(near(f.reveal, 1.0f));
 }
 
@@ -659,6 +660,7 @@ void testWipeStyleHidesInReverse() {
     CHECK(f.mapped);
     f = pc.tick(250, true);
     CHECK(near(f.reveal, 0.5f));
+    CHECK(near(f.opacity, 1.0f));
     CHECK(f.rect == kTarget);
 
     f = pc.tick(300, true);
@@ -778,7 +780,7 @@ void testScaleWithoutWindowAlphaKeepsGeometry() {
     CHECK(near(f.contentCover, 0.0f));
 }
 
-// Wipe is a pure renderer effect and never degrades.
+// Wipe uses the transparent clip and needs neither window capability.
 void testWipeIgnoresCapabilities() {
     PresentationController pc =
         fresh(makeStyledSpec(AnimationStyle::Wipe,
@@ -792,8 +794,9 @@ void testWipeIgnoresCapabilities() {
     CHECK(near(f.reveal, 0.0f));
 
     f = pc.tick(50, true);
-    CHECK(near(f.reveal, 0.5f));
+    CHECK(near(f.opacity, 1.0f));
     CHECK(near(f.contentCover, 0.0f));
+    CHECK(near(f.reveal, 0.5f));
 }
 
 // Auto keeps its window motion but moves the fade to the cover layer when the

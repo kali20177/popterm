@@ -393,8 +393,12 @@ public:
         view.wantsLayer = YES;
         view.layer.cornerRadius = radius > 0 ? radius : 0.0;
         view.layer.masksToBounds = radius > 0;
-        ns.opaque = radius > 0 ? NO : YES;
-        if (radius > 0) ns.backgroundColor = [NSColor clearColor];
+        // Keep the window non-opaque even without rounded corners: the wipe
+        // animation clears to transparent and reveals the desktop, which needs
+        // a transparent window surface. Ordinary frames still paint an opaque
+        // background over the whole window.
+        ns.opaque = NO;
+        ns.backgroundColor = [NSColor clearColor];
     }
 
     void beep() override { NSBeep(); }

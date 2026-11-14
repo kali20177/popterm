@@ -494,15 +494,18 @@ there. `auto` keeps the historical per-placement motion, so an unchanged
 config looks the same. `fade` moves only the window alpha, `scale` shrinks in
 around the target centre from 90%, `slide` slides the content in from the
 placement's edge (centred placements come in from the top) without moving the
-window, and `wipe` reveals the content left to right with a renderer clip,
-without moving or fading the window.
+window, and `wipe` wipes the window itself left to right: the unrevealed part
+is transparent and shows the desktop.
 
 All styles share `duration_ms` and `ease`; there are no per-style knobs and no
 separate enter/exit timing. `auto` still moves the window for edge placements;
 AppKit clamps a partially off-screen window, so on macOS that legacy motion
-reads as a fade. `slide` and `wipe` are renderer-level and work on every
-platform. Where per-window alpha is unavailable, the fade becomes a cover in
-the theme background colour, so the window rectangle appears at once. The
+reads as a fade. `slide`'s content offset and `wipe`'s clip are renderer-level;
+`wipe` needs a transparent window (macOS, or a Linux compositor that supports
+transparency) and otherwise shows black in the unrevealed strip. Where
+per-window alpha is unavailable, the fade used by `fade`, `scale` and `slide`
+becomes a cover in the theme background colour, so the window rectangle appears
+at once. The
 current style and both window capabilities are logged once at startup.
 
 Adding a placement is a two-step change in `src/core/Transition.h`

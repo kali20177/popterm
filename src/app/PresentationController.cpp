@@ -295,15 +295,15 @@ TransitionEnds PresentationController::hiddenState(const Rect& target) const {
                               spec_.animation.style, spec_.opacity);
 }
 
-bool PresentationController::hasFadeComponent() const {
-    return spec_.animation.style != AnimationStyle::Wipe;
-}
-
 void PresentationController::fillVisual(PresentationFrame& out) const {
     out.reveal = current_.reveal;
     out.slideX = current_.slideX;
     out.slideY = current_.slideY;
-    if (hasFadeComponent() && !capabilities_.windowAlpha) {
+    if (spec_.animation.style == AnimationStyle::Wipe) {
+        // The transparent clip does the reveal; the window never fades.
+        out.opacity = spec_.opacity;
+        out.contentCover = 0.0f;
+    } else if (!capabilities_.windowAlpha) {
         // The window cannot fade, so the content is covered by a background
         // layer while the window itself stays at the configured opacity.
         out.opacity = spec_.opacity;
