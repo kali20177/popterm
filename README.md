@@ -543,7 +543,8 @@ Other keys:
 | `[colors.*]` | Alacritty blocks | `[colors.primary]`, `[colors.normal]`, `[colors.bright]`, `[colors.cursor]`, `[colors.selection]` |
 
 **Resizing, moving and stacking.** The popup is resizable by dragging any
-edge or corner; it resizes the PTY live, snaps to whole character cells when
+edge or corner — macOS grabs the outer 8 points, X11/Wayland use 5 px edge and
+12 px corner bands; it resizes the PTY live, snaps to whole character cells when
 the drag settles, and will not shrink below 20 columns × 3 rows. The size and
 position you choose last for the current run; a restart returns to
 `[window] width`/`height` and `placement`, and changing `placement` or `margin`

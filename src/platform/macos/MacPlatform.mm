@@ -15,6 +15,8 @@
 #include <SDL3/SDL.h>
 
 #include <functional>
+#include <algorithm>
+#include <cmath>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -25,12 +27,153 @@
 #include "core/Hotkey.h"
 #include "core/Log.h"
 #include "core/Types.h"
+#include "core/WindowHitTest.h"
 #include "platform/IPlatform.h"
 #include "platform/macos/MacTray.h"
 
 // Carbon's hotkey API and -[NSApplication activateIgnoringOtherApps:] are
 // deprecated in current SDKs but fully functional; keep the build noise-free.
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
+
+// A borderless NSWindow only exposes AppKit's few-point native resize band, so
+// dragging an edge is much harder than the settings panel's grip. This
+// transparent overlay claims the outer band and resizes the window itself;
+// outside the band hitTest: returns nil, so clicks/drags reach SDL unchanged.
+static const CGFloat kPTPoptermResizeBand = 8.0;
+static const CGFloat kPTPoptermResizeCorner = 14.0;
+
+@interface PTPoptermResizeOverlay : NSView {
+@private
+    NSWindow* _hostWindow;  // not retained
+    int _zone;
+    NSPoint _startMouse;
+    NSRect _startFrame;
+}
+- (instancetype)initWithFrame:(NSRect)frame window:(NSWindow*)window;
+@end
+
+@implementation PTPoptermResizeOverlay
+
+- (instancetype)initWithFrame:(NSRect)frame window:(NSWindow*)window {
+    self = [super initWithFrame:frame];
+    if (self) {
+        _hostWindow = window;
+        self.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+        self.wantsLayer = YES;
+    }
+    return self;
+}
+
+- (BOOL)acceptsFirstMouse:(NSEvent*)event {
+    (void)event;
+    return YES;
+}
+
+// 0 = None, otherwise pt::WindowHitZone. Points arrive in this view's local
+// coordinates (origin bottom-left); windowHitZone speaks top-left.
+- (int)zoneAtPoint:(NSPoint)point {
+    const NSSize size = self.bounds.size;
+    const int x = static_cast<int>(point.x);
+    const int y = static_cast<int>(size.height - point.y);
+    return static_cast<int>(pt::windowHitZone(
+        static_cast<int>(size.width), static_cast<int>(size.height), x, y,
+        static_cast<int>(kPTPoptermResizeBand),
+        static_cast<int>(kPTPoptermResizeCorner)));
+}
+
+- (NSView*)hitTest:(NSPoint)point {
+    if (!_hostWindow) return nil;
+    const NSPoint local = [self convertPoint:point fromView:self.superview];
+    return [self zoneAtPoint:local] == 0 ? nil : self;
+}
+
+- (void)mouseDown:(NSEvent*)event {
+    if (!_hostWindow) return;
+    const NSPoint local = [self convertPoint:event.locationInWindow
+                                     fromView:nil];
+    _zone = [self zoneAtPoint:local];
+    _startMouse = [NSEvent mouseLocation];
+    _startFrame = _hostWindow.frame;
+}
+
+- (void)mouseDragged:(NSEvent*)event {
+    (void)event;
+    if (!_hostWindow || _zone == 0) return;
+    const pt::WindowHitZone zone = static_cast<pt::WindowHitZone>(_zone);
+    const bool left = zone == pt::WindowHitZone::Left ||
+                      zone == pt::WindowHitZone::TopLeft ||
+                      zone == pt::WindowHitZone::BottomLeft;
+    const bool right = zone == pt::WindowHitZone::Right ||
+                       zone == pt::WindowHitZone::TopRight ||
+                       zone == pt::WindowHitZone::BottomRight;
+    const bool top = zone == pt::WindowHitZone::Top ||
+                     zone == pt::WindowHitZone::TopLeft ||
+                     zone == pt::WindowHitZone::TopRight;
+    const bool bottom = zone == pt::WindowHitZone::Bottom ||
+                        zone == pt::WindowHitZone::BottomLeft ||
+                        zone == pt::WindowHitZone::BottomRight;
+
+    const NSPoint now = [NSEvent mouseLocation];
+    const CGFloat dx = now.x - _startMouse.x;
+    const CGFloat dy = now.y - _startMouse.y;
+
+    NSRect frame = _startFrame;
+    if (left) {
+        frame.origin.x += dx;
+        frame.size.width -= dx;
+    }
+    if (right) frame.size.width += dx;
+    if (bottom) {
+        frame.origin.y += dy;
+        frame.size.height -= dy;
+    }
+    if (top) frame.size.height += dy;
+
+    const NSSize minimum = _hostWindow.contentMinSize;
+    const CGFloat minW = std::max<CGFloat>(1, minimum.width);
+    const CGFloat minH = std::max<CGFloat>(1, minimum.height);
+    if (frame.size.width < minW) {
+        if (left) frame.origin.x = _startFrame.origin.x +
+                                   _startFrame.size.width - minW;
+        frame.size.width = minW;
+    }
+    if (frame.size.height < minH) {
+        if (bottom) frame.origin.y = _startFrame.origin.y +
+                                     _startFrame.size.height - minH;
+        frame.size.height = minH;
+    }
+    [_hostWindow setFrame:frame display:YES];
+}
+
+- (void)mouseUp:(NSEvent*)event {
+    (void)event;
+    _zone = 0;
+}
+
+- (void)resetCursorRects {
+    const NSRect b = self.bounds;
+    const CGFloat band = kPTPoptermResizeBand;
+    const CGFloat corner = kPTPoptermResizeCorner;
+    [self addCursorRect:NSMakeRect(0, 0, band, b.size.height)
+                 cursor:NSCursor.resizeLeftRightCursor];
+    [self addCursorRect:NSMakeRect(b.size.width - band, 0, band, b.size.height)
+                 cursor:NSCursor.resizeLeftRightCursor];
+    [self addCursorRect:NSMakeRect(0, 0, b.size.width, band)
+                 cursor:NSCursor.resizeUpDownCursor];
+    [self addCursorRect:NSMakeRect(0, b.size.height - band, b.size.width, band)
+                 cursor:NSCursor.resizeUpDownCursor];
+    [self addCursorRect:NSMakeRect(0, 0, corner, corner)
+                 cursor:NSCursor.crosshairCursor];
+    [self addCursorRect:NSMakeRect(b.size.width - corner, 0, corner, corner)
+                 cursor:NSCursor.crosshairCursor];
+    [self addCursorRect:NSMakeRect(0, b.size.height - corner, corner, corner)
+                 cursor:NSCursor.crosshairCursor];
+    [self addCursorRect:NSMakeRect(b.size.width - corner,
+                                   b.size.height - corner, corner, corner)
+                 cursor:NSCursor.crosshairCursor];
+}
+
+@end
 
 namespace pt {
 namespace {
@@ -399,6 +542,22 @@ public:
         // background over the whole window.
         ns.opaque = NO;
         ns.backgroundColor = [NSColor clearColor];
+
+        // Widen the edge resize band (see PTPoptermResizeOverlay above).
+        PTPoptermResizeOverlay* overlay = nil;
+        for (NSView* child in view.subviews) {
+            if ([child isKindOfClass:[PTPoptermResizeOverlay class]]) {
+                overlay = (PTPoptermResizeOverlay*)child;
+                break;
+            }
+        }
+        if (!overlay) {
+            overlay = [[PTPoptermResizeOverlay alloc]
+                initWithFrame:view.bounds
+                       window:ns];
+            [view addSubview:overlay];
+            [overlay release];
+        }
     }
 
     void beep() override { NSBeep(); }

@@ -76,17 +76,18 @@ environment. Build and usage instructions live in the root
   they do not follow scrollback and are hidden while the viewport is scrolled
   up. Image data is capped at 8192x8192 and 64 MiB total, placements at 256
   (oldest evicted), and the renderer's texture cache at 32 MiB / 64 textures.
-- Window resizing, moving and stacking have platform limits. macOS resizes
-  from AppKit's native window edges, and the first few pixels of the tab strip
-  belong to that resize band; X11/Wayland use SDL hit-test bands (5 px edges,
-  12 px corners, normal everywhere else). Wayland cannot position a toplevel
-  from the app, so the tab-bar drag is disabled there and tab clicks stay
-  press-based; the compositor still handles resize. `[tabs] show = false`
-  removes the only in-app drag handle: on macOS the window then cannot be
-  moved (Linux window managers still provide Super/Alt+drag). The resized or
-  moved rect lasts for the current process only; a restart returns to
-  `[window] width`/`height` plus `placement`, and changing `placement` or
-  `margin` re-anchors the window immediately. A summon pulls a window that was
+- Window resizing, moving and stacking have platform limits. macOS uses an
+  8-point transparent edge overlay to widen AppKit's native resize band; the
+  outer 8 points of the window resize, including the top strip above the tabs.
+  X11/Wayland use SDL hit-test bands (5 px edges, 12 px corners, normal
+  everywhere else). Wayland cannot position a toplevel from the app, so the
+  tab-bar drag is disabled there and tab clicks stay press-based; the compositor
+  still handles resize. `[tabs] show = false` removes the only in-app drag
+  handle: on macOS the window then cannot be moved (Linux window managers still
+  provide Super/Alt+drag). The resized or moved rect lasts for the current
+  process only; a restart returns to `[window] width`/`height` plus
+  `placement`, and changing `placement` or `margin` re-anchors the window
+  immediately. A summon pulls a window that was
   dragged partly off-screen fully back into the usable area; a live drag is not
   clamped, so the window can still follow the pointer outside the screen until
   it is dismissed and summoned again.
