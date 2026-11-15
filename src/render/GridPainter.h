@@ -22,11 +22,12 @@ public:
     // Drawn before every other layer.
     void paintBase(SDL_Renderer* renderer, const FrameScene& scene) const;
 
-    // Everything inside the grid. The strip and the menu are painted after it
-    // (and after the image layer), so overlays always sit on top; the strip
-    // and the grid never overlap anyway.
-    void paint(QuadBatch& batch, const FrameScene& scene,
-               const GridGeometry& grid) const;
+    // Everything inside one pane's grid. The renderer clips to the pane rect
+    // before calling this and paints the tab strip/menu/chrome after it, so
+    // overlays always sit on top. `windowFocused` gates the cursor: a pane
+    // cursor is only drawn when its pane owns focus and the window is focused.
+    void paint(QuadBatch& batch, const PaneScene& pane,
+               const GridGeometry& grid, bool windowFocused) const;
 
 private:
     TextPainter& text_;

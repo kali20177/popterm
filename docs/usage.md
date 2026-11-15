@@ -45,7 +45,7 @@ macOS 上不需要辅助功能权限。默认绑定是 `super+grave`（macOS 上
 ## 终端按键
 
 下表的键盘动作都是默认值，可以在 `[keys]` 里改。鼠标动作（滚轮、滚动条、右键、
-tab 栏点击）是固定的。
+tab 栏点击、点击窗格、拖动窗格分隔线）是固定的。
 
 | 输入 | 动作 |
 |---|---|
@@ -64,8 +64,13 @@ tab 栏点击）是固定的。
 | 点击 tab / `×` / `+` | 切换、关闭、新建 tab（条带在终端网格上方） |
 | tab 条上滚动滚轮 | 条带放不下时横向滚动 |
 | `Cmd+T` / `Ctrl+Shift+T` | 新建 tab（`new_tab`） |
-| `Cmd+W` / `Ctrl+Shift+W` | 关闭当前 tab（`close_tab`） |
+| `Cmd+W` / `Ctrl+Shift+W` | 关闭聚焦窗格；最后一个窗格时关闭 tab（`close_tab`） |
 | `Ctrl+Tab` / `Ctrl+Shift+Tab` | 下一个 / 上一个 tab（`next_tab` / `prev_tab`） |
+| `Alt+Shift+=` / `Alt+Shift+-` | 向右 / 向下分屏（`split_vertical` / `split_horizontal`），新 shell 出现在右侧 / 下方 |
+| `Alt+方向键` | 在窗格之间移动焦点（`focus_pane_left` / `right` / `up` / `down`） |
+| `Alt+Shift+方向键` | 调整聚焦窗格的大小（`resize_pane_left` / `right` / `up` / `down`），按住连续调整 |
+| 点击窗格 | 聚焦该窗格；这次点击照常发给它的 shell |
+| 拖动窗格之间的分隔线 | 调整两侧大小，两侧 PTY 实时 resize |
 
 复制和粘贴在 macOS 上默认是 `super+c` / `super+v`，其他平台是
 `ctrl+shift+c` / `ctrl+shift+v`。绑定写成空字符串即关闭该动作。`settings`
@@ -74,6 +79,23 @@ tab 栏点击）是固定的。
 
 按其他任何键都会把视口拉回实时画面。在 `[term]` 里设
 `scrollback_bytes = 0` 则关闭历史。
+
+## 窗格
+
+一个 tab 默认只有一个 shell。聚焦某个窗格后按 `Alt+Shift+=` 向右分屏、按
+`Alt+Shift+-` 向下分屏：原 shell 继续运行，新窗格起一个新 shell，焦点移到新
+窗格。窗格可以继续嵌套，直到每个窗格至少 20 列 × 3 行；分不下时按键没有效果，
+只写一条日志。
+
+焦点用 `Alt+方向键` 或点击移动；`Alt+Shift+方向键` 或拖动分隔线调整大小。
+每个窗格有自己的 PTY 和滚动历史；命令标记条只属于聚焦窗格。滚动条、标记条和
+搜索框只出现在聚焦窗格。切窗格会关闭搜索框并清空选择。tab 栏的 `×` 仍然关闭
+整个 tab（含所有窗格）。布局只在本次运行内保留，重启回到单窗格。
+
+默认快捷键与 Windows Terminal 一致，可以在 `[keys]` 里改。SDL3 上报的是未按
+Shift 的键码，所以 Windows Terminal 的 `Alt+Shift++` 在这里写成
+`alt+shift+equal`；`Alt+Shift+-` 写成 `alt+shift+minus`。平台限制和已知缺口
+见 [limitations.md](limitations.md)。
 
 ## 设置面板
 

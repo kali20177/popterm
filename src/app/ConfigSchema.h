@@ -66,6 +66,7 @@ enum class SettingsGroup {
     Scrolling,
     Clipboard,
     Tabs,
+    Panes,
 };
 
 enum class SettingsWidget {

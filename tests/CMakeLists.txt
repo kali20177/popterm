@@ -37,6 +37,9 @@ target_link_libraries(popterm_url_tests PRIVATE popterm_core)
 popterm_add_test(popterm_grid_tests test_grid.cpp)
 target_link_libraries(popterm_grid_tests PRIVATE popterm_core)
 
+popterm_add_test(popterm_panes_tests test_panes.cpp)
+target_link_libraries(popterm_panes_tests PRIVATE popterm_core)
+
 popterm_add_test(popterm_scrollbar_tests test_scrollbar.cpp)
 target_link_libraries(popterm_scrollbar_tests PRIVATE popterm_core)
 

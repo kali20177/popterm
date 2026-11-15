@@ -77,6 +77,7 @@ IPC 的 reload 命令会让常驻实例重新读取文件；没有文件监听�
 | `[misc] padding` | 0..10000 | 终端网格四周的内边距，单位 pt（默认 8） |
 | `[keys] hotkey` | 组合键 | 全局显隐热键（默认 `super+grave`） |
 | `[keys] scroll_up`、`scroll_down`、`page_up`、`page_down`、`scroll_top`、`scroll_bottom`、`copy`、`paste`、`search`、`settings`、`new_tab`、`close_tab`、`next_tab`、`prev_tab` | 组合键或 `""` | 终端快捷键（空即关闭） |
+| `[keys] split_vertical`、`split_horizontal`、`focus_pane_left`、`focus_pane_right`、`focus_pane_up`、`focus_pane_down`、`resize_pane_left`、`resize_pane_right`、`resize_pane_up`、`resize_pane_down` | 组合键或 `""` | 窗格分屏、焦点和大小（默认跟 Windows Terminal；`split_vertical` = 新窗格在右，`split_horizontal` = 新窗格在下；空即关闭） |
 | `[tabs] show` | `true` / `false` | 显示 tab 条（右端就是设置齿轮） |
 | `[tabs] height` | 0..200 | 条带高度，单位 pt；0 表示按字体行高 |
 | `[rail] show` | `true` / `false` | 滚动条旁的命令标记条，配合 OSC 133 shell 集成；固定行距的阶梯，失败命令标红 |
@@ -87,6 +88,11 @@ IPC 的 reload 命令会让常驻实例重新读取文件；没有文件监听�
 | `[theme] background`、`foreground`、`cursor`、`selection` | `#rrggbb` / `#rrggbbaa` | 基础颜色；覆盖预设，alpha 被忽略 |
 | `[theme] palette` | 16 个颜色 | ANSI 色板覆盖；第 16 个之后的条目会被忽略 |
 | `[colors.*]` | Alacritty 块 | `[colors.primary]`、`[colors.normal]`、`[colors.bright]`、`[colors.cursor]`、`[colors.selection]` |
+
+窗格的默认绑定跟 Windows Terminal 一致：`alt+shift+equal`（Alt+Shift+=，
+即 WT 的 Alt+Shift++）、`alt+shift+minus`、`alt+方向键`、`alt+shift+方向键`。
+SDL3 的按键事件上报未按 Shift 的键码，所以配置里写 `equal` 而不是 `plus`。
+`close_tab` 先关聚焦窗格，最后一个窗格时关 tab。
 
 ## 主题
 

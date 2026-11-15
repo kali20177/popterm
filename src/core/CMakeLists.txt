@@ -11,6 +11,7 @@ add_library(popterm_core STATIC
     Hotkey.cpp
     Locale.cpp
     Log.cpp
+    PaneTree.cpp
     Rail.cpp
     Scrollbar.cpp
     TabBarLayout.cpp

@@ -193,16 +193,22 @@ void testVisibilityCombinations() {
             const bool expected = !altScreen && historyLines > viewportRows &&
                                   anchors && show;
             CHECK(railVisible(altScreen, historyLines, viewportRows,
-                              anchors ? 3 : 0, show) == expected);
+                              anchors ? 3 : 0, 80, show) == expected);
         }
     }
     // A zero-row viewport is degenerate (the engine always has rows): any
     // scrollable history exceeds it, no history never shows.
-    CHECK(railVisible(false, 10, 0, 3, true));
-    CHECK(!railVisible(false, 0, 0, 3, true));
+    CHECK(railVisible(false, 10, 0, 3, 80, true));
+    CHECK(!railVisible(false, 0, 0, 3, 80, true));
     // One command is a stray mark, not a ladder; two make a navigator.
-    CHECK(!railVisible(false, viewportRows + 1, viewportRows, 1, true));
-    CHECK(railVisible(false, viewportRows + 1, viewportRows, 2, true));
+    CHECK(!railVisible(false, viewportRows + 1, viewportRows, 1, 80, true));
+    CHECK(railVisible(false, viewportRows + 1, viewportRows, 2, 80, true));
+    // A narrow split pane hides the rail: the 30 px right-edge chrome would
+    // cover too much of a 20-column pane.
+    CHECK(!railVisible(false, viewportRows + 1, viewportRows, 3,
+                       kRailMinPaneCols - 1, true));
+    CHECK(railVisible(false, viewportRows + 1, viewportRows, 3,
+                      kRailMinPaneCols, true));
 }
 
 // ---------------------------------------------------------------------------
@@ -222,6 +228,14 @@ void testLayoutDegenerate() {
     CHECK(solo.dashes.empty());
     CHECK(!solo.visible());
     CHECK(layoutMarkerRail(track, 0, none).dashes.empty());
+
+    // A multi-command track too short to show two rows is hidden (the
+    // short-pane case in a split layout).
+    const std::vector<RailCommand> two = {{0, 0, true}, {10, 0, true}};
+    CHECK(layoutMarkerRail(Rect{0, 0, kRailWidthPx, 80}, 0, two)
+              .dashes.empty());
+    CHECK(!layoutMarkerRail(Rect{0, 0, kRailWidthPx, 86}, 0, two)
+               .dashes.empty());
 }
 
 void testTwoCommandsAreOneCompactStack() {

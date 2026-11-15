@@ -113,6 +113,20 @@ struct Config {
     std::string keyNextTab = "ctrl+tab";
     std::string keyPrevTab = "ctrl+shift+tab";
 
+    // Pane split/focus/resize bindings. Defaults follow Windows Terminal;
+    // SDL3 key events report the unshifted keycode, so WT's Alt+Shift++ is
+    // spelled `alt+shift+equal` here.
+    std::string keySplitVertical = "alt+shift+equal";
+    std::string keySplitHorizontal = "alt+shift+minus";
+    std::string keyFocusPaneLeft = "alt+left";
+    std::string keyFocusPaneRight = "alt+right";
+    std::string keyFocusPaneUp = "alt+up";
+    std::string keyFocusPaneDown = "alt+down";
+    std::string keyResizePaneLeft = "alt+shift+left";
+    std::string keyResizePaneRight = "alt+shift+right";
+    std::string keyResizePaneUp = "alt+shift+up";
+    std::string keyResizePaneDown = "alt+shift+down";
+
     // Filled by load().
     std::string path;
 

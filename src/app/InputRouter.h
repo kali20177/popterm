@@ -49,6 +49,18 @@ struct InputBindings {
     HotkeySpec closeTab;
     HotkeySpec nextTab;
     HotkeySpec prevTab;
+    // Pane split/focus/resize. The resize bindings are the only ones that
+    // fire on auto-repeat (holding the arrow resizes continuously).
+    HotkeySpec splitVertical;
+    HotkeySpec splitHorizontal;
+    HotkeySpec focusPaneLeft;
+    HotkeySpec focusPaneRight;
+    HotkeySpec focusPaneUp;
+    HotkeySpec focusPaneDown;
+    HotkeySpec resizePaneLeft;
+    HotkeySpec resizePaneRight;
+    HotkeySpec resizePaneUp;
+    HotkeySpec resizePaneDown;
 };
 
 // Everything App knows about the context-menu panel. Width and height depend
@@ -168,6 +180,16 @@ enum class InputActionType {
     Paste,
     NextTab,
     PrevTab,
+    SplitVertical,
+    SplitHorizontal,
+    FocusPaneLeft,
+    FocusPaneRight,
+    FocusPaneUp,
+    FocusPaneDown,
+    ResizePaneLeft,
+    ResizePaneRight,
+    ResizePaneUp,
+    ResizePaneDown,
     ForwardMouseMove,    // x, y (cells), mods
     ForwardMouseButton,  // button, down, mods
     ForwardMouseWheel,   // steps, mods
@@ -241,6 +263,9 @@ public:
     bool hoverGear() const { return hoverGear_; }
     bool scrollbarHovered() const { return scrollbarHovered_; }
     bool scrollbarDragging() const { return scrollbarDragging_; }
+    // A selection drag owns its pane until the release, even when the pointer
+    // crosses into a neighbouring pane.
+    bool selectionDragging() const { return selDragging_; }
     // Command index (into the full paired command list) the pointer is over
     // (-1 = elsewhere, or over the frame with no row under the point). App
     // resolves it to the visible dash so the painter can highlight it and the

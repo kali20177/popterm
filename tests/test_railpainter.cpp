@@ -227,11 +227,18 @@ void testRailThroughFramePipeline(SDL_Renderer* renderer) {    // The production
     SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255);
     SDL_RenderClear(renderer);
 
+    PaneScene pane;
+    pane.screen = &screen;
+    pane.rect = Rect{grid.gridLeft(), grid.gridTop(), grid.cols * grid.cellW,
+                     grid.rows * grid.cellH};
+    pane.cols = grid.cols;
+    pane.rows = grid.rows;
+    std::vector<PaneScene> panes{pane};
+
     FrameScene scene;
-    scene.screen = &screen;
     scene.windowW = 320;
     scene.windowH = 240;
-    scene.padding = 8;
+    scene.panes = std::span<const PaneScene>(panes);
     scene.markerRail = &overlay;
     render.draw(scene);
     CHECK(std::string_view(SDL_GetError()).empty());
@@ -239,6 +246,102 @@ void testRailThroughFramePipeline(SDL_Renderer* renderer) {    // The production
     // An invisible rail (nullptr, the App's hidden path) draws the same frame
     // without touching the rail painter.
     scene.markerRail = nullptr;
+    SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255);
+    SDL_RenderClear(renderer);
+    render.draw(scene);
+    CHECK(std::string_view(SDL_GetError()).empty());
+
+    CHECK(SDL_SetRenderTarget(renderer, nullptr));
+    SDL_DestroyTexture(target);
+}
+
+// Two panes, a divider and the focused pane's border go through the real
+// frame pipeline. Structural only: the clip rects and draw order must not
+// raise SDL errors; the geometry itself is pinned by test_panes.
+void testMultiPaneFrame(SDL_Renderer* renderer) {
+    const FontSpec font;
+    Renderer render;
+    const Theme theme = makeDefaultTheme();
+    if (auto init = render.init(renderer, font, theme); !init) {
+        std::fprintf(stderr, "Renderer::init failed: %s\n",
+                     init.error().message.c_str());
+        ++gFailures;
+        return;
+    }
+    const int cw = render.cellWidth();
+    const int ch = render.cellHeight();
+    MockScreen left;
+    MockScreen right;
+    const int cols = left.cols();
+    const int rows = left.rows();
+    const Rect leftRect{8, 0, cols * cw, rows * ch};
+    const Rect rightRect{8 + cols * cw, 0, cols * cw, rows * ch};
+    const int windowW = 16 + 2 * cols * cw;
+    const int windowH = rows * ch + 16;
+
+    PaneScene a;
+    a.screen = &left;
+    a.rect = leftRect;
+    a.cols = cols;
+    a.rows = rows;
+    PaneScene b;
+    b.screen = &right;
+    b.rect = rightRect;
+    b.cols = cols;
+    b.rows = rows;
+    b.focused = true;
+    std::vector<PaneScene> panes{a, b};
+
+    PaneDivider divider;
+    divider.splitId = 1;
+    divider.axis = SplitAxis::Columns;
+    divider.rect = Rect{rightRect.x, 0, 1, rows * ch};
+    divider.hit = Rect{rightRect.x - 3, 0, 6, rows * ch};
+    divider.area = Rect{8, 0, 2 * cols * cw, rows * ch};
+    divider.firstCells = cols;
+    divider.secondCells = cols;
+    divider.totalCells = 2 * cols;
+    const PaneDivider dividers[] = {divider};
+    const PaneBorderRects border = paneBorderRects(rightRect);
+
+    SearchOverlay search;
+    search.rect = Rect{rightRect.x + 8, 4, 120, ch + 8};
+    search.query = "x";
+    search.current = 0;
+    search.total = 1;
+    ScrollbarOverlay scrollbar;
+    scrollbar.track = Rect{rightRect.x + cols * cw - 8, 0, 8, rows * ch};
+    scrollbar.thumb = Rect{scrollbar.track.x, 0, 8, rows * ch / 2};
+
+    FrameScene scene;
+    scene.windowW = windowW;
+    scene.windowH = windowH;
+    scene.focused = true;
+    scene.panes = std::span<const PaneScene>(panes);
+    scene.dividers = std::span<const PaneDivider>(dividers);
+    scene.hoveredDivider = 1;
+    scene.focusBorder = &border;
+    scene.search = &search;
+    scene.scrollbar = &scrollbar;
+
+    SDL_Texture* target =
+        SDL_CreateTexture(renderer, SDL_PIXELFORMAT_RGBA32,
+                          SDL_TEXTUREACCESS_TARGET, windowW, windowH);
+    CHECK(target != nullptr);
+    if (!target) return;
+    CHECK(SDL_SetRenderTarget(renderer, target));
+    SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255);
+    SDL_RenderClear(renderer);
+    render.draw(scene);
+    CHECK(std::string_view(SDL_GetError()).empty());
+
+    // A single pane has no divider or border; the same pipeline still draws.
+    std::vector<PaneScene> single{b};
+    scene.panes = std::span<const PaneScene>(single);
+    scene.dividers = {};
+    scene.focusBorder = nullptr;
+    scene.search = nullptr;
+    scene.scrollbar = nullptr;
     SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255);
     SDL_RenderClear(renderer);
     render.draw(scene);
@@ -372,7 +475,6 @@ void testTooltipThroughFramePipeline(SDL_Renderer* renderer) {
         return;
     }
 
-    MockScreen screen;
     RailTooltip tooltip = tooltipWithContent();
     MenuOverlay menu;
     menu.x = 40;
@@ -389,7 +491,6 @@ void testTooltipThroughFramePipeline(SDL_Renderer* renderer) {
     CHECK(SDL_SetRenderTarget(renderer, target));
 
     FrameScene scene;
-    scene.screen = &screen;
     scene.windowW = 320;
     scene.windowH = 240;
     scene.menu = &menu;
@@ -448,6 +549,7 @@ int main() {
     testVisibleOverlayFlushesCleanly(renderer);
     testHoveredDashHighlight(renderer);
     testRailThroughFramePipeline(renderer);
+    testMultiPaneFrame(renderer);
     testTooltipHiddenWithoutHover(renderer);
     testTooltipPaintsTopmost(renderer);
     testTooltipThroughFramePipeline(renderer);

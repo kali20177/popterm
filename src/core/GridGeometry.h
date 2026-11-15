@@ -23,11 +23,23 @@ struct GridGeometry {
     int tabBarHeight = 0;
     int cols = 2;
     int rows = 2;
+    // Top-left of the grid in window points. compute() sets these from
+    // padding and the tab bar; forPane() sets them to a split pane's rect, so
+    // every geometry method below works in window coordinates for both the
+    // whole-window grid and one pane.
+    int originX = 0;
+    int originY = 0;
 
     // Clamps the metrics to usable values and fits as many whole cells as the
     // window holds, with a 2x2 floor so the grid is never empty.
     static GridGeometry compute(int windowW, int windowH, int cellW, int cellH,
                                 int padding, int tabBarHeight);
+
+    // One pane's grid: an exact whole-cell rect (cols*cellW by rows*cellH)
+    // whose origin is already in window coordinates. padding/tabBarHeight are
+    // zero because the pane rect has absorbed them.
+    static GridGeometry forPane(int originX, int originY, int cellW, int cellH,
+                                int cols, int rows);
 
     // Smallest window that still shows minCols x minRows whole cells, padding
     // and tab bar included. Used for the window's resize minimum.
@@ -39,7 +51,8 @@ struct GridGeometry {
     int contentWidth() const;
     int contentHeight() const;
 
-    // Y of the first row: below the padding and the tab bar.
+    // Left/top of the first cell in window points.
+    int gridLeft() const;
     int gridTop() const;
 
     // Window point -> cell, clamped to the grid. Floor semantics keep a point

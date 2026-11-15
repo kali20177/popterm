@@ -803,11 +803,12 @@ InputActions InputRouter::keyDown(const KeyInput& in,
     // A repeat is therefore consumed but does not re-run the action, so
     // holding copy or Ctrl-Tab cannot send control bytes to the shell. Keys
     // that match no binding keep their normal terminal repeat.
-    auto tryBinding = [&](const HotkeySpec& spec, InputActionType type) {
+    auto tryBinding = [&](const HotkeySpec& spec, InputActionType type,
+                          bool repeatable = false) {
         const bool matched = hotkeyMatches(spec, in.key, in.mods);
         if (!bindingConsumed(matched, in.repeat)) return false;
         push(actions, InputActionType::Consume);
-        if (bindingAllowed(in.repeat)) push(actions, type);
+        if (repeatable || bindingAllowed(in.repeat)) push(actions, type);
         return true;
     };
 
@@ -822,6 +823,44 @@ InputActions InputRouter::keyDown(const KeyInput& in,
         return actions;
     }
     if (tryBinding(bindings.prevTab, InputActionType::PrevTab)) {
+        return actions;
+    }
+    // Pane actions. Split/focus fire once per press; resize repeats so holding
+    // the arrow keeps moving the divider. A repeat is still consumed, so the
+    // chord never leaks bytes to the shell.
+    if (tryBinding(bindings.splitVertical, InputActionType::SplitVertical)) {
+        return actions;
+    }
+    if (tryBinding(bindings.splitHorizontal,
+                   InputActionType::SplitHorizontal)) {
+        return actions;
+    }
+    if (tryBinding(bindings.focusPaneLeft, InputActionType::FocusPaneLeft)) {
+        return actions;
+    }
+    if (tryBinding(bindings.focusPaneRight, InputActionType::FocusPaneRight)) {
+        return actions;
+    }
+    if (tryBinding(bindings.focusPaneUp, InputActionType::FocusPaneUp)) {
+        return actions;
+    }
+    if (tryBinding(bindings.focusPaneDown, InputActionType::FocusPaneDown)) {
+        return actions;
+    }
+    if (tryBinding(bindings.resizePaneLeft, InputActionType::ResizePaneLeft,
+                   true)) {
+        return actions;
+    }
+    if (tryBinding(bindings.resizePaneRight, InputActionType::ResizePaneRight,
+                   true)) {
+        return actions;
+    }
+    if (tryBinding(bindings.resizePaneUp, InputActionType::ResizePaneUp,
+                   true)) {
+        return actions;
+    }
+    if (tryBinding(bindings.resizePaneDown, InputActionType::ResizePaneDown,
+                   true)) {
         return actions;
     }
     if (!hasTabs) return actions;

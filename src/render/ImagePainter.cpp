@@ -20,13 +20,11 @@ constexpr size_t kMaxTextures = 64;
 ImagePainter::~ImagePainter() { shutdown(); }
 
 void ImagePainter::shutdown() {
-    for (auto& [id, entry] : textures_) {
-        (void)id;
+    for (auto& [key, entry] : textures_) {
+        (void)key;
         destroy(entry);
     }
     textures_.clear();
-    screen_ = nullptr;
-    epoch_ = 0;
     textureBytes_ = 0;
     frame_ = 0;
     createWarned_ = false;
@@ -89,14 +87,17 @@ SDL_Texture* ImagePainter::textureFor(SDL_Renderer* renderer,
     return texture;
 }
 
-void ImagePainter::evictExcept(uint32_t protectedId) {
+void ImagePainter::evictExcept(const TextureKey& protectedKey) {
     while (!textures_.empty() &&
            (textureBytes_ > kMaxTextureBytes ||
             textures_.size() > kMaxTextures)) {
         auto victim = textures_.end();
         uint64_t oldest = std::numeric_limits<uint64_t>::max();
         for (auto it = textures_.begin(); it != textures_.end(); ++it) {
-            if (it->first == protectedId) continue;
+            if (it->first.screen == protectedKey.screen &&
+                it->first.imageId == protectedKey.imageId) {
+                continue;
+            }
             if (it->second.lastFrame <= oldest) {
                 oldest = it->second.lastFrame;
                 victim = it;
@@ -109,27 +110,23 @@ void ImagePainter::evictExcept(uint32_t protectedId) {
     }
 }
 
-void ImagePainter::paint(SDL_Renderer* renderer, const FrameScene& scene,
+void ImagePainter::paint(SDL_Renderer* renderer, const PaneScene& pane,
                          const GridGeometry& grid) {
     ++frame_;
-    if (!renderer || !scene.screen) return;
-    const uint64_t epoch = scene.screen->graphicsEpoch();
-    if (scene.screen != screen_ || epoch != epoch_) {
-        // Texture ids are per terminal; a tab switch must not reuse another
-        // tab's pixels for a colliding id. The epoch also catches a new engine
-        // allocated at the closed tab's address, whose ids and serials restart
-        // from the same values.
-        shutdown();
-        screen_ = scene.screen;
-        epoch_ = epoch;
-        ++frame_;
-    }
+    if (!renderer || !pane.screen) return;
+    const uint64_t epoch = pane.screen->graphicsEpoch();
 
-    // Drop textures whose image was deleted or re-transmitted (a new serial
-    // means the pixels changed even though the id stayed the same).
+    // Reconcile this pane's entries only: other panes' textures stay cached
+    // for their own paint call. A new engine at a closed pane's address has a
+    // new epoch, so its restarted ids and serials cannot alias old pixels.
     for (auto it = textures_.begin(); it != textures_.end();) {
-        const GraphicImage* image = scene.screen->graphic(it->first);
-        if (!image || image->serial != it->second.serial) {
+        if (it->first.screen != pane.screen) {
+            ++it;
+            continue;
+        }
+        const GraphicImage* image = pane.screen->graphic(it->first.imageId);
+        if (!image || image->serial != it->second.serial ||
+            epoch != it->second.epoch) {
             textureBytes_ -= it->second.bytes;
             destroy(it->second);
             it = textures_.erase(it);
@@ -138,13 +135,13 @@ void ImagePainter::paint(SDL_Renderer* renderer, const FrameScene& scene,
         }
     }
 
-    if (scene.graphics.empty()) return;
+    if (pane.graphics.empty()) return;
 
     // Paint lower z first; stable for equal z so placement order matches the
     // order the program transmitted them.
     std::vector<const GraphicPlacement*> ordered;
-    ordered.reserve(scene.graphics.size());
-    for (const GraphicPlacement& placement : scene.graphics) {
+    ordered.reserve(pane.graphics.size());
+    for (const GraphicPlacement& placement : pane.graphics) {
         if (!placement.valid || placement.cols <= 0 || placement.rows <= 0) {
             continue;
         }
@@ -155,22 +152,24 @@ void ImagePainter::paint(SDL_Renderer* renderer, const FrameScene& scene,
                      [](const GraphicPlacement* a,
                         const GraphicPlacement* b) { return a->z < b->z; });
 
-    const int gridLeft = grid.padding;
+    const int gridLeft = grid.gridLeft();
     const int gridTop = grid.gridTop();
-    const int gridRight = grid.padding + grid.cols * grid.cellW;
+    const int gridRight = gridLeft + grid.cols * grid.cellW;
     const int gridBottom = gridTop + grid.rows * grid.cellH;
 
     for (const GraphicPlacement* placement : ordered) {
-        const GraphicImage* image = scene.screen->graphic(placement->imageId);
+        const GraphicImage* image = pane.screen->graphic(placement->imageId);
         if (!image || image->width <= 0 || image->height <= 0) continue;
 
-        auto cached = textures_.find(image->id);
+        const TextureKey key{pane.screen, image->id};
+        auto cached = textures_.find(key);
         if (cached == textures_.end() ||
-            cached->second.serial != image->serial) {
+            cached->second.serial != image->serial ||
+            cached->second.epoch != epoch) {
             size_t bytes = 0;
             SDL_Texture* texture = textureFor(renderer, *image, &bytes);
             if (!texture) continue;
-            const auto existing = textures_.find(image->id);
+            const auto existing = textures_.find(key);
             if (existing != textures_.end()) {
                 textureBytes_ -= existing->second.bytes;
                 destroy(existing->second);
@@ -178,13 +177,14 @@ void ImagePainter::paint(SDL_Renderer* renderer, const FrameScene& scene,
             CachedTexture entry;
             entry.texture = texture;
             entry.serial = image->serial;
+            entry.epoch = epoch;
             entry.bytes = bytes;
             textureBytes_ += bytes;
-            textures_[image->id] = entry;
+            textures_[key] = entry;
         }
-        CachedTexture& entry = textures_[image->id];
+        CachedTexture& entry = textures_[key];
         entry.lastFrame = frame_;
-        evictExcept(image->id);
+        evictExcept(key);
 
         const Rect cell =
             grid.cellRect(std::max(0, placement->x), std::max(0, placement->y));

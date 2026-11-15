@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstddef>
 #include <filesystem>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -29,6 +30,7 @@
 #include "core/Hotkey.h"
 #include "core/Locale.h"
 #include "core/Log.h"
+#include "core/PaneTree.h"
 #include "core/Rail.h"
 #include "core/Scrollbar.h"
 #include "core/TabBarLayout.h"
@@ -45,10 +47,6 @@
 namespace pt {
 namespace {
 
-// A resizable popup below this floor is unusable; the same values drive the
-// SDL window minimum and the deferred snap.
-constexpr int kResizeMinCols = 20;
-constexpr int kResizeMinRows = 3;
 // A live edge drag is snapped once the pointer has been still for this long;
 // a running show/hide transition retries after the shorter delay.
 constexpr uint64_t kResizeSnapDelayMs = 150;
@@ -115,8 +113,49 @@ Config loadConfigOrDefaults(const std::string& path, const char* context) {
 
 }  // namespace
 
-// A tab is one terminal session. The aggregate owns the PTY, the engine and
-// the shell lifecycle; App stores the concrete TerminalSession.
+// One tab: a pane tree plus the sessions its leaves reference. Pane ids are
+// session ids (stable while the pane exists); the tab id is a separate counter
+// so closing the first pane never changes the tab's identity in the bar.
+struct Tab {
+    int id = 0;
+    PaneTree tree;
+    std::map<int, std::unique_ptr<TerminalSession>> sessions;
+    int focused = 0;
+    // Most recently focused pane last; stale ids are filtered on read so a
+    // closed pane never takes focus back.
+    std::vector<int> focusHistory;
+    // Layout at the current window content rect, refreshed by computeGrid().
+    PaneLayout layout;
+
+    TerminalSession* session(int paneId) {
+        const auto it = sessions.find(paneId);
+        return it == sessions.end() ? nullptr : it->second.get();
+    }
+    const TerminalSession* session(int paneId) const {
+        const auto it = sessions.find(paneId);
+        return it == sessions.end() ? nullptr : it->second.get();
+    }
+    TerminalSession* focusedSession() { return session(focused); }
+    const TerminalSession* focusedSession() const { return session(focused); }
+
+    void noteFocus(int paneId) {
+        if (paneId == 0 || !sessions.contains(paneId)) return;
+        focused = paneId;
+        focusHistory.erase(
+            std::remove(focusHistory.begin(), focusHistory.end(), paneId),
+            focusHistory.end());
+        focusHistory.push_back(paneId);
+    }
+
+    // Most recent surviving pane other than the current focus; 0 when the
+    // history has nothing usable.
+    int previousFocus() const {
+        for (auto it = focusHistory.rbegin(); it != focusHistory.rend(); ++it) {
+            if (*it != focused && sessions.contains(*it)) return *it;
+        }
+        return 0;
+    }
+};
 
 struct App::Impl {
     Config cfg_{};
@@ -131,10 +170,12 @@ struct App::Impl {
     std::unique_ptr<IPlatform> platform_{};
     SingleInstance single_{};
 
-    // Terminal sessions. The active one owns the visible grid, focus and IME.
-    std::vector<std::unique_ptr<TerminalSession>> tabs_;
+    // Tabs. Each tab owns a pane tree; the focused pane owns the visible
+    // grid, keyboard focus and IME.
+    std::vector<std::unique_ptr<Tab>> tabs_;
     size_t active_ = 0;
     int nextTabId_ = 1;
+    int nextPaneId_ = 1;
     int nextShellNumber_ = 1;
     // Horizontal tab-row scroll, owned here (one int, not duplicated in the
     // router). layoutTabBar() clamps it; buildTabBar() stores the result and
@@ -169,8 +210,10 @@ struct App::Impl {
     // resize event would feed the snapped frame back to AppKit and ratchet the
     // window away from the cursor.
     std::optional<uint64_t> resizeSnapDeadlineMs_;
-    // Single source of truth for layout; cols_/rows_ mirror it for the code
-    // that still speaks in grid dimensions.
+    // Window-level grid: total cells, content size and tab bar geometry.
+    // cols_/rows_ mirror the focused pane's grid, so selection/search/scroll
+    // code keeps speaking in grid dimensions; per-pane geometry comes from the
+    // active tab's cached PaneLayout.
     GridGeometry grid_{};
     int cols_ = 80;
     int rows_ = 24;
@@ -188,15 +231,32 @@ struct App::Impl {
     // moves the text under a stationary pointer, so those paths clear it.
     std::optional<UrlSpan> hoverLink_;
     int hoverLinkRow_ = -1;
+    // Pane that owns hoverLink_; the pointer may be over an unfocused pane.
+    int hoverLinkPane_ = 0;
     // Manual rail scroll (a wheel notch over the ladder) and the active
     // anchor it was taken at. Auto-centring resumes as soon as the viewport
     // moves to another command; -1 means "no manual scroll".
     int railManualScrollPx_ = -1;
     int railManualAnchorRow_ = -1;
+    // Divider hover/drag. The split id is stable while the tree exists; any
+    // layout/tree change cancels the drag.
+    int dividerDragSplitId_ = 0;
+    int dividerDragTab_ = -1;
+    bool dividerDragActive_ = false;
+    int hoveredDividerSplitId_ = 0;
+    SplitAxis hoveredDividerAxis_ = SplitAxis::Columns;
+    // Pane whose selection drag is in flight: the drag stays there even when
+    // the pointer crosses a divider.
+    int selectionPane_ = 0;
+    // Session the current pointer event routes to; null for window chrome.
+    TerminalSession* actionTarget_ = nullptr;
     // System cursors are cached: SDL_CreateSystemCursor must not run per
-    // motion event. The active flag avoids redundant SDL_SetCursor calls.
+    // motion event. The active state avoids redundant SDL_SetCursor calls.
+    enum class HoverCursor { Default, Pointer, ResizeEW, ResizeNS };
+    HoverCursor hoverCursor_ = HoverCursor::Default;
     SDL_Cursor* pointerCursor_ = nullptr;
-    bool pointerCursorActive_ = false;
+    SDL_Cursor* ewCursor_ = nullptr;
+    SDL_Cursor* nsCursor_ = nullptr;
 
     // In-terminal search. Opening seeds an empty query (last query is not
     // restored); matches stay in ScreenView absolute-row coordinates, where 0
@@ -315,16 +375,27 @@ struct App::Impl {
     void refreshPixelDensity();
 
     // Tabs -------------------------------------------------------------------
-    TerminalSession* activeTab();
-    const TerminalSession* activeTab() const;
+    Tab* activeTabModel();
+    const Tab* activeTabModel() const;
+    // Focused session of the active tab; the grid/focus/IME owner.
+    TerminalSession* activeSession();
+    const TerminalSession* activeSession() const;
     VTermEngine& engine();
     int tabIndexById(int id) const;
     // I/O routing: match the I/O thread's registration handle, never the id.
     TerminalSession* sessionForChannel(const IoThread::ChannelPtr& channel);
-    int sessionIndexForChannel(const IoThread::ChannelPtr& channel) const;
+    int tabIndexForChannel(const IoThread::ChannelPtr& channel) const;
+    int paneIdForChannel(const IoThread::ChannelPtr& channel) const;
     std::unique_ptr<TerminalSession> newSession(int cols, int rows);
+    std::unique_ptr<Tab> makeTab(std::unique_ptr<TerminalSession> session);
     void addTab();
     void closeTab(size_t index);
+    // Closes one pane; the last pane closes the tab. Focus falls back to the
+    // tab's focus history, then to the sibling subtree's top-left leaf.
+    void closePane(size_t tabIndex, int paneId);
+    void splitFocusedPane(SplitAxis axis);
+    void resizeFocusedPane(PaneDirection dir);
+    void focusPane(int paneId);
     void activateTab(size_t index);
     bool ensureTab();
     // Drops UI state that belonged to a visible window (search, hover link,
@@ -333,7 +404,11 @@ struct App::Impl {
     void clearWindowUiState();
     void hideWindow();
     void resetClickState();
-    void resizeTabs();
+    // Drops the focused pane's transient UI state (selection, search, hover,
+    // preedit, IME rect, click/drag ownership, rail scroll). Shared by focus
+    // changes, splits and closes.
+    void resetPaneUiState();
+    void resizePanes();
     int frameWidth() const;
     int tabBarHeight() const;
     TabBarOverlay buildTabBar(int windowWidth);
@@ -341,6 +416,27 @@ struct App::Impl {
     // Scrolls the tab row just enough to show `tabId` (active tab after a
     // switch, a new tab, or a close that moved the selection).
     void revealTabInBar(int tabId);
+    // Per-pane geometry helpers. focusedSlot() is null when the active tab has
+    // no live pane; focusedGeometry() then falls back to the window grid.
+    const PaneSlot* focusedSlot() const;
+    const PaneSlot* paneSlot(const Tab& tab, int paneId) const;
+    GridGeometry paneGeometry(const PaneSlot& slot) const;
+    GridGeometry focusedGeometry() const;
+    // Keeps cols_/rows_ (selection clamping, page keys) in step with the
+    // focused pane after a focus/tab change that does not recompute layouts.
+    void syncFocusedGrid();
+    // Minimum cells for the active tab's tree (a single leaf when empty).
+    PaneMinSize activeMinSize() const;
+    // Applies the tree-derived minimum to the SDL window (grows a window that
+    // fell below it after a font/padding change).
+    void updateWindowMinimum();
+    PaneLayoutContext paneLayoutContext(int windowW, int windowH) const;
+    // Recomputes every tab's cached layout at the current content rect and
+    // syncs cols_/rows_ with the focused pane.
+    void relayoutPanes(int windowW, int windowH);
+    // Same, using the window's current size (or the content size while the
+    // window is unavailable). Used after a split/close changes the tree.
+    void refreshPaneLayouts();
 
     void showWindow();
     void toggleWindow();
@@ -374,7 +470,11 @@ struct App::Impl {
     // The rail overlay is frame-local (the marks span is only valid until the
     // next engine mutation), so pointer events rebuild it into a caller-owned
     // scratch: the returned scene points into it.
-    PointerScene pointerScene(const TabBarOverlay& bar,
+    // Scene for the pane under the pointer (or the drag pane). `slot` is that
+    // pane's current layout slot and `session` its terminal; chrome is
+    // attached only when the pane is the focused one.
+    PointerScene pointerScene(const TabBarOverlay& bar, int paneId,
+                              const PaneSlot* slot, TerminalSession* session,
                               MarkerRailOverlay& railScratch) const;
     // The active session's rail overlay, empty when the rail is hidden. Both
     // the frame and the pointer scene build through this one path so the
@@ -407,10 +507,21 @@ struct App::Impl {
     bool hasSelection() const;
     // URL hover: detection is pure core code; App owns the pointer hit-test,
     // the display row and the cached system cursor.
-    std::optional<UrlSpan> linkAtPoint(float x, float y, int* row) const;
+    std::optional<UrlSpan> linkAtPoint(int paneId, float x, float y,
+                                       int* row) const;
     void updateHoverLink(float x, float y);
     void clearHoverLink();
     void syncHoverCursor();
+    // Divider hit-testing and drag. A divider under the pointer is chrome:
+    // motion is consumed, the cursor changes, and a left press drags it. The
+    // focused pane's scrollbar wins inside its own rect (the two bands overlap
+    // by 3 px at a pane boundary).
+    const PaneDivider* dividerUnderPointer(float x, float y) const;
+    void beginDividerDrag(const PaneDivider& divider, int tabIndex);
+    void updateDividerDrag(float x, float y);
+    void endDividerDrag();
+    void cancelDividerDrag();
+    int paneUnderPointer(float x, float y) const;
     void shiftSelection(int dy);
     void scrollByLines(int lines);
     // Absolute viewport move (0 = live screen). Keeps the hover/selection
@@ -492,7 +603,7 @@ int App::Impl::run(std::string_view initialCommand) {
         }
         std::unique_ptr<TerminalSession> first = newSession(100, 30);
         if (!first) return 1;
-        tabs_.push_back(std::move(first));
+        tabs_.push_back(makeTab(std::move(first)));
         active_ = 0;
     }
     benchStage("pty");
@@ -608,7 +719,7 @@ int App::Impl::run(std::string_view initialCommand) {
 
     // The prewarmed session was created at a provisional 100x30 grid before
     // the font metrics existed; apply the real grid now.
-    if (!tabs_.empty()) resizeTabs();
+    if (!tabs_.empty()) resizePanes();
     benchStage("engine");
 
     auto started = io_.start();
@@ -662,7 +773,7 @@ int App::Impl::run(std::string_view initialCommand) {
     trayPending_ = caps.tray;
 
     wc_.onShown = [this]() {
-        if (TerminalSession* tab = activeTab()) {
+        if (TerminalSession* tab = activeSession()) {
             tab->engine().markAllDirty();
         }
         resetCursorBlink();
@@ -718,10 +829,10 @@ int App::Impl::run(std::string_view initialCommand) {
 
         io_.pump(
             [this](const IoThread::ChannelPtr& channel, std::string_view data) {
-                TerminalSession* tab = sessionForChannel(channel);
-                if (!tab) return;
-                if (!tab->gotOutput()) {
-                    tab->markGotOutput();
+                TerminalSession* session = sessionForChannel(channel);
+                if (!session) return;
+                if (!session->gotOutput()) {
+                    session->markGotOutput();
                     if (benchEnabled_ && !promptLogged_) {
                         promptLogged_ = true;
                         logInfo("bench: shell prompt %.1f ms after start",
@@ -729,55 +840,69 @@ int App::Impl::run(std::string_view initialCommand) {
                                     1e6);
                     }
                 }
-                tab->feed(data);
-                if (tab == activeTab()) {
+                session->feed(data);
+                const int tabIndex = tabIndexForChannel(channel);
+                if (tabIndex >= 0 && static_cast<size_t>(tabIndex) == active_) {
                     dirty_ = true;
                     // New output may append lines (or trim scrollback) under
                     // an open search; refresh its absolute rows before the
-                    // next frame builds highlights.
-                    if (searchOpen_) searchDirty_ = true;
+                    // next frame builds highlights. Only the focused pane's
+                    // history feeds the search.
+                    if (searchOpen_ && session == activeSession()) {
+                        searchDirty_ = true;
+                    }
                 }
             },
             [this](const IoThread::ChannelPtr& channel, int status) {
                 (void)status;  // the I/O thread only knows "hung up"
-                const int index = sessionIndexForChannel(channel);
-                if (index < 0) return;  // already closed (e.g. by the user)
+                const int tabIndex = tabIndexForChannel(channel);
+                if (tabIndex < 0) return;  // already closed (e.g. by the user)
+                const int paneId = paneIdForChannel(channel);
+                Tab& tab = *tabs_[static_cast<size_t>(tabIndex)];
+                TerminalSession* session = tab.session(paneId);
+                if (!session) return;
                 // The child usually exited by the time its pty reports EOF;
                 // report the real code when it can be reaped, otherwise say
                 // "ended" instead of fabricating a status.
-                const int exitCode = tabs_[index]->pty().tryReap();
+                const int exitCode = session->pty().tryReap();
                 if (exitCode >= 0) {
                     logInfo("pty session %d ended (status %d)", channel->id(),
                             exitCode);
                 } else {
                     logInfo("pty session %d ended", channel->id());
                 }
-                if (tabs_.size() == 1 && cfg_.quitOnShellExit) {
+                const bool lastPane = tab.sessions.size() <= 1;
+                const bool lastTab = tabs_.size() == 1;
+                if (lastPane && lastTab && cfg_.quitOnShellExit) {
                     logInfo("shell exited; quitting (app.quit_on_shell_exit)");
                     running_ = false;
                     return;
                 }
-                if (tabs_.size() == 1) {
+                if (lastPane && lastTab) {
                     // The popup has no shell left: close it like a terminal
                     // window and start a fresh one the next time it is
                     // summoned.
                     logInfo("shell exited; popup hidden (hotkey = new shell, "
                             "--quit = stop the resident process)");
                 }
-                closeTab(static_cast<size_t>(index));
+                closePane(static_cast<size_t>(tabIndex), paneId);
             });
 
         // Retry input queued when a pty master was full. Empty queues cost
         // one comparison; a non-empty queue is retried on the next loop turn,
         // so the loop's 16 ms tick (50 ms while hidden) is the latency bound.
         // The master fd is owned by this thread, and Pty is not thread-safe.
-        for (const std::unique_ptr<TerminalSession>& tab : tabs_) {
-            tab->flushWrites();
+        for (const std::unique_ptr<Tab>& tab : tabs_) {
+            for (auto& [paneId, session] : tab->sessions) {
+                session->flushWrites();
+            }
         }
 
         bool rang = false;
-        for (const std::unique_ptr<TerminalSession>& tab : tabs_) {
-            if (tab->engine().takeBellCount() > 0) rang = true;
+        for (const std::unique_ptr<Tab>& tab : tabs_) {
+            for (auto& [paneId, session] : tab->sessions) {
+                if (session->engine().takeBellCount() > 0) rang = true;
+            }
         }
         if (rang) {
             switch (cfg_.bell) {
@@ -813,7 +938,7 @@ int App::Impl::run(std::string_view initialCommand) {
             nowMs >= searchRefreshEarliestMs_) {
             refreshSearchMatches(true);
         }
-        const TerminalSession* activeTabPtr = activeTab();
+        const TerminalSession* activeTabPtr = activeSession();
         // A queued show must not resurrect the popup after its last shell
         // closed; the controller's tick owns the prompt wait and the
         // focus-loss deadline.
@@ -907,8 +1032,8 @@ void App::Impl::cleanup() {
         io_.stop();
         ioStarted_ = false;
     }
-    for (const std::unique_ptr<TerminalSession>& tab : tabs_) {
-        tab->close();
+    for (const std::unique_ptr<Tab>& tab : tabs_) {
+        for (auto& [paneId, session] : tab->sessions) session->close();
     }
     tabs_.clear();
     // Every tab shell was handed to the reaper above. stop() gives pending
@@ -924,14 +1049,24 @@ void App::Impl::cleanup() {
     single_.close();
     platform_.reset();
 
-    // The pointing-hand cursor belongs to SDL; restore the stock cursor before
-    // releasing it and calling SDL_Quit.
-    if (pointerCursor_) {
+    // System cursors belong to SDL; restore the stock cursor before releasing
+    // them and calling SDL_Quit.
+    if (pointerCursor_ || ewCursor_ || nsCursor_) {
         SDL_SetCursor(SDL_GetDefaultCursor());
+    }
+    if (pointerCursor_) {
         SDL_DestroyCursor(pointerCursor_);
         pointerCursor_ = nullptr;
     }
-    pointerCursorActive_ = false;
+    if (ewCursor_) {
+        SDL_DestroyCursor(ewCursor_);
+        ewCursor_ = nullptr;
+    }
+    if (nsCursor_) {
+        SDL_DestroyCursor(nsCursor_);
+        nsCursor_ = nullptr;
+    }
+    hoverCursor_ = HoverCursor::Default;
 
     if (sdlRenderer_) {
         SDL_DestroyRenderer(sdlRenderer_);
@@ -958,46 +1093,72 @@ void App::Impl::checkSdl(bool ok, bool& warned, const char* what) {
 // Tabs
 // ---------------------------------------------------------------------------
 
-TerminalSession* App::Impl::activeTab() {
+Tab* App::Impl::activeTabModel() {
     return active_ < tabs_.size() ? tabs_[active_].get() : nullptr;
 }
 
-const TerminalSession* App::Impl::activeTab() const {
+const Tab* App::Impl::activeTabModel() const {
     return active_ < tabs_.size() ? tabs_[active_].get() : nullptr;
 }
 
-VTermEngine& App::Impl::engine() { return tabs_[active_]->engine(); }
+TerminalSession* App::Impl::activeSession() {
+    Tab* tab = activeTabModel();
+    return tab ? tab->focusedSession() : nullptr;
+}
+
+const TerminalSession* App::Impl::activeSession() const {
+    const Tab* tab = activeTabModel();
+    return tab ? tab->focusedSession() : nullptr;
+}
+
+VTermEngine& App::Impl::engine() { return activeSession()->engine(); }
 
 int App::Impl::tabIndexById(int id) const {
     for (size_t i = 0; i < tabs_.size(); ++i) {
-        if (tabs_[i]->id() == id) return static_cast<int>(i);
+        if (tabs_[i]->id == id) return static_cast<int>(i);
     }
     return -1;
 }
 
 // Routing key for the I/O thread: compare the registration handle itself, so
-// an id that was reused by a new tab can never receive the old tab's bytes.
+// an id that was reused by a new pane can never receive the old pane's bytes.
 TerminalSession* App::Impl::sessionForChannel(
     const IoThread::ChannelPtr& channel) {
-    const int index = sessionIndexForChannel(channel);
-    return index >= 0 ? tabs_[static_cast<size_t>(index)].get() : nullptr;
+    if (!channel) return nullptr;
+    for (const std::unique_ptr<Tab>& tab : tabs_) {
+        for (const auto& [paneId, session] : tab->sessions) {
+            if (session->channel() == channel) return session.get();
+        }
+    }
+    return nullptr;
 }
 
-int App::Impl::sessionIndexForChannel(
-    const IoThread::ChannelPtr& channel) const {
+int App::Impl::tabIndexForChannel(const IoThread::ChannelPtr& channel) const {
     if (!channel) return -1;
     for (size_t i = 0; i < tabs_.size(); ++i) {
-        if (tabs_[i]->channel() == channel) return static_cast<int>(i);
+        for (const auto& [paneId, session] : tabs_[i]->sessions) {
+            if (session->channel() == channel) return static_cast<int>(i);
+        }
     }
     return -1;
+}
+
+int App::Impl::paneIdForChannel(const IoThread::ChannelPtr& channel) const {
+    if (!channel) return 0;
+    for (const std::unique_ptr<Tab>& tab : tabs_) {
+        for (const auto& [paneId, session] : tab->sessions) {
+            if (session->channel() == channel) return paneId;
+        }
+    }
+    return 0;
 }
 
 // Spawns a shell and its engine. The first tab does this before SDL_Init so
 // the shell can warm up while SDL and the window are created.
 std::unique_ptr<TerminalSession> App::Impl::newSession(int cols, int rows) {
     // Ids and labels are consumed even when creation fails, so a failed spawn
-    // never makes a later tab reuse a number the user already saw.
-    const int id = nextTabId_++;
+    // never makes a later pane reuse a number the user already saw.
+    const int id = nextPaneId_++;
     const int number = nextShellNumber_++;
 
     TerminalSessionOptions options;
@@ -1024,16 +1185,30 @@ std::unique_ptr<TerminalSession> App::Impl::newSession(int cols, int rows) {
     return session;
 }
 
-// New tab from a bar click or a shortcut: create, attach, switch to it.
-void App::Impl::addTab() {
-    std::unique_ptr<TerminalSession> tab = newSession(cols_, rows_);
-    if (!tab) return;
+std::unique_ptr<Tab> App::Impl::makeTab(
+    std::unique_ptr<TerminalSession> session) {
+    auto tab = std::make_unique<Tab>();
+    tab->id = nextTabId_++;
+    const int paneId = session->id();
+    tab->tree = PaneTree(paneId);
+    tab->sessions.emplace(paneId, std::move(session));
+    tab->focused = paneId;
+    tab->focusHistory.push_back(paneId);
+    return tab;
+}
 
-    TerminalSession* previous = activeTab();
+// New tab from a bar click or a shortcut: create a single-pane tab, attach it
+// and switch to it.
+void App::Impl::addTab() {
+    std::unique_ptr<TerminalSession> session =
+        newSession(std::max(2, grid_.cols), std::max(2, grid_.rows));
+    if (!session) return;
+
+    TerminalSession* previous = activeSession();
     if (focused_ && previous) {
         previous->engine().focusEvent(false);
     }
-    tabs_.push_back(std::move(tab));
+    tabs_.push_back(makeTab(std::move(session)));
     active_ = tabs_.size() - 1;
     clearSelection();
     clearHoverLink();
@@ -1043,25 +1218,38 @@ void App::Impl::addTab() {
     clearTabBarHover();
     resetClickState();
     resetCursorBlink();
-    if (focused_) tabs_.back()->engine().focusEvent(true);
-    revealTabInBar(tabs_[active_]->id());
+    updateWindowMinimum();
+    refreshPaneLayouts();
+    resizePanes();
+    if (focused_) {
+        if (TerminalSession* current = activeSession()) {
+            current->engine().focusEvent(true);
+        }
+    }
+    revealTabInBar(tabs_[active_]->id);
     dirty_ = true;
-    logInfo("tab %d created (shell %d)", tabs_[active_]->id(),
-            tabs_[active_]->number());
+    logInfo("tab %d created (shell %d)", tabs_[active_]->id,
+            tabs_[active_]->focusedSession()->number());
 }
 
 void App::Impl::closeTab(size_t index) {
     if (index >= tabs_.size()) return;
-    const int id = tabs_[index]->id();
+    // Closing a tab shifts indices; a drag tied to the old index must stop.
+    cancelDividerDrag();
+    Tab& tab = *tabs_[index];
+    const int id = tab.id;
     const bool wasActive = index == active_;
 
     if (focused_ && wasActive) {
-        tabs_[index]->engine().focusEvent(false);
+        if (TerminalSession* session = tab.focusedSession()) {
+            session->engine().focusEvent(false);
+        }
     }
 
-    // Engine shutdown, detach from the I/O thread, hang up and reap the shell:
-    // erasing the tab must not leave a zombie behind.
-    tabs_[index]->close();
+    // Engine shutdown, detach from the I/O thread, hang up and reap every
+    // shell: erasing the tab must not leave a zombie behind.
+    for (auto& [paneId, session] : tab.sessions) session->close();
+    tab.sessions.clear();
     tabs_.erase(tabs_.begin() + static_cast<std::ptrdiff_t>(index));
 
     if (tabs_.empty()) {
@@ -1072,15 +1260,11 @@ void App::Impl::closeTab(size_t index) {
         active_ = std::min(active_, tabs_.size() - 1);
     }
 
-    clearSelection();
-    clearHoverLink();
-    closeContextMenu();
-    closeSearch();
-    clearPreedit();
+    syncFocusedGrid();
+    // The resize floor follows the surviving active tab.
+    if (!tabs_.empty()) updateWindowMinimum();
+    resetPaneUiState();
     clearTabBarHover();
-    resetClickState();
-    resetCursorBlink();
-    input_.clearTabBarPress();
     dirty_ = true;
     logInfo("tab %d closed (%zu remaining)", id, tabs_.size());
 
@@ -1094,53 +1278,183 @@ void App::Impl::closeTab(size_t index) {
         if (window_) SDL_SetWindowTitle(window_, "popterm");
         hideWindow();
     } else {
-        revealTabInBar(tabs_[active_]->id());
+        revealTabInBar(tabs_[active_]->id);
         if (focused_ && wasActive) {
-            TerminalSession* current = activeTab();
+            TerminalSession* current = activeSession();
             if (current) current->engine().focusEvent(true);
         }
     }
 }
 
+void App::Impl::closePane(size_t tabIndex, int paneId) {
+    if (tabIndex >= tabs_.size()) return;
+    Tab& tab = *tabs_[tabIndex];
+    TerminalSession* session = tab.session(paneId);
+    if (!session) return;
+
+    // A background pane can exit mid-drag; the tree change invalidates the
+    // split the drag is tied to.
+    cancelDividerDrag();
+
+    // The last pane takes the tab with it. close() is idempotent, so a shell
+    // that already hung up (the I/O exit path) is fine here.
+    if (tab.sessions.size() <= 1) {
+        closeTab(tabIndex);
+        return;
+    }
+
+    const bool wasActive = tabIndex == active_;
+    const bool wasFocused = tab.focused == paneId;
+    // A background tab's shell can exit without owning the window's focus.
+    if (focused_ && wasActive && wasFocused) {
+        session->engine().focusEvent(false);
+    }
+    session->close();
+    tab.sessions.erase(paneId);
+    const int sibling = tab.tree.removeLeaf(paneId);
+
+    if (wasFocused) {
+        int next = tab.previousFocus();
+        if (next == 0) next = sibling;
+        if (next == 0) next = tab.tree.firstLeaf();
+        tab.noteFocus(next);
+    }
+    if (tab.sessions.empty()) {
+        closeTab(tabIndex);
+        return;
+    }
+
+    // The pane's chrome, selection, search and hover no longer exist. These
+    // are window-level state, so a background tab's exit must not touch them.
+    if (wasActive && wasFocused) {
+        resetPaneUiState();
+    }
+    if (focused_ && wasActive && wasFocused) {
+        if (TerminalSession* current = tab.focusedSession()) {
+            current->engine().focusEvent(true);
+        }
+    }
+    updateWindowMinimum();
+    refreshPaneLayouts();
+    resizePanes();
+    dirty_ = true;
+    logInfo("pane %d closed (%zu pane%s in tab %d)", paneId,
+            tab.sessions.size(), tab.sessions.size() == 1 ? "" : "s",
+            tab.id);
+}
+
+void App::Impl::splitFocusedPane(SplitAxis axis) {
+    Tab* tab = activeTabModel();
+    if (!tab) return;
+    const PaneSlot* slot = focusedSlot();
+    if (!slot) return;
+    const PaneSplitPreview preview =
+        splitPreview(tab->layout, tab->focused, axis, kPaneMinCols,
+                     kPaneMinRows);
+    if (!preview.ok) {
+        logInfo("split refused: pane %d has %dx%d cells", tab->focused,
+                slot->cols, slot->rows);
+        return;
+    }
+
+    std::unique_ptr<TerminalSession> session =
+        newSession(preview.cols, preview.rows);
+    if (!session) return;
+    const int newPaneId = session->id();
+    if (!tab->tree.splitLeaf(tab->focused, axis, newPaneId)) {
+        session->close();
+        return;
+    }
+
+    TerminalSession* previous = tab->focusedSession();
+    if (focused_ && previous) previous->engine().focusEvent(false);
+    tab->sessions.emplace(newPaneId, std::move(session));
+    tab->noteFocus(newPaneId);
+
+    resetPaneUiState();
+    updateWindowMinimum();
+    refreshPaneLayouts();
+    resizePanes();
+    if (focused_) {
+        if (TerminalSession* current = tab->focusedSession()) {
+            current->engine().focusEvent(true);
+        }
+    }
+    dirty_ = true;
+    logInfo("pane %d split (%s); new pane %d at %dx%d", previous ? previous->id() : 0,
+            axis == SplitAxis::Columns ? "right" : "down", newPaneId,
+            preview.cols, preview.rows);
+}
+
+void App::Impl::resizeFocusedPane(PaneDirection dir) {
+    Tab* tab = activeTabModel();
+    if (!tab) return;
+    int w = 0;
+    int h = 0;
+    if (!window_ || !SDL_GetWindowSize(window_, &w, &h)) {
+        w = grid_.contentWidth();
+        h = grid_.contentHeight();
+    }
+    const PaneLayoutContext ctx = paneLayoutContext(w, h);
+    if (!tab->tree.resizePane(tab->focused, dir, ctx)) return;
+    relayoutPanes(w, h);
+    resizePanes();
+    dirty_ = true;
+}
+
+void App::Impl::focusPane(int paneId) {
+    Tab* tab = activeTabModel();
+    if (!tab || paneId == tab->focused) return;
+    TerminalSession* next = tab->session(paneId);
+    if (!next) return;
+
+    TerminalSession* previous = tab->focusedSession();
+    if (focused_ && previous) previous->engine().focusEvent(false);
+    tab->noteFocus(paneId);
+    syncFocusedGrid();
+    resetPaneUiState();
+    if (focused_) next->engine().focusEvent(true);
+    dirty_ = true;
+}
+
 void App::Impl::activateTab(size_t index) {
     if (index >= tabs_.size() || index == active_) return;
 
-    TerminalSession* previous = activeTab();
+    TerminalSession* previous = activeSession();
     if (focused_ && previous) {
         previous->engine().focusEvent(false);
     }
     active_ = index;
-    clearSelection();
-    clearHoverLink();
-    closeContextMenu();
-    closeSearch();
-    clearPreedit();
+    syncFocusedGrid();
+    // The resize floor follows the newly active tab's pane tree.
+    updateWindowMinimum();
+    resetPaneUiState();
     clearTabBarHover();
-    resetClickState();
-    resetCursorBlink();
-    // Force the IME candidate window to follow the new cursor next frame.
-    inputAreaX_ = inputAreaY_ = inputAreaW_ = inputAreaH_ = -1;
     if (focused_) {
-        TerminalSession* current = activeTab();
+        TerminalSession* current = activeSession();
         if (current) current->engine().focusEvent(true);
     }
-    revealTabInBar(tabs_[active_]->id());
+    revealTabInBar(tabs_[active_]->id);
     dirty_ = true;
 }
 
 // The popup may outlive its last shell: create a fresh tab on the next summon.
 bool App::Impl::ensureTab() {
     if (!tabs_.empty()) return true;
-    std::unique_ptr<TerminalSession> tab = newSession(cols_, rows_);
-    if (!tab) return false;
-    tabs_.push_back(std::move(tab));
+    std::unique_ptr<TerminalSession> session =
+        newSession(std::max(2, grid_.cols), std::max(2, grid_.rows));
+    if (!session) return false;
+    tabs_.push_back(makeTab(std::move(session)));
     active_ = 0;
     tabBarScroll_ = 0;
     tabBarMaxScroll_ = 0;
     resetCursorBlink();
+    updateWindowMinimum();
+    refreshPaneLayouts();
+    resizePanes();
     dirty_ = true;
-    logInfo("tab %d created (shell %d, lazy)", tabs_.front()->id(),
-            tabs_.front()->number());
+    logInfo("tab %d created (shell %d, lazy)", tabs_.front()->id,
+            tabs_.front()->focusedSession()->number());
     return true;
 }
 
@@ -1156,6 +1470,7 @@ void App::Impl::clearWindowUiState() {
     clearHoverLink();
     input_.cancelSelectionDrag();
     cancelWindowMove();
+    cancelDividerDrag();
     resetClickState();
     // Key releases may never arrive while the window is hidden/focus is lost;
     // stale entries would swallow a later, legitimate release of the same key.
@@ -1174,13 +1489,105 @@ void App::Impl::hideWindow() {
 
 void App::Impl::resetClickState() { input_.resetClickState(); }
 
-void App::Impl::resizeTabs() {
-    for (const std::unique_ptr<TerminalSession>& tab : tabs_) {
-        if (!tab->resize(cols_, rows_)) {
-            logWarn("pty resize to %dx%d failed for tab %d", cols_, rows_,
-                    tab->id());
+void App::Impl::resetPaneUiState() {
+    clearSelection();
+    clearHoverLink();
+    closeContextMenu();
+    closeSearch();
+    clearPreedit();
+    inputAreaX_ = inputAreaY_ = inputAreaW_ = inputAreaH_ = -1;
+    input_.clearTabBarPress();
+    cancelDividerDrag();
+    input_.resetClickState();
+    input_.clearScrollbarHover();
+    input_.clearRailHover();
+    railManualScrollPx_ = -1;
+    railManualAnchorRow_ = -1;
+    resetCursorBlink();
+}
+
+void App::Impl::resizePanes() {
+    for (const std::unique_ptr<Tab>& tab : tabs_) {
+        for (const PaneSlot& slot : tab->layout.panes) {
+            TerminalSession* session = tab->session(slot.paneId);
+            if (!session) continue;
+            if (!session->resize(slot.cols, slot.rows)) {
+                logWarn("pty resize to %dx%d failed for pane %d", slot.cols,
+                        slot.rows, slot.paneId);
+            }
         }
     }
+}
+
+const PaneSlot* App::Impl::paneSlot(const Tab& tab, int paneId) const {
+    for (const PaneSlot& slot : tab.layout.panes) {
+        if (slot.paneId == paneId) return &slot;
+    }
+    return nullptr;
+}
+
+const PaneSlot* App::Impl::focusedSlot() const {
+    const Tab* tab = activeTabModel();
+    return tab ? paneSlot(*tab, tab->focused) : nullptr;
+}
+
+GridGeometry App::Impl::paneGeometry(const PaneSlot& slot) const {
+    return GridGeometry::forPane(slot.rect.x, slot.rect.y,
+                                 std::max(1, renderer_.cellWidth()),
+                                 std::max(1, renderer_.cellHeight()),
+                                 slot.cols, slot.rows);
+}
+
+GridGeometry App::Impl::focusedGeometry() const {
+    if (const PaneSlot* slot = focusedSlot()) return paneGeometry(*slot);
+    return grid_;
+}
+
+void App::Impl::syncFocusedGrid() {
+    if (const PaneSlot* slot = focusedSlot()) {
+        cols_ = slot->cols;
+        rows_ = slot->rows;
+    } else {
+        cols_ = grid_.cols;
+        rows_ = grid_.rows;
+    }
+}
+
+PaneLayoutContext App::Impl::paneLayoutContext(int windowW,
+                                               int windowH) const {
+    const int pad = std::max(0, cfg_.paddingPx);
+    const int bar = std::max(0, tabBarHeight());
+    return PaneLayoutContext{
+        Rect{pad, pad + bar, std::max(0, windowW - 2 * pad),
+             std::max(0, windowH - 2 * pad - bar)},
+        std::max(1, renderer_.cellWidth()),
+        std::max(1, renderer_.cellHeight()), kPaneMinCols, kPaneMinRows};
+}
+
+void App::Impl::relayoutPanes(int windowW, int windowH) {
+    const PaneLayoutContext ctx = paneLayoutContext(windowW, windowH);
+    for (const std::unique_ptr<Tab>& tab : tabs_) {
+        tab->layout = tab->tree.layout(ctx);
+        // Kitty/sixel default placement sizes are in cells; keep every engine
+        // in step with the font metrics the renderer actually uses. Existing
+        // placements are cleared by the engine's own resize, not here.
+        for (const PaneSlot& slot : tab->layout.panes) {
+            if (TerminalSession* session = tab->session(slot.paneId)) {
+                session->engine().setCellPixelSize(ctx.cellW, ctx.cellH);
+            }
+        }
+    }
+    syncFocusedGrid();
+}
+
+void App::Impl::refreshPaneLayouts() {
+    int w = 0;
+    int h = 0;
+    if (!window_ || !SDL_GetWindowSize(window_, &w, &h)) {
+        w = grid_.contentWidth();
+        h = grid_.contentHeight();
+    }
+    relayoutPanes(w, h);
 }
 
 // Width of the renderer's logical coordinate space. Drawing uses this, so
@@ -1221,14 +1628,19 @@ TabBarOverlay App::Impl::buildTabBar(int windowWidth) {
     std::vector<TabInfo> infos;
     infos.reserve(tabs_.size());
     for (size_t i = 0; i < tabs_.size(); ++i) {
-        const TerminalSession& tab = *tabs_[i];
+        const Tab& tab = *tabs_[i];
+        const TerminalSession* session = tab.focusedSession();
         TabInfo info;
-        info.id = tab.id();
-        info.title =
-            tab.title().empty()
-                ? std::string(tr(uiLanguage_, "Shell ", "终端 ")) +
-                      std::to_string(tab.number())
-                : tab.title();
+        info.id = tab.id;
+        if (session) {
+            info.title =
+                session->title().empty()
+                    ? std::string(tr(uiLanguage_, "Shell ", "终端 ")) +
+                          std::to_string(session->number())
+                    : session->title();
+        } else {
+            info.title = "popterm";
+        }
         info.active = i == active_;
         infos.push_back(std::move(info));
     }
@@ -1261,26 +1673,36 @@ void App::Impl::clearTabBarHover() {
 }
 
 void App::Impl::computeGrid(int windowW, int windowH) {
+    // A live resize or a settings apply changes every pane rect; a divider
+    // drag tied to the old layout must not continue.
+    cancelDividerDrag();
     grid_ = GridGeometry::compute(windowW, windowH, renderer_.cellWidth(),
                                   renderer_.cellHeight(), cfg_.paddingPx,
                                   tabBarHeight());
-    cols_ = grid_.cols;
-    rows_ = grid_.rows;
-    // Kitty/sixel default placement sizes are in cells; keep every engine in
-    // step with the font metrics the renderer actually uses. Existing
-    // placements are cleared by the engine's own resize, not here.
-    for (const std::unique_ptr<TerminalSession>& tab : tabs_) {
-        tab->engine().setCellPixelSize(grid_.cellW, grid_.cellH);
+    relayoutPanes(windowW, windowH);
+}
+
+PaneMinSize App::Impl::activeMinSize() const {
+    if (const Tab* tab = activeTabModel(); tab && !tab->tree.empty()) {
+        return tab->tree.minSize(kPaneMinCols, kPaneMinRows);
     }
+    return PaneMinSize{kPaneMinCols, kPaneMinRows};
+}
+
+void App::Impl::updateWindowMinimum() {
+    if (!window_) return;
+    const WindowSize min = minimumWindowSize();
+    WindowController::enforceMinimumContentSize(window_, min.w, min.h);
 }
 
 WindowSize App::Impl::minimumWindowSize() const {
     // A popup smaller than a prompt plus one line of output is unusable; the
-    // same floor keeps a dragged window from collapsing into a sliver.
+    // tree's minimum keeps every pane at least that large.
+    const PaneMinSize min = activeMinSize();
     return GridGeometry::windowSizeForCells(
         std::max(1, renderer_.cellWidth()),
         std::max(1, renderer_.cellHeight()), cfg_.paddingPx,
-        tabBarHeight(), kResizeMinCols, kResizeMinRows);
+        tabBarHeight(), std::max(1, min.cols), std::max(1, min.rows));
 }
 
 WindowSize App::Impl::nearestWindowSize(int w, int h) const {
@@ -1288,12 +1710,13 @@ WindowSize App::Impl::nearestWindowSize(int w, int h) const {
     const int cellH = std::max(1, renderer_.cellHeight());
     const int pad = std::max(0, cfg_.paddingPx);
     const int bar = std::max(0, tabBarHeight());
+    const PaneMinSize min = activeMinSize();
     const int cols = std::max(
-        kResizeMinCols, static_cast<int>(std::lround(
-                            static_cast<double>(w - 2 * pad) / cellW)));
+        min.cols, static_cast<int>(std::lround(
+                      static_cast<double>(w - 2 * pad) / cellW)));
     const int rows = std::max(
-        kResizeMinRows, static_cast<int>(std::lround(
-                            static_cast<double>(h - 2 * pad - bar) / cellH)));
+        min.rows, static_cast<int>(std::lround(
+                      static_cast<double>(h - 2 * pad - bar) / cellH)));
     return GridGeometry::windowSizeForCells(cellW, cellH, pad, bar, cols,
                                             rows);
 }
@@ -1336,7 +1759,7 @@ void App::Impl::snapResizeToCells() {
         wc_.setUserRect(Rect{x, y, finalW, finalH});
     }
     computeGrid(finalW, finalH);
-    resizeTabs();
+    resizePanes();
     dirty_ = true;
 }
 
@@ -1405,7 +1828,7 @@ void App::Impl::refreshPixelDensity() {
     int h = 0;
     if (SDL_GetWindowSize(window_, &w, &h)) {
         computeGrid(w, h);
-        resizeTabs();
+        resizePanes();
         // Cell metrics may have changed: old selections and the menu position
         // no longer map to the same text.
         clearSelection();
@@ -1511,7 +1934,7 @@ void App::Impl::onWindowResized(int eventW, int eventH) {
 
     updateLogicalPresentation(w, h);
     computeGrid(w, h);
-    resizeTabs();
+    resizePanes();
     // Cell coordinates from before the resize no longer mean anything, and
     // tab rects (including the close crosses) have moved.
     clearSelection();
@@ -1525,7 +1948,7 @@ void App::Impl::onWindowResized(int eventW, int eventH) {
     // tab in sight instead of leaving the row scrolled into empty space.
     tabBarScroll_ = 0;
     tabBarMaxScroll_ = 0;
-    if (!tabs_.empty()) revealTabInBar(tabs_[active_]->id());
+    if (!tabs_.empty()) revealTabInBar(tabs_[active_]->id);
     // A programmatic resize (font/padding/placement apply, or the show
     // animation settling) lands exactly on the controller's target; only a
     // platform resize that leaves it means the user dragged an edge. That
@@ -1550,9 +1973,9 @@ void App::Impl::onWindowResized(int eventW, int eventH) {
     dirty_ = true;
 }
 
-int App::Impl::cellX(float windowX) const { return grid_.cellX(windowX); }
+int App::Impl::cellX(float windowX) const { return focusedGeometry().cellX(windowX); }
 
-int App::Impl::cellY(float windowY) const { return grid_.cellY(windowY); }
+int App::Impl::cellY(float windowY) const { return focusedGeometry().cellY(windowY); }
 
 SelRange App::Impl::selection() const {
     return normalizeSelection(selAnchorX_, selAnchorY_, selEndX_, selEndY_);
@@ -1568,33 +1991,40 @@ bool App::Impl::hasSelection() const {
 }
 
 void App::Impl::clearSelection() {
+    selectionPane_ = 0;
     if (!selActive_) return;
     selActive_ = false;
     input_.cancelSelectionDrag();
     dirty_ = true;
 }
 
-// The URL under a window point, or nullopt when that point is not on the
-// grid: tab strip, padding, the search panel, the context menu, the settings
-// panel, or anywhere while the window animates (raw points then do not map
-// onto the logical-space grid).
-std::optional<UrlSpan> App::Impl::linkAtPoint(float x, float y,
+// The URL under a window point in one pane, or nullopt when that point is not
+// on that pane's grid: chrome, another pane, padding, the settings panel, or
+// anywhere while the window animates (raw points then do not map onto the
+// logical-space grid).
+std::optional<UrlSpan> App::Impl::linkAtPoint(int paneId, float x, float y,
                                               int* row) const {
     if (row) *row = -1;
-    const TerminalSession* tab = activeTab();
-    if (!tab || tabs_.empty()) return std::nullopt;
+    const Tab* tab = activeTabModel();
+    if (!tab) return std::nullopt;
+    const TerminalSession* session = tab->session(paneId);
+    const PaneSlot* slot = paneSlot(*tab, paneId);
+    if (!session || !slot) return std::nullopt;
     if (!wc_.isVisible() || wc_.isAnimating()) return std::nullopt;
     if (settingsOpen_ || input_.menuOpen()) return std::nullopt;
-    if (searchOpen_ &&
-        grid_.searchBarRect(kSearchBarCells)
+    const GridGeometry geom = paneGeometry(*slot);
+    const bool paneFocused = paneId == tab->focused;
+    // Chrome only exists on the focused pane.
+    if (paneFocused && searchOpen_ &&
+        geom.searchBarRect(kSearchBarCells)
             .contains(static_cast<int>(x), static_cast<int>(y))) {
         return std::nullopt;
     }
     // The scrollbar overlays the right edge of the grid; it is chrome, so a
     // URL underneath must neither light up nor open.
-    if (!tab->engine().modes().altScreen &&
-        tab->engine().historyLines() > 0) {
-        const Rect scrollbar = grid_.scrollbarRect();
+    if (paneFocused && !session->engine().modes().altScreen &&
+        session->engine().historyLines() > 0) {
+        const Rect scrollbar = geom.scrollbarRect();
         if (scrollbar.w > 0 &&
             scrollbar.contains(static_cast<int>(x), static_cast<int>(y))) {
             return std::nullopt;
@@ -1604,18 +2034,19 @@ std::optional<UrlSpan> App::Impl::linkAtPoint(float x, float y,
     // visible, its hot zone consumes the press before any link underneath,
     // so the underline must not light up there either. The cheap geometry
     // guard keeps the O(marks) visibility build off the common path.
-    if (cfg_.railShow && !tab->engine().modes().altScreen &&
-        tab->engine().historyLines() > tab->engine().rows()) {
-        const Rect track = grid_.railRect(kRailWidthPx);
+    if (paneFocused && cfg_.railShow &&
+        !session->engine().modes().altScreen &&
+        session->engine().historyLines() > session->engine().rows()) {
+        const Rect track = geom.railRect(kRailWidthPx);
         if (track.w > 0) {
             const Rect hot = railHotZone(track);
             if (hot.contains(static_cast<int>(x), static_cast<int>(y))) {
                 const std::vector<RailCommand> commands =
-                    pairRailCommands(tab->engine().commandMarks());
-                if (railVisible(tab->engine().modes().altScreen,
-                                tab->engine().historyLines(),
-                                tab->engine().rows(),
-                                static_cast<int>(commands.size()),
+                    pairRailCommands(session->engine().commandMarks());
+                if (railVisible(session->engine().modes().altScreen,
+                                session->engine().historyLines(),
+                                session->engine().rows(),
+                                static_cast<int>(commands.size()), geom.cols,
                                 cfg_.railShow)) {
                     return std::nullopt;
                 }
@@ -1625,66 +2056,174 @@ std::optional<UrlSpan> App::Impl::linkAtPoint(float x, float y,
 
     // Only the cells themselves count, not the padding or the empty area
     // below/right of a grid that does not fill the window.
-    const int left = grid_.padding;
-    const int top = grid_.gridTop();
-    const int right = left + grid_.cols * grid_.cellW;
-    const int bottom = top + grid_.rows * grid_.cellH;
+    const int left = geom.gridLeft();
+    const int top = geom.gridTop();
+    const int right = left + geom.cols * geom.cellW;
+    const int bottom = top + geom.rows * geom.cellH;
     if (x < static_cast<float>(left) || x >= static_cast<float>(right) ||
         y < static_cast<float>(top) || y >= static_cast<float>(bottom)) {
         return std::nullopt;
     }
 
-    const int col = grid_.cellX(x);
-    const int displayRow = grid_.cellY(y);
+    const int col = geom.cellX(x);
+    const int displayRow = geom.cellY(y);
     const std::optional<UrlSpan> url =
-        urlAt(tab->engine().row(displayRow), col);
+        urlAt(session->engine().row(displayRow), col);
     if (url && row) *row = displayRow;
     return url;
 }
 
 void App::Impl::updateHoverLink(float x, float y) {
+    const int paneId = paneUnderPointer(x, y);
+    if (paneId == 0) {
+        clearHoverLink();
+        return;
+    }
     int row = -1;
-    std::optional<UrlSpan> next = linkAtPoint(x, y, &row);
-    // Only a change in the span (or its row) needs a repaint: moving inside
-    // one URL must not mark every motion event dirty.
-    if (next == hoverLink_ && row == hoverLinkRow_) {
+    std::optional<UrlSpan> next = linkAtPoint(paneId, x, y, &row);
+    // Only a change in the span (or its row/pane) needs a repaint: moving
+    // inside one URL must not mark every motion event dirty.
+    if (next == hoverLink_ && row == hoverLinkRow_ &&
+        paneId == hoverLinkPane_) {
         syncHoverCursor();
         return;
     }
+    const bool hasLink = next.has_value();
     hoverLink_ = std::move(next);
     hoverLinkRow_ = row;
+    hoverLinkPane_ = hasLink ? paneId : 0;
     dirty_ = true;
     syncHoverCursor();
 }
 
 void App::Impl::clearHoverLink() {
-    const bool hadLink = hoverLink_.has_value() || hoverLinkRow_ >= 0;
+    const bool hadLink = hoverLink_.has_value() || hoverLinkRow_ >= 0 ||
+                         hoverLinkPane_ != 0;
     hoverLink_.reset();
     hoverLinkRow_ = -1;
+    hoverLinkPane_ = 0;
     if (hadLink) dirty_ = true;
     syncHoverCursor();
 }
 
-// Pointing-hand feedback. Cursors are created once and reused; leaving the
-// link restores the default cursor rather than destroying anything.
+// Pointer feedback: link hover shows a pointing hand; a divider shows the
+// matching resize arrows. Cursors are created once and reused.
 void App::Impl::syncHoverCursor() {
     if (!window_) return;
-    const bool wantPointer = hoverLink_.has_value();
-    if (wantPointer == pointerCursorActive_) return;
+    HoverCursor want = HoverCursor::Default;
+    if (dividerDragActive_ || hoveredDividerSplitId_ != 0) {
+        want = hoveredDividerAxis_ == SplitAxis::Columns
+                   ? HoverCursor::ResizeEW
+                   : HoverCursor::ResizeNS;
+    } else if (hoverLink_) {
+        want = HoverCursor::Pointer;
+    }
+    if (want == hoverCursor_) return;
 
     SDL_Cursor* cursor = nullptr;
-    if (wantPointer) {
-        if (!pointerCursor_) {
-            pointerCursor_ = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_POINTER);
-        }
-        cursor = pointerCursor_;
-    } else {
-        // SDL owns the default cursor; it must not be destroyed.
-        cursor = SDL_GetDefaultCursor();
+    switch (want) {
+        case HoverCursor::Pointer:
+            if (!pointerCursor_) {
+                pointerCursor_ =
+                    SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_POINTER);
+            }
+            cursor = pointerCursor_;
+            break;
+        case HoverCursor::ResizeEW:
+            if (!ewCursor_) {
+                ewCursor_ = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_EW_RESIZE);
+            }
+            cursor = ewCursor_;
+            break;
+        case HoverCursor::ResizeNS:
+            if (!nsCursor_) {
+                nsCursor_ = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_NS_RESIZE);
+            }
+            cursor = nsCursor_;
+            break;
+        case HoverCursor::Default:
+            // SDL owns the default cursor; it must not be destroyed.
+            cursor = SDL_GetDefaultCursor();
+            break;
     }
     if (!cursor) return;  // leave whatever SDL is showing
     SDL_SetCursor(cursor);
-    pointerCursorActive_ = wantPointer;
+    hoverCursor_ = want;
+}
+
+int App::Impl::paneUnderPointer(float x, float y) const {
+    const Tab* tab = activeTabModel();
+    if (!tab) return 0;
+    return paneAt(tab->layout, static_cast<int>(x), static_cast<int>(y));
+}
+
+const PaneDivider* App::Impl::dividerUnderPointer(float x, float y) const {
+    const Tab* tab = activeTabModel();
+    if (!tab) return nullptr;
+    // Chrome wins inside its own rect: the scrollbar's outer 3 px overlap the
+    // divider's 6 px band, and a visible 8 px bar must stay draggable.
+    if (const PaneSlot* slot = focusedSlot()) {
+        const GridGeometry geom = paneGeometry(*slot);
+        const Rect bar = geom.scrollbarRect();
+        if (bar.w > 0 &&
+            bar.contains(static_cast<int>(x), static_cast<int>(y))) {
+            return nullptr;
+        }
+    }
+    return dividerAt(tab->layout, static_cast<int>(x), static_cast<int>(y));
+}
+
+void App::Impl::beginDividerDrag(const PaneDivider& divider, int tabIndex) {
+    dividerDragActive_ = true;
+    dividerDragSplitId_ = divider.splitId;
+    dividerDragTab_ = tabIndex;
+    hoveredDividerSplitId_ = divider.splitId;
+    hoveredDividerAxis_ = divider.axis;
+    clearHoverLink();
+    syncHoverCursor();
+    dirty_ = true;
+}
+
+void App::Impl::updateDividerDrag(float x, float y) {
+    if (!dividerDragActive_ || dividerDragTab_ < 0) return;
+    const size_t index = static_cast<size_t>(dividerDragTab_);
+    if (index >= tabs_.size()) {
+        cancelDividerDrag();
+        return;
+    }
+    Tab& tab = *tabs_[index];
+    int w = 0;
+    int h = 0;
+    if (!window_ || !SDL_GetWindowSize(window_, &w, &h)) {
+        w = grid_.contentWidth();
+        h = grid_.contentHeight();
+    }
+    const PaneLayoutContext ctx = paneLayoutContext(w, h);
+    const int pointer = hoveredDividerAxis_ == SplitAxis::Columns
+                            ? static_cast<int>(std::lround(x))
+                            : static_cast<int>(std::lround(y));
+    if (!tab.tree.dragDivider(dividerDragSplitId_, pointer, ctx)) return;
+    relayoutPanes(w, h);
+    resizePanes();
+    dirty_ = true;
+}
+
+void App::Impl::endDividerDrag() {
+    dividerDragActive_ = false;
+    dividerDragSplitId_ = 0;
+    dividerDragTab_ = -1;
+    dirty_ = true;
+    syncHoverCursor();
+}
+
+void App::Impl::cancelDividerDrag() {
+    if (!dividerDragActive_ && hoveredDividerSplitId_ == 0) return;
+    dividerDragActive_ = false;
+    dividerDragSplitId_ = 0;
+    dividerDragTab_ = -1;
+    hoveredDividerSplitId_ = 0;
+    dirty_ = true;
+    syncHoverCursor();
 }
 
 void App::Impl::resetCursorBlink() {
@@ -1749,7 +2288,7 @@ void App::Impl::refreshSearchMatches(bool preserveCurrent) {
     searchDirty_ = false;
     searchRefreshEarliestMs_ = SDL_GetTicks() + kSearchRefreshThrottleMs;
 
-    TerminalSession* tab = activeTab();
+    TerminalSession* tab = activeSession();
     if (!tab) {
         searchMatches_.clear();
         searchCurrent_ = -1;
@@ -1815,7 +2354,7 @@ void App::Impl::searchStep(int delta) {
     if (!searchOpen_ || searchMatches_.empty() || delta == 0) return;
     const int total = static_cast<int>(searchMatches_.size());
     searchCurrent_ = ((searchCurrent_ + delta) % total + total) % total;
-    if (TerminalSession* tab = activeTab()) {
+    if (TerminalSession* tab = activeSession()) {
         tab->engine().revealRow(
             searchMatches_[static_cast<size_t>(searchCurrent_)].row);
         // revealRow may scroll the viewport.
@@ -1859,7 +2398,7 @@ void App::Impl::searchAppend(std::string_view text) {
 std::vector<SearchHighlight> App::Impl::buildSearchHighlights() const {
     std::vector<SearchHighlight> highlights;
     if (!searchOpen_ || searchMatches_.empty()) return highlights;
-    const TerminalSession* tab = activeTab();
+    const TerminalSession* tab = activeSession();
     if (!tab) return highlights;
 
     const VTermEngine& term = tab->engine();
@@ -1957,15 +2496,17 @@ void App::Impl::syncTitle() {
 
     // Background tabs can rename themselves too: their labels must follow.
     bool labelsChanged = false;
-    for (const std::unique_ptr<TerminalSession>& tab : tabs_) {
-        if (tab->engine().title() != tab->title()) {
-            tab->setTitle(tab->engine().title());
-            labelsChanged = true;
+    for (const std::unique_ptr<Tab>& tab : tabs_) {
+        for (auto& [paneId, session] : tab->sessions) {
+            if (session->engine().title() != session->title()) {
+                session->setTitle(session->engine().title());
+                labelsChanged = true;
+            }
         }
     }
     if (labelsChanged) dirty_ = true;
 
-    const TerminalSession* tab = activeTab();
+    const TerminalSession* tab = activeSession();
     const std::string title =
         tab ? (tab->title().empty()
                    ? std::string(tr(uiLanguage_, "Shell ", "终端 ")) +
@@ -1998,6 +2539,9 @@ void App::Impl::handleKeyDown(const SDL_Event& event) {
         }
     }
 
+    // Keyboard actions target the focused pane; a pointer target from the
+    // previous event must not leak into a scroll binding.
+    actionTarget_ = nullptr;
     runActions(input_.keyDown(in, bindings_, !tabs_.empty(), searchOpen_));
 }
 
@@ -2026,19 +2570,90 @@ void App::Impl::handleMouseMotion(const SDL_Event& event) {
         return;
     }
 
-    // Track link hover before the router decides ownership: a pointer over the
-    // strip/menu/panel clears it, and one over the grid finds the URL under
-    // the cell it lands on.
-    updateHoverLink(event.motion.x, event.motion.y);
+    const float x = event.motion.x;
+    const float y = event.motion.y;
+    const uint16_t mods = static_cast<uint16_t>(SDL_GetModState());
     const TabBarOverlay bar = buildTabBar(frameWidth());
+    Tab* tab = activeTabModel();
+
+    if (dividerDragActive_) {
+        // The release can be lost when the pointer leaves the window; the
+        // global button state ends the drag instead of leaving it stuck.
+        const SDL_MouseButtonFlags buttons =
+            SDL_GetGlobalMouseState(nullptr, nullptr);
+        if ((buttons & SDL_BUTTON_LMASK) == 0) {
+            endDividerDrag();
+            return;
+        }
+        updateDividerDrag(x, y);
+        return;
+    }
+
+    // A divider under the pointer is chrome: motion is consumed and the
+    // cursor changes before any terminal forwarding. The context menu owns
+    // the pointer while it is open, so it gets the motion instead.
+    if (!input_.menuOpen()) {
+        if (const PaneDivider* divider = dividerUnderPointer(x, y)) {
+            const bool changed = hoveredDividerSplitId_ != divider->splitId;
+            hoveredDividerSplitId_ = divider->splitId;
+            hoveredDividerAxis_ = divider->axis;
+            if (changed) dirty_ = true;
+            clearHoverLink();
+            syncHoverCursor();
+            return;
+        }
+        if (hoveredDividerSplitId_ != 0) {
+            hoveredDividerSplitId_ = 0;
+            dirty_ = true;
+            syncHoverCursor();
+        }
+    }
+
+    // A selection or scrollbar drag owns its pane even when the pointer
+    // crosses into a neighbour; otherwise the pointer's pane is the target.
+    int targetPane = 0;
+    if (input_.selectionDragging() && selectionPane_ != 0) {
+        targetPane = selectionPane_;
+    } else if (input_.scrollbarDragging() && tab) {
+        targetPane = tab->focused;
+    } else {
+        targetPane = paneUnderPointer(x, y);
+    }
+
+    if (targetPane == 0) {
+        clearHoverLink();
+        PointerMove in;
+        in.x = x;
+        in.y = y;
+        in.mods = mods;
+        MarkerRailOverlay railScratch;
+        actionTarget_ = nullptr;
+        runActions(input_.pointerMove(
+            in, pointerScene(bar, 0, nullptr, nullptr, railScratch)));
+        return;
+    }
+
+    if (!input_.selectionDragging() && !input_.scrollbarDragging()) {
+        updateHoverLink(x, y);
+    } else {
+        clearHoverLink();
+    }
+
+    const PaneSlot* slot = tab ? paneSlot(*tab, targetPane) : nullptr;
+    TerminalSession* session = tab ? tab->session(targetPane) : nullptr;
     PointerMove in;
-    in.x = event.motion.x;
-    in.y = event.motion.y;
-    in.cellX = cellX(event.motion.x);
-    in.cellY = cellY(event.motion.y);
-    in.mods = static_cast<uint16_t>(SDL_GetModState());
+    in.x = x;
+    in.y = y;
+    if (slot) {
+        const GridGeometry geom = paneGeometry(*slot);
+        in.cellX = geom.cellX(x);
+        in.cellY = geom.cellY(y);
+    }
+    in.mods = mods;
     MarkerRailOverlay railScratch;
-    runActions(input_.pointerMove(in, pointerScene(bar, railScratch)));
+    actionTarget_ = session;
+    runActions(input_.pointerMove(
+        in, pointerScene(bar, targetPane, slot, session, railScratch)));
 }
 
 void App::Impl::handleMouseButton(const SDL_Event& event) {
@@ -2060,14 +2675,18 @@ void App::Impl::handleMouseButton(const SDL_Event& event) {
         input_.clearTabBarPress();
     }
 
+    const float x = event.button.x;
+    const float y = event.button.y;
+    const int button = static_cast<int>(event.button.button);
+
     // Search stays open over wheel/motion, but a click outside its panel
     // dismisses it and then behaves normally (so the same click also places the
     // cursor/selection). A click inside the panel only keeps focus there: the
     // v1 field has no click-to-place text caret.
     if (searchOpen_) {
-        const Rect panel = grid_.searchBarRect(kSearchBarCells);
-        const bool inside = panel.contains(static_cast<int>(event.button.x),
-                                           static_cast<int>(event.button.y));
+        const Rect panel = focusedGeometry().searchBarRect(kSearchBarCells);
+        const bool inside = panel.contains(static_cast<int>(x),
+                                           static_cast<int>(y));
         if (event.button.down) {
             if (inside) {
                 searchClickConsumed_ = true;
@@ -2084,15 +2703,59 @@ void App::Impl::handleMouseButton(const SDL_Event& event) {
     // A click may arrive without a preceding motion at that position (the
     // window can appear under a stationary pointer), so refresh the link under
     // the press/release before routing it.
-    updateHoverLink(event.button.x, event.button.y);
+    updateHoverLink(x, y);
 
     const TabBarOverlay bar = buildTabBar(frameWidth());
+    Tab* tab = activeTabModel();
+
+    // A divider drag owns the pointer until its release.
+    if (dividerDragActive_) {
+        if (button == SDL_BUTTON_LEFT && !event.button.down) {
+            endDividerDrag();
+        }
+        return;
+    }
+    // A divider press is chrome: left starts a drag, other buttons are
+    // consumed so a mouse-reporting application never sees a half click. The
+    // context menu owns the pointer while it is open.
+    if (!input_.menuOpen()) {
+        if (const PaneDivider* divider = dividerUnderPointer(x, y)) {
+            if (event.button.down && button == SDL_BUTTON_LEFT) {
+                beginDividerDrag(*divider, static_cast<int>(active_));
+            }
+            return;
+        }
+    }
+
+    // A press focuses the pane it lands on before the event is routed to it;
+    // the same press still reaches that pane's shell.
+    int paneId = paneUnderPointer(x, y);
+    if (event.button.down && paneId != 0 && tab && paneId != tab->focused) {
+        focusPane(paneId);
+        tab = activeTabModel();
+    }
+    // A selection/scrollbar drag owns its pane on the release too.
+    if (!event.button.down) {
+        if (input_.selectionDragging() && selectionPane_ != 0) {
+            paneId = selectionPane_;
+        } else if (input_.scrollbarDragging() && tab) {
+            paneId = tab->focused;
+        }
+    }
+    const PaneSlot* slot =
+        (tab && paneId != 0) ? paneSlot(*tab, paneId) : nullptr;
+    TerminalSession* session =
+        (tab && paneId != 0) ? tab->session(paneId) : nullptr;
+
     PointerButtonInput in;
-    in.x = event.button.x;
-    in.y = event.button.y;
-    in.cellX = cellX(event.button.x);
-    in.cellY = cellY(event.button.y);
-    in.button = static_cast<int>(event.button.button);
+    in.x = x;
+    in.y = y;
+    if (slot) {
+        const GridGeometry geom = paneGeometry(*slot);
+        in.cellX = geom.cellX(x);
+        in.cellY = geom.cellY(y);
+    }
+    in.button = button;
     in.down = event.button.down;
     const uint16_t mods = static_cast<uint16_t>(SDL_GetModState());
     in.mods = mods;
@@ -2117,22 +2780,39 @@ void App::Impl::handleMouseButton(const SDL_Event& event) {
     }
 
     MarkerRailOverlay railScratch;
-    const PointerScene scene = pointerScene(bar, railScratch);
+    actionTarget_ = session;
+    const PointerScene scene =
+        pointerScene(bar, paneId, slot, session, railScratch);
     runActions(event.button.down ? input_.pointerDown(in, scene)
                                  : input_.pointerUp(in, scene));
 }
 
 void App::Impl::handleMouseWheel(const SDL_Event& event) {
+    const float x = event.wheel.mouse_x;
+    const float y = event.wheel.mouse_y;
     const TabBarOverlay bar = buildTabBar(frameWidth());
+    // The divider is chrome; a wheel notch over it does nothing and must not
+    // scroll the pane underneath. The menu owns the wheel while it is open.
+    if (!input_.menuOpen() && dividerUnderPointer(x, y) != nullptr) return;
+
+    Tab* tab = activeTabModel();
+    const int paneId = paneUnderPointer(x, y);
+    const PaneSlot* slot =
+        (tab && paneId != 0) ? paneSlot(*tab, paneId) : nullptr;
+    TerminalSession* session =
+        (tab && paneId != 0) ? tab->session(paneId) : nullptr;
+
     WheelInput in;
-    in.x = event.wheel.mouse_x;
-    in.y = event.wheel.mouse_y;
+    in.x = x;
+    in.y = y;
     in.deltaY = event.wheel.y;
     const uint16_t mods = static_cast<uint16_t>(SDL_GetModState());
     in.mods = mods;
     in.shift = (mods & SDL_KMOD_SHIFT) != 0;
     MarkerRailOverlay railScratch;
-    runActions(input_.wheel(in, pointerScene(bar, railScratch)));
+    actionTarget_ = session;
+    runActions(input_.wheel(
+        in, pointerScene(bar, paneId, slot, session, railScratch)));
 }
 
 void App::Impl::handleTextEditing(const SDL_Event& event) {
@@ -2152,7 +2832,7 @@ void App::Impl::clearPreedit() {
 // rectangle is in window points, the same space the renderer uses.
 void App::Impl::updateTextInputArea() {
     if (!window_) return;
-    const TerminalSession* tab = activeTab();
+    const TerminalSession* tab = activeSession();
     const bool hasCursor = tab != nullptr;
     const CursorState cur =
         hasCursor ? tab->engine().cursor() : CursorState{};
@@ -2168,15 +2848,16 @@ void App::Impl::updateTextInputArea() {
         if (searchOpen_) {
             // Keep the IME candidate window next to the search field while it
             // owns the keyboard.
-            const Rect panel = grid_.searchBarRect(kSearchBarCells);
+            const Rect panel = focusedGeometry().searchBarRect(kSearchBarCells);
             x = panel.x;
             y = panel.y;
             w = panel.w;
             h = panel.h;
         } else {
-            const int col = std::clamp(cur.x, 0, std::max(0, grid_.cols - 1));
-            const int row = std::clamp(cur.y, 0, std::max(0, grid_.rows - 1));
-            const Rect cell = grid_.cellRect(col, row);
+            const GridGeometry geom = focusedGeometry();
+            const int col = std::clamp(cur.x, 0, std::max(0, geom.cols - 1));
+            const int row = std::clamp(cur.y, 0, std::max(0, geom.rows - 1));
+            const Rect cell = geom.cellRect(col, row);
             x = cell.x;
             y = cell.y;
             w = cell.w;
@@ -2233,15 +2914,19 @@ MenuMetrics App::Impl::menuMetrics() const {
 
 MarkerRailOverlay App::Impl::buildMarkerRail() const {
     MarkerRailOverlay overlay;
-    const TerminalSession* tab = activeTab();
+    const Tab* tab = activeTabModel();
     if (!tab || wc_.isAnimating()) return overlay;
-    const VTermEngine& term = tab->engine();
+    const TerminalSession* session = tab->focusedSession();
+    const PaneSlot* slot = paneSlot(*tab, tab->focused);
+    if (!session || !slot) return overlay;
+    const VTermEngine& term = session->engine();
     // The marks span is valid only until the next engine mutation: consume
     // it into frame-local storage immediately.
     const std::vector<RailCommand> commands =
         pairRailCommands(term.commandMarks());
     if (!railVisible(term.modes().altScreen, term.historyLines(), term.rows(),
-                     static_cast<int>(commands.size()), cfg_.railShow)) {
+                     static_cast<int>(commands.size()), slot->cols,
+                     cfg_.railShow)) {
         return overlay;
     }
     const int currentRow = term.historyLines() - term.scrollOffset();
@@ -2251,8 +2936,8 @@ MarkerRailOverlay App::Impl::buildMarkerRail() const {
     // active-centring layout.
     const int scroll =
         railManualAnchorRow_ == activeAnchor ? railManualScrollPx_ : -1;
-    overlay = layoutMarkerRail(grid_.railRect(kRailWidthPx), currentRow,
-                               commands, scroll);
+    overlay = layoutMarkerRail(paneGeometry(*slot).railRect(kRailWidthPx),
+                               currentRow, commands, scroll);
     overlay.historyLines = term.historyLines();
     return overlay;
 }
@@ -2265,7 +2950,7 @@ RailTooltip App::Impl::buildRailTooltip(const MarkerRailOverlay& rail,
     if (hovered < 0 || hovered >= static_cast<int>(rail.dashes.size())) {
         return tooltip;
     }
-    const TerminalSession* tab = activeTab();
+    const TerminalSession* tab = activeSession();
     if (!tab) return tooltip;
     const VTermEngine& term = tab->engine();
     const RailDash& dash = rail.dashes[static_cast<size_t>(hovered)];
@@ -2317,7 +3002,9 @@ RailTooltip App::Impl::buildRailTooltip(const MarkerRailOverlay& rail,
     return tooltip;
 }
 
-PointerScene App::Impl::pointerScene(const TabBarOverlay& bar,
+PointerScene App::Impl::pointerScene(const TabBarOverlay& bar, int paneId,
+                                     const PaneSlot* slot,
+                                     TerminalSession* session,
                                      MarkerRailOverlay& railScratch) const {
     PointerScene scene;
     scene.tabBar = &bar;
@@ -2325,31 +3012,36 @@ PointerScene App::Impl::pointerScene(const TabBarOverlay& bar,
     scene.windowVisible = wc_.visibility() == Visibility::Visible;
     scene.windowMovable = windowMovable_;
     scene.hasTabs = !tabs_.empty();
-    const TerminalSession* tab = activeTab();
-    if (tab) {
-        const TermModes& modes = tab->engine().modes();
+    const Tab* tab = activeTabModel();
+    if (session && slot) {
+        const TermModes& modes = session->engine().modes();
         scene.mouseReporting =
-            modes.mouseMode != 0 && tab->engine().scrollOffset() == 0;
+            modes.mouseMode != 0 && session->engine().scrollOffset() == 0;
         scene.alternateScreen = modes.altScreen;
-        // Scrollbar: only when there is history, outside the alternate screen
-        // and while the window is settled (during the show/hide animation raw
-        // window points do not map onto the logical-space grid). The search
-        // panel may stay open: its own click handling runs first, and a click
-        // outside it then reaches the bar normally.
-        if (!modes.altScreen && tab->engine().historyLines() > 0 &&
+        const bool paneFocused = tab && paneId == tab->focused;
+        // Chrome exists only on the focused pane. The search panel may stay
+        // open: its own click handling runs first, and a click outside it then
+        // reaches the bar normally.
+        if (paneFocused && !modes.altScreen &&
+            session->engine().historyLines() > 0 &&
             wc_.visibility() == Visibility::Visible) {
+            const GridGeometry geom = paneGeometry(*slot);
             const ScrollbarMetrics metrics = computeScrollbar(
-                grid_.scrollbarRect(), tab->engine().rows(),
-                tab->engine().historyLines(), tab->engine().scrollOffset());
+                geom.scrollbarRect(), session->engine().rows(),
+                session->engine().historyLines(),
+                session->engine().scrollOffset());
             if (metrics.visible()) scene.scrollbar = metrics;
         }
         // Marker rail: the same build the frame paints, so hover and click
         // hit-test the dashes the user sees. Hidden when the build says so;
         // the router then leaves every interaction untouched.
-        railScratch = buildMarkerRail();
-        if (railScratch.visible()) scene.rail = &railScratch;
+        if (paneFocused) {
+            railScratch = buildMarkerRail();
+            if (railScratch.visible()) scene.rail = &railScratch;
+        }
     }
-    scene.link = hoverLink_ ? &*hoverLink_ : nullptr;
+    scene.link = hoverLink_ && hoverLinkPane_ == paneId ? &*hoverLink_
+                                                        : nullptr;
     return scene;
 }
 
@@ -2393,12 +3085,56 @@ void App::Impl::runActions(const InputActions& actions) {
                 if (action.tabId != 0) {
                     const int index = tabIndexById(action.tabId);
                     if (index >= 0) closeTab(static_cast<size_t>(index));
-                } else if (!tabs_.empty()) {
-                    closeTab(active_);
+                } else if (Tab* tab = activeTabModel()) {
+                    // The binding closes the focused pane; the last pane
+                    // closes the tab (closePane does that).
+                    closePane(active_, tab->focused);
                 }
                 break;
             case InputActionType::NewTab:
                 addTab();
+                break;
+            case InputActionType::SplitVertical:
+                splitFocusedPane(SplitAxis::Columns);
+                break;
+            case InputActionType::SplitHorizontal:
+                splitFocusedPane(SplitAxis::Rows);
+                break;
+            case InputActionType::FocusPaneLeft:
+            case InputActionType::FocusPaneRight:
+            case InputActionType::FocusPaneUp:
+            case InputActionType::FocusPaneDown: {
+                Tab* tab = activeTabModel();
+                if (!tab) break;
+                PaneDirection dir = PaneDirection::Left;
+                switch (action.type) {
+                    case InputActionType::FocusPaneRight:
+                        dir = PaneDirection::Right;
+                        break;
+                    case InputActionType::FocusPaneUp:
+                        dir = PaneDirection::Up;
+                        break;
+                    case InputActionType::FocusPaneDown:
+                        dir = PaneDirection::Down;
+                        break;
+                    default:
+                        break;
+                }
+                const int next = focusNeighbor(tab->layout, tab->focused, dir);
+                if (next != 0) focusPane(next);
+                break;
+            }
+            case InputActionType::ResizePaneLeft:
+                resizeFocusedPane(PaneDirection::Left);
+                break;
+            case InputActionType::ResizePaneRight:
+                resizeFocusedPane(PaneDirection::Right);
+                break;
+            case InputActionType::ResizePaneUp:
+                resizeFocusedPane(PaneDirection::Up);
+                break;
+            case InputActionType::ResizePaneDown:
+                resizeFocusedPane(PaneDirection::Down);
                 break;
             case InputActionType::OpenSettings:
                 openSettings();
@@ -2450,6 +3186,7 @@ void App::Impl::runActions(const InputActions& actions) {
                 break;
             }
             case InputActionType::SelectionStart:
+                selectionPane_ = activeSession() ? activeSession()->id() : 0;
                 selectAt(action.x, action.y, action.clicks);
                 break;
             case InputActionType::SelectionUpdate:
@@ -2487,36 +3224,66 @@ void App::Impl::runActions(const InputActions& actions) {
                 }
                 break;
             case InputActionType::ForwardMouseMove:
-                engine().mouseMove(action.x, action.y, action.mods);
+                if (TerminalSession* target =
+                        actionTarget_ ? actionTarget_ : activeSession()) {
+                    target->engine().mouseMove(action.x, action.y, action.mods);
+                }
                 break;
             case InputActionType::ForwardMouseButton:
-                engine().mouseButton(action.button, action.down, action.mods);
+                if (TerminalSession* target =
+                        actionTarget_ ? actionTarget_ : activeSession()) {
+                    target->engine().mouseButton(action.button, action.down,
+                                                 action.mods);
+                }
                 break;
             case InputActionType::ForwardMouseWheel:
-                engine().mouseWheel(action.steps, action.mods);
+                if (TerminalSession* target =
+                        actionTarget_ ? actionTarget_ : activeSession()) {
+                    target->engine().mouseWheel(action.steps, action.mods);
+                }
                 break;
             case InputActionType::AlternateScroll: {
+                TerminalSession* target =
+                    actionTarget_ ? actionTarget_ : activeSession();
+                if (!target) break;
                 const uint32_t key = action.steps > 0 ? SDLK_UP : SDLK_DOWN;
                 const int count =
                     std::min(action.steps > 0 ? action.steps : -action.steps,
                              10);
                 for (int i = 0; i < count; ++i) {
-                    engine().keyEvent(key, 0, true);
+                    target->engine().keyEvent(key, 0, true);
                 }
                 resetCursorBlink();
                 break;
             }
             case InputActionType::ForwardKey:
                 // Everything the shell sees brings the live screen back.
-                engine().scrollToBottom();
-                clearSelection();
-                clearHoverLink();
-                resetCursorBlink();
-                engine().keyEvent(action.key, action.mods, true);
+                if (TerminalSession* target = activeSession()) {
+                    target->engine().scrollToBottom();
+                    clearSelection();
+                    clearHoverLink();
+                    resetCursorBlink();
+                    target->engine().keyEvent(action.key, action.mods, true);
+                }
                 break;
-            case InputActionType::ScrollLines:
-                scrollByLines(action.lines);
+            case InputActionType::ScrollLines: {
+                TerminalSession* target =
+                    actionTarget_ ? actionTarget_ : activeSession();
+                if (!target) break;
+                if (target == activeSession()) {
+                    scrollByLines(action.lines);
+                } else {
+                    // A wheel notch over an unfocused pane scrolls that pane;
+                    // the app-level hover/selection stay with the focused one.
+                    VTermEngine& term = target->engine();
+                    const int next = std::clamp(
+                        term.scrollOffset() + action.lines, 0,
+                        term.historyLines());
+                    term.setScrollOffset(next);
+                    dirty_ = true;
+                }
                 break;
+            }
             case InputActionType::ScrollbarDrag:
                 // The router already mapped the pointer to a scroll offset;
                 // setScrollOffset clamps against the current history.
@@ -2542,7 +3309,7 @@ void App::Impl::runActions(const InputActions& actions) {
                 // back to active-centring. The hovered command keeps its
                 // identity, so the preview travels with its mark instead of
                 // jumping to whatever slid under the pointer.
-                const TerminalSession* tab = activeTab();
+                const TerminalSession* tab = activeSession();
                 if (tab != nullptr) {
                     const VTermEngine& term = tab->engine();
                     const std::vector<RailCommand> commands =
@@ -2601,7 +3368,7 @@ void App::Impl::handleEvent(const SDL_Event& event) {
             case SDL_EVENT_WINDOW_FOCUS_GAINED:
                 focused_ = true;
                 wc_.focusGained();
-                if (TerminalSession* tab = activeTab()) {
+                if (TerminalSession* tab = activeSession()) {
                     tab->engine().focusEvent(true);
                 }
                 startTextInput();
@@ -2609,7 +3376,7 @@ void App::Impl::handleEvent(const SDL_Event& event) {
                 break;
             case SDL_EVENT_WINDOW_FOCUS_LOST:
                 focused_ = false;
-                if (TerminalSession* tab = activeTab()) {
+                if (TerminalSession* tab = activeSession()) {
                     tab->engine().focusEvent(false);
                 }
                 clearPreedit();
@@ -2656,6 +3423,7 @@ void App::Impl::handleEvent(const SDL_Event& event) {
                 // A tab-bar drag can start even with no live session (the
                 // strip still owns the gear/plus); do not let it stick.
                 cancelWindowMove();
+                cancelDividerDrag();
                 break;
             case SDL_EVENT_WINDOW_SHOWN:
             case SDL_EVENT_WINDOW_EXPOSED:
@@ -2825,6 +3593,25 @@ void App::Impl::loadBindings() {
         {&Config::keyCloseTab, "close_tab", &InputBindings::closeTab},
         {&Config::keyNextTab, "next_tab", &InputBindings::nextTab},
         {&Config::keyPrevTab, "prev_tab", &InputBindings::prevTab},
+        {&Config::keySplitVertical, "split_vertical",
+         &InputBindings::splitVertical},
+        {&Config::keySplitHorizontal, "split_horizontal",
+         &InputBindings::splitHorizontal},
+        {&Config::keyFocusPaneLeft, "focus_pane_left",
+         &InputBindings::focusPaneLeft},
+        {&Config::keyFocusPaneRight, "focus_pane_right",
+         &InputBindings::focusPaneRight},
+        {&Config::keyFocusPaneUp, "focus_pane_up", &InputBindings::focusPaneUp},
+        {&Config::keyFocusPaneDown, "focus_pane_down",
+         &InputBindings::focusPaneDown},
+        {&Config::keyResizePaneLeft, "resize_pane_left",
+         &InputBindings::resizePaneLeft},
+        {&Config::keyResizePaneRight, "resize_pane_right",
+         &InputBindings::resizePaneRight},
+        {&Config::keyResizePaneUp, "resize_pane_up",
+         &InputBindings::resizePaneUp},
+        {&Config::keyResizePaneDown, "resize_pane_down",
+         &InputBindings::resizePaneDown},
     };
     const Config& defaults = defaultConfig();
     for (const Binding& binding : kBindings) {
@@ -2866,6 +3653,7 @@ void App::Impl::openSettings() {
     settings_.open(cfg_);
     settingsOpen_ = true;
     input_.clearTabBarPress();
+    cancelDividerDrag();
     logInfo("settings panel opened");
     clearPreedit();
     clearTabBarHover();
@@ -2939,10 +3727,13 @@ void App::Impl::applyConfig(Config next) {
     const UiLanguage newLanguage = resolveUiLanguage(cfg_.language);
     uiLanguage_ = newLanguage;
 
-    for (const std::unique_ptr<TerminalSession>& tab : tabs_) {
-        tab->engine().setScrollbackLimit(
-            static_cast<size_t>(std::max(0, cfg_.scrollbackBytes)));
-        tab->engine().setCursorDefaults(cfg_.cursorShape, cfg_.cursorBlink);
+    for (const std::unique_ptr<Tab>& tab : tabs_) {
+        for (auto& [paneId, session] : tab->sessions) {
+            session->engine().setScrollbackLimit(
+                static_cast<size_t>(std::max(0, cfg_.scrollbackBytes)));
+            session->engine().setCursorDefaults(cfg_.cursorShape,
+                                                cfg_.cursorBlink);
+        }
     }
     loadBindings();
     clearSelection();
@@ -2980,7 +3771,7 @@ void App::Impl::applyConfig(Config next) {
     int h = 0;
     if (SDL_GetWindowSize(window_, &w, &h)) {
         computeGrid(w, h);
-        resizeTabs();
+        resizePanes();
         int contentW = 0;
         int contentH = 0;
         contentSize(&contentW, &contentH);
@@ -2997,10 +3788,12 @@ void App::Impl::applyConfig(Config next) {
     // every tab's width; drop the old offset and keep the active tab in view.
     tabBarScroll_ = 0;
     tabBarMaxScroll_ = 0;
-    if (!tabs_.empty()) revealTabInBar(tabs_[active_]->id());
+    if (!tabs_.empty()) revealTabInBar(tabs_[active_]->id);
 
-    for (const std::unique_ptr<TerminalSession>& tab : tabs_) {
-        tab->engine().markAllDirty();
+    for (const std::unique_ptr<Tab>& tab : tabs_) {
+        for (auto& [paneId, session] : tab->sessions) {
+            session->engine().markAllDirty();
+        }
     }
     dirty_ = true;
 }
@@ -3080,7 +3873,7 @@ void App::Impl::showWindow() {
     // A popup that opens empty and fills in a moment later looks broken. The
     // controller waits for the shell's first output, capped so a silent
     // command cannot keep the window hidden forever.
-    const TerminalSession* tab = activeTab();
+    const TerminalSession* tab = activeSession();
     if (!tab) {
         wc_.cancelPendingShow();
         return;
@@ -3091,14 +3884,14 @@ void App::Impl::showWindow() {
 void App::Impl::toggleWindow() {
     // The popup may outlive its last shell, so a summon from a hidden/hiding
     // window creates a fresh session first, exactly like showWindow().
-    TerminalSession* tab = activeTab();
+    TerminalSession* tab = activeSession();
     if (!tab) {
         if (!ensureTab()) {
             logError("no terminal session available; popup stays hidden");
             wc_.cancelPendingShow();
             return;
         }
-        tab = activeTab();
+        tab = activeSession();
     }
     // Visible but unfocused means the popup sits behind another app (the
     // default non-topmost behavior): the hotkey recalls it. A focused window
@@ -3324,7 +4117,7 @@ void App::Impl::renderFrame() {
     // The last tab may be gone (hide animation) or settings may be open with
     // no session at all: draw the background first, then the settings panel,
     // instead of returning before it.
-    TerminalSession* active = activeTab();
+    TerminalSession* active = activeSession();
     VTermEngine* term = active ? &active->engine() : nullptr;
 
     if (term) {
@@ -3372,7 +4165,7 @@ void App::Impl::renderFrame() {
         const SearchOverlay* search = nullptr;
         std::vector<SearchHighlight> searchHighlights;
         if (searchOpen_) {
-            searchOverlay.rect = grid_.searchBarRect(kSearchBarCells);
+            searchOverlay.rect = focusedGeometry().searchBarRect(kSearchBarCells);
             searchOverlay.query = searchQuery_;
             searchOverlay.hint = tr(uiLanguage_, "Search", "搜索");
             searchOverlay.current = searchCurrent_;
@@ -3388,7 +4181,13 @@ void App::Impl::renderFrame() {
         // racing a resize.
         LinkHighlight linkOverlay;
         const LinkHighlight* link = nullptr;
-        if (hoverLink_ && hoverLinkRow_ >= 0 && hoverLinkRow_ < term->rows()) {
+        Tab* linkTab = activeTabModel();
+        const TerminalSession* linkSession =
+            (hoverLinkPane_ != 0 && linkTab)
+                ? linkTab->session(hoverLinkPane_)
+                : nullptr;
+        if (hoverLink_ && linkSession && hoverLinkRow_ >= 0 &&
+            hoverLinkRow_ < linkSession->engine().rows()) {
             linkOverlay.row = hoverLinkRow_;
             linkOverlay.startCol = hoverLink_->startCol;
             linkOverlay.endCol = hoverLink_->endCol;
@@ -3403,7 +4202,7 @@ void App::Impl::renderFrame() {
         if (!term->modes().altScreen && term->historyLines() > 0 &&
             !wc_.isAnimating()) {
             const ScrollbarMetrics metrics = computeScrollbar(
-                grid_.scrollbarRect(), term->rows(), term->historyLines(),
+                focusedGeometry().scrollbarRect(), term->rows(), term->historyLines(),
                 term->scrollOffset());
             if (metrics.visible()) {
                 scrollbarOverlay.track = metrics.track;
@@ -3446,32 +4245,67 @@ void App::Impl::renderFrame() {
             if (railTooltipOverlay.visible()) railTooltip = &railTooltipOverlay;
         }
 
-        // One struct instead of ten positional arguments: the painters read
-        // the same scene, so a new layer cannot shift another layer's inputs.
+        // One struct instead of a dozen positional arguments: the painters
+        // read the same scene, so a new layer cannot shift another layer's
+        // inputs. Each pane carries its own grid; the focused pane also owns
+        // the selection, preedit, link and search highlights.
+        std::vector<PaneScene> panes;
+        PaneBorderRects focusBorderRects;
+        const PaneBorderRects* focusBorder = nullptr;
+        std::span<const PaneDivider> dividers;
+        if (Tab* tab = activeTabModel()) {
+            panes.reserve(tab->layout.panes.size());
+            for (const PaneSlot& slot : tab->layout.panes) {
+                TerminalSession* session = tab->session(slot.paneId);
+                if (!session) continue;
+                const bool paneFocused = slot.paneId == tab->focused;
+                PaneScene pane;
+                pane.screen = &session->engine();
+                pane.rect = slot.rect;
+                pane.cols = slot.cols;
+                pane.rows = slot.rows;
+                pane.focused = paneFocused;
+                pane.cursorVisible = cursorOn_;
+                if (paneFocused) {
+                    pane.selection = hasSelection() ? &selRange : nullptr;
+                    pane.preedit = preedit;
+                    pane.searchHighlights =
+                        std::span<const SearchHighlight>(searchHighlights);
+                }
+                // The hover link may belong to an unfocused pane.
+                if (hoverLinkPane_ == slot.paneId) pane.link = link;
+                // Placements are live-grid coordinates, so they are only shown
+                // on the live view. While the user is scrolled into history
+                // the images stay in the engine and reappear at the bottom.
+                if (session->engine().scrollOffset() == 0) {
+                    pane.graphics = session->engine().graphics();
+                }
+                panes.push_back(pane);
+            }
+            dividers = std::span<const PaneDivider>(tab->layout.dividers);
+            if (tab->layout.panes.size() >= 2 && focused_) {
+                if (const PaneSlot* slot = paneSlot(*tab, tab->focused)) {
+                    focusBorderRects = paneBorderRects(slot->rect);
+                    focusBorder = &focusBorderRects;
+                }
+            }
+        }
+
         FrameScene scene;
-        scene.screen = term;
         scene.windowW = w;
         scene.windowH = h;
-        scene.padding = std::max(0, cfg_.paddingPx);
         scene.focused = focused_;
-        scene.selection = hasSelection() ? &selRange : nullptr;
-        scene.cursorVisible = cursorOn_;
-        scene.preedit = preedit;
+        scene.panes = std::span<const PaneScene>(panes);
+        scene.dividers = dividers;
+        scene.hoveredDivider =
+            dividerDragActive_ ? dividerDragSplitId_ : hoveredDividerSplitId_;
+        scene.focusBorder = focusBorder;
         scene.menu = menu;
         scene.tabBar = tabBar.height > 0 ? &tabBar : nullptr;
         scene.search = search;
-        scene.searchHighlights =
-            std::span<const SearchHighlight>(searchHighlights);
-        scene.link = link;
         scene.scrollbar = scrollbar;
         scene.markerRail = markerRail;
         scene.railTooltip = railTooltip;
-        // Placements are live-grid coordinates, so they are only shown on the
-        // live view. While the user is scrolled into history the images stay
-        // in the engine and reappear at the bottom.
-        if (term->scrollOffset() == 0) {
-            scene.graphics = term->graphics();
-        }
         renderer_.draw(scene);
     }
 
@@ -3566,7 +4400,13 @@ void App::Impl::renderFrame() {
         }
     }
 
-    if (term) term->clearDamage();
+    // Every pane was painted; clear each engine's damage, not just the
+    // focused one.
+    if (const Tab* tab = activeTabModel()) {
+        for (const auto& [paneId, session] : tab->sessions) {
+            session->engine().clearDamage();
+        }
+    }
 }
 
 App::App() : impl_(std::make_unique<Impl>()) {}

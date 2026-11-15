@@ -149,6 +149,32 @@ void testCellRectRoundtrip() {
     }
 }
 
+void testPaneGeometry() {
+    // A pane's grid starts at its own origin, not at the window padding.
+    const GridGeometry pane = GridGeometry::forPane(400, 0, 8, 18, 50, 22);
+    CHECK(pane.gridLeft() == 400);
+    CHECK(pane.gridTop() == 0);
+    CHECK(pane.cols == 50);
+    CHECK(pane.rows == 22);
+    CHECK(pane.cellX(400.0f) == 0);
+    CHECK(pane.cellX(407.9f) == 0);
+    CHECK(pane.cellX(408.0f) == 1);
+    CHECK(pane.cellY(0.0f) == 0);
+    CHECK(pane.cellY(17.9f) == 0);
+    CHECK(pane.cellY(18.0f) == 1);
+    CHECK((pane.cellRect(1, 1) == Rect{408, 18, 8, 18}));
+    CHECK((pane.searchBarRect(28) == Rect{568, 4, 224, 26}));
+    CHECK((pane.scrollbarRect() == Rect{792, 0, 8, 396}));
+    CHECK((pane.railRect(20) == Rect{770, 0, 20, 396}));
+
+    // A narrow pane can be degenerate without producing negative rects.
+    const GridGeometry empty = GridGeometry::forPane(10, 20, 8, 18, 0, 0);
+    CHECK(empty.scrollbarRect().w == 0);
+    CHECK(empty.railRect(20).w == 0);
+    CHECK(empty.cellX(0.0f) == 0);
+    CHECK(empty.cellY(0.0f) == 0);
+}
+
 void testScrollbarRect() {
     const GridGeometry g = GridGeometry::compute(900, 420, 8, 18, 8, 30);
 
@@ -248,6 +274,7 @@ int main() {
     testContentSizeAtLeastOne();
     testCellCoordinatesClamp();
     testCellRectRoundtrip();
+    testPaneGeometry();
     testScrollbarRect();
     testWindowSizeForCells();
     testWindowHitZones();

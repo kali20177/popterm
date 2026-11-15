@@ -224,9 +224,9 @@ std::vector<RailCommand> pairRailCommands(std::span<const CommandMark> marks) {
 }
 
 bool railVisible(bool altScreen, int historyLines, int viewportRows,
-                 int commandCount, bool railShow) {
+                 int commandCount, int paneCols, bool railShow) {
     return !altScreen && historyLines > viewportRows && commandCount >= 2 &&
-           railShow;
+           paneCols >= kRailMinPaneCols && railShow;
 }
 
 int railActiveIndex(std::span<const RailCommand> commands, int currentRow) {
@@ -263,7 +263,15 @@ MarkerRailOverlay layoutMarkerRail(Rect track, int currentRow,
         std::min(kRailMaxFrameHeightPx,
                  std::max(0, track.h - kRailFrameEndMarginPx));
     const int frameHeight = std::min(contentHeight, frameCap);
+    // A multi-command frame that cannot show two rows is a one-dash list, not
+    // a navigator. This is the short-pane case in a split layout; the full
+    // content height for two commands is 2*inset + pitch. A one-command list
+    // keeps its single row here: the visibility predicate hides it anyway.
     if (frameHeight <= 0) return overlay;
+    if (commands.size() >= 2 &&
+        frameHeight < 2 * kRailInsetPx + kRailPitchPx) {
+        return overlay;
+    }
 
     const int frameTop = track.y + (track.h - frameHeight) / 2;
     const int maxScroll = std::max(0, contentHeight - frameHeight);

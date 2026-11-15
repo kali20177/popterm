@@ -12,6 +12,7 @@
 
 #include <SDL3/SDL.h>
 
+#include "core/PaneTree.h"
 #include "core/Rail.h"
 #include "core/Scrollbar.h"
 #include "core/TabBarLayout.h"
@@ -21,43 +22,53 @@
 
 namespace pt {
 
-// Everything one frame needs. Renderer::draw takes this instead of ten
-// positional arguments, so adding a layer cannot silently shift another
-// layer's parameters.
-struct FrameScene {
+// One split pane's grid layer. The app builds one per visible pane; only the
+// focused pane carries the cursor, preedit, selection and link decoration.
+struct PaneScene {
     const ScreenView* screen = nullptr;
-    int windowW = 0;
-    int windowH = 0;
-    int padding = 0;
+    Rect rect;       // exact grid rect in window points
+    int cols = 0;    // whole cells the rect holds
+    int rows = 0;
     bool focused = false;
     const SelRange* selection = nullptr;
     bool cursorVisible = true;
     const PreeditOverlay* preedit = nullptr;
-    const MenuOverlay* menu = nullptr;
-    const TabBarOverlay* tabBar = nullptr;
-    // Search layer. Highlights are display coordinates sorted by row (App
-    // builds them from the match list), so GridPainter can walk them once per
-    // row instead of scanning every match for every row.
-    const SearchOverlay* search = nullptr;
-    std::span<const SearchHighlight> searchHighlights;
     // Hovered link, if any. Drawn above selection/search but below glyphs.
     const LinkHighlight* link = nullptr;
-    // Scrollback scrollbar, when the bar is visible. Drawn after the grid and
-    // the search panel so it stays on top, and before the context menu.
+    // Search highlights in this pane's display rows. The focused pane owns
+    // the search, so other panes leave the span empty.
+    std::span<const SearchHighlight> searchHighlights;
+    // Kitty/sixel placements for this pane. An empty span draws nothing but
+    // still lets the painter release textures for deleted images.
+    std::span<const GraphicPlacement> graphics;
+};
+
+// Everything one frame needs. Renderer::draw takes this instead of a dozen
+// positional arguments, so adding a layer cannot silently shift another
+// layer's parameters.
+struct FrameScene {
+    int windowW = 0;
+    int windowH = 0;
+    bool focused = false;
+    // Visible panes of the active tab, in tree order. The renderer clips each
+    // one to its own grid rect.
+    std::span<const PaneScene> panes;
+    // Split dividers (1 px lines) and the focused pane's 1 px border. The
+    // divider whose split id equals `hoveredDivider` is drawn highlighted.
+    std::span<const PaneDivider> dividers;
+    int hoveredDivider = 0;
+    const PaneBorderRects* focusBorder = nullptr;
+    const MenuOverlay* menu = nullptr;
+    const TabBarOverlay* tabBar = nullptr;
+    // Focused pane's chrome. Rects are absolute window points; the search
+    // highlights live in the focused pane's PaneScene.
+    const SearchOverlay* search = nullptr;
     const ScrollbarOverlay* scrollbar = nullptr;
-    // Left marker rail (OSC 133 command marks), when the overlay reports
-    // visible. Same chrome layer as the scrollbar: drawn right after it,
-    // before the tab strip and the context menu.
     const MarkerRailOverlay* markerRail = nullptr;
     // Hover preview for one hovered rail dash, when a dash is hovered. The
     // topmost panel of the frame: drawn after the tab strip and the context
     // menu, so a floating preview never hides behind other chrome.
     const RailTooltip* railTooltip = nullptr;
-    // Kitty/sixel placements. The pixels come from screen->graphic(id);
-    // ImagePainter sorts them by z and draws them above the grid, below the
-    // search panel, scrollbar, tab strip and context menu. An empty span draws
-    // nothing but still lets the painter release textures for deleted images.
-    std::span<const GraphicPlacement> graphics;
 };
 
 SDL_FColor toFColor(uint32_t rgb);

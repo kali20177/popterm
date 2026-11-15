@@ -239,6 +239,39 @@ void testTabsConfig() {
     std::remove(path.c_str());
 }
 
+void testPaneConfig() {
+    const std::string path = "/tmp/popterm-config-panes-test.toml";
+    std::remove(path.c_str());
+    {
+        std::ofstream out(path);
+        out << "[keys]\n"
+            << "split_vertical = \"ctrl+alt+equal\"\n"
+            << "split_horizontal = \"\"\n"
+            << "focus_pane_left = \"f1\"\n"
+            << "resize_pane_down = \"ctrl+alt+down\"\n";
+    }
+
+    std::string err;
+    const Config cfg = loadConfig(path, &err);
+    CHECK(err.empty());
+    CHECK(cfg.keySplitVertical == "ctrl+alt+equal");
+    CHECK(cfg.keySplitHorizontal.empty());
+    CHECK(cfg.keyFocusPaneLeft == "f1");
+    CHECK(cfg.keyResizePaneDown == "ctrl+alt+down");
+    // Untouched pane keys keep their Windows Terminal defaults.
+    CHECK(cfg.keyFocusPaneRight == "alt+right");
+    CHECK(cfg.keyResizePaneLeft == "alt+shift+left");
+
+    const Config base;
+    const auto diff = cfg.diff(base);
+    CHECK(valueOf(diff, "keys.split_vertical") == "\"ctrl+alt+equal\"");
+    CHECK(valueOf(diff, "keys.split_horizontal") == "\"\"");
+    CHECK(valueOf(diff, "keys.focus_pane_left") == "\"f1\"");
+    CHECK(valueOf(diff, "keys.resize_pane_down") == "\"ctrl+alt+down\"");
+
+    std::remove(path.c_str());
+}
+
 void testThemeConfig() {
     const std::string path = "/tmp/popterm-config-theme-test.toml";
     std::remove(path.c_str());
@@ -1159,6 +1192,7 @@ int main() {
     testDiff();
     testPatchFile();
     testTabsConfig();
+    testPaneConfig();
     testThemeConfig();
     testThemeFileConfig();
     testInvalidKeyKeepsValid();

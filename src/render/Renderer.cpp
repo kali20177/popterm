@@ -167,39 +167,75 @@ int Renderer::cellHeight() const {
 void Renderer::draw(const FrameScene& scene) {
     if (!impl_) return;
     Impl& d = *impl_;
-    if (!d.renderer || !d.atlasTexture || !scene.screen) return;
+    if (!d.renderer || !d.atlasTexture) return;
 
     const int cw = d.text.cellWidth();
     const int ch = d.text.cellHeight();
     if (cw <= 0 || ch <= 0) return;
 
-    const int cols = scene.screen->cols();
-    const int rows = scene.screen->rows();
-    if (cols <= 0 || rows <= 0) return;
-
     d.batch.begin(d.renderer, d.atlasTexture, d.atlasSize, d.text.white());
 
-    const int barHeight =
-        scene.tabBar ? std::clamp(scene.tabBar->height, 0, scene.windowH) : 0;
-    const GridGeometry grid = GridGeometry::compute(
-        scene.windowW, scene.windowH, cw, ch, scene.padding, barHeight);
-
-    // Order is output: base fill, grid, images, then the UI overlays. Images
-    // are separate SDL draw calls, so the grid quads below them must reach the
-    // GPU first; the search bar, scrollbar, marker rail, tab strip, menu and
-    // rail tooltip are painted after the image textures so they stay on top
-    // exactly as their input hit-testing priority implies. With no placements
-    // the batch stays open and every layer joins the same single flush; with
-    // placements there are two flushes (grid before the images, overlays at
-    // the end).
+    // Order is output: base fill, then every pane clipped to its own grid,
+    // then dividers and the focused pane's border, then the UI overlays. Each
+    // pane flushes its own batch before the clip changes; images are separate
+    // SDL draw calls and must see the same clip.
     d.grid.paintBase(d.renderer, scene);
-    d.grid.paint(d.batch, scene, grid);
-    if (!scene.graphics.empty()) d.batch.flush();
-    d.images.paint(d.renderer, scene, grid);
+
+    for (const PaneScene& pane : scene.panes) {
+        if (!pane.screen) continue;
+        const int cols = pane.screen->cols();
+        const int rows = pane.screen->rows();
+        if (cols <= 0 || rows <= 0) continue;
+        if (pane.rect.w <= 0 || pane.rect.h <= 0) continue;
+        const GridGeometry grid =
+            GridGeometry::forPane(pane.rect.x, pane.rect.y, cw, ch, cols,
+                                  rows);
+        const SDL_Rect clip{pane.rect.x, pane.rect.y, pane.rect.w,
+                            pane.rect.h};
+        SDL_SetRenderClipRect(d.renderer, &clip);
+        d.grid.paint(d.batch, pane, grid, scene.focused);
+        if (!pane.graphics.empty()) d.batch.flush();
+        d.images.paint(d.renderer, pane, grid);
+        d.batch.flush();
+        SDL_SetRenderClipRect(d.renderer, nullptr);
+    }
+
+    // Dividers first, then the focus border: on a shared edge the focused
+    // pane's 1 px frame wins over the divider's 1 px line.
+    if (!scene.dividers.empty()) {
+        const SDL_FColor bg = toFColor(d.theme.resolve(d.theme.defaultBg));
+        const SDL_FColor fg = toFColor(d.theme.resolve(d.theme.defaultFg));
+        for (const PaneDivider& divider : scene.dividers) {
+            if (divider.rect.w <= 0 || divider.rect.h <= 0) continue;
+            const float t =
+                divider.splitId == scene.hoveredDivider ? 0.35f : 0.18f;
+            d.batch.addSolidQuad(
+                static_cast<float>(divider.rect.x),
+                static_cast<float>(divider.rect.y),
+                static_cast<float>(divider.rect.x + divider.rect.w),
+                static_cast<float>(divider.rect.y + divider.rect.h),
+                mixColor(bg, fg, t));
+        }
+    }
+    if (scene.focusBorder) {
+        const SDL_FColor color = toFColor(d.theme.resolve(d.theme.cursor));
+        const Rect* segments[4] = {&scene.focusBorder->left,
+                                   &scene.focusBorder->top,
+                                   &scene.focusBorder->right,
+                                   &scene.focusBorder->bottom};
+        for (const Rect* r : segments) {
+            if (r->w <= 0 || r->h <= 0) continue;
+            d.batch.addSolidQuad(static_cast<float>(r->x),
+                                 static_cast<float>(r->y),
+                                 static_cast<float>(r->x + r->w),
+                                 static_cast<float>(r->y + r->h), color);
+        }
+    }
+
     if (scene.search) d.search.paint(d.batch, *scene.search);
     if (scene.scrollbar) d.scrollbar.paint(d.batch, *scene.scrollbar);
     if (scene.markerRail) d.markerRail.paint(d.batch, *scene.markerRail);
-    if (barHeight > 0) d.tabBar.paint(d.batch, *scene.tabBar, scene.windowW);
+    if (scene.tabBar) d.tabBar.paint(d.batch, *scene.tabBar, scene.windowW);
     if (scene.menu) d.menu.paint(d.batch, *scene.menu);
     if (scene.railTooltip) d.railTooltip.paint(d.batch, *scene.railTooltip);
 

@@ -159,6 +159,75 @@ void testKeyRepeatAndFallthrough() {
     CHECK(!has(actions, InputActionType::ForwardKey));
 }
 
+void testPaneBindings() {
+    InputBindings bindings;
+    bindings.splitVertical =
+        HotkeySpec{"alt+shift+equal", SDLK_EQUALS, kModAlt | kModShift};
+    bindings.splitHorizontal =
+        HotkeySpec{"alt+shift+minus", SDLK_MINUS, kModAlt | kModShift};
+    bindings.focusPaneLeft = HotkeySpec{"alt+left", SDLK_LEFT, kModAlt};
+    bindings.focusPaneRight = HotkeySpec{"alt+right", SDLK_RIGHT, kModAlt};
+    bindings.focusPaneUp = HotkeySpec{"alt+up", SDLK_UP, kModAlt};
+    bindings.focusPaneDown = HotkeySpec{"alt+down", SDLK_DOWN, kModAlt};
+    bindings.resizePaneLeft =
+        HotkeySpec{"alt+shift+left", SDLK_LEFT, kModAlt | kModShift};
+    bindings.resizePaneRight =
+        HotkeySpec{"alt+shift+right", SDLK_RIGHT, kModAlt | kModShift};
+    bindings.resizePaneUp =
+        HotkeySpec{"alt+shift+up", SDLK_UP, kModAlt | kModShift};
+    bindings.resizePaneDown =
+        HotkeySpec{"alt+shift+down", SDLK_DOWN, kModAlt | kModShift};
+    InputRouter router;
+
+    auto press = [&](SDL_Keycode key, SDL_Keymod mods,
+                     bool repeat = false) {
+        KeyInput in;
+        in.key = key;
+        in.mods = mods;
+        in.repeat = repeat;
+        return router.keyDown(in, bindings, true);
+    };
+
+    InputActions actions = press(SDLK_EQUALS, SDL_KMOD_ALT | SDL_KMOD_SHIFT);
+    CHECK(has(actions, InputActionType::SplitVertical));
+    CHECK(has(actions, InputActionType::Consume));
+
+    actions = press(SDLK_MINUS, SDL_KMOD_ALT | SDL_KMOD_SHIFT);
+    CHECK(has(actions, InputActionType::SplitHorizontal));
+
+    actions = press(SDLK_LEFT, SDL_KMOD_ALT);
+    CHECK(has(actions, InputActionType::FocusPaneLeft));
+    actions = press(SDLK_RIGHT, SDL_KMOD_ALT);
+    CHECK(has(actions, InputActionType::FocusPaneRight));
+    actions = press(SDLK_UP, SDL_KMOD_ALT);
+    CHECK(has(actions, InputActionType::FocusPaneUp));
+    actions = press(SDLK_DOWN, SDL_KMOD_ALT);
+    CHECK(has(actions, InputActionType::FocusPaneDown));
+
+    // Split/focus fire once per press; a repeat is swallowed but does not
+    // repeat the action and never leaks the chord to the shell.
+    actions = press(SDLK_EQUALS, SDL_KMOD_ALT | SDL_KMOD_SHIFT, true);
+    CHECK(!has(actions, InputActionType::SplitVertical));
+    CHECK(has(actions, InputActionType::Consume));
+    CHECK(!has(actions, InputActionType::ForwardKey));
+
+    // Resize repeats: holding the arrow keeps moving the divider, and the
+    // repeat is still consumed.
+    actions = press(SDLK_RIGHT, SDL_KMOD_ALT | SDL_KMOD_SHIFT);
+    CHECK(has(actions, InputActionType::ResizePaneRight));
+    actions = press(SDLK_RIGHT, SDL_KMOD_ALT | SDL_KMOD_SHIFT, true);
+    CHECK(has(actions, InputActionType::ResizePaneRight));
+    CHECK(has(actions, InputActionType::Consume));
+    CHECK(!has(actions, InputActionType::ForwardKey));
+
+    actions = press(SDLK_LEFT, SDL_KMOD_ALT | SDL_KMOD_SHIFT);
+    CHECK(has(actions, InputActionType::ResizePaneLeft));
+    actions = press(SDLK_UP, SDL_KMOD_ALT | SDL_KMOD_SHIFT);
+    CHECK(has(actions, InputActionType::ResizePaneUp));
+    actions = press(SDLK_DOWN, SDL_KMOD_ALT | SDL_KMOD_SHIFT);
+    CHECK(has(actions, InputActionType::ResizePaneDown));
+}
+
 void testMenuOwnershipAndSwallow() {
     const TabBarOverlay bar = makeBar(900);
     const PointerScene scene = makeScene(bar);
@@ -1318,6 +1387,7 @@ void testRailWheelScrollsLadder() {
 
 int main() {
     testKeyRepeatAndFallthrough();
+    testPaneBindings();
     testMenuOwnershipAndSwallow();
     testTabBarPressRelease();
     testDragOwnsReleaseOverStrip();

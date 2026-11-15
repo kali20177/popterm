@@ -161,15 +161,16 @@ void testImageReachesTexture(SDL_Renderer* renderer) {
     SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255);
     SDL_RenderClear(renderer);
 
-    FrameScene scene;
-    scene.screen = &screen;
-    scene.windowW = 64;
-    scene.windowH = 64;
-    scene.graphics = screen.graphics();
+    PaneScene pane;
+    pane.screen = &screen;
+    pane.rect = Rect{0, 0, 64, 64};
+    pane.cols = 8;
+    pane.rows = 8;
+    pane.graphics = screen.graphics();
     const GridGeometry grid = GridGeometry::compute(64, 64, 8, 8, 0, 0);
 
     ImagePainter painter;
-    painter.paint(renderer, scene, grid);
+    painter.paint(renderer, pane, grid);
 
     std::vector<uint8_t> pixels = readTarget(renderer, 64, 64);
     // Placement covers cells (1,1)..(2,2) => pixels 8..23.
@@ -182,7 +183,7 @@ void testImageReachesTexture(SDL_Renderer* renderer) {
     screen.images[1] = solidImage(1, 0, 255, 0, 2);
     SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255);
     SDL_RenderClear(renderer);
-    painter.paint(renderer, scene, grid);
+    painter.paint(renderer, pane, grid);
     pixels = readTarget(renderer, 64, 64);
     checkRed(pixels, 64, 12, 12, 0, 255, 0);
 
@@ -193,19 +194,19 @@ void testImageReachesTexture(SDL_Renderer* renderer) {
         GraphicPlacement{2, 1, 1, 2, 2, 5, true});
     screen.placements.push_back(
         GraphicPlacement{1, 1, 1, 2, 2, 1, true});
-    scene.graphics = screen.graphics();
+    pane.graphics = screen.graphics();
     SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255);
     SDL_RenderClear(renderer);
-    painter.paint(renderer, scene, grid);
+    painter.paint(renderer, pane, grid);
     pixels = readTarget(renderer, 64, 64);
     checkRed(pixels, 64, 12, 12, 0, 0, 255);
 
     // Empty placements release the cache without drawing or crashing.
     screen.placements.clear();
-    scene.graphics = screen.graphics();
+    pane.graphics = screen.graphics();
     SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255);
     SDL_RenderClear(renderer);
-    painter.paint(renderer, scene, grid);
+    painter.paint(renderer, pane, grid);
     painter.shutdown();
 
     CHECK(SDL_SetRenderTarget(renderer, nullptr));
@@ -229,18 +230,19 @@ void testEpochInvalidatesCache(SDL_Renderer* renderer) {
     screen.placements.push_back(
         GraphicPlacement{1, 1, 1, 2, 2, 0, true});
 
-    FrameScene scene;
-    scene.screen = &screen;
-    scene.windowW = 64;
-    scene.windowH = 64;
-    scene.graphics = screen.graphics();
+    PaneScene pane;
+    pane.screen = &screen;
+    pane.rect = Rect{0, 0, 64, 64};
+    pane.cols = 8;
+    pane.rows = 8;
+    pane.graphics = screen.graphics();
     const GridGeometry grid = GridGeometry::compute(64, 64, 8, 8, 0, 0);
 
     ImagePainter painter;
     CHECK(SDL_SetRenderTarget(renderer, target));
     SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255);
     SDL_RenderClear(renderer);
-    painter.paint(renderer, scene, grid);
+    painter.paint(renderer, pane, grid);
     std::vector<uint8_t> pixels = readTarget(renderer, 64, 64);
     checkRed(pixels, 64, 10, 10, 255, 0, 0);
 
@@ -250,7 +252,7 @@ void testEpochInvalidatesCache(SDL_Renderer* renderer) {
     screen.epoch = 1;
     SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255);
     SDL_RenderClear(renderer);
-    painter.paint(renderer, scene, grid);
+    painter.paint(renderer, pane, grid);
     pixels = readTarget(renderer, 64, 64);
     checkRed(pixels, 64, 10, 10, 0, 0, 255);
 
@@ -294,18 +296,19 @@ void testShortImageBufferIsSkipped(SDL_Renderer* renderer) {
     screen.placements.push_back(
         GraphicPlacement{3, 0, 0, 1, 1, 0, true});
 
-    FrameScene scene;
-    scene.screen = &screen;
-    scene.windowW = 64;
-    scene.windowH = 64;
-    scene.graphics = screen.graphics();
+    PaneScene pane;
+    pane.screen = &screen;
+    pane.rect = Rect{0, 0, 64, 64};
+    pane.cols = 8;
+    pane.rows = 8;
+    pane.graphics = screen.graphics();
     const GridGeometry grid = GridGeometry::compute(64, 64, 8, 8, 0, 0);
 
     ImagePainter painter;
     CHECK(SDL_SetRenderTarget(renderer, target));
     SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255);
     SDL_RenderClear(renderer);
-    painter.paint(renderer, scene, grid);
+    painter.paint(renderer, pane, grid);
     const std::vector<uint8_t> pixels = readTarget(renderer, 64, 64);
 
     // The short and overflowing images were skipped; the valid one painted.

@@ -25,15 +25,15 @@ void GridPainter::paintBase(SDL_Renderer* renderer,
     SDL_RenderFillRect(renderer, &full);
 }
 
-void GridPainter::paint(QuadBatch& batch, const FrameScene& scene,
-                        const GridGeometry& grid) const {
-    const ScreenView& screen = *scene.screen;
+void GridPainter::paint(QuadBatch& batch, const PaneScene& pane,
+                        const GridGeometry& grid, bool windowFocused) const {
+    const ScreenView& screen = *pane.screen;
     const int cw = text_.cellWidth();
     const int ch = text_.cellHeight();
     const float ascent = text_.ascent();
     const int cols = screen.cols();
     const int rows = screen.rows();
-    const int padding = scene.padding;
+    const int left = grid.gridLeft();
     // Search highlights are sorted by display row; the cursor advances once per
     // row so painting stays O(rows + highlights), not O(rows * matches).
     size_t nextHighlight = 0;
@@ -62,9 +62,9 @@ void GridPainter::paint(QuadBatch& batch, const FrameScene& scene,
 
             if (visible && runStart >= 0 && rgb == runRgb) continue;
             if (runStart >= 0) {
-                batch.addSolidQuad(static_cast<float>(padding + runStart * cw),
+                batch.addSolidQuad(static_cast<float>(left + runStart * cw),
                                    rowTop,
-                                   static_cast<float>(padding + x * cw),
+                                   static_cast<float>(left + x * cw),
                                    rowTop + static_cast<float>(ch),
                                    toFColor(runRgb));
                 runStart = -1;
@@ -75,29 +75,29 @@ void GridPainter::paint(QuadBatch& batch, const FrameScene& scene,
             }
         }
         if (runStart >= 0) {
-            batch.addSolidQuad(static_cast<float>(padding + runStart * cw),
+            batch.addSolidQuad(static_cast<float>(left + runStart * cw),
                                rowTop,
-                               static_cast<float>(padding + cols * cw),
+                               static_cast<float>(left + cols * cw),
                                rowTop + static_cast<float>(ch),
                                toFColor(runRgb));
         }
 
         // Selection highlight sits between the background and the glyphs, so
         // text stays legible while the row is highlighted.
-        if (scene.selection && !scene.selection->empty() &&
-            y >= scene.selection->startY && y <= scene.selection->endY) {
+        if (pane.selection && !pane.selection->empty() &&
+            y >= pane.selection->startY && y <= pane.selection->endY) {
             const int x0 = std::max(
-                0, y == scene.selection->startY ? scene.selection->startX : 0);
+                0, y == pane.selection->startY ? pane.selection->startX : 0);
             const int x1 =
-                std::min(cols - 1, y == scene.selection->endY
-                                       ? scene.selection->endX
+                std::min(cols - 1, y == pane.selection->endY
+                                       ? pane.selection->endX
                                        : cols - 1);
             if (x0 <= x1) {
                 SDL_FColor sel = toFColor(theme_.resolve(theme_.selection));
                 sel.a = 0.45f;
                 batch.addSolidQuad(
-                    static_cast<float>(padding + x0 * cw), rowTop,
-                    static_cast<float>(padding + (x1 + 1) * cw),
+                    static_cast<float>(left + x0 * cw), rowTop,
+                    static_cast<float>(left + (x1 + 1) * cw),
                     rowTop + static_cast<float>(ch), sel);
             }
         }
@@ -105,22 +105,22 @@ void GridPainter::paint(QuadBatch& batch, const FrameScene& scene,
         // Search matches sit above the selection (the active search result
         // must stay visible even over a selected range) and below the glyphs,
         // so text stays readable in both tints.
-        while (nextHighlight < scene.searchHighlights.size() &&
-               scene.searchHighlights[nextHighlight].row < y) {
+        while (nextHighlight < pane.searchHighlights.size() &&
+               pane.searchHighlights[nextHighlight].row < y) {
             ++nextHighlight;
         }
         for (size_t i = nextHighlight;
-             i < scene.searchHighlights.size() &&
-             scene.searchHighlights[i].row == y;
+             i < pane.searchHighlights.size() &&
+             pane.searchHighlights[i].row == y;
              ++i) {
-            const SearchHighlight& hl = scene.searchHighlights[i];
+            const SearchHighlight& hl = pane.searchHighlights[i];
             const int x0 = std::clamp(hl.startCol, 0, cols - 1);
             const int x1 = std::clamp(hl.endCol, 0, cols - 1);
             if (x0 > x1) continue;
             SDL_FColor tint = toFColor(theme_.resolve(theme_.selection));
             tint.a = hl.current ? 0.62f : 0.30f;
-            batch.addSolidQuad(static_cast<float>(padding + x0 * cw), rowTop,
-                               static_cast<float>(padding + (x1 + 1) * cw),
+            batch.addSolidQuad(static_cast<float>(left + x0 * cw), rowTop,
+                               static_cast<float>(left + (x1 + 1) * cw),
                                rowTop + static_cast<float>(ch), tint);
         }
 
@@ -128,22 +128,22 @@ void GridPainter::paint(QuadBatch& batch, const FrameScene& scene,
         // selection/search layers so the link target is obvious, and below the
         // glyphs so the text stays readable and both other layers remain
         // visible around it.
-        if (scene.link && scene.link->row == y) {
-            const int x0 = std::clamp(scene.link->startCol, 0, cols - 1);
-            const int x1 = std::clamp(scene.link->endCol, 0, cols - 1);
+        if (pane.link && pane.link->row == y) {
+            const int x0 = std::clamp(pane.link->startCol, 0, cols - 1);
+            const int x1 = std::clamp(pane.link->endCol, 0, cols - 1);
             if (x0 <= x1) {
                 const SDL_FColor linkColor =
                     toFColor(theme_.resolve(theme_.defaultFg));
                 SDL_FColor tint = linkColor;
                 tint.a = 0.12f;
-                const float left = static_cast<float>(padding + x0 * cw);
-                const float right =
-                    static_cast<float>(padding + (x1 + 1) * cw);
-                batch.addSolidQuad(left, rowTop, right,
+                const float linkLeft = static_cast<float>(left + x0 * cw);
+                const float linkRight =
+                    static_cast<float>(left + (x1 + 1) * cw);
+                batch.addSolidQuad(linkLeft, rowTop, linkRight,
                                    rowTop + static_cast<float>(ch), tint);
                 const int thickness = ch >= 20 ? 2 : 1;
                 const float underlineY = rowTop + ascent + 2.0f;
-                batch.addSolidQuad(left, underlineY, right,
+                batch.addSolidQuad(linkLeft, underlineY, linkRight,
                                    underlineY + thickness, linkColor);
             }
         }
@@ -161,7 +161,7 @@ void GridPainter::paint(QuadBatch& batch, const FrameScene& scene,
 
             const uint32_t style = ((cell.flags & kCellBold) ? 1u : 0u) |
                                    ((cell.flags & kCellItalic) ? 2u : 0u);
-            const float cellLeft = static_cast<float>(padding + x * cw);
+            const float cellLeft = static_cast<float>(left + x * cw);
             const int spanPx = (cell.width() >= 2 ? 2 : 1) * cw;
             const float span = static_cast<float>(spanPx);
 
@@ -193,9 +193,9 @@ void GridPainter::paint(QuadBatch& batch, const FrameScene& scene,
 
     // IME preedit: drawn at the cursor, underlined, and never sent to the PTY
     // until SDL reports the committed text.
-    if (scene.preedit && !scene.preedit->text.empty()) {
-        const int startX = std::clamp(scene.preedit->x, 0, cols - 1);
-        const int startY = std::clamp(scene.preedit->y, 0, rows - 1);
+    if (pane.preedit && !pane.preedit->text.empty()) {
+        const int startX = std::clamp(pane.preedit->x, 0, cols - 1);
+        const int startY = std::clamp(pane.preedit->y, 0, rows - 1);
         const float rowTop =
             static_cast<float>(grid.gridTop() + startY * ch);
         const float underlineY =
@@ -204,9 +204,9 @@ void GridPainter::paint(QuadBatch& batch, const FrameScene& scene,
             toFColor(theme_.resolve(theme_.defaultFg));
 
         int cellX = startX;
-        float px = static_cast<float>(padding + startX * cw);
-        const char* p = scene.preedit->text.data();
-        size_t remaining = scene.preedit->text.size();
+        float px = static_cast<float>(left + startX * cw);
+        const char* p = pane.preedit->text.data();
+        size_t remaining = pane.preedit->text.size();
         // Group a base with the zero-width marks that follow it, exactly like
         // the grid path, so a composing accented character keeps its mark.
         std::array<uint32_t, 6> cluster{};
@@ -252,12 +252,12 @@ void GridPainter::paint(QuadBatch& batch, const FrameScene& scene,
     // Cursor. A block cursor fills the cell and repaints the glyph in the
     // background colour; bar/underline cursors leave the glyph untouched.
     const CursorState cur = screen.cursor();
-    const bool composing = scene.preedit && !scene.preedit->text.empty();
-    if (!composing && scene.focused && scene.cursorVisible && cur.visible &&
+    const bool composing = pane.preedit && !pane.preedit->text.empty();
+    if (!composing && windowFocused && pane.focused && pane.cursorVisible && cur.visible &&
         cur.x >= 0 && cur.x < cols && cur.y >= 0 && cur.y < rows) {
         const Cell cell = screen.cell(cur.x, cur.y);
         const int wide = (cell.width() >= 2 && cur.x + 1 < cols) ? 2 : 1;
-        const float x0 = static_cast<float>(padding + cur.x * cw);
+        const float x0 = static_cast<float>(left + cur.x * cw);
         const float y0 = static_cast<float>(grid.gridTop() + cur.y * ch);
         const float cursorRight = x0 + static_cast<float>(wide * cw);
         const float cursorBottom = y0 + static_cast<float>(ch);
