@@ -3158,6 +3158,16 @@ void App::Impl::runActions(const InputActions& actions) {
             case InputActionType::ToggleWindowZoom:
                 toggleWindowZoom();
                 break;
+            case InputActionType::HideWindow:
+                // Minimize and hide both mean "put the popup away"; the global
+                // hotkey or --show brings it back.
+                hideWindow();
+                break;
+            case InputActionType::QuitApp:
+                // Same orderly exit as the tray's Quit and the IPC command:
+                // the run loop cleanup closes every session.
+                running_ = false;
+                break;
             case InputActionType::SplitVertical:
                 splitFocusedPane(SplitAxis::Columns);
                 break;
@@ -3677,6 +3687,11 @@ void App::Impl::loadBindings() {
         {&Config::keyCloseTab, "close_tab", &InputBindings::closeTab},
         {&Config::keyNextTab, "next_tab", &InputBindings::nextTab},
         {&Config::keyPrevTab, "prev_tab", &InputBindings::prevTab},
+        {&Config::keyToggleZoom, "toggle_zoom", &InputBindings::toggleZoom},
+        {&Config::keyMinimizeWindow, "minimize_window",
+         &InputBindings::minimizeWindow},
+        {&Config::keyHideWindow, "hide_window", &InputBindings::hideWindow},
+        {&Config::keyQuitApp, "quit_app", &InputBindings::quitApp},
         {&Config::keySplitVertical, "split_vertical",
          &InputBindings::splitVertical},
         {&Config::keySplitHorizontal, "split_horizontal",

@@ -102,6 +102,13 @@ struct Config {
     std::string keyNewTab = "super+t";
     std::string keyCloseTab = "super+w";
     std::string keySearch = "super+f";
+    // Window management follows the macOS defaults: Cmd+M minimize, Cmd+H
+    // hide, Cmd+Q quit. Zoom has no system-wide chord (the standard gesture
+    // is the title-bar double-click), so popterm uses Cmd+Ctrl+M.
+    std::string keyToggleZoom = "super+ctrl+m";
+    std::string keyMinimizeWindow = "super+m";
+    std::string keyHideWindow = "super+h";
+    std::string keyQuitApp = "super+q";
 #else
     std::string keyCopy = "ctrl+shift+c";
     std::string keyPaste = "ctrl+shift+v";
@@ -109,6 +116,13 @@ struct Config {
     std::string keyNewTab = "ctrl+shift+t";
     std::string keyCloseTab = "ctrl+shift+w";
     std::string keySearch = "ctrl+shift+f";
+    // Classic WM conventions: Alt+F10 maximize/restore, Alt+F9 minimize.
+    // Linux has no app-hide convention, so hide stays unbound. Ctrl+Shift+Q
+    // is the common "quit" chord (Ctrl+Q would take XON from the terminal).
+    std::string keyToggleZoom = "alt+f10";
+    std::string keyMinimizeWindow = "alt+f9";
+    std::string keyHideWindow;
+    std::string keyQuitApp = "ctrl+shift+q";
 #endif
     std::string keyNextTab = "ctrl+tab";
     std::string keyPrevTab = "ctrl+shift+tab";

@@ -88,6 +88,13 @@ resize_pane_left = "alt+shift+left"
 resize_pane_right = "alt+shift+right"
 resize_pane_up = "alt+shift+up"
 resize_pane_down = "alt+shift+down"
+# Window management. Zoom fills the display's usable area; minimize and hide
+# both put the popup away (the global hotkey brings it back). Linux defaults
+# in comments; hide has no Linux default.
+toggle_zoom = "super+ctrl+m"       # Linux: alt+f10
+minimize_window = "super+m"        # Linux: alt+f9
+hide_window = "super+h"            # Linux: unbound
+quit_app = "super+q"               # Linux: ctrl+shift+q
 
 [tabs]
 # Thin strip above the grid with one entry per shell and a gear icon (top

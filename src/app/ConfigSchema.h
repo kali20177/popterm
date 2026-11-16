@@ -67,6 +67,7 @@ enum class SettingsGroup {
     Clipboard,
     Tabs,
     Panes,
+    Window,
 };
 
 enum class SettingsWidget {

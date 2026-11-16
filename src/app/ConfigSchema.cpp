@@ -1006,6 +1006,59 @@ constexpr ConfigKey kConfigKeys[] = {
      .labelEn = "Resize pane down",
      .labelZh = "向下调整窗格"},
 
+    // ----- [keys] window ---------------------------------------------------
+    {.section = "keys",
+     .key = "toggle_zoom",
+     .kind = ConfigValueKind::String,
+     .stringField = &Config::keyToggleZoom,
+     .tab = SettingsTab::Shortcuts,
+     .group = SettingsGroup::Window,
+     .panelOrder = 25,
+     .widget = SettingsWidget::Hotkey,
+     .labelEn = "Zoom (maximize / restore)",
+     .labelZh = "最大化 / 还原窗口",
+     .tooltipEn = "Fill the display's usable area; press again to restore. "
+                  "Same as double-clicking the tab bar.",
+     .tooltipZh = "铺满当前显示器的可用区域，再按一次恢复；等同双击 tab 栏。"},
+    {.section = "keys",
+     .key = "minimize_window",
+     .kind = ConfigValueKind::String,
+     .stringField = &Config::keyMinimizeWindow,
+     .tab = SettingsTab::Shortcuts,
+     .group = SettingsGroup::Window,
+     .panelOrder = 26,
+     .widget = SettingsWidget::Hotkey,
+     .labelEn = "Minimize window",
+     .labelZh = "最小化窗口",
+     .tooltipEn = "Hides the popup (it has no Dock icon); the global hotkey "
+                  "brings it back.",
+     .tooltipZh = "隐藏弹窗（没有 Dock 图标）；全局热键再次召出。"},
+    {.section = "keys",
+     .key = "hide_window",
+     .kind = ConfigValueKind::String,
+     .stringField = &Config::keyHideWindow,
+     .tab = SettingsTab::Shortcuts,
+     .group = SettingsGroup::Window,
+     .panelOrder = 27,
+     .widget = SettingsWidget::Hotkey,
+     .labelEn = "Hide window",
+     .labelZh = "隐藏窗口",
+     .tooltipEn = "Hides the popup like the macOS hide command; the global "
+                  "hotkey brings it back.",
+     .tooltipZh = "像 macOS 的隐藏命令一样收起弹窗；全局热键再次召出。"},
+    {.section = "keys",
+     .key = "quit_app",
+     .kind = ConfigValueKind::String,
+     .stringField = &Config::keyQuitApp,
+     .tab = SettingsTab::Shortcuts,
+     .group = SettingsGroup::Window,
+     .panelOrder = 28,
+     .widget = SettingsWidget::Hotkey,
+     .labelEn = "Quit popterm",
+     .labelZh = "退出 popterm",
+     .tooltipEn = "Stops the resident process and closes every shell.",
+     .tooltipZh = "退出常驻进程，关闭所有 shell。"},
+
     // ----- [theme] ---------------------------------------------------------
     {.section = "theme",
      .key = "name",
@@ -1292,7 +1345,7 @@ constexpr bool hasThemeColor(Color Theme::*member) {
     return false;
 }
 
-static_assert(std::size(kConfigKeys) == 83,
+static_assert(std::size(kConfigKeys) == 87,
               "update the config schema table-size check when adding a key");
 
 static_assert(hasRootMember(&Config::configVersion));
@@ -1325,6 +1378,10 @@ static_assert(hasRootMember(&Config::keyCloseTab));
 static_assert(hasRootMember(&Config::keySearch));
 static_assert(hasRootMember(&Config::keyNextTab));
 static_assert(hasRootMember(&Config::keyPrevTab));
+static_assert(hasRootMember(&Config::keyToggleZoom));
+static_assert(hasRootMember(&Config::keyMinimizeWindow));
+static_assert(hasRootMember(&Config::keyHideWindow));
+static_assert(hasRootMember(&Config::keyQuitApp));
 
 static_assert(hasWindowMember(&WindowSpec::widthPx));
 static_assert(hasWindowMember(&WindowSpec::heightPx));

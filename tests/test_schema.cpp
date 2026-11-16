@@ -159,7 +159,7 @@ Config changedFor(const Config& base, const ConfigKey& key,
 
 void testTableShape() {
     const auto keys = configKeys();
-    CHECK(std::size(keys) == 83);
+    CHECK(std::size(keys) == 87);
     for (std::size_t i = 0; i < keys.size(); ++i) {
         CHECK(keys[i].section != nullptr && *keys[i].section != '\0');
         CHECK(keys[i].key != nullptr && *keys[i].key != '\0');
@@ -296,8 +296,16 @@ void testDefaults() {
     CHECK(defaultConfig().keyCopy == Config{}.keyCopy);
 #if defined(__APPLE__)
     CHECK(defaultConfig().keySearch == "super+f");
+    CHECK(defaultConfig().keyToggleZoom == "super+ctrl+m");
+    CHECK(defaultConfig().keyMinimizeWindow == "super+m");
+    CHECK(defaultConfig().keyHideWindow == "super+h");
+    CHECK(defaultConfig().keyQuitApp == "super+q");
 #else
     CHECK(defaultConfig().keySearch == "ctrl+shift+f");
+    CHECK(defaultConfig().keyToggleZoom == "alt+f10");
+    CHECK(defaultConfig().keyMinimizeWindow == "alt+f9");
+    CHECK(defaultConfig().keyHideWindow.empty());
+    CHECK(defaultConfig().keyQuitApp == "ctrl+shift+q");
 #endif
     CHECK(defaultConfig().themeName == "catppuccin-mocha");
     CHECK(findConfigKey("font.size")->defaultValueText() == "14");
@@ -383,7 +391,7 @@ void testCompleteness() {
     CHECK(settingsKeys(SettingsTab::Window).size() == 12);
     CHECK(settingsKeys(SettingsTab::Terminal).size() == 5);
     CHECK(settingsKeys(SettingsTab::Behavior).size() == 3);
-    CHECK(settingsKeys(SettingsTab::Shortcuts).size() == 25);
+    CHECK(settingsKeys(SettingsTab::Shortcuts).size() == 29);
 }
 
 // The marker-rail switch rides the standard table: one Bool row, Terminal-tab
@@ -590,7 +598,9 @@ void testPanelMetadata() {
         "keys.focus_pane_left", "keys.focus_pane_right",
         "keys.focus_pane_up", "keys.focus_pane_down",
         "keys.resize_pane_left", "keys.resize_pane_right",
-        "keys.resize_pane_up", "keys.resize_pane_down"};
+        "keys.resize_pane_up", "keys.resize_pane_down",
+        "keys.toggle_zoom", "keys.minimize_window", "keys.hide_window",
+        "keys.quit_app"};
     CHECK(names(SettingsTab::Shortcuts) == shortcuts);
 
     struct Range {

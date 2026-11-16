@@ -98,6 +98,51 @@ PointerMove moveTo(float x, float y, int cellX = 0, int cellY = 0) {
     return in;
 }
 
+void testWindowBindings() {
+    InputBindings bindings;
+    bindings.toggleZoom =
+        HotkeySpec{"super+ctrl+m", SDLK_M, kModSuper | kModCtrl};
+    bindings.minimizeWindow = HotkeySpec{"super+m", SDLK_M, kModSuper};
+    bindings.hideWindow = HotkeySpec{"super+h", SDLK_H, kModSuper};
+    bindings.quitApp = HotkeySpec{"super+q", SDLK_Q, kModSuper};
+    InputRouter router;
+
+    auto press = [&](SDL_Keycode key, SDL_Keymod mods, bool repeat = false) {
+        KeyInput in;
+        in.key = key;
+        in.mods = mods;
+        in.repeat = repeat;
+        return router.keyDown(in, bindings, true);
+    };
+
+    InputActions actions = press(SDLK_M, SDL_KMOD_GUI | SDL_KMOD_CTRL);
+    CHECK(has(actions, InputActionType::ToggleWindowZoom));
+    CHECK(has(actions, InputActionType::Consume));
+    CHECK(!has(actions, InputActionType::ForwardKey));
+
+    // Auto-repeat is swallowed but must not zoom again.
+    actions = press(SDLK_M, SDL_KMOD_GUI | SDL_KMOD_CTRL, true);
+    CHECK(!has(actions, InputActionType::ToggleWindowZoom));
+    CHECK(has(actions, InputActionType::Consume));
+
+    // Minimize and hide are separate bindings with the same hide action.
+    actions = press(SDLK_M, SDL_KMOD_GUI);
+    CHECK(has(actions, InputActionType::HideWindow));
+    actions = press(SDLK_H, SDL_KMOD_GUI);
+    CHECK(has(actions, InputActionType::HideWindow));
+
+    actions = press(SDLK_Q, SDL_KMOD_GUI);
+    CHECK(has(actions, InputActionType::QuitApp));
+    CHECK(has(actions, InputActionType::Consume));
+    CHECK(!has(actions, InputActionType::ForwardKey));
+
+    // An empty binding (Linux hide_window default) must not match anything.
+    bindings.hideWindow = HotkeySpec{};
+    actions = press(SDLK_H, SDL_KMOD_GUI);
+    CHECK(!has(actions, InputActionType::HideWindow));
+    CHECK(has(actions, InputActionType::ForwardKey));
+}
+
 void testKeyRepeatAndFallthrough() {
     InputBindings bindings;
     bindings.newTab = HotkeySpec{"super+t", SDLK_T, kModSuper};
@@ -1475,6 +1520,7 @@ void testRailWheelScrollsLadder() {
 
 int main() {
     testKeyRepeatAndFallthrough();
+    testWindowBindings();
     testPaneBindings();
     testTextInputSuppression();
     testMenuOwnershipAndSwallow();

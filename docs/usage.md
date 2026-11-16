@@ -63,6 +63,10 @@ tab 栏点击、点击窗格、拖动窗格分隔线）是固定的。
 | `Cmd+,` / `Ctrl+,` | 打开设置面板（`settings`） |
 | 点击 tab / `×` / `+` | 切换、关闭、新建 tab（条带在终端网格上方） |
 | 双击 tab 栏（标签或空白处） | 铺满当前显示器的可用区域，再双击恢复；不是 macOS 全屏 |
+| `Cmd+Ctrl+M` / `Alt+F10` | 最大化 / 还原窗口（`toggle_zoom`），等同双击 tab 栏 |
+| `Cmd+M` / `Alt+F9` | 最小化窗口（`minimize_window`）：收起弹窗，全局热键再召出 |
+| `Cmd+H` | 隐藏窗口（`hide_window`，macOS 惯例；Linux 默认不绑定） |
+| `Cmd+Q` / `Ctrl+Shift+Q` | 退出常驻进程（`quit_app`），关闭所有 shell |
 | tab 条上滚动滚轮 | 条带放不下时横向滚动 |
 | `Cmd+T` / `Ctrl+Shift+T` | 新建 tab（`new_tab`） |
 | `Cmd+W` / `Ctrl+Shift+W` | 关闭聚焦窗格；最后一个窗格时关闭 tab（`close_tab`） |
@@ -150,6 +154,12 @@ Dock/任务栏之外，类似 macOS 绿色按钮或标题栏双击缩放——�
 位置和大小。这不是 macOS 全屏，窗口仍是普通窗口，可以继续拖动，失去焦点时的
 隐藏规则也不变。标签上的关闭叉和右侧的加号/齿轮不参与双击缩放；Wayland 下
 合成器可能忽略窗口位置，只保证尺寸铺满当前显示器。
+
+键盘等价物：`toggle_zoom`（macOS 默认 `Cmd+Ctrl+M`，Linux `Alt+F10`）与双击
+等价；`minimize_window`（`Cmd+M` / `Alt+F9`）和 `hide_window`（`Cmd+H`，
+Linux 默认不绑定）都会收起弹窗，因为 popterm 没有 Dock 图标，再用全局热键
+召出；`quit_app`（`Cmd+Q` / `Ctrl+Shift+Q`）退出常驻进程并关闭所有 shell。
+这些绑定都能在设置面板的“窗口”分组里改或清空。
 
 平台差异（Wayland 落点、隐藏 tab 条、macOS 缩放带）见
 [limitations.md](limitations.md)。

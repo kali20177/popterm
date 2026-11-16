@@ -78,6 +78,7 @@ IPC 的 reload 命令会让常驻实例重新读取文件；没有文件监听�
 | `[keys] hotkey` | 组合键 | 全局显隐热键（默认 `super+grave`） |
 | `[keys] scroll_up`、`scroll_down`、`page_up`、`page_down`、`scroll_top`、`scroll_bottom`、`copy`、`paste`、`search`、`settings`、`new_tab`、`close_tab`、`next_tab`、`prev_tab` | 组合键或 `""` | 终端快捷键（空即关闭） |
 | `[keys] split_vertical`、`split_horizontal`、`focus_pane_left`、`focus_pane_right`、`focus_pane_up`、`focus_pane_down`、`resize_pane_left`、`resize_pane_right`、`resize_pane_up`、`resize_pane_down` | 组合键或 `""` | 窗格分屏、焦点和大小（默认跟 Windows Terminal；`split_vertical` = 新窗格在右，`split_horizontal` = 新窗格在下；空即关闭） |
+| `[keys] toggle_zoom`、`minimize_window`、`hide_window`、`quit_app` | 组合键或 `""` | 窗口管理：最大化/还原、最小化、隐藏、退出（macOS 默认 `super+ctrl+m`、`super+m`、`super+h`、`super+q`；Linux 默认 `alt+f10`、`alt+f9`、空、`ctrl+shift+q`；最小化和隐藏都收起弹窗，全局热键再次召出） |
 | `[tabs] show` | `true` / `false` | 显示 tab 条（右端就是设置齿轮） |
 | `[tabs] height` | 0..200 | 条带高度，单位 pt；0 表示按字体行高 |
 | `[rail] show` | `true` / `false` | 滚动条旁的命令标记条，配合 OSC 133 shell 集成；固定行距的阶梯，失败命令标红 |

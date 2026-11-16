@@ -49,6 +49,13 @@ struct InputBindings {
     HotkeySpec closeTab;
     HotkeySpec nextTab;
     HotkeySpec prevTab;
+    // Window management. Minimize and hide both hide the popup: an accessory
+    // window has no Dock icon to restore it from, so the global hotkey summons
+    // it instead.
+    HotkeySpec toggleZoom;
+    HotkeySpec minimizeWindow;
+    HotkeySpec hideWindow;
+    HotkeySpec quitApp;
     // Pane split/focus/resize. The resize bindings are the only ones that
     // fire on auto-repeat (holding the arrow resizes continuously).
     HotkeySpec splitVertical;
@@ -164,6 +171,8 @@ enum class InputActionType {
     NewTab,
     OpenSettings,
     ToggleWindowZoom,  // double-click on the tab strip: fill/restore the screen
+    HideWindow,        // minimize/hide binding: hide the popup
+    QuitApp,           // quit binding: stop the resident process
     OpenSearch,
     SearchNext,       // Enter while the search field owns the keyboard
     SearchPrev,       // Shift+Enter

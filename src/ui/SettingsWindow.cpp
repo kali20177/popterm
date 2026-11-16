@@ -168,6 +168,8 @@ const char* groupLabel(SettingsGroup group, bool chinese) {
             return chinese ? "标签页" : "Tabs";
         case SettingsGroup::Panes:
             return chinese ? "窗格" : "Panes";
+        case SettingsGroup::Window:
+            return chinese ? "窗口" : "Window";
     }
     std::unreachable();
 }

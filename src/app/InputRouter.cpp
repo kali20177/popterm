@@ -839,6 +839,18 @@ InputActions InputRouter::keyDown(const KeyInput& in,
     if (tryBinding(bindings.prevTab, InputActionType::PrevTab)) {
         return actions;
     }
+    // Window management. These are ordinary edge-triggered actions: holding
+    // the chord does not zoom/hide/quit repeatedly.
+    if (tryBinding(bindings.toggleZoom, InputActionType::ToggleWindowZoom)) {
+        return actions;
+    }
+    if (tryBinding(bindings.minimizeWindow, InputActionType::HideWindow)) {
+        return actions;
+    }
+    if (tryBinding(bindings.hideWindow, InputActionType::HideWindow)) {
+        return actions;
+    }
+    if (tryBinding(bindings.quitApp, InputActionType::QuitApp)) return actions;
     // Pane actions. Split/focus fire once per press; resize repeats so holding
     // the arrow keeps moving the divider. A repeat is still consumed, so the
     // chord never leaks bytes to the shell.
