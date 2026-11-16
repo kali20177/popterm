@@ -560,6 +560,82 @@ void testDeferredTabClickFiresOnRelease() {
     }
 }
 
+// Double-click on the strip's title-bar area zooms the window: the first
+// click still selects a tab, the second reports the zoom instead of selecting
+// twice, and the strip controls keep their own actions.
+void testTabBarDoubleClickZooms() {
+    const TabBarOverlay bar = makeBar(900);
+    PointerScene scene = makeScene(bar);
+    scene.windowMovable = true;
+    const TabBarItem& second = bar.items[1];
+    const float px = static_cast<float>(second.rect.x + 2);
+    const float py = static_cast<float>(second.rect.y + 2);
+
+    // First click: the deferred activation fires on release.
+    InputRouter router;
+    PointerButtonInput down = pressAt(px, py);
+    down.clicks = 1;
+    InputActions actions = router.pointerDown(down, scene);
+    CHECK(!has(actions, InputActionType::ActivateTab));
+    actions = router.pointerUp(releaseAt(px, py), scene);
+    CHECK(has(actions, InputActionType::ActivateTab));
+    CHECK(!has(actions, InputActionType::ToggleWindowZoom));
+
+    // Second click: zoom, and no second activation.
+    down = pressAt(px, py);
+    down.clicks = 2;
+    actions = router.pointerDown(down, scene);
+    CHECK(!has(actions, InputActionType::ToggleWindowZoom));  // held to up
+    actions = router.pointerUp(releaseAt(px, py), scene);
+    CHECK(has(actions, InputActionType::ToggleWindowZoom));
+    CHECK(!has(actions, InputActionType::ActivateTab));
+
+    // Triple-click: the second click already zoomed; the third must not
+    // zoom back. It falls back to the normal tab action.
+    down = pressAt(px, py);
+    down.clicks = 3;
+    actions = router.pointerDown(down, scene);
+    actions = router.pointerUp(releaseAt(px, py), scene);
+    CHECK(!has(actions, InputActionType::ToggleWindowZoom));
+    CHECK(has(actions, InputActionType::ActivateTab));
+
+    // The empty part of the strip zooms too.
+    const TabBarOverlay oneTab = makeBar(900, 0, 0, 1);
+    PointerScene emptyScene = makeScene(oneTab);
+    emptyScene.windowMovable = true;
+    InputRouter emptyRouter;
+    PointerButtonInput empty = pressAt(600.0f, 5.0f);
+    empty.clicks = 2;
+    actions = emptyRouter.pointerDown(empty, emptyScene);
+    actions = emptyRouter.pointerUp(releaseAt(600.0f, 5.0f), emptyScene);
+    CHECK(has(actions, InputActionType::ToggleWindowZoom));
+
+    // The close cross and plus stay controls: a double-click there never
+    // turns into a window zoom.
+    const TabBarItem& active = bar.items[0];
+    CHECK(active.closeRect.w > 0);
+    InputRouter closeRouter;
+    PointerButtonInput close =
+        pressAt(static_cast<float>(active.closeRect.x + 2),
+                static_cast<float>(active.closeRect.y + 2));
+    close.clicks = 2;
+    actions = closeRouter.pointerDown(close, scene);
+    actions = closeRouter.pointerUp(releaseAt(close.x, close.y), scene);
+    CHECK(!has(actions, InputActionType::ToggleWindowZoom));
+
+    if (bar.plusRect.w > 0) {
+        InputRouter plusRouter;
+        PointerButtonInput plus =
+            pressAt(static_cast<float>(bar.plusRect.x + 2),
+                    static_cast<float>(bar.plusRect.y + 2));
+        plus.clicks = 2;
+        actions = plusRouter.pointerDown(plus, scene);
+        actions = plusRouter.pointerUp(releaseAt(plus.x, plus.y), scene);
+        CHECK(!has(actions, InputActionType::ToggleWindowZoom));
+        CHECK(has(actions, InputActionType::NewTab));
+    }
+}
+
 // The move candidacy is gated on the platform, the animation and external
 // cancellation.
 void testWindowMoveGate() {
@@ -1408,6 +1484,7 @@ int main() {
     testTabCrossRules();
     testWindowMoveThreshold();
     testDeferredTabClickFiresOnRelease();
+    testTabBarDoubleClickZooms();
     testWindowMoveGate();
     testHoverTransitions();
     testDoubleClickCounting();

@@ -128,6 +128,16 @@ bool InputRouter::tabBarDown(const PointerButtonInput& in,
     if (in.button != kMouseLeft) return true;
 
     const TabBarHitResult hit = hitTestTabBar(bar, in.x, in.y);
+    // Double-click on the strip's title-bar area (the empty row or a tab
+    // body, not its close cross and not the plus/gear controls) is the
+    // standard window-zoom gesture. The first click still selects the tab;
+    // the second one zooms instead of selecting again. Only click 2 counts:
+    // a triple-click must not zoom and immediately unzoom.
+    if (in.clicks == 2 &&
+        (hit.kind == TabBarHit::Tab || hit.kind == TabBarHit::None)) {
+        push(actions, InputActionType::ToggleWindowZoom);
+        return true;
+    }
     switch (hit.kind) {
         case TabBarHit::Gear:
             push(actions, InputActionType::OpenSettings);

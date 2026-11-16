@@ -291,6 +291,47 @@ void testUserRectAndMoveTo(SDL_Window* window, const Capabilities& caps) {
     }
 }
 
+// Double-click zoom fills the usable screen area and a second toggle restores
+// the pre-zoom frame; the dummy driver still records window geometry.
+void testToggleZoomFillsScreenAndRestores(SDL_Window* window,
+                                          const Capabilities& caps) {
+    Harness h(window, caps);
+    CHECK(h.init());
+    h.showAndSettle();
+    CHECK(h.wc.isVisible());
+    CHECK(!h.wc.zoomed());
+
+    CHECK(h.wc.toggleZoom());
+    CHECK(h.wc.zoomed());
+    CHECK(h.wc.rect() == kScreen);
+    CHECK(h.wc.isVisible());
+    if (h.caps.size) {
+        int w = 0;
+        int hgt = 0;
+        CHECK(SDL_GetWindowSize(window, &w, &hgt));
+        CHECK(w == kScreen.w);
+        CHECK(hgt == kScreen.h);
+    }
+    if (h.caps.position) {
+        int x = 0;
+        int y = 0;
+        CHECK(SDL_GetWindowPosition(window, &x, &y));
+        CHECK(x == 0);
+        CHECK(y == 0);
+    }
+
+    CHECK(!h.wc.toggleZoom());
+    CHECK(!h.wc.zoomed());
+    CHECK(h.wc.rect() == kTarget);
+    if (h.caps.size) {
+        int w = 0;
+        int hgt = 0;
+        CHECK(SDL_GetWindowSize(window, &w, &hgt));
+        CHECK(w == kTarget.w);
+        CHECK(hgt == kTarget.h);
+    }
+}
+
 // The resize floor is recorded as SDL's window minimum and grows a window that
 // is already below it. Enforcing later user resizes is the platform's job; the
 // dummy driver may or may not clamp them, so this test only checks the record.
@@ -503,6 +544,7 @@ int main() {
     testToggleReportsWhetherItHides(window, caps);
     testContentSizeWhileVisibleResizes(window, caps);
     testUserRectAndMoveTo(window, caps);
+    testToggleZoomFillsScreenAndRestores(window, caps);
     testMinimumContentSize(window, caps);
     testRequestShowDefersUntilContentReady(window, caps);
     testFocusLossReportsHideDueOnce(window, caps);

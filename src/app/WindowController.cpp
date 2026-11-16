@@ -208,6 +208,22 @@ void WindowController::moveTo(int x, int y) {
     apply(pc_.setUserOrigin(x, y, SDL_GetTicks()));
 }
 
+bool WindowController::toggleZoom() {
+    if (!window_) return false;
+    syncScreenBounds();
+    if (pc_.zoomed()) {
+        apply(pc_.clearZoom(SDL_GetTicks()));
+        return false;
+    }
+    // Fill the display the window lives on, not the pointer's: a popup on a
+    // second monitor must zoom there. Falls back to the active screen when
+    // the display containing the window cannot be resolved.
+    Rect screen = userRectScreen_ ? userRectScreen_(pc_.rect()) : Rect{};
+    if (screen.w <= 0 || screen.h <= 0) screen = resolveScreen(screenBounds_);
+    apply(pc_.setZoomRect(screen, SDL_GetTicks()));
+    return true;
+}
+
 int WindowController::contentWidth() const { return pc_.contentWidth(); }
 
 int WindowController::contentHeight() const { return pc_.contentHeight(); }

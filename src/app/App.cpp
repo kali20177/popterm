@@ -459,6 +459,9 @@ struct App::Impl {
     // SDL position calls and the anchor taken at that moment.
     void beginWindowMove();
     void cancelWindowMove();
+    // Tab-bar double-click: fill the usable screen area, or restore the
+    // pre-zoom frame. Not fullscreen; see WindowController::toggleZoom().
+    void toggleWindowZoom();
     void setupTray();
     void updateLogicalPresentation(int windowW, int windowH);
     void syncLogicalPresentation();
@@ -2814,6 +2817,7 @@ void App::Impl::handleMouseButton(const SDL_Event& event) {
     }
     in.button = button;
     in.down = event.button.down;
+    in.clicks = event.button.clicks;
     const uint16_t mods = static_cast<uint16_t>(SDL_GetModState());
     in.mods = mods;
     in.shift = (mods & SDL_KMOD_SHIFT) != 0;
@@ -3150,6 +3154,9 @@ void App::Impl::runActions(const InputActions& actions) {
                 break;
             case InputActionType::NewTab:
                 addTab();
+                break;
+            case InputActionType::ToggleWindowZoom:
+                toggleWindowZoom();
                 break;
             case InputActionType::SplitVertical:
                 splitFocusedPane(SplitAxis::Columns);
@@ -3928,6 +3935,33 @@ void App::Impl::cancelWindowMove() {
     // The router keeps the press until release; focus loss, a hide or settings
     // opening must not leave an armed tab click behind for the next event.
     input_.clearTabBarPress();
+}
+
+void App::Impl::toggleWindowZoom() {
+    if (!window_) return;
+    const bool zoomed = wc_.toggleZoom();
+    // Apply the new size to the grid in the same turn: waiting for the queued
+    // SDL resize event would draw one frame with the old layout scaled to the
+    // new window. On platforms where the size change lands later, the resize
+    // event still runs the same path.
+    int w = 0;
+    int h = 0;
+    if (SDL_GetWindowSize(window_, &w, &h) && w > 0 && h > 0) {
+        updateLogicalPresentation(w, h);
+        computeGrid(w, h);
+        resizePanes();
+    }
+    // The frame and every pane rect moved under the pointer; the same stale
+    // state a user resize clears must not survive.
+    clearSelection();
+    closeContextMenu();
+    clearTabBarHover();
+    clearHoverLink();
+    resetClickState();
+    input_.clearTabBarPress();
+    inputAreaX_ = inputAreaY_ = inputAreaW_ = inputAreaH_ = -1;
+    dirty_ = true;
+    logInfo("window zoom %s", zoomed ? "on" : "off");
 }
 
 void App::Impl::showWindow() {

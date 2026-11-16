@@ -506,10 +506,91 @@ void testResetClearsUserRect() {
     CHECK(pc.rect() == (Rect{710, -308, 500, 300}));
 }
 
+// Double-click zoom: the target is the usable screen area, not fullscreen.
+// A second double-click restores the frame from before the zoom; that frame
+// becomes a pin so a later hide/show returns to it.
+void testZoomFillsScreenAndRestores() {
+    PresentationController pc = fresh();
+    pc.requestShow(0, true);
+    pc.tick(100, true);
+    CHECK(pc.isVisible());
+
+    PresentationFrame f = pc.setZoomRect(kScreen, 200);
+    CHECK(f.apply);
+    CHECK(f.rect == kScreen);
+    CHECK(pc.zoomed());
+    // Zoom is geometry, not a content change.
+    CHECK(pc.contentWidth() == 960);
+    CHECK(pc.contentHeight() == 480);
+
+    f = pc.clearZoom(300);
+    CHECK(f.apply);
+    CHECK(!pc.zoomed());
+    CHECK(f.rect == kTarget);
+    CHECK(pc.hasUserRect());
+}
+
+void testZoomSurvivesHideShow() {
+    PresentationController pc = fresh();
+    pc.requestShow(0, true);
+    pc.tick(100, true);
+    pc.setZoomRect(kScreen, 200);
+
+    pc.hide(300);
+    PresentationFrame f = pc.tick(400, true);
+    CHECK(f.becameHidden);
+    CHECK(f.rect.w == kScreen.w);
+    CHECK(f.rect.h == kScreen.h);
+    CHECK(f.rect.y < 0);  // drop-down hide slides above the screen
+
+    pc.requestShow(1000, true);
+    f = pc.tick(1100, true);
+    CHECK(f.becameVisible);
+    CHECK(f.rect == kScreen);
+    CHECK(pc.zoomed());
+
+    f = pc.clearZoom(1200);
+    CHECK(f.rect == kTarget);
+}
+
+// Moving a zoomed window keeps the full-screen size; the restore frame is
+// the user rect from before the zoom.
+void testMoveWhileZoomedKeepsZoomFrame() {
+    PresentationController pc = fresh();
+    pc.requestShow(0, true);
+    pc.tick(100, true);
+    pc.setUserRect(Rect{100, 200, 500, 300}, 200);
+    pc.setZoomRect(kScreen, 300);
+
+    PresentationFrame f = pc.setUserOrigin(50, 60, 320);
+    CHECK(pc.zoomed());
+    CHECK(f.rect == (Rect{50, 60, kScreen.w, kScreen.h}));
+
+    f = pc.clearZoom(400);
+    CHECK(!pc.zoomed());
+    CHECK(f.rect == (Rect{100, 200, 500, 300}));
+}
+
+// An explicit resize (edge drag) leaves zoom mode and becomes the new user
+// rect; clearZoom() then has nothing to restore.
+void testResizeLeavesZoomMode() {
+    PresentationController pc = fresh();
+    pc.requestShow(0, true);
+    pc.tick(100, true);
+    pc.setZoomRect(kScreen, 200);
+
+    PresentationFrame f = pc.setUserRect(Rect{10, 20, 800, 600}, 300);
+    CHECK(!pc.zoomed());
+    CHECK(f.rect == (Rect{10, 20, 800, 600}));
+
+    f = pc.clearZoom(400);
+    CHECK(!pc.zoomed());
+    CHECK(f.rect == (Rect{10, 20, 800, 600}));
+}
+
 void testDisabledAnimationSettlesImmediately() {
     WindowSpec spec = makeSpec();
     spec.animation.enabled = false;
-
     PresentationController pc = fresh(spec);
     PresentationFrame f = pc.requestShow(1000, true);
     CHECK(f.mapped);
@@ -1270,6 +1351,10 @@ int main() {
     testUserRectClampsSizeNotOrigin();
     testUserRectWhileHidden();
     testResetClearsUserRect();
+    testZoomFillsScreenAndRestores();
+    testZoomSurvivesHideShow();
+    testMoveWhileZoomedKeepsZoomFrame();
+    testResizeLeavesZoomMode();
     testDisabledAnimationSettlesImmediately();
     testZeroDurationSettlesImmediately();
     testFadeStyleKeepsTargetRect();

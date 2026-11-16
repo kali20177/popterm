@@ -9,6 +9,8 @@ void PresentationController::reset(const WindowSpec& spec) {
     spec_ = spec;
     hasUserRect_ = false;
     userRect_ = Rect{};
+    zoomed_ = false;
+    zoomRect_ = Rect{};
     pinnedScreen_ = Rect{};
     state_ = Visibility::Hidden;
     transition_ = Transition{};
@@ -22,6 +24,8 @@ void PresentationController::reset(const WindowSpec& spec) {
 void PresentationController::shutdown() {
     hasUserRect_ = false;
     userRect_ = Rect{};
+    zoomed_ = false;
+    zoomRect_ = Rect{};
     pinnedScreen_ = Rect{};
     state_ = Visibility::Hidden;
     transition_ = Transition{};
@@ -93,7 +97,10 @@ PresentationFrame PresentationController::setContentSize(int w, int h,
         userRect_.w = contentW_;
         userRect_.h = contentH_;
     }
+    return applyTarget(nowMs);
+}
 
+PresentationFrame PresentationController::applyTarget(uint64_t nowMs) {
     switch (state_) {
         case Visibility::Visible:
             // Resize with no animation: the content changed, the frame must not
@@ -118,6 +125,9 @@ PresentationFrame PresentationController::setContentSize(int w, int h,
 
 PresentationFrame PresentationController::setUserRect(const Rect& rect,
                                                       uint64_t nowMs) {
+    // An explicit resize ends zoom mode: the new rect is the user's frame,
+    // and the next double-click zooms from here.
+    zoomed_ = false;
     hasUserRect_ = true;
     userRect_ = rect;
     // setContentSize updates the pinned size and runs the state switch without
@@ -127,6 +137,13 @@ PresentationFrame PresentationController::setUserRect(const Rect& rect,
 
 PresentationFrame PresentationController::setUserOrigin(int x, int y,
                                                         uint64_t nowMs) {
+    if (zoomed_) {
+        // Dragging a zoomed window moves the full-screen frame; the restore
+        // rect stays where the window was before the zoom.
+        zoomRect_.x = x;
+        zoomRect_.y = y;
+        return applyTarget(nowMs);
+    }
     if (!hasUserRect_) {
         hasUserRect_ = true;
         userRect_ = Rect{x, y, contentW_, contentH_};
@@ -134,6 +151,31 @@ PresentationFrame PresentationController::setUserOrigin(int x, int y,
         userRect_.x = x;
         userRect_.y = y;
     }
+    return setContentSize(contentW_, contentH_, nowMs);
+}
+
+PresentationFrame PresentationController::setZoomRect(const Rect& rect,
+                                                      uint64_t nowMs) {
+    if (rect.w <= 0 || rect.h <= 0) return frame(false);
+    if (!zoomed_) {
+        // The current frame is where a second double-click returns. If the
+        // window was following its placement (no pin yet), keep that frame as
+        // the restore pin so the round trip is exact.
+        if (!hasUserRect_) {
+            hasUserRect_ = true;
+            userRect_ = current_.rect;
+        }
+        zoomed_ = true;
+    }
+    zoomRect_ = rect;
+    return applyTarget(nowMs);
+}
+
+PresentationFrame PresentationController::clearZoom(uint64_t nowMs) {
+    if (!zoomed_) return frame(false);
+    zoomed_ = false;
+    // Re-run the state switch against the restore pin (or the placement rest
+    // when a settings change dropped it while zoomed).
     return setContentSize(contentW_, contentH_, nowMs);
 }
 
@@ -299,6 +341,7 @@ void PresentationController::focusGained() {
 }
 
 Rect PresentationController::targetRect() const {
+    if (zoomed_) return zoomRect_;
     if (hasUserRect_) {
         // Keep the user's absolute origin (a moved window must not jump to
         // the pointer's display), but never let it grow past the usable area of

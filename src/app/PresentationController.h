@@ -101,6 +101,15 @@ public:
     PresentationFrame setUserOrigin(int x, int y, uint64_t nowMs);
     bool hasUserRect() const { return hasUserRect_; }
 
+    // Zoom (double-click on the tab bar): fill the usable screen area like
+    // the green button on macOS, not fullscreen. The frame from before the
+    // zoom is kept as the restore pin and restored by clearZoom(). Moving a
+    // zoomed window moves the zoom rect; an explicit resize (setUserRect)
+    // leaves zoom mode and becomes the new user rect.
+    PresentationFrame setZoomRect(const Rect& rect, uint64_t nowMs);
+    PresentationFrame clearZoom(uint64_t nowMs);
+    bool zoomed() const { return zoomed_; }
+
     // Immediate show: no-op while Showing/Visible, reverses from the current
     // interpolated frame while Hiding. An explicit show disarms any pending
     // focus-loss auto-hide.
@@ -149,6 +158,9 @@ public:
 
 private:
     Rect targetRect() const;
+    // Re-run the state switch against targetRect(). Shared by every path that
+    // changes the resting rect but not the content size.
+    PresentationFrame applyTarget(uint64_t nowMs);
     // Pull a pinned rect fully back into the usable screen. Called when a show
     // starts, not while dragging: a live drag must follow the pointer even if
     // it leaves the screen.
@@ -173,6 +185,10 @@ private:
     // changes.
     bool hasUserRect_ = false;
     Rect userRect_{};
+    // Title-bar zoom: target the usable screen area. zoomRect_ may have been
+    // moved while zoomed; the user rect above is the restore frame.
+    bool zoomed_ = false;
+    Rect zoomRect_{};
     Visibility state_ = Visibility::Hidden;
     Transition transition_{};
     TransitionEnds current_{};

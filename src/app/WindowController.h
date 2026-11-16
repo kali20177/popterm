@@ -49,6 +49,12 @@ public:
     void setUserRect(const Rect& rect);
     void moveTo(int x, int y);
 
+    // Double-click zoom: fill the usable area of the display the window lives
+    // on, or restore the pre-zoom frame. Returns true when the window is now
+    // zoomed. This is the green-button style zoom, not SDL/macOS fullscreen.
+    bool toggleZoom();
+    bool zoomed() const { return pc_.zoomed(); }
+
     // Returns true when the toggle started hiding the window; App then runs its
     // own hide bookkeeping (hover/press state belongs to the visible UI).
     bool toggle(bool contentReady);

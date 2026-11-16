@@ -100,6 +100,9 @@ struct PointerButtonInput {
     bool shift = false;
     uint16_t mods = 0;  // forwarded to the terminal verbatim
     uint64_t timeMs = 0;
+    // SDL's click count for this press: 1 = single, 2 = double. Used by the
+    // tab strip for the title-bar zoom gesture.
+    int clicks = 1;
 };
 
 struct WheelInput {
@@ -160,6 +163,7 @@ enum class InputActionType {
     CloseTab,            // tabId (0 = active tab)
     NewTab,
     OpenSettings,
+    ToggleWindowZoom,  // double-click on the tab strip: fill/restore the screen
     OpenSearch,
     SearchNext,       // Enter while the search field owns the keyboard
     SearchPrev,       // Shift+Enter
