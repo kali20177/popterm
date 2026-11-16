@@ -583,6 +583,8 @@ Result<void> Pty::spawn(const PtyOptions& options) {
 
     master_ = std::move(master);
     pid_ = *pid;
+    logDebug("pty: shell '{}' started (pid {}, cwd '{}', {}x{})", exePath,
+             *pid, cwdOk ? cwd.c_str() : "(none)", cols, rows);
     return {};
 }
 
@@ -593,6 +595,7 @@ void Pty::terminate() {
 
     const int pid = pid_;
     if (pid <= 0) return;
+    logDebug("pty: terminating pid {}", pid);
     pid_ = -1;
     // Fire-and-forget: SIGHUP now, SIGKILL after a short grace, reaped on the
     // ChildReaper thread. Never blocks the UI thread.
@@ -620,7 +623,7 @@ size_t Pty::writeDirect(std::string_view bytes, int* error) {
 void Pty::noteWriteError(int error) {
     writes_.clear();
     if (!writeBroken_) {
-        logWarn("pty: write failed: %s; dropping queued input",
+        logWarn("pty: write failed: {}; dropping queued input",
                 std::strerror(error));
     }
     // The fd is unusable; skip further syscalls instead of retrying a hard
@@ -632,7 +635,7 @@ void Pty::noteOverflow(size_t dropped) {
     droppedWriteBytes_ += dropped;
     if (overflowLogged_) return;
     overflowLogged_ = true;
-    logWarn("pty: input queue full (%zu bytes pending); dropped %zu newest "
+    logWarn("pty: input queue full ({} bytes pending); dropped {} newest "
             "byte(s)",
             writes_.pending(), dropped);
 }

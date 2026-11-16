@@ -232,7 +232,7 @@ struct SettingsWindow::Impl {
                     // The buffer cannot show the whole value. It is preserved
                     // verbatim unless the row is edited, but say so in the log
                     // because the panel now shows a prefix.
-                    logWarn("settings: %s is longer than %zu bytes and is "
+                    logWarn("settings: {} is longer than {} bytes and is "
                             "shown truncated",
                             configKeyName(key).c_str(), text[i].size() - 1);
                 }
@@ -489,10 +489,10 @@ struct SettingsWindow::Impl {
             merge.FontNo = 0;
             if (io.Fonts->AddFontFromFileTTF(path.c_str(), 16.0f, &merge,
                                              kCjkRanges) != nullptr) {
-                logInfo("settings: merged CJK font %s", path.c_str());
+                logInfo("settings: merged CJK font {}", path.c_str());
                 break;
             }
-            logWarn("settings: could not load CJK font %s", path.c_str());
+            logWarn("settings: could not load CJK font {}", path.c_str());
         }
         return loaded;
     }
@@ -506,7 +506,7 @@ struct SettingsWindow::Impl {
                                         lowerAscii(family.family),
                                         lowerAscii(family.path)});
         }
-        logInfo("settings: %zu font families discovered", fontFiles.size());
+        logInfo("settings: {} font families discovered", fontFiles.size());
     }
 
     // Pinned rows stay visible while filtering; only the scanned families are

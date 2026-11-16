@@ -290,7 +290,7 @@ bool applyThemeName(Config& cfg, const ConfigKey& key, const std::string& name,
     }
     // A typo must not discard the whole file; the base theme applied by the
     // pre-scan (or the default) stays and no unknown slug is stored.
-    logWarn("config: unknown theme '%s'%s", value.c_str(),
+    logWarn("config: unknown theme '{}'{}", value.c_str(),
             themeFromFile ? " (ignored; theme.file is active)"
                           : "; keeping the current theme");
     return true;
@@ -331,7 +331,7 @@ bool applyColorArray(Config& cfg, const ConfigKey& key,
     const std::size_t count =
         std::min<std::size_t>(items.size(), kThemePaletteSize);
     if (items.size() > static_cast<std::size_t>(kThemePaletteSize)) {
-        logWarn("config: theme.palette has %zu entries; using the first %d",
+        logWarn("config: theme.palette has {} entries; using the first {}",
                 items.size(), kThemePaletteSize);
     }
 

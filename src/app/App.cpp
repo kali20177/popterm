@@ -99,14 +99,14 @@ int64_t steadyNs() {
 Config loadConfigOrDefaults(const std::string& path, const char* context) {
     auto loaded = Config::load(path);
     if (!loaded) {
-        logWarn("%s: %s", context, loaded.error().message.c_str());
+        logWarn("{}: {}", context, loaded.error().message.c_str());
         Config fallback;
         fallback.theme = makeDefaultTheme();
         fallback.path = path;
         return fallback;
     }
     if (!loaded->warnings.empty()) {
-        logWarn("%s: %s", context, loaded->warnings.c_str());
+        logWarn("{}: {}", context, loaded->warnings.c_str());
     }
     return std::move(loaded->config);
 }
@@ -578,7 +578,7 @@ int App::Impl::run(std::string_view initialCommand) {
     auto benchStage = [&](const char* name) {
         if (!benchEnabled_) return;
         const int64_t now = steadyNs();
-        logInfo("bench: %-12s %.1f ms", name,
+        logInfo("bench: {:<12} {:.1f} ms", name,
                 static_cast<double>(now - benchStageNs) / 1e6);
         benchStageNs = now;
     };
@@ -610,7 +610,7 @@ int App::Impl::run(std::string_view initialCommand) {
     if (cfg_.prewarm) {
         if (benchEnabled_) {
             // Absolute from App::run() to the moment the shell spawn starts.
-            logInfo("bench: spawn at %.1f ms",
+            logInfo("bench: spawn at {:.1f} ms",
                     static_cast<double>(steadyNs() - runStartNs_) / 1e6);
         }
         std::unique_ptr<TerminalSession> first = newSession(100, 30);
@@ -653,10 +653,13 @@ int App::Impl::run(std::string_view initialCommand) {
     SDL_SetHint(SDL_HINT_MAC_BACKGROUND_APP, "1");
 #endif
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS)) {
-        logError("SDL_Init failed: %s", SDL_GetError());
+        logError("SDL_Init failed: {}", SDL_GetError());
         return 1;
     }
     sdlInitialized_ = true;
+    if (const char* driver = SDL_GetCurrentVideoDriver()) {
+        logInfo("video: driver {}", driver);
+    }
     benchStage("sdl-init");
 
     window_ = SDL_CreateWindow("popterm", cfg_.window.widthPx,
@@ -666,18 +669,18 @@ int App::Impl::run(std::string_view initialCommand) {
                                    SDL_WINDOW_RESIZABLE |
                                    SDL_WINDOW_TRANSPARENT);
     if (!window_) {
-        logError("SDL_CreateWindow failed: %s", SDL_GetError());
+        logError("SDL_CreateWindow failed: {}", SDL_GetError());
         return fail();
     }
     if (!SDL_SetWindowAlwaysOnTop(window_, cfg_.window.alwaysOnTop)) {
-        logWarn("SDL_SetWindowAlwaysOnTop failed: %s", SDL_GetError());
+        logWarn("SDL_SetWindowAlwaysOnTop failed: {}", SDL_GetError());
     }
     checkSdl(SDL_TextInputActive(window_) || SDL_StartTextInput(window_),
              warnedTextInput_, "SDL_StartTextInput");
 
     sdlRenderer_ = SDL_CreateRenderer(window_, nullptr);
     if (!sdlRenderer_) {
-        logError("SDL_CreateRenderer failed: %s", SDL_GetError());
+        logError("SDL_CreateRenderer failed: {}", SDL_GetError());
         return fail();
     }
     checkSdl(SDL_SetRenderVSync(sdlRenderer_, 1), warnedVsync_,
@@ -690,7 +693,7 @@ int App::Impl::run(std::string_view initialCommand) {
         int pixelsH = 0;
         SDL_GetWindowSize(window_, &pointsW, &pointsH);
         SDL_GetWindowSizeInPixels(window_, &pixelsW, &pixelsH);
-        logInfo("display: raster density %.2fx (%dx%d points, %dx%d pixels)",
+        logInfo("display: raster density {:.2f}x ({}x{} points, {}x{} pixels)",
                 static_cast<double>(pixelDensity_), pointsW, pointsH, pixelsW,
                 pixelsH);
     }
@@ -698,8 +701,11 @@ int App::Impl::run(std::string_view initialCommand) {
 
     if (auto init = renderer_.init(sdlRenderer_, displayFont(), cfg_.theme);
         !init) {
-        logError("renderer init failed: %s", init.error().message.c_str());
+        logError("renderer init failed: {}", init.error().message.c_str());
         return fail();
+    }
+    if (const char* name = SDL_GetRendererName(sdlRenderer_)) {
+        logInfo("renderer: {}", name);
     }
     rendererReady_ = true;
     benchStage("font+atlas");
@@ -710,13 +716,13 @@ int App::Impl::run(std::string_view initialCommand) {
     {
         const WindowSize min = minimumWindowSize();
         WindowController::enforceMinimumContentSize(window_, min.w, min.h);
-        logInfo("window: resize minimum %dx%d points", min.w, min.h);
+        logInfo("window: resize minimum {}x{} points", min.w, min.h);
     }
 
     int windowW = cfg_.window.widthPx;
     int windowH = cfg_.window.heightPx;
     if (!SDL_GetWindowSize(window_, &windowW, &windowH)) {
-        logWarn("SDL_GetWindowSize failed: %s", SDL_GetError());
+        logWarn("SDL_GetWindowSize failed: {}", SDL_GetError());
     }
     computeGrid(windowW, windowH);
 
@@ -736,7 +742,7 @@ int App::Impl::run(std::string_view initialCommand) {
 
     auto started = io_.start();
     if (!started) {
-        logError("io thread failed to start: %s",
+        logError("io thread failed to start: {}",
                  started.error().message.c_str());
         return fail();
     }
@@ -748,9 +754,9 @@ int App::Impl::run(std::string_view initialCommand) {
         return fail();
     }
     const PlatformCapabilities caps = platform_->capabilities();
-    logInfo("platform: hotkey=%d screenBounds=%d activateApp=%d pollEvents=%d "
-            "windowChrome=%d audibleBell=%d tray=%d nativePlacement=%d "
-            "layerShell=%d globalShortcutsPortal=%d xdgActivation=%d",
+    logInfo("platform: hotkey={} screenBounds={} activateApp={} pollEvents={} "
+            "windowChrome={} audibleBell={} tray={} nativePlacement={} "
+            "layerShell={} globalShortcutsPortal={} xdgActivation={}",
             caps.hotkey, caps.screenBounds, caps.activateApp, caps.pollEvents,
             caps.windowChrome, caps.audibleBell, caps.tray,
             caps.nativePlacement, caps.layerShell, caps.globalShortcutsPortal,
@@ -777,7 +783,7 @@ int App::Impl::run(std::string_view initialCommand) {
 
     std::string err;
     if (!single_.listen(SingleInstance::defaultPath(), &err)) {
-        logWarn("single-instance channel unavailable (%s); "
+        logWarn("single-instance channel unavailable ({}); "
                 "`popterm --toggle` will not reach this instance",
                 err.c_str());
     }
@@ -785,6 +791,7 @@ int App::Impl::run(std::string_view initialCommand) {
     trayPending_ = caps.tray;
 
     wc_.onShown = [this]() {
+        logDebug("window: shown");
         if (TerminalSession* tab = activeSession()) {
             tab->engine().markAllDirty();
         }
@@ -793,6 +800,7 @@ int App::Impl::run(std::string_view initialCommand) {
         if (platform_) platform_->activateApp();
     };
     wc_.onHidden = [this]() {
+        logDebug("window: hidden");
         // The controller already dropped any queued show when the hide began;
         // this clears UI state that belonged to the visible window. Run the
         // same bookkeeping as the hide start again: an event that arrived
@@ -847,7 +855,7 @@ int App::Impl::run(std::string_view initialCommand) {
                     session->markGotOutput();
                     if (benchEnabled_ && !promptLogged_) {
                         promptLogged_ = true;
-                        logInfo("bench: shell prompt %.1f ms after start",
+                        logInfo("bench: shell prompt {:.1f} ms after start",
                                 static_cast<double>(steadyNs() - runStartNs_) /
                                     1e6);
                     }
@@ -878,10 +886,10 @@ int App::Impl::run(std::string_view initialCommand) {
                 // "ended" instead of fabricating a status.
                 const int exitCode = session->pty().tryReap();
                 if (exitCode >= 0) {
-                    logInfo("pty session %d ended (status %d)", channel->id(),
+                    logInfo("pty session {} ended (status {})", channel->id(),
                             exitCode);
                 } else {
-                    logInfo("pty session %d ended", channel->id());
+                    logInfo("pty session {} ended", channel->id());
                 }
                 const bool lastPane = tab.sessions.size() <= 1;
                 const bool lastTab = tabs_.size() == 1;
@@ -1002,14 +1010,14 @@ int App::Impl::run(std::string_view initialCommand) {
             const int64_t trayStart = benchEnabled_ ? steadyNs() : 0;
             setupTray();
             if (benchEnabled_ && trayStart != 0) {
-                logInfo("bench: tray setup %.1f ms",
+                logInfo("bench: tray setup {:.1f} ms",
                         static_cast<double>(steadyNs() - trayStart) / 1e6);
             }
         }
 
         if (benchEnabled_ && showRequestNs_ != 0 &&
             wc_.visibility() == Visibility::Visible) {
-            logInfo("bench: show -> fully visible %.1f ms",
+            logInfo("bench: show -> fully visible {:.1f} ms",
                     static_cast<double>(steadyNs() - showRequestNs_) / 1e6);
             showRequestNs_ = 0;
         }
@@ -1027,6 +1035,7 @@ void App::Impl::cleanup() {
     // it returns here instead of relying on each stage being idempotent.
     if (cleaned_) return;
     cleaned_ = true;
+    logDebug("cleanup: {} tab(s)", tabs_.size());
 
     // Break the tray callbacks first: a menu action that fires while the rest
     // of the App is being torn down must be a no-op. The tray object itself is
@@ -1098,7 +1107,7 @@ void App::Impl::cleanup() {
 void App::Impl::checkSdl(bool ok, bool& warned, const char* what) {
     if (ok || warned) return;
     warned = true;
-    logWarn("%s failed: %s", what, SDL_GetError());
+    logWarn("{} failed: {}", what, SDL_GetError());
 }
 
 // ---------------------------------------------------------------------------
@@ -1183,9 +1192,13 @@ std::unique_ptr<TerminalSession> App::Impl::newSession(int cols, int rows) {
     options.cursorShape = cfg_.cursorShape;
     options.cursorBlink = cfg_.cursorBlink;
 
+    logDebug("session {}: spawning shell '{}' at {}x{}", id,
+             options.pty.shell.empty() ? "$SHELL" : options.pty.shell.c_str(),
+             cols, rows);
+
     auto created = TerminalSession::create(id, number, options, io_);
     if (!created) {
-        logError("terminal session %d create failed: %s", id,
+        logError("terminal session {} create failed: {}", id,
                  created.error().message.c_str());
         return nullptr;
     }
@@ -1240,7 +1253,7 @@ void App::Impl::addTab() {
     }
     revealTabInBar(tabs_[active_]->id);
     dirty_ = true;
-    logInfo("tab %d created (shell %d)", tabs_[active_]->id,
+    logInfo("tab {} created (shell {})", tabs_[active_]->id,
             tabs_[active_]->focusedSession()->number());
 }
 
@@ -1278,7 +1291,7 @@ void App::Impl::closeTab(size_t index) {
     resetPaneUiState();
     clearTabBarHover();
     dirty_ = true;
-    logInfo("tab %d closed (%zu remaining)", id, tabs_.size());
+    logInfo("tab {} closed ({} remaining)", id, tabs_.size());
 
     if (tabs_.empty()) {
         // No shell left to show: hideWindow() also drops a queued prompt-wait
@@ -1350,7 +1363,7 @@ void App::Impl::closePane(size_t tabIndex, int paneId) {
     refreshPaneLayouts();
     resizePanes();
     dirty_ = true;
-    logInfo("pane %d closed (%zu pane%s in tab %d)", paneId,
+    logInfo("pane {} closed ({} pane{} in tab {})", paneId,
             tab.sessions.size(), tab.sessions.size() == 1 ? "" : "s",
             tab.id);
 }
@@ -1364,7 +1377,7 @@ void App::Impl::splitFocusedPane(SplitAxis axis) {
         splitPreview(tab->layout, tab->focused, axis, kPaneMinCols,
                      kPaneMinRows);
     if (!preview.ok) {
-        logInfo("split refused: pane %d has %dx%d cells", tab->focused,
+        logInfo("split refused: pane {} has {}x{} cells", tab->focused,
                 slot->cols, slot->rows);
         return;
     }
@@ -1393,7 +1406,8 @@ void App::Impl::splitFocusedPane(SplitAxis axis) {
         }
     }
     dirty_ = true;
-    logInfo("pane %d split (%s); new pane %d at %dx%d", previous ? previous->id() : 0,
+    logInfo("pane {} split ({}); new pane {} at {}x{}",
+            previous ? previous->id() : 0,
             axis == SplitAxis::Columns ? "right" : "down", newPaneId,
             preview.cols, preview.rows);
 }
@@ -1409,6 +1423,14 @@ void App::Impl::resizeFocusedPane(PaneDirection dir) {
     }
     const PaneLayoutContext ctx = paneLayoutContext(w, h);
     if (!tab->tree.resizePane(tab->focused, dir, ctx)) return;
+    const char* direction = "left";
+    switch (dir) {
+        case PaneDirection::Right: direction = "right"; break;
+        case PaneDirection::Up: direction = "up"; break;
+        case PaneDirection::Down: direction = "down"; break;
+        case PaneDirection::Left: break;
+    }
+    logDebug("pane {} resized {}", tab->focused, direction);
     relayoutPanes(w, h);
     resizePanes();
     dirty_ = true;
@@ -1419,6 +1441,8 @@ void App::Impl::focusPane(int paneId) {
     if (!tab || paneId == tab->focused) return;
     TerminalSession* next = tab->session(paneId);
     if (!next) return;
+
+    logDebug("pane focus: {} -> {} (tab {})", tab->focused, paneId, tab->id);
 
     TerminalSession* previous = tab->focusedSession();
     if (focused_ && previous) previous->engine().focusEvent(false);
@@ -1437,6 +1461,8 @@ void App::Impl::activateTab(size_t index) {
         previous->engine().focusEvent(false);
     }
     active_ = index;
+    logDebug("tab activated: {} (index {}, {} tab(s))", tabs_[index]->id,
+             index, tabs_.size());
     syncFocusedGrid();
     // The resize floor follows the newly active tab's pane tree.
     updateWindowMinimum();
@@ -1465,7 +1491,7 @@ bool App::Impl::ensureTab() {
     refreshPaneLayouts();
     resizePanes();
     dirty_ = true;
-    logInfo("tab %d created (shell %d, lazy)", tabs_.front()->id,
+    logInfo("tab {} created (shell {}, lazy)", tabs_.front()->id,
             tabs_.front()->focusedSession()->number());
     return true;
 }
@@ -1492,6 +1518,7 @@ void App::Impl::clearWindowUiState() {
 }
 
 void App::Impl::hideWindow() {
+    logDebug("window: hide requested");
     // Stale hover would make the next click look like it landed on a visible
     // close cross (and a stale double-click would select the wrong word).
     // Unify the bookkeeping with the toggle/tray hide path.
@@ -1526,7 +1553,7 @@ void App::Impl::resizePanes() {
             TerminalSession* session = tab->session(slot.paneId);
             if (!session) continue;
             if (!session->resize(slot.cols, slot.rows)) {
-                logWarn("pty resize to %dx%d failed for pane %d", slot.cols,
+                logWarn("pty resize to {}x{} failed for pane {}", slot.cols,
                         slot.rows, slot.paneId);
             }
         }
@@ -1772,7 +1799,7 @@ void App::Impl::snapResizeToCells() {
     }
     const WindowSize snapped = nearestWindowSize(w, h);
     if (SDL_getenv("POPTERM_DEBUG_RESIZE")) {
-        logInfo("resize snap: raw %dx%d at %d,%d -> %dx%d", w, h, x, y,
+        logInfo("resize snap: raw {}x{} at {},{} -> {}x{}", w, h, x, y,
                 snapped.w, snapped.h);
     }
     if (snapped.w == w && snapped.h == h) return;
@@ -1850,11 +1877,11 @@ void App::Impl::refreshPixelDensity() {
     int windowW = 0;
     int windowH = 0;
     SDL_GetWindowSize(window_, &windowW, &windowH);
-    logInfo("display: raster density %.2fx (window %dx%d points)",
+    logInfo("display: raster density {:.2f}x (window {}x{} points)",
             static_cast<double>(pixelDensity_), windowW, windowH);
 
     if (auto font = renderer_.setFont(displayFont()); !font) {
-        logWarn("font reload after display change failed: %s",
+        logWarn("font reload after display change failed: {}",
                 font.error().message.c_str());
     }
 
@@ -1889,7 +1916,7 @@ void App::Impl::updateLogicalPresentation(int windowW, int windowH) {
     if (!sdlRenderer_ || windowW <= 0 || windowH <= 0) return;
     if (!SDL_SetRenderLogicalPresentation(sdlRenderer_, windowW, windowH,
                                           SDL_LOGICAL_PRESENTATION_LETTERBOX)) {
-        logWarn("SDL_SetRenderLogicalPresentation failed: %s", SDL_GetError());
+        logWarn("SDL_SetRenderLogicalPresentation failed: {}", SDL_GetError());
     }
 }
 
@@ -1927,7 +1954,7 @@ void App::Impl::registerHotkey() {
     HotkeySpec spec;
     std::string err;
     if (!parseHotkey(cfg_.hotkey, &spec, &err)) {
-        logWarn("hotkey '%s' is invalid (%s); bind `popterm --toggle` in your "
+        logWarn("hotkey '{}' is invalid ({}); bind `popterm --toggle` in your "
                 "desktop settings instead",
                 cfg_.hotkey.c_str(), err.c_str());
         return;
@@ -1935,18 +1962,19 @@ void App::Impl::registerHotkey() {
     if (!hotkey->registerHotkey(
             spec,
             [this]() {
+                logDebug("hotkey: pressed");
                 noteShowRequest();
                 toggleWindow();
             },
             &err)) {
         // A backend can still fail for a config-independent reason (the chord
         // is taken, XWayland is missing); keep the actionable line.
-        logWarn("hotkey %s could not be registered (%s); bind `popterm "
+        logWarn("hotkey {} could not be registered ({}); bind `popterm "
                 "--toggle` in your desktop settings",
                 hotkeyToString(spec).c_str(), err.c_str());
         return;
     }
-    logInfo("hotkey %s registered", hotkeyToString(spec).c_str());
+    logInfo("hotkey {} registered", hotkeyToString(spec).c_str());
 }
 
 void App::Impl::onWindowResized(int eventW, int eventH) {
@@ -1960,7 +1988,7 @@ void App::Impl::onWindowResized(int eventW, int eventH) {
     int w = 0;
     int h = 0;
     if (!SDL_GetWindowSize(window_, &w, &h)) {
-        logWarn("SDL_GetWindowSize failed: %s", SDL_GetError());
+        logWarn("SDL_GetWindowSize failed: {}", SDL_GetError());
         return;
     }
     // Drop stale events that were queued while the animation changed the size.
@@ -2000,7 +2028,7 @@ void App::Impl::onWindowResized(int eventW, int eventH) {
         resizeSnapDeadlineMs_ = SDL_GetTicks() + kResizeSnapDelayMs;
     }
     if (SDL_getenv("POPTERM_DEBUG_RESIZE")) {
-        logInfo("resize: event %dx%d window %dx%d target %d,%d %dx%d user=%d",
+        logInfo("resize: event {}x{} window {}x{} target {},{} {}x{} user={}",
                 eventW, eventH, w, h, target.x, target.y, target.w, target.h,
                 userResize ? 1 : 0);
     }
@@ -2209,6 +2237,8 @@ const PaneDivider* App::Impl::dividerUnderPointer(float x, float y) const {
 }
 
 void App::Impl::beginDividerDrag(const PaneDivider& divider, int tabIndex) {
+    logDebug("pane divider drag begin (split {}, tab {})", divider.splitId,
+             tabIndex);
     dividerDragActive_ = true;
     dividerDragSplitId_ = divider.splitId;
     dividerDragTab_ = tabIndex;
@@ -2244,6 +2274,7 @@ void App::Impl::updateDividerDrag(float x, float y) {
 }
 
 void App::Impl::endDividerDrag() {
+    logDebug("pane divider drag end (split {})", dividerDragSplitId_);
     dividerDragActive_ = false;
     dividerDragSplitId_ = 0;
     dividerDragTab_ = -1;
@@ -2253,6 +2284,7 @@ void App::Impl::endDividerDrag() {
 
 void App::Impl::cancelDividerDrag() {
     if (!dividerDragActive_ && hoveredDividerSplitId_ == 0) return;
+    logDebug("pane divider drag cancelled (split {})", dividerDragSplitId_);
     dividerDragActive_ = false;
     dividerDragSplitId_ = 0;
     dividerDragTab_ = -1;
@@ -2271,6 +2303,8 @@ void App::Impl::setScrollOffset(int offset) {
     engine().setScrollOffset(offset);
     const int moved = engine().scrollOffset() - before;
     if (moved == 0) return;
+    logDebug("scroll: {} -> {} ({} history row(s))", before,
+             engine().scrollOffset(), engine().historyLines());
     // The viewport moved: the link hover was anchored to a display row, not
     // to the text that just scrolled under the pointer.
     clearHoverLink();
@@ -2297,6 +2331,7 @@ void App::Impl::openSearch() {
     // must not be mistaken for the first query keystroke.
     pendingTextKeys_.clear();
     searchOpen_ = true;
+    logDebug("search: opened");
     searchQuery_.clear();
     searchMatches_.clear();
     searchCurrent_ = -1;
@@ -2309,6 +2344,7 @@ void App::Impl::openSearch() {
 void App::Impl::closeSearch() {
     if (!searchOpen_) return;
     searchOpen_ = false;
+    logDebug("search: closed");
     pendingTextKeys_.clear();
     searchQuery_.clear();
     searchMatches_.clear();
@@ -2393,6 +2429,7 @@ void App::Impl::searchStep(int delta) {
     if (!searchOpen_ || searchMatches_.empty() || delta == 0) return;
     const int total = static_cast<int>(searchMatches_.size());
     searchCurrent_ = ((searchCurrent_ + delta) % total + total) % total;
+    logDebug("search: match {}/{}", searchCurrent_ + 1, total);
     if (TerminalSession* tab = activeSession()) {
         tab->engine().revealRow(
             searchMatches_[static_cast<size_t>(searchCurrent_)].row);
@@ -2427,7 +2464,10 @@ void App::Impl::searchAppend(std::string_view text) {
         searchQuery_.push_back(ch);
         changed = true;
     }
-    if (changed) refreshSearch();
+    if (changed) {
+        logDebug("search: query is {} byte(s)", searchQuery_.size());
+        refreshSearch();
+    }
 }
 
 // Absolute match rows -> display rows for the current viewport. Sorted by row
@@ -2507,8 +2547,9 @@ void App::Impl::copySelection() {
     const SelRange r = selection();
     const std::string text = engine().toUtf8(r.startX, r.startY, r.endX, r.endY);
     if (text.empty()) return;
+    logDebug("clipboard: copied {} byte(s)", text.size());
     if (!SDL_SetClipboardText(text.c_str())) {
-        logWarn("clipboard write failed: %s", SDL_GetError());
+        logWarn("clipboard write failed: {}", SDL_GetError());
     }
     dirty_ = true;
 }
@@ -2516,10 +2557,12 @@ void App::Impl::copySelection() {
 void App::Impl::pasteClipboard() {
     char* text = SDL_GetClipboardText();
     if (!text) {
-        logWarn("clipboard read failed: %s", SDL_GetError());
+        logWarn("clipboard read failed: {}", SDL_GetError());
         return;
     }
     if (*text) {
+        logDebug("clipboard: pasting {} byte(s)",
+                 std::string_view(text).size());
         engine().scrollToBottom();
         engine().sendPaste(text);
         clearSelection();
@@ -2596,6 +2639,10 @@ void App::Impl::handleKeyDown(const SDL_Event& event) {
                 pendingTextKeys_.push_back(key);
             }
         }
+    }
+    if (consumedBinding) {
+        logDebug("keys: binding consumed key=0x{:x} mods=0x{:x}", in.key,
+                 in.mods);
     }
     if (!consumedBinding) {
         // An unbound press (or a search/menu consume) proves any pending
@@ -2832,8 +2879,8 @@ void App::Impl::handleMouseButton(const SDL_Event& event) {
         int windowH = 0;
         if (window_) SDL_GetWindowSize(window_, &windowW, &windowH);
         const TabBarHitResult hit = hitTestTabBar(bar, in.x, in.y);
-        logInfo("tabbar: window %d logical %d bar %d click %.1f,%.1f -> "
-                "hit %d (id %d), gear x=%d..%d plus x=%d..%d",
+        logInfo("tabbar: window {} logical {} bar {} click {:.1f},{:.1f} -> "
+                "hit {} (id {}), gear x={}..{} plus x={}..{}",
                 windowW, frameWidth(), bar.height, in.x, in.y,
                 std::to_underlying(hit.kind), hit.tabId, bar.gearRect.x,
                 bar.gearRect.x + bar.gearRect.w, bar.plusRect.x,
@@ -2950,7 +2997,7 @@ void App::Impl::startTextInput() {
     if (!window_ || !focused_) return;
     if (SDL_TextInputActive(window_)) return;
     if (!SDL_StartTextInput(window_)) {
-        logWarn("SDL_StartTextInput failed: %s", SDL_GetError());
+        logWarn("SDL_StartTextInput failed: {}", SDL_GetError());
     }
 }
 
@@ -3253,9 +3300,12 @@ void App::Impl::runActions(const InputActions& actions) {
                 // UrlDetect keeps the displayed text; a bare www. address
                 // gets its https:// prefix here, at the point of opening.
                 const std::string target = linkifiableUrl(action.url);
-                if (!target.empty() && !SDL_OpenURL(target.c_str())) {
-                    logWarn("SDL_OpenURL failed for %s: %s", target.c_str(),
-                            SDL_GetError());
+                if (!target.empty()) {
+                    logDebug("url: opening {}", target);
+                    if (!SDL_OpenURL(target.c_str())) {
+                        logWarn("SDL_OpenURL failed for {}: {}", target.c_str(),
+                                SDL_GetError());
+                    }
                 }
                 break;
             }
@@ -3424,7 +3474,18 @@ void App::Impl::handleEvent(const SDL_Event& event) {
     // device pixel ratio; the font atlas has to follow it.
     if (event.type == SDL_EVENT_WINDOW_DISPLAY_CHANGED ||
         event.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED) {
+        logDebug("display: display or pixel size changed");
         refreshPixelDensity();
+    }
+    if (event.type == SDL_EVENT_QUIT) logDebug("event: SDL quit");
+    if (event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) {
+        logDebug("event: window close requested; hiding");
+    }
+    if (event.type == SDL_EVENT_WINDOW_FOCUS_GAINED ||
+        event.type == SDL_EVENT_WINDOW_FOCUS_LOST) {
+        logDebug("window: focus {}",
+                 event.type == SDL_EVENT_WINDOW_FOCUS_GAINED ? "gained"
+                                                             : "lost");
     }
 
     // While the settings panel is open it owns all input; the terminal keeps
@@ -3458,6 +3519,8 @@ void App::Impl::handleEvent(const SDL_Event& event) {
                 dirty_ = true;
                 if (cfg_.hideOnFocusLoss) {
                     if (cfg_.hideDelayMs > 0) {
+                        logDebug("window: focus lost; hiding in {} ms",
+                                 cfg_.hideDelayMs);
                         wc_.focusLost(SDL_GetTicks(), cfg_.hideDelayMs);
                     } else {
                         closeSettings();
@@ -3625,6 +3688,8 @@ void App::Impl::handleEvent(const SDL_Event& event) {
                 wc_.focusGained();
             } else if (cfg_.hideOnFocusLoss) {
                 if (cfg_.hideDelayMs > 0) {
+                    logDebug("window: focus lost; hiding in {} ms",
+                             cfg_.hideDelayMs);
                     wc_.focusLost(SDL_GetTicks(), cfg_.hideDelayMs);
                 } else {
                     hideWindow();
@@ -3659,7 +3724,7 @@ void App::Impl::loadBindings() {
                     const std::string& fallback, HotkeySpec* out) {
         std::string err;
         if (!parseBindingOrFallback(text, fallback, out, &err)) {
-            logWarn("keys.%s: invalid '%s' (%s); using %s", name, text.c_str(),
+            logWarn("keys.{}: invalid '{}' ({}); using {}", name, text.c_str(),
                     err.c_str(), fallback.c_str());
         }
     };
@@ -3716,6 +3781,10 @@ void App::Impl::loadBindings() {
     for (const Binding& binding : kBindings) {
         parse(cfg_.*(binding.setting), binding.name,
               defaults.*(binding.setting), &(bindings_.*(binding.target)));
+        const HotkeySpec& parsed = bindings_.*(binding.target);
+        if (parsed.key != 0) {
+            logDebug("keys.{}: {}", binding.name, hotkeyToString(parsed));
+        }
     }
 }
 
@@ -3739,11 +3808,11 @@ void App::Impl::openSettings() {
 
     const int64_t start = benchEnabled_ ? steadyNs() : 0;
     if (auto init = settings_.init(window_, sdlRenderer_, cfg_); !init) {
-        logWarn("settings: %s", init.error().message.c_str());
+        logWarn("settings: {}", init.error().message.c_str());
         return;
     }
     if (benchEnabled_ && start != 0) {
-        logInfo("bench: settings-ui init %.1f ms",
+        logInfo("bench: settings-ui init {:.1f} ms",
                 static_cast<double>(steadyNs() - start) / 1e6);
     }
 
@@ -3773,6 +3842,7 @@ void App::Impl::closeSettings() {
     clearTabBarHover();
     if (!settingsOpen_) return;
     settingsOpen_ = false;
+    logDebug("settings panel closed");
     // Free the ImGui context and its (CJK-sized) font atlas now rather than
     // keeping it resident for the whole process. The next open lazily builds a
     // fresh context; the SDL3 backend supports init/shutdown cycling.
@@ -3796,6 +3866,7 @@ bool App::Impl::applySettings() {
         validateSettings(&settingsDraft_, language == UiLanguage::Chinese,
                          path);
     if (!problem.empty()) {
+        logWarn("settings: validation failed: {}", problem);
         settings_.setStatus(problem);
         dirty_ = true;
         return false;
@@ -3803,7 +3874,12 @@ bool App::Impl::applySettings() {
 
     const auto updates = settingsDraft_.diff(settingsSnapshot_);
     if (!updates.empty()) {
+        for (const auto& [key, value] : updates) {
+            logDebug("settings: {} = {}", key, value);
+        }
         if (auto patched = Config::patchFile(path, updates); !patched) {
+            logWarn("settings: save failed: {}",
+                    patched.error().message.c_str());
             settings_.setStatus(
                 std::string(tr(language, "Save failed: ", "保存失败：")) +
                 patched.error().message);
@@ -3812,7 +3888,7 @@ bool App::Impl::applySettings() {
         }
         settingsSnapshot_ = settingsDraft_;
         applyConfig(settingsDraft_);
-        logInfo("settings applied to %s (%zu change%s)", path.c_str(),
+        logInfo("settings applied to {} ({} change{})", path.c_str(),
                 updates.size(), updates.size() == 1 ? "" : "s");
     }
     settings_.setStatus({});
@@ -3825,6 +3901,16 @@ void App::Impl::applyConfig(Config next) {
     cfg_ = std::move(next);
     const UiLanguage newLanguage = resolveUiLanguage(cfg_.language);
     uiLanguage_ = newLanguage;
+
+    logDebug("config: shell='{}', font='{}' {}px, theme='{}', window={}x{}, "
+             "opacity={:.2f}, hideOnFocusLoss={}",
+             cfg_.shell.empty() ? "$SHELL" : cfg_.shell.c_str(),
+             cfg_.font.path.empty() ? "(default)" : cfg_.font.path.c_str(),
+             cfg_.font.px,
+             cfg_.themeFile.empty() ? cfg_.themeName.c_str()
+                                    : cfg_.themeFile.c_str(),
+             cfg_.window.widthPx, cfg_.window.heightPx,
+             static_cast<double>(cfg_.window.opacity), cfg_.hideOnFocusLoss);
 
     for (const std::unique_ptr<Tab>& tab : tabs_) {
         for (auto& [paneId, session] : tab->sessions) {
@@ -3849,7 +3935,7 @@ void App::Impl::applyConfig(Config next) {
     renderer_.setTheme(cfg_.theme);
 
     if (auto font = renderer_.setFont(displayFont()); !font) {
-        logWarn("font reload failed: %s", font.error().message.c_str());
+        logWarn("font reload failed: {}", font.error().message.c_str());
     }
 
     wc_.setSpec(cfg_.window);
@@ -3898,6 +3984,7 @@ void App::Impl::applyConfig(Config next) {
 }
 
 void App::Impl::recallWindow() {
+    logDebug("window: recall visible popup");
     // show() on a visible window is a no-op except for the summon clamp: it
     // pulls a pinned rect that drifted off its display back into view, which
     // is what "the popup came back" has to mean for an off-screen window.
@@ -3912,7 +3999,7 @@ void App::Impl::raiseWindow() {
     // window moments after it was brought forward.
     wc_.focusGained();
     if (!SDL_RaiseWindow(window_)) {
-        logWarn("SDL_RaiseWindow failed: %s", SDL_GetError());
+        logWarn("SDL_RaiseWindow failed: {}", SDL_GetError());
     }
     if (platform_) platform_->activateApp();
     dirty_ = true;
@@ -3930,7 +4017,7 @@ void App::Impl::beginWindowMove() {
         int wx = 0;
         int wy = 0;
         SDL_GetWindowPosition(window_, &wx, &wy);
-        logInfo("window move: buttons=%u mouse=%.0f,%.0f window=%d,%d",
+        logInfo("window move: buttons={} mouse={:.0f},{:.0f} window={},{}",
                 static_cast<unsigned>(buttons), gx, gy, wx, wy);
     }
     if (buttons == 0) return;
@@ -3976,7 +4063,7 @@ void App::Impl::toggleWindowZoom() {
     input_.clearTabBarPress();
     inputAreaX_ = inputAreaY_ = inputAreaW_ = inputAreaH_ = -1;
     dirty_ = true;
-    logInfo("window zoom %s", zoomed ? "on" : "off");
+    logInfo("window zoom {}", zoomed ? "on" : "off");
 }
 
 void App::Impl::showWindow() {
@@ -3992,6 +4079,7 @@ void App::Impl::showWindow() {
     // non-topmost stacking. Recall it instead of re-requesting a show, which
     // is a no-op while Visible.
     if (wc_.isVisible() && !focused_) {
+        logDebug("window: show requested; recalling unfocused popup");
         recallWindow();
         return;
     }
@@ -4004,6 +4092,7 @@ void App::Impl::showWindow() {
         wc_.cancelPendingShow();
         return;
     }
+    logDebug("window: show requested (contentReady={})", tab->gotOutput());
     wc_.requestShow(tab->gotOutput());
 }
 
@@ -4022,6 +4111,9 @@ void App::Impl::toggleWindow() {
     // Visible but unfocused means the popup sits behind another app (the
     // default non-topmost behavior): the hotkey recalls it. A focused window
     // is already the user's target, so the hotkey keeps its hide meaning.
+    logDebug("window: toggle requested (visible={}, focused={}, "
+             "contentReady={})",
+             wc_.isVisible(), focused_, tab && tab->gotOutput());
     if (wc_.isVisible() && !focused_) {
         recallWindow();
         return;
@@ -4077,6 +4169,7 @@ void App::Impl::noteShowRequest() {
 
 void App::Impl::handleCommand(std::string_view command) {
     command = trimView(command);
+    if (!command.empty()) logDebug("ipc: command '{}'", command);
     if (command == "toggle") {
         noteShowRequest();
         toggleWindow();
@@ -4095,7 +4188,7 @@ void App::Impl::handleCommand(std::string_view command) {
     } else if (command == "quit") {
         running_ = false;
     } else if (!command.empty()) {
-        logWarn("ipc: unknown command '%s'",
+        logWarn("ipc: unknown command '{}'",
                 std::string(command).c_str());
     }
 }
@@ -4104,7 +4197,7 @@ void App::Impl::reloadConfig() {
     const std::string path = configPath();
     Config next = loadConfigOrDefaults(path, "config reload");
     applyConfig(std::move(next));
-    logInfo("config reloaded from %s", path.c_str());
+    logInfo("config reloaded from {}", path.c_str());
 }
 
 // The Crt placeholder: the theme background with bright slices, then the white
@@ -4235,7 +4328,7 @@ void App::Impl::renderFrame() {
                 viewportShifted = true;
             } else if (!warnedViewport_) {
                 warnedViewport_ = true;
-                logWarn("SDL_SetRenderViewport failed: %s", SDL_GetError());
+                logWarn("SDL_SetRenderViewport failed: {}", SDL_GetError());
             }
         }
     }
@@ -4508,22 +4601,22 @@ void App::Impl::renderFrame() {
         const int64_t now = steadyNs();
         if (!benchFirstFrameLogged_) {
             benchFirstFrameLogged_ = true;
-            logInfo("bench: first frame after %.1f ms",
+            logInfo("bench: first frame after {:.1f} ms",
                     static_cast<double>(now - runStartNs_) / 1e6);
             // Process entry -> first frame. Shown separately so the pre-run
             // part (loader, argument parsing, child-reaper startup) is visible
             // instead of only implied.
             if (const int64_t processStart = benchProcessStartNs();
                 processStart != 0) {
-                logInfo("bench: process -> run %.1f ms",
+                logInfo("bench: process -> run {:.1f} ms",
                         static_cast<double>(runStartNs_ - processStart) / 1e6);
-                logInfo("bench: process -> first frame %.1f ms",
+                logInfo("bench: process -> first frame {:.1f} ms",
                         static_cast<double>(now - processStart) / 1e6);
             }
         }
         if (showRequestNs_ != 0 && !benchShowFrameLogged_) {
             benchShowFrameLogged_ = true;
-            logInfo("bench: show -> first frame %.2f ms",
+            logInfo("bench: show -> first frame {:.2f} ms",
                     static_cast<double>(now - showRequestNs_) / 1e6);
         }
     }

@@ -707,7 +707,7 @@ Result<void> FontProvider::init(const FontSpec& spec) {
             impl_->openFace(path);
         }
         if (!nerdFonts.empty()) {
-            logInfo("font: %zu Nerd Font fallback(s), first %s",
+            logInfo("font: {} Nerd Font fallback(s), first {}",
                     nerdFonts.size(), nerdFonts.front().c_str());
         }
     }
@@ -728,8 +728,8 @@ Result<void> FontProvider::init(const FontSpec& spec) {
         if (entry.style & 1u) ++boldFaces;
         if (entry.style & 2u) ++italicFaces;
     }
-    logInfo("font: %s at %dpx -> cell %dx%d, ascent %.1f "
-            "(raster %.2fx, %zu faces, %zu bold, %zu italic)",
+    logInfo("font: {} at {}px -> cell {}x{}, ascent {:.1f} "
+            "(raster {:.2f}x, {} faces, {} bold, {} italic)",
             faceName ? faceName : "unknown", impl_->px, impl_->cw, impl_->ch,
             static_cast<double>(impl_->asc), impl_->scale, impl_->faces.size(),
             boldFaces, italicFaces);

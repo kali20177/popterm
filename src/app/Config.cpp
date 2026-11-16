@@ -232,7 +232,7 @@ Result<ConfigLoadResult> Config::load(
     cfg.path = path;
     std::string warnings;
 
-    logInfo("config: path %s", path.empty() ? "(none)" : path.c_str());
+    logInfo("config: path {}", path.empty() ? "(none)" : path.c_str());
 
     if (path.empty()) return ConfigLoadResult{std::move(cfg), {}};
 
@@ -244,7 +244,7 @@ Result<ConfigLoadResult> Config::load(
         std::filesystem::status(path, statusError);
     if (statusError == std::errc::no_such_file_or_directory ||
         !std::filesystem::exists(status)) {
-        logInfo("config: %s not found, using defaults", path.c_str());
+        logInfo("config: {} not found, using defaults", path.c_str());
         return ConfigLoadResult{std::move(cfg), {}};
     }
     if (statusError) {
@@ -331,15 +331,15 @@ Result<ConfigLoadResult> Config::load(
                 cfg.themeName.clear();
                 themeFromFile = true;
                 if (scheme->name.empty()) {
-                    logInfo("config: theme loaded from %s", resolved.c_str());
+                    logInfo("config: theme loaded from {}", resolved.c_str());
                 } else {
-                    logInfo("config: theme '%s' loaded from %s",
+                    logInfo("config: theme '{}' loaded from {}",
                             scheme->name.c_str(), resolved.c_str());
                 }
             } else {
                 // Leave themeFile empty: a file that did not load must never be
                 // presented as the active theme.
-                logWarn("config: theme file %s: %s", resolved.c_str(),
+                logWarn("config: theme file {}: {}", resolved.c_str(),
                         scheme.error().message.c_str());
             }
         }
@@ -499,13 +499,13 @@ Result<ConfigLoadResult> Config::load(
         const std::string backup = path + ".bak";
         std::string backupError;
         if (writeFileBytes(backup, original, &backupError)) {
-            logInfo("config: backup written to %s", backup.c_str());
+            logInfo("config: backup written to {}", backup.c_str());
         } else {
-            logWarn("config: backup %s failed (%s); continuing",
+            logWarn("config: backup {} failed ({}); continuing",
                     backup.c_str(), backupError.c_str());
         }
         try {
-            logInfo("config: migrating from version %d to %d", fileVersion,
+            logInfo("config: migrating from version {} to {}", fileVersion,
                     kConfigVersion);
             auto migrated = migrateConfig(cfg, fileVersion, kConfigVersion);
             if (migrated) {
@@ -518,18 +518,18 @@ Result<ConfigLoadResult> Config::load(
                         path, {{"app.config_version",
                                 std::to_string(kConfigVersion)}});
                     !patched) {
-                    logWarn("config: cannot write config_version %d to %s "
-                            "(%s); continuing",
+                    logWarn("config: cannot write config_version {} to {} "
+                            "({}); continuing",
                             kConfigVersion, path.c_str(),
                             patched.error().message.c_str());
                 }
             } else {
-                logWarn("config: migration from version %d failed (%s); using "
+                logWarn("config: migration from version {} failed ({}); using "
                         "the file as loaded", fileVersion,
                         migrated.error().message.c_str());
             }
         } catch (const std::exception& error) {
-            logWarn("config: migration from version %d failed (%s); using the "
+            logWarn("config: migration from version {} failed ({}); using the "
                     "file as loaded", fileVersion, error.what());
         }
     }

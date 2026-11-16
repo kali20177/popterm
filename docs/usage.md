@@ -34,8 +34,21 @@
 |---|---|
 | `POPTERM_CONFIG` | 配置文件路径，作用同 `--config` |
 | `POPTERM_LOG` | 日志级别：0 错误、1 警告、2 信息、3 调试 |
+| `POPTERM_LOG_FILE` | 日志文件路径；设为 `none` 或 `0` 关闭。默认位置见下文 |
 | `POPTERM_XWAYLAND` | 仅 Linux：设为 `1` 强制走 X11 驱动，见 [Wayland](#wayland-linux) |
 | `POPTERM_BENCH` | 设为 `1` 打印各阶段耗时，见 [performance.md](performance.md) |
+
+日志写到 stderr，格式是 `12:34:56 [ERROR] [pid 1234 tid 5678] 内容`，每行带
+进程 ID 和线程 ID。级别标签固定用大写方括号，Maple Mono 这类字体开启连字后会把
+`[DEBUG]`、`[INFO]`、`[WARN]`、`[ERROR]` 显示成胶囊形。标签在终端里按级别着色
+（ERROR 红、WARN 黄、INFO 绿、DEBUG 灰）；stderr 不是终端、设置 `NO_COLOR` 或
+`TERM=dumb` 时不着色。
+
+常驻实例和 `--import-theme` 还会把同一行写进日志文件，文件行带完整日期和毫秒。
+默认位置：macOS 是 `~/Library/Logs/popterm/popterm.log`，Linux 是
+`${XDG_STATE_HOME:-~/.local/state}/popterm/popterm.log`。文件超过 5 MiB 时轮转，
+保留一个 `.1` 备份。用 `POPTERM_LOG_FILE` 改路径（支持 `~/` 开头），设为 `none`
+或 `0` 关闭。`--toggle`、`--show`、`--quit` 这类短命令不写文件。
 
 热键由程序自己抓取：macOS 用 Carbon `RegisterEventHotKey`，X11 用 `XGrabKey`。
 macOS 上不需要辅助功能权限。默认绑定是 `super+grave`（macOS 上就是 Cmd 加 Tab

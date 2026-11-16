@@ -28,6 +28,9 @@ target_link_libraries(popterm_tests PRIVATE popterm_core)
 popterm_add_test(popterm_locale_tests test_locale.cpp)
 target_link_libraries(popterm_locale_tests PRIVATE popterm_core)
 
+popterm_add_test(popterm_log_tests test_log.cpp)
+target_link_libraries(popterm_log_tests PRIVATE popterm_core)
+
 popterm_add_test(popterm_tabbar_tests test_tabbar.cpp)
 target_link_libraries(popterm_tabbar_tests PRIVATE popterm_core)
 

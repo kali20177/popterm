@@ -3,7 +3,7 @@
 ## 项目
 
 popterm 是 macOS 和 Debian 系 Linux 上的常驻热键终端。使用 C++23、SDL3、
-FreeType 和 vendored libvterm，HarfBuzz 可选。常驻进程持有隐藏的 SDL 窗口、
+FreeType、fmt 和 vendored libvterm，HarfBuzz 可选。常驻进程持有隐藏的 SDL 窗口、
 每个 tab 一个 PTY 会话，以及 Unix socket IPC 端点。
 
 ## 构建与测试
@@ -45,7 +45,7 @@ popterm_render-> popterm_term, SDL3, FreeType, HarfBuzz
 popterm_term  -> popterm_core, popterm_vterm, SDL3
 popterm_platform_os -> popterm_platform, Cocoa/Carbon | X11, dbus
 popterm_config-> popterm_core
-popterm_core  -> （无项目内依赖）
+popterm_core  -> fmt
 ```
 
 - 依赖只能向下。`popterm_core` 不 include `app/`、`render/`、`ui/`、`platform/`

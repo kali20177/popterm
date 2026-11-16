@@ -67,7 +67,7 @@ SDL_Texture* ImagePainter::textureFor(SDL_Renderer* renderer,
     if (!texture) {
         if (!createWarned_) {
             createWarned_ = true;
-            logWarn("graphics: SDL_CreateTexture failed: %s", SDL_GetError());
+            logWarn("graphics: SDL_CreateTexture failed: {}", SDL_GetError());
         }
         return nullptr;
     }
@@ -77,7 +77,7 @@ SDL_Texture* ImagePainter::textureFor(SDL_Renderer* renderer,
                            image.width * 4)) {
         if (!createWarned_) {
             createWarned_ = true;
-            logWarn("graphics: SDL image texture setup failed: %s",
+            logWarn("graphics: SDL image texture setup failed: {}",
                     SDL_GetError());
         }
         SDL_DestroyTexture(texture);

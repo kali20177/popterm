@@ -134,6 +134,8 @@ struct ChildReaper::Impl {
                     purgeLocked(static_cast<int>(pid));
                 }
                 reaped.fetch_add(1, std::memory_order_relaxed);
+                logDebug("reaper: pid {} reaped (status {:#x})",
+                         static_cast<int>(pid), status);
                 continue;
             }
             if (pid < 0 && errno == EINTR) continue;
@@ -278,9 +280,11 @@ void ChildReaper::start() {
         }
         core.finishPending();
     });
+    logDebug("reaper: thread started");
 }
 void ChildReaper::terminate(int pid) {
     if (pid <= 0) return;
+    logDebug("reaper: terminating pid {}", pid);
     start();
 
     bool queued = false;
@@ -357,6 +361,7 @@ void ChildReaper::stop() {
     Impl& c = *impl_;
     const bool started = c.thread.joinable() || c.wakeRead || c.wakeWrite;
     if (!started) return;
+    logDebug("reaper: stopping thread");
 
     if (c.thread.joinable()) {
         // The stop_callback registered by the thread writes the wake byte.

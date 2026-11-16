@@ -5,6 +5,10 @@ if(NOT DEFINED POPTERM)
     message(FATAL_ERROR "POPTERM path not provided")
 endif()
 
+# --import-theme opens the persistent log sink. Keep the test from creating
+# or rotating the developer's real log file under HOME.
+set(ENV{POPTERM_LOG_FILE} "none")
+
 # Make sure the "missing file" probe really is missing.
 file(REMOVE "/tmp/popterm-cli-no-such-theme.toml")
 

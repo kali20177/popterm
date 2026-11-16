@@ -110,6 +110,51 @@ endif()
 message(STATUS
     "popterm: FreeType ${_popterm_ft_release} -> ${POPTERM_FREETYPE_TARGET}")
 
+# --- fmt -------------------------------------------------------------------
+# Log formatting. 9.1 matches what Debian 12 and Ubuntu 24.04 ship; it is the
+# project's floor, and older distributions build fmt from source.
+find_package(fmt 9.1 CONFIG QUIET)
+if(fmt_FOUND AND TARGET fmt::fmt)
+    set(POPTERM_FMT_TARGET fmt::fmt)
+    set(_popterm_fmt_version "${fmt_VERSION}")
+else()
+    if(PKG_CONFIG_FOUND)
+        pkg_check_modules(FMT QUIET IMPORTED_TARGET "fmt>=9.1")
+    endif()
+    if(TARGET PkgConfig::FMT)
+        set(POPTERM_FMT_TARGET PkgConfig::FMT)
+        set(_popterm_fmt_version "${FMT_VERSION}")
+    else()
+        set(_popterm_fmt_installed "")
+        set(_popterm_fmt_result 1)
+        if(PKG_CONFIG_FOUND)
+            execute_process(
+                COMMAND ${PKG_CONFIG_EXECUTABLE} --modversion fmt
+                RESULT_VARIABLE _popterm_fmt_result
+                OUTPUT_VARIABLE _popterm_fmt_installed
+                ERROR_QUIET
+                OUTPUT_STRIP_TRAILING_WHITESPACE)
+        endif()
+        if(NOT PKG_CONFIG_FOUND)
+            set(_popterm_fmt_state "pkg-config not found")
+        elseif(_popterm_fmt_result EQUAL 0 AND _popterm_fmt_installed)
+            set(_popterm_fmt_state
+                "detected ${_popterm_fmt_installed}, need 9.1 or newer")
+        else()
+            set(_popterm_fmt_state "not found")
+        endif()
+        message(FATAL_ERROR
+            "popterm requires fmt 9.1 or newer (${_popterm_fmt_state}).\n"
+            "Install fmt 9.1 or newer:\n"
+            "  macOS:         brew install fmt\n"
+            "  Debian/Ubuntu: sudo apt install libfmt-dev\n"
+            "  Older distros: build fmt from source "
+            "(https://github.com/fmtlib/fmt)")
+    endif()
+endif()
+message(STATUS
+    "popterm: fmt ${_popterm_fmt_version} -> ${POPTERM_FMT_TARGET}")
+
 # --- HarfBuzz (optional) ---------------------------------------------------
 # When present, one grapheme cluster (a base codepoint plus its combining
 # marks / ZWJ parts) is shaped as a unit; without it the renderer layers the

@@ -239,7 +239,8 @@ stop_app() {
     if alive "$app_pid"; then
         # The normal path: the socket exists by the time the first frame was
         # logged, so quit is delivered as a regular IPC command.
-        env TMPDIR="$run_tmp" XDG_RUNTIME_DIR="$run_tmp" "$binary" --quit \
+        env TMPDIR="$run_tmp" XDG_RUNTIME_DIR="$run_tmp" \
+            POPTERM_LOG_FILE=none "$binary" --quit \
             >/dev/null 2>&1 || true
         waited=0
         while alive "$app_pid" && [ "$waited" -lt 150 ]; do
@@ -367,6 +368,7 @@ while [ "$index" -lt "$total_runs" ]; do
     : > "$log"
 
     env TMPDIR="$run_tmp" XDG_RUNTIME_DIR="$run_tmp" POPTERM_BENCH=1 \
+        POPTERM_LOG_FILE="$run_tmp/popterm.log" \
         "$binary" --config "$config_copy" --log-level 2 --show \
         >"$log" 2>&1 &
     app_pid=$!

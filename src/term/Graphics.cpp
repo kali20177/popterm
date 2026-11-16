@@ -967,7 +967,7 @@ int GraphicsParser::ceilDiv(int value, int divisor) const {
 void GraphicsParser::warnOnce(bool* flag, const char* message) {
     if (*flag) return;
     *flag = true;
-    logWarn("%s", message);
+    logWarn("{}", message);
 }
 
 }  // namespace pt

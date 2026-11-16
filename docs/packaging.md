@@ -45,7 +45,8 @@ dmg 里是 `popterm.app` 和一个 `/Applications` 软链。拖进去（或 `cp 
 ## Linux：`dist/popterm_<version>_<arch>.deb`
 
 ```bash
-sudo apt install dpkg-dev cmake ninja-build pkg-config libfreetype-dev libx11-dev
+sudo apt install dpkg-dev cmake ninja-build pkg-config libfreetype-dev \
+    libfmt-dev libx11-dev
 packaging/linux/build-deb.sh
 
 # 或复用已有构建
@@ -56,6 +57,10 @@ sudo apt install ./dist/popterm_0.1.0_arm64.deb
 
 脚本先搭一个包根，再调 `dpkg-deb --build --root-owner-group`（不用 fakeroot）。
 它要求 Linux 和 `dpkg-deb`，缺工具会带着说明直接中止。
+
+默认 `Depends` 按 Debian 12 / Ubuntu 24.04 写，包含 `libfmt9 (>= 9.1)`。更新的
+发行版可能把 fmt 的运行时库换成别的包名（例如 `libfmt11`），这时用
+`POPTERM_DEB_DEPENDS` 覆盖整条依赖。
 
 | 路径 | 用途 |
 |---|---|

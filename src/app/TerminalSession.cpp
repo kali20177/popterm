@@ -61,6 +61,7 @@ Result<std::unique_ptr<TerminalSession>> TerminalSession::create(
 void TerminalSession::close() {
     if (closed_) return;
     closed_ = true;
+    logDebug("session {}: closing", id_);
     // Order matters: stop parsing before the I/O thread can hand out more
     // bytes, then detach, then hang up the shell. pty_.terminate() hands the
     // child to the reaper, so no zombie is left behind.
@@ -89,7 +90,7 @@ void TerminalSession::writeInput(std::string_view bytes) {
     }
     writeWarned_ = true;
     lastWriteWarn_ = now;
-    logWarn("terminal %d: pty rejected input (%zu bytes); input may be lost",
+    logWarn("terminal {}: pty rejected input ({} bytes); input may be lost",
             id_, bytes.size());
 }
 
@@ -97,6 +98,9 @@ bool TerminalSession::flushWrites() { return pty_.flushPending(); }
 
 bool TerminalSession::resize(int cols, int rows) {
     if (!engine_) return false;
+    if (engine_->cols() != cols || engine_->rows() != rows) {
+        logDebug("session {}: resize {}x{}", id_, cols, rows);
+    }
     engine_->resize(cols, rows);
     return pty_.resize(cols, rows);
 }

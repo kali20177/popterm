@@ -18,7 +18,7 @@
 C++23 需要 Xcode 15 或更新的版本（AppleClang 15+）：
 
 ```bash
-brew install sdl3 freetype cmake ninja
+brew install sdl3 freetype fmt cmake ninja
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build
 ./build/popterm.app/Contents/MacOS/popterm --config examples/config.toml --show
@@ -26,14 +26,15 @@ cmake --build build
 
 ## Linux
 
-Debian 和 Ubuntu 需要 SDL3 3.4 以上、FreeType 2.5.0 以上、Xlib、CMake，以及
-支持 C++23 的编译器（GCC 12+ 或 Clang 16+）。Debian 12 和 Ubuntu 22.04 都没有
-打包 SDL3，需要自己构建或找个 backport；CMake 先找 CMake 包，找不到再退回
-pkg-config。Ubuntu 22.04 自带的是 GCC 11，太旧，需要装 `g++-12` 并让 CMake 用
-它：
+Debian 和 Ubuntu 需要 SDL3 3.4 以上、FreeType 2.5.0 以上、fmt 9.1 以上、Xlib、
+CMake，以及支持 C++23 的编译器（GCC 12+ 或 Clang 16+）。Debian 12 和 Ubuntu 22.04
+都没有打包 SDL3，需要自己构建或找个 backport；Ubuntu 22.04 的 fmt 只有 8.1，也低于
+9.1 的下限，同样需要从源码构建。CMake 先找 CMake 包，找不到再退回 pkg-config。
+Ubuntu 22.04 自带的是 GCC 11，太旧，需要装 `g++-12` 并让 CMake 用它：
 
 ```bash
-sudo apt install build-essential g++-12 cmake ninja-build pkg-config libfreetype-dev libx11-dev
+sudo apt install build-essential g++-12 cmake ninja-build pkg-config \
+    libfreetype-dev libfmt-dev libx11-dev
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=g++-12
 cmake --build build
 ./build/popterm --help

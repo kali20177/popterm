@@ -72,7 +72,7 @@ bool WindowController::init(SDL_Window* window, const WindowSpec& spec) {
     // flicker or move a visible popup.
     const PresentationCapabilities caps = probeCapabilities(window, spec);
     pc_.setCapabilities(caps);
-    logInfo("animation: style %s, window alpha %s, window position %s",
+    logInfo("animation: style {}, window alpha {}, window position {}",
             animationStyleName(spec.animation.style),
             caps.windowAlpha ? "yes" : "no",
             caps.windowPosition ? "yes" : "no");
@@ -123,7 +123,7 @@ bool WindowController::init(SDL_Window* window, const WindowSpec& spec) {
                 return SDL_HITTEST_NORMAL;
             },
             nullptr)) {
-        logWarn("WindowController: SDL_SetWindowHitTest failed: %s",
+        logWarn("WindowController: SDL_SetWindowHitTest failed: {}",
                 SDL_GetError());
     }
     return true;
@@ -189,7 +189,7 @@ bool WindowController::enforceMinimumContentSize(SDL_Window* window, int w,
              ok;
     }
     if (!ok) {
-        logWarn("WindowController: minimum size %dx%d failed: %s", w, h,
+        logWarn("WindowController: minimum size {}x{} failed: {}", w, h,
                 SDL_GetError());
     }
     return ok;
@@ -309,19 +309,23 @@ void WindowController::apply(const PresentationFrame& frame) {
     if (frame.mapped) {
         if (!appliedVisible_) {
             if (!SDL_ShowWindow(window_)) {
-                logError("WindowController: SDL_ShowWindow failed: %s",
+                logError("WindowController: SDL_ShowWindow failed: {}",
                          SDL_GetError());
             } else {
                 appliedVisible_ = true;
+                logDebug("window: mapped at {},{} {}x{} (opacity {:.2f})",
+                         frame.rect.x, frame.rect.y, frame.rect.w, frame.rect.h,
+                         static_cast<double>(frame.opacity));
             }
         }
         if (frame.apply) applyGeometry(frame.rect, frame.opacity);
     } else if (appliedVisible_) {
         if (!SDL_HideWindow(window_)) {
-            logWarn("WindowController: SDL_HideWindow failed: %s",
+            logWarn("WindowController: SDL_HideWindow failed: {}",
                     SDL_GetError());
         }
         appliedVisible_ = false;
+        logDebug("window: unmapped");
     }
 
     // Edge callbacks live here so every entry point (show, hide, toggle, tick)
@@ -340,7 +344,7 @@ void WindowController::applyGeometry(const Rect& rect, float opacity) {
         if (!alwaysOnTopUnsupported_) {
             if (!SDL_SetWindowAlwaysOnTop(window_, pc_.spec().alwaysOnTop)) {
                 alwaysOnTopUnsupported_ = true;
-                logWarn("WindowController: SDL_SetWindowAlwaysOnTop failed: %s",
+                logWarn("WindowController: SDL_SetWindowAlwaysOnTop failed: {}",
                         SDL_GetError());
             }
         }
@@ -351,12 +355,12 @@ void WindowController::applyGeometry(const Rect& rect, float opacity) {
     if (SDL_GetWindowSize(window_, &w, &h)) {
         if (w != rect.w || h != rect.h) {
             if (!SDL_SetWindowSize(window_, rect.w, rect.h)) {
-                logWarn("WindowController: SDL_SetWindowSize failed: %s",
+                logWarn("WindowController: SDL_SetWindowSize failed: {}",
                         SDL_GetError());
             }
         }
     } else {
-        logWarn("WindowController: SDL_GetWindowSize failed: %s",
+        logWarn("WindowController: SDL_GetWindowSize failed: {}",
                 SDL_GetError());
     }
 
@@ -366,12 +370,12 @@ void WindowController::applyGeometry(const Rect& rect, float opacity) {
         if (SDL_GetWindowPosition(window_, &x, &y)) {
             if (x != rect.x || y != rect.y) {
                 if (!SDL_SetWindowPosition(window_, rect.x, rect.y)) {
-                    logWarn("WindowController: SDL_SetWindowPosition failed: %s",
+                    logWarn("WindowController: SDL_SetWindowPosition failed: {}",
                             SDL_GetError());
                 }
             }
         } else {
-            logWarn("WindowController: SDL_GetWindowPosition failed: %s",
+            logWarn("WindowController: SDL_GetWindowPosition failed: {}",
                     SDL_GetError());
         }
     }
@@ -383,7 +387,7 @@ void WindowController::applyGeometry(const Rect& rect, float opacity) {
     if (!opacityUnsupported_ && std::fabs(applied - clamped) > 0.001f) {
         if (!SDL_SetWindowOpacity(window_, clamped)) {
             opacityUnsupported_ = true;
-            logWarn("WindowController: SDL_SetWindowOpacity failed: %s",
+            logWarn("WindowController: SDL_SetWindowOpacity failed: {}",
                     SDL_GetError());
         }
     }

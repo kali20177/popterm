@@ -67,7 +67,7 @@ Rect queryActiveScreenUsableBounds() {
 
     SDL_Rect bounds{};
     if (display == 0 || !SDL_GetDisplayUsableBounds(display, &bounds)) {
-        logWarn("no usable display bounds available (SDL: %s)", SDL_GetError());
+        logWarn("no usable display bounds available (SDL: {})", SDL_GetError());
         return Rect{};
     }
     return Rect{bounds.x, bounds.y, bounds.w, bounds.h};
@@ -78,7 +78,7 @@ void setError(std::string* err, std::string message) {
 }
 
 bool fail(std::string* err, std::string message) {
-    logWarn("%s", message.c_str());
+    logWarn("{}", message.c_str());
     setError(err, std::move(message));
     return false;
 }
@@ -316,7 +316,7 @@ public:
         root_ = root;
         grabs_ = std::move(grabs);
         callback_ = std::move(cb);
-        logInfo("registered global hotkey %s (X11)",
+        logInfo("registered global hotkey {} (X11)",
                 hotkeyToString(spec).c_str());
         return true;
     }
@@ -492,7 +492,7 @@ std::unique_ptr<IPlatform> createPlatform() {
                             waylandDisplay ? waylandDisplay : "",
                             xwayland ? xwayland : "");
     const std::string guidance = startupGuidanceMessage(startup);
-    if (!guidance.empty()) logInfo("%s", guidance.c_str());
+    if (!guidance.empty()) logInfo("{}", guidance.c_str());
 
     auto x11Hotkey = std::make_unique<X11Hotkey>();
     X11Hotkey* rawHotkey = x11Hotkey.get();

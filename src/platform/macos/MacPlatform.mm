@@ -295,7 +295,7 @@ bool installHotkeyHandler() {
         nullptr, &g_hotkeyHandler);
     if (status != noErr) {
         g_hotkeyHandler = nullptr;
-        logError("platform: InstallEventHandler failed (OSStatus %d)",
+        logError("platform: InstallEventHandler failed (OSStatus {})",
                  static_cast<int>(status));
         return false;
     }
@@ -326,7 +326,7 @@ bool MacHotkey::registerHotkey(const HotkeySpec& spec,
         const std::string message =
             "hotkeys must be registered on the main thread";
         if (err) *err = message;
-        logError("platform: %s", message.c_str());
+        logError("platform: {}", message);
         return false;
     }
 
@@ -345,7 +345,7 @@ bool MacHotkey::registerHotkey(const HotkeySpec& spec,
         const std::string message =
             "unsupported key for a macOS global hotkey: " + spec.text;
         if (err) *err = message;
-        logWarn("platform: %s", message.c_str());
+        logWarn("platform: {}", message);
         return false;
     }
 
@@ -355,9 +355,9 @@ bool MacHotkey::registerHotkey(const HotkeySpec& spec,
         mods |= shiftKey;
     }
     if (mods == 0) {
-        logWarn("platform: hotkey %s has no modifiers; the key will be "
+        logWarn("platform: hotkey {} has no modifiers; the key will be "
                 "consumed system-wide",
-                spec.text.c_str());
+                spec.text);
     }
 
     const UInt32 id = g_nextHotkeyId++;
@@ -371,7 +371,7 @@ bool MacHotkey::registerHotkey(const HotkeySpec& spec,
             "RegisterEventHotKey failed for " + spec.text + " (OSStatus " +
             std::to_string(static_cast<int>(status)) + ")";
         if (err) *err = message;
-        logError("platform: %s", message.c_str());
+        logError("platform: {}", message);
         return false;
     }
 
@@ -381,8 +381,8 @@ bool MacHotkey::registerHotkey(const HotkeySpec& spec,
     }
     entries_.push_back(Entry{ref, id});
 
-    logInfo("platform: registered hotkey %s (vkey 0x%02X, mods 0x%04X)",
-            spec.text.c_str(), static_cast<unsigned>(vkey),
+    logInfo("platform: registered hotkey {} (vkey 0x{:02X}, mods 0x{:04X})",
+            spec.text, static_cast<unsigned>(vkey),
             static_cast<unsigned>(mods));
     return true;
 }
@@ -458,7 +458,7 @@ Rect queryActiveScreenUsableBounds() {
 
     SDL_Rect bounds{};
     if (!SDL_GetDisplayUsableBounds(display, &bounds)) {
-        logWarn("platform: SDL_GetDisplayUsableBounds failed: %s",
+        logWarn("platform: SDL_GetDisplayUsableBounds failed: {}",
                 SDL_GetError());
         return Rect{};
     }

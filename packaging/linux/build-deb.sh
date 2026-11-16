@@ -28,8 +28,10 @@
 #
 # Depends is best-effort: SDL3 is missing from Debian 12 and Ubuntu 22.04, so a
 # dynamically linked build needs a backport (or ship a statically linked SDL3).
-# Override POPTERM_DEB_DEPENDS when your distribution uses different package
-# names. libx11-6 is only needed when the build links X11.
+# libfmt9 is the fmt 9 runtime package (Debian 12 / Ubuntu 24.04); newer
+# distributions use a different runtime package name. Override
+# POPTERM_DEB_DEPENDS when your distribution uses different package names. libx11-6 is only needed when
+# the build links X11.
 #
 # An apt repository is intentionally not managed here; see the reprepro/aptly
 # sketch in README.md ("Packaging / 打包").
@@ -240,7 +242,7 @@ fi
 chmod 0644 "$DESKTOP"
 
 MAINTAINER="${POPTERM_DEB_MAINTAINER:-popterm maintainers <dev@popterm.invalid>}"
-DEPENDS="${POPTERM_DEB_DEPENDS:-libc6 (>= 2.34), libstdc++6 (>= 12), libfreetype6 (>= 2.11), libsdl3-0 (>= 3.4), libx11-6}"
+DEPENDS="${POPTERM_DEB_DEPENDS:-libc6 (>= 2.34), libstdc++6 (>= 12), libfmt9 (>= 9.1), libfreetype6 (>= 2.11), libsdl3-0 (>= 3.4), libx11-6}"
 RECOMMENDS="${POPTERM_DEB_RECOMMENDS:-fonts-dejavu-core, fonts-noto-color-emoji}"
 INSTALLED_SIZE=$(du -sk "$ROOT" | cut -f 1)
 

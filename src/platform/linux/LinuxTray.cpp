@@ -231,7 +231,7 @@ private:
         dbus_error_init(&error);
         connection_ = dbus_bus_get(DBUS_BUS_SESSION, &error);
         if (!connection_) {
-            logWarn("tray: cannot connect to the session bus (%s); use the "
+            logWarn("tray: cannot connect to the session bus ({}); use the "
                     "global hotkey or `popterm --toggle`",
                     error.message ? error.message : "unknown error");
             dbus_error_free(&error);
@@ -245,7 +245,7 @@ private:
             connection_, serviceName_.c_str(), DBUS_NAME_FLAG_DO_NOT_QUEUE,
             &error);
         if (request != DBUS_REQUEST_NAME_REPLY_PRIMARY_OWNER) {
-            logWarn("tray: cannot own %s (%s); the tray icon is disabled",
+            logWarn("tray: cannot own {} ({}); the tray icon is disabled",
                     serviceName_.c_str(),
                     error.message ? error.message : "name already taken");
             dbus_error_free(&error);
@@ -264,7 +264,7 @@ private:
         }
 
         registerWithWatcher();
-        logInfo("tray: StatusNotifierItem registered as %s",
+        logInfo("tray: StatusNotifierItem registered as {}",
                 serviceName_.c_str());
         return true;
     }
@@ -289,7 +289,7 @@ private:
             // a headless session has no host at all. Keep the item registered
             // so a host that appears later can still find it.
             logWarn("tray: org.kde.StatusNotifierWatcher registration failed "
-                    "(%s); no tray host is available",
+                    "({}); no tray host is available",
                     error.message ? error.message : "unknown error");
             dbus_error_free(&error);
             return;

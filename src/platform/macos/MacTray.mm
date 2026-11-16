@@ -188,8 +188,8 @@ private:
             // removeStatusItem: in the destructor.
             item_ = [item retain];
         }
-        logInfo("tray: NSStatusItem ready (title '%s', 4 menu entries)",
-                title_.c_str());
+        logInfo("tray: NSStatusItem ready (title '{}', 4 menu entries)",
+                title_);
     }
 
     NSStatusItem* item_ = nil;  // retained in ensureStatusItem()

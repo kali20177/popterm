@@ -93,13 +93,13 @@ UniqueFd connectClient(const std::string& path) {
     sockaddr_un addr{};
     std::string err;
     if (!fillAddress(path, &addr, &err)) {
-        logWarn("ipc: %s", err.c_str());
+        logWarn("ipc: {}", err.c_str());
         return UniqueFd{};
     }
 
     UniqueFd fd(::socket(AF_UNIX, SOCK_STREAM, 0));
     if (!fd) {
-        logWarn("ipc: socket(): %s", std::strerror(errno));
+        logWarn("ipc: socket(): {}", std::strerror(errno));
         return UniqueFd{};
     }
     (void)setCloexec(fd.get());
@@ -110,7 +110,7 @@ UniqueFd connectClient(const std::string& path) {
         const int e = errno;
         // Nobody listening: normal "not running" answer.
         if (e != ECONNREFUSED && e != ENOENT && e != ENOTSOCK) {
-            logWarn("ipc: connect(%s): %s", path.c_str(), std::strerror(e));
+            logWarn("ipc: connect({}): {}", path.c_str(), std::strerror(e));
         }
         return UniqueFd{};
     }
@@ -123,7 +123,7 @@ void setRecvTimeout(int fd, long microseconds) {
     timeout.tv_usec = microseconds % 1000000;
     if (::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) !=
         0) {
-        logWarn("ipc: SO_RCVTIMEO: %s", std::strerror(errno));
+        logWarn("ipc: SO_RCVTIMEO: {}", std::strerror(errno));
     }
 }
 
@@ -413,7 +413,7 @@ bool SingleInstance::listen(const std::string& path, std::string* err) {
 
     fd_ = std::move(fd);
     path_ = path;
-    logInfo("ipc: listening on %s", path_.c_str());
+    logInfo("ipc: listening on {}", path_.c_str());
     return true;
 }
 
@@ -424,6 +424,7 @@ void SingleInstance::setConfigPath(std::string path) {
 int SingleInstance::fd() const { return fd_.get(); }
 
 void SingleInstance::close() {
+    logDebug("ipc: closing socket");
     fd_.reset();
     if (!path_.empty()) {
         ::unlink(path_.c_str());
@@ -443,7 +444,7 @@ void SingleInstance::poll(const std::function<void(std::string_view)>& cb) {
             if (errno == EINTR) continue;
             if (errno != EAGAIN && errno != EWOULDBLOCK &&
                 errno != ECONNABORTED) {
-                logWarn("ipc: accept(): %s", std::strerror(errno));
+                logWarn("ipc: accept(): {}", std::strerror(errno));
             }
             return;
         }
@@ -489,6 +490,7 @@ void SingleInstance::poll(const std::function<void(std::string_view)>& cb) {
                         const std::string reply =
                             helloResponse(configPath_) + "\n";
                         (void)sendAll(client.get(), reply);
+                        logDebug("ipc: hello handshake served");
                     } else {
                         if (cb) cb(line);
                         sawCommand = true;

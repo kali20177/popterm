@@ -166,7 +166,7 @@ void ioLoop(Core& c, std::stop_token token) {
             ::poll(pfds.data(), static_cast<nfds_t>(pfds.size()), 100);
         if (ready < 0) {
             if (errno == EINTR) continue;
-            logWarn("IoThread: poll failed: %s", std::strerror(errno));
+            logWarn("IoThread: poll failed: {}", std::strerror(errno));
             break;
         }
         if (ready == 0) continue;
@@ -284,6 +284,7 @@ Result<void> IoThread::start() {
     c.thread = std::jthread(
         [this](std::stop_token token) { ioLoop(*impl_, token); });
     wakeRead_ = c.wakeRead.get();
+    logDebug("io: thread started");
     return {};
 }
 
@@ -306,6 +307,7 @@ void IoThread::stop() {
     c.wakeWrite.reset();
     c.sessions.clear();
     wakeRead_ = -1;
+    logDebug("io: thread stopped");
 }
 
 Result<IoThread::ChannelPtr> IoThread::addSession(int id, int fd) {
@@ -348,6 +350,7 @@ Result<IoThread::ChannelPtr> IoThread::addSession(int id, int fd) {
     }
     // Replaced fds close here, after the lock is released.
     wakeCore(*impl_);
+    logDebug("io: session {} registered", id);
     return channel;
 }
 
@@ -368,6 +371,7 @@ void IoThread::removeSession(const ChannelPtr& channel) {
     }
     // fd closes here, after the lock is released.
     wakeCore(*impl_);
+    logDebug("io: session {} removed", channel->id());
 }
 
 void IoThread::drainWake() {

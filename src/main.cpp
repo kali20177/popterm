@@ -46,8 +46,30 @@ void printUsage() {
         "Environment:\n"
         "  POPTERM_CONFIG   config file path override\n"
         "  POPTERM_LOG      log level: 0=error 1=warn 2=info 3=debug\n"
+        "  POPTERM_LOG_FILE log file path; 'none' disables it. Default:\n"
+        "                   ~/Library/Logs/popterm/popterm.log on macOS,\n"
+        "                   ${XDG_STATE_HOME:-~/.local/state}/popterm/"
+        "popterm.log\n"
+        "                   on Linux\n"
         "  POPTERM_XWAYLAND  Linux only: set to 1 to force the X11\n"
         "                   (XWayland) driver for placement + hotkeys\n");
+}
+
+// Opens the persistent sink for the long-lived paths (the resident instance
+// and --import-theme). Short-lived IPC clients and --version/--help must not
+// create or rotate the log file.
+void openLogFile() {
+    const std::string path = pt::logResolvePath();
+    if (path.empty()) {
+        pt::logInfo("file logging disabled (POPTERM_LOG_FILE=none or HOME "
+                    "unset)");
+        return;
+    }
+    if (auto opened = pt::logSetFile(path); !opened) {
+        pt::logWarn("{}", opened.error().message);
+        return;
+    }
+    pt::logInfo("log file: {}", path);
 }
 
 std::string hexColor(const pt::Color& color, const pt::Theme& theme) {
@@ -65,6 +87,8 @@ std::string hexColor(const pt::Color& color, const pt::Theme& theme) {
 int importTheme(const std::string& themePath, const std::string& schemeName) {
     auto loaded = pt::loadThemeFile(themePath, schemeName);
     if (!loaded) {
+        pt::logError("theme: cannot load {}: {}", themePath,
+                     loaded.error().message);
         std::fprintf(stderr, "popterm: %s\n",
                      loaded.error().message.c_str());
         return 1;
@@ -89,6 +113,8 @@ int importTheme(const std::string& themePath, const std::string& schemeName) {
         {"theme.palette", palette},
     };
     if (auto patched = pt::Config::patchFile(configPath, updates); !patched) {
+        pt::logError("theme: cannot update {}: {}", configPath,
+                     patched.error().message);
         std::fprintf(stderr, "popterm: cannot update %s: %s\n",
                      configPath.c_str(), patched.error().message.c_str());
         return 1;
@@ -96,6 +122,7 @@ int importTheme(const std::string& themePath, const std::string& schemeName) {
 
     const std::string socket = pt::SingleInstance::defaultPath();
     const std::string label = scheme.name.empty() ? themePath : scheme.name;
+    pt::logInfo("theme: imported '{}' into {}", label, configPath);
 
     // Decide before sending anything. A resident started with a different
     // --config would reload its own file and silently discard this import, so
@@ -250,6 +277,7 @@ int main(int argc, char** argv) {
                          "path\n");
             return 2;
         }
+        openLogFile();
         return importTheme(importPath, schemeName);
     }
 
@@ -313,6 +341,8 @@ int main(int argc, char** argv) {
 
     // Start the child reaper before the first shell exists: every shell is
     // reaped and torn down on this thread, never on the UI thread.
+    openLogFile();
+    pt::logInfo("{} starting", kVersion);
     pt::ChildReaper::instance().start();
 
     pt::App app;

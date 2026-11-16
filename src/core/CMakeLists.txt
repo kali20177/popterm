@@ -1,8 +1,9 @@
-# popterm_core: dependency-free building blocks.
+# popterm_core: low-level building blocks.
 #
 # Types, logging, themes, locale, hotkey parsing, geometry and the shared TOML
-# scanner. Only Hotkey.cpp consumes SDL (key names); the include stays private
-# so consumers do not inherit SDL's headers through this target.
+# scanner. fmt is the only third-party dependency that reaches consumers (the
+# logging templates need it in the public header); Hotkey.cpp consumes SDL
+# privately so consumers do not inherit SDL's headers through this target.
 
 add_library(popterm_core STATIC
     Bench.cpp
@@ -23,7 +24,7 @@ add_library(popterm_core STATIC
 add_library(popterm::core ALIAS popterm_core)
 
 target_link_libraries(popterm_core
-    PUBLIC popterm_flags
+    PUBLIC popterm_flags ${POPTERM_FMT_TARGET}
     PRIVATE ${POPTERM_SDL3_TARGET})
 
 # Locale.cpp reads the macOS preferred-language list through CoreFoundation.
