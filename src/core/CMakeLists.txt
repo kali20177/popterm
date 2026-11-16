@@ -13,6 +13,7 @@ add_library(popterm_core STATIC
     Locale.cpp
     Log.cpp
     PaneTree.cpp
+    ProcessName.cpp
     Rail.cpp
     Scrollbar.cpp
     TabBarLayout.cpp

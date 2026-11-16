@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "core/Log.h"
+#include "core/ProcessName.h"
 #include "core/UniqueFd.h"
 
 namespace pt {
@@ -281,8 +282,10 @@ Result<void> IoThread::start() {
     c.wakeRead = std::move(read);
     c.wakeWrite = std::move(write);
     c.active.store(true, std::memory_order_relaxed);
-    c.thread = std::jthread(
-        [this](std::stop_token token) { ioLoop(*impl_, token); });
+    c.thread = std::jthread([this](std::stop_token token) {
+        setCurrentThreadName("popterm:io");
+        ioLoop(*impl_, token);
+    });
     wakeRead_ = c.wakeRead.get();
     logDebug("io: thread started");
     return {};

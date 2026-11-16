@@ -13,6 +13,7 @@
 #include "app/SingleInstance.h"
 #include "core/Bench.h"
 #include "core/Log.h"
+#include "core/ProcessName.h"
 #include "core/ThemeIO.h"
 #include "term/ChildReaper.h"
 #include "term/Pty.h"
@@ -200,8 +201,19 @@ int main(int argc, char** argv) {
     // a fresh process spawned by a running popterm to acquire a controlling
     // terminal for one shell.
     if (pt::isPtyHelperInvocation(argc, argv)) {
+        pt::setProcessName("popterm:helper");
+        pt::setCurrentThreadName("popterm:helper");
         return pt::runPtyHelper(argc, argv);
     }
+
+    // Keep the process name exactly "popterm": scripts and killall use it.
+    // On Linux the main thread's comm *is* that name, so it must not get the
+    // ":main" suffix that the other threads use. macOS reads the visible
+    // process name from the bundle, so naming the main thread is free there.
+    pt::setProcessName("popterm");
+#if defined(__APPLE__)
+    pt::setCurrentThreadName("popterm:main");
+#endif
 
     std::string command;
     std::string importPath;

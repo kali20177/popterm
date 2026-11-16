@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "core/Log.h"
+#include "core/ProcessName.h"
 #include "core/UniqueFd.h"
 
 namespace pt {
@@ -268,6 +269,7 @@ void ChildReaper::start() {
     }
 
     c.thread = std::jthread([this](std::stop_token token) {
+        setCurrentThreadName("popterm:reaper");
         Impl& core = *impl_;
         // request_stop() runs this callback in the stopping thread, so poll()
         // wakes immediately instead of waiting for its tick.

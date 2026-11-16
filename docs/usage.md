@@ -50,6 +50,15 @@
 保留一个 `.1` 备份。用 `POPTERM_LOG_FILE` 改路径（支持 `~/` 开头），设为 `none`
 或 `0` 关闭。`--toggle`、`--show`、`--quit` 这类短命令不写文件。
 
+进程和线程也带名字，排查时可以直接按名字找：Linux 用 `ps -T -p <pid>` 或
+`top -H -p <pid>`，主线程是 `popterm`，工作线程是 `popterm:io` 和
+`popterm:reaper`；macOS 用 `sample <pid> 1 1`，能看到 `popterm:io` 和
+`popterm:reaper`，主线程在采样里标成 `com.apple.main-thread`，它的 pthread
+名字仍是 `popterm:main`。PTY helper 在 exec shell 之前，线程名是
+`popterm:helper`。Linux 的线程名上限是 15 字节；macOS 的进程名由
+bundle/可执行文件名决定，公开接口改不了，所以 `ps`/活动监视器里的进程名仍是
+`popterm`。
+
 热键由程序自己抓取：macOS 用 Carbon `RegisterEventHotKey`，X11 用 `XGrabKey`。
 macOS 上不需要辅助功能权限。默认绑定是 `super+grave`（macOS 上就是 Cmd 加 Tab
 上方那个键），示例配置里用的是 `ctrl+alt+grave`。见
