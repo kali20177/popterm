@@ -201,20 +201,29 @@ void Renderer::draw(const FrameScene& scene) {
     }
 
     // Dividers first, then the focus border: on a shared edge the focused
-    // pane's 1 px frame wins over the divider's 1 px line.
+    // pane's 1 px frame wins over the divider's line. Each divider paints its
+    // whole gutter as a faint band (the draggable area) and the 1 px line in
+    // the middle, so the pane text stays clear of the line.
     if (!scene.dividers.empty()) {
         const SDL_FColor bg = toFColor(d.theme.resolve(d.theme.defaultBg));
         const SDL_FColor fg = toFColor(d.theme.resolve(d.theme.defaultFg));
         for (const PaneDivider& divider : scene.dividers) {
+            const bool hovered = divider.splitId == scene.hoveredDivider;
+            if (divider.band.w > 0 && divider.band.h > 0) {
+                d.batch.addSolidQuad(
+                    static_cast<float>(divider.band.x),
+                    static_cast<float>(divider.band.y),
+                    static_cast<float>(divider.band.x + divider.band.w),
+                    static_cast<float>(divider.band.y + divider.band.h),
+                    mixColor(bg, fg, hovered ? 0.16f : 0.06f));
+            }
             if (divider.rect.w <= 0 || divider.rect.h <= 0) continue;
-            const float t =
-                divider.splitId == scene.hoveredDivider ? 0.35f : 0.18f;
             d.batch.addSolidQuad(
                 static_cast<float>(divider.rect.x),
                 static_cast<float>(divider.rect.y),
                 static_cast<float>(divider.rect.x + divider.rect.w),
                 static_cast<float>(divider.rect.y + divider.rect.h),
-                mixColor(bg, fg, t));
+                mixColor(bg, fg, hovered ? 0.35f : 0.18f));
         }
     }
     if (scene.focusBorder) {

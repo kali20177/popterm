@@ -5,7 +5,14 @@
 #include <cmath>
 #include <utility>
 
+#include "core/GridGeometry.h"
+#include "core/Rail.h"
+
 namespace pt {
+
+static_assert(kPaneRightChromePx ==
+                  kRailWidthPx + kRailScrollbarGapPx + kScrollbarWidthPx,
+              "pane chrome lane must exactly fit the rail and scrollbar");
 
 struct PaneTree::Node {
     bool leaf = true;
@@ -47,6 +54,24 @@ int PaneTree::countLeaves(const Node& node) {
     if (node.first) count += countLeaves(*node.first);
     if (node.second) count += countLeaves(*node.second);
     return count;
+}
+
+PaneSpan PaneTree::spanOf(const Node& node, int gutterPx, int chromePx) {
+    if (node.leaf) return PaneSpan{chromePx, 0};
+    const PaneSpan a =
+        node.first ? spanOf(*node.first, gutterPx, chromePx) : PaneSpan{};
+    const PaneSpan b =
+        node.second ? spanOf(*node.second, gutterPx, chromePx) : PaneSpan{};
+    // A Columns split puts the children side by side, so their widths (and
+    // their chrome lanes) add; a Rows split stacks them, so the width is the
+    // wider child's and the heights add. The node's own gutter belongs to the
+    // axis it splits.
+    if (node.axis == SplitAxis::Columns) {
+        return PaneSpan{a.widthPx + gutterPx + b.widthPx,
+                        std::max(a.heightPx, b.heightPx)};
+    }
+    return PaneSpan{std::max(a.widthPx, b.widthPx),
+                    a.heightPx + gutterPx + b.heightPx};
 }
 
 bool PaneTree::containsPane(const Node& node, int paneId) {
@@ -200,9 +225,13 @@ void PaneTree::layoutNode(const Node& node, const Rect& rect,
     if (node.leaf) {
         PaneSlot slot;
         slot.paneId = node.paneId;
-        slot.cols = rect.w > 0 ? rect.w / cellW : 0;
+        const int chrome = std::max(0, ctx.rightChromePx);
+        const int textW = std::max(0, rect.w - chrome);
+        slot.cols = textW / cellW;
         slot.rows = rect.h > 0 ? rect.h / cellH : 0;
-        slot.rect = Rect{rect.x, rect.y, slot.cols * cellW, slot.rows * cellH};
+        slot.grid = Rect{rect.x, rect.y, slot.cols * cellW,
+                         slot.rows * cellH};
+        slot.rect = rect;
         out.panes.push_back(slot);
         return;
     }
@@ -210,7 +239,13 @@ void PaneTree::layoutNode(const Node& node, const Rect& rect,
     const bool columns = node.axis == SplitAxis::Columns;
     const int cell = columns ? cellW : cellH;
     const int extent = columns ? rect.w : rect.h;
-    const int total = extent > 0 ? extent / cell : 0;
+    const int gutter = std::max(0, ctx.gutterPx);
+    const int chrome = std::max(0, ctx.rightChromePx);
+    // Everything outside the text cells along this axis -- this split's
+    // gutter, nested gutters, and every side-by-side pane's chrome lane.
+    const PaneSpan nodeSpan = spanOf(node, gutter, chrome);
+    const int reserved = columns ? nodeSpan.widthPx : nodeSpan.heightPx;
+    const int total = extent > 0 ? std::max(0, extent - reserved) / cell : 0;
     const int minCells =
         columns ? std::max(1, ctx.minCols) : std::max(1, ctx.minRows);
 
@@ -230,19 +265,40 @@ void PaneTree::layoutNode(const Node& node, const Rect& rect,
     }
     const int secondCells = total - firstCells;
 
+    // Each child's rect carries the pixels its own subtree spends outside its
+    // cells, so its recursive call sees an extent that leaves exactly its
+    // text cells after subtracting its span.
+    const PaneSpan firstSpan =
+        node.first ? spanOf(*node.first, gutter, chrome) : PaneSpan{};
+    const PaneSpan secondSpan =
+        node.second ? spanOf(*node.second, gutter, chrome) : PaneSpan{};
+    const int firstReserved =
+        columns ? firstSpan.widthPx : firstSpan.heightPx;
+    const int secondReserved =
+        columns ? secondSpan.widthPx : secondSpan.heightPx;
+    int firstExtent =
+        firstCells > 0 ? firstCells * cell + firstReserved : 0;
+    int secondExtent =
+        secondCells > 0 ? secondCells * cell + secondReserved : 0;
+    const bool splitVisible = firstCells > 0 && secondCells > 0;
+    const int ownGutter = splitVisible ? gutter : 0;
+    firstExtent = std::clamp(firstExtent, 0, extent);
+    secondExtent =
+        std::clamp(secondExtent, 0, extent - firstExtent - ownGutter);
+
     Rect firstRect = rect;
     Rect secondRect = rect;
     if (columns) {
-        firstRect.w = firstCells * cell;
-        secondRect.x = rect.x + firstRect.w;
-        secondRect.w = secondCells * cell;
+        firstRect.w = firstExtent;
+        secondRect.x = rect.x + firstExtent + ownGutter;
+        secondRect.w = secondExtent;
     } else {
-        firstRect.h = firstCells * cell;
-        secondRect.y = rect.y + firstRect.h;
-        secondRect.h = secondCells * cell;
+        firstRect.h = firstExtent;
+        secondRect.y = rect.y + firstExtent + ownGutter;
+        secondRect.h = secondExtent;
     }
 
-    if (firstCells > 0 && secondCells > 0) {
+    if (splitVisible) {
         PaneDivider divider;
         divider.splitId = node.splitId;
         divider.axis = node.axis;
@@ -250,14 +306,20 @@ void PaneTree::layoutNode(const Node& node, const Rect& rect,
         divider.firstCells = firstCells;
         divider.secondCells = secondCells;
         divider.totalCells = total;
+        divider.firstSpanPx = firstReserved;
         constexpr int kHalfHit = 3;
         if (columns) {
-            const int boundary = rect.x + firstCells * cell;
-            const int crossRows = rect.h > 0 ? rect.h / cellH : 0;
-            const int crossH = crossRows * cellH;
-            divider.rect = Rect{boundary, rect.y, 1, crossH};
-            int hx = boundary - kHalfHit;
-            int hw = 2 * kHalfHit;
+            const int boundary = rect.x + firstExtent;
+            const int crossH = std::max(0, rect.h);
+            divider.band = Rect{boundary, rect.y, gutter, crossH};
+            const int line = boundary + gutter / 2;
+            divider.rect = Rect{line, rect.y, 1, crossH};
+            int hx = boundary;
+            int hw = gutter;
+            if (hw < 2 * kHalfHit) {
+                hx = line - kHalfHit;
+                hw = 2 * kHalfHit;
+            }
             const int right = ctx.content.x + ctx.content.w;
             if (hx < ctx.content.x) {
                 hw -= ctx.content.x - hx;
@@ -266,12 +328,17 @@ void PaneTree::layoutNode(const Node& node, const Rect& rect,
             if (hx + hw > right) hw = right - hx;
             if (hw > 0) divider.hit = Rect{hx, rect.y, hw, crossH};
         } else {
-            const int boundary = rect.y + firstCells * cell;
-            const int crossCols = rect.w > 0 ? rect.w / cellW : 0;
-            const int crossW = crossCols * cellW;
-            divider.rect = Rect{rect.x, boundary, crossW, 1};
-            int hy = boundary - kHalfHit;
-            int hh = 2 * kHalfHit;
+            const int boundary = rect.y + firstExtent;
+            const int crossW = std::max(0, rect.w);
+            divider.band = Rect{rect.x, boundary, crossW, gutter};
+            const int line = boundary + gutter / 2;
+            divider.rect = Rect{rect.x, line, crossW, 1};
+            int hy = boundary;
+            int hh = gutter;
+            if (hh < 2 * kHalfHit) {
+                hy = line - kHalfHit;
+                hh = 2 * kHalfHit;
+            }
             const int bottom = ctx.content.y + ctx.content.h;
             if (hy < ctx.content.y) {
                 hh -= ctx.content.y - hy;
@@ -292,10 +359,22 @@ PaneLayout PaneTree::layout(const PaneLayoutContext& ctx) const {
     if (!root_) return out;
     const int cellW = std::max(1, ctx.cellW);
     const int cellH = std::max(1, ctx.cellH);
-    out.totalCols = ctx.content.w > 0 ? ctx.content.w / cellW : 0;
-    out.totalRows = ctx.content.h > 0 ? ctx.content.h / cellH : 0;
+    const int gutter = std::max(0, ctx.gutterPx);
+    const int chrome = std::max(0, ctx.rightChromePx);
+    const PaneSpan span = spanOf(*root_, gutter, chrome);
+    out.cellW = cellW;
+    out.cellH = cellH;
+    out.gutterPx = gutter;
+    out.chromePx = chrome;
+    out.totalCols = std::max(0, ctx.content.w - span.widthPx) / cellW;
+    out.totalRows = std::max(0, ctx.content.h - span.heightPx) / cellH;
     layoutNode(*root_, ctx.content, ctx, out);
     return out;
+}
+
+PaneSpan PaneTree::contentSpan(int gutterPx, int chromePx) const {
+    if (!root_) return {};
+    return spanOf(*root_, std::max(0, gutterPx), std::max(0, chromePx));
 }
 
 PaneMinSize PaneTree::minSizeOf(const Node& node, int minCols, int minRows) {
@@ -379,10 +458,18 @@ bool PaneTree::dragDivider(int splitId, int pointer,
         columns ? std::max(1, ctx.minCols) : std::max(1, ctx.minRows);
     if (divider->totalCells < 2 * minCells) return false;
 
-    int first = (pointer - origin) / cell;
-    first = std::clamp(first, minCells, divider->totalCells - minCells);
+    // The divider sits after the first child's whole area: its text cells,
+    // then that subtree's chrome/gutter pixels, then half the split gutter.
+    // Map the pointer to the cell boundary that puts the line under it.
+    const int gutter = std::max(0, ctx.gutterPx);
+    const long long first = std::llround(
+        static_cast<double>(pointer - origin - divider->firstSpanPx -
+                            gutter / 2) /
+        static_cast<double>(cell));
+    const int clamped = static_cast<int>(std::clamp<long long>(
+        first, minCells, divider->totalCells - minCells));
     const float ratio =
-        static_cast<float>(first) / static_cast<float>(divider->totalCells);
+        static_cast<float>(clamped) / static_cast<float>(divider->totalCells);
     if (std::abs(split->ratio - ratio) < 1e-6f) return false;
     split->ratio = ratio;
     return true;
@@ -458,7 +545,19 @@ PaneSplitPreview splitPreview(const PaneLayout& layout, int paneId,
         const int minCells =
             axis == SplitAxis::Columns ? std::max(1, minCols)
                                        : std::max(1, minRows);
-        const int total = axis == SplitAxis::Columns ? slot.cols : slot.rows;
+        // The new split reserves one gutter and one chrome lane per child
+        // inside the leaf, so its two text grids share the rest.
+        const int cell = axis == SplitAxis::Columns
+                             ? std::max(1, layout.cellW)
+                             : std::max(1, layout.cellH);
+        const int gutter = std::max(0, layout.gutterPx);
+        const int chrome = std::max(0, layout.chromePx);
+        const int reserved =
+            gutter + (axis == SplitAxis::Columns ? 2 * chrome : 0);
+        const int extent =
+            axis == SplitAxis::Columns ? slot.rect.w : slot.rect.h;
+        const int total =
+            extent > 0 ? std::max(0, extent - reserved) / cell : 0;
         if (total < 2 * minCells) return {};
         const long long wanted = std::llround(
             static_cast<double>(total) * 0.5);

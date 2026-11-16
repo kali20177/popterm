@@ -433,6 +433,9 @@ struct App::Impl {
     void syncFocusedGrid();
     // Minimum cells for the active tab's tree (a single leaf when empty).
     PaneMinSize activeMinSize() const;
+    // Pixels the active tab's tree spends outside its text cells (gutters and
+    // each pane's right chrome lane).
+    PaneSpan activeContentSpan() const;
     // Applies the tree-derived minimum to the SDL window (grows a window that
     // fell below it after a font/padding change).
     void updateWindowMinimum();
@@ -1540,10 +1543,10 @@ const PaneSlot* App::Impl::focusedSlot() const {
 }
 
 GridGeometry App::Impl::paneGeometry(const PaneSlot& slot) const {
-    return GridGeometry::forPane(slot.rect.x, slot.rect.y,
+    return GridGeometry::forPane(slot.grid.x, slot.grid.y,
                                  std::max(1, renderer_.cellWidth()),
                                  std::max(1, renderer_.cellHeight()),
-                                 slot.cols, slot.rows);
+                                 slot.cols, slot.rows, kPaneRightChromePx);
 }
 
 GridGeometry App::Impl::focusedGeometry() const {
@@ -1569,7 +1572,8 @@ PaneLayoutContext App::Impl::paneLayoutContext(int windowW,
         Rect{pad, pad + bar, std::max(0, windowW - 2 * pad),
              std::max(0, windowH - 2 * pad - bar)},
         std::max(1, renderer_.cellWidth()),
-        std::max(1, renderer_.cellHeight()), kPaneMinCols, kPaneMinRows};
+        std::max(1, renderer_.cellHeight()), kPaneMinCols, kPaneMinRows,
+        kPaneGutterPx, kPaneRightChromePx};
 }
 
 void App::Impl::relayoutPanes(int windowW, int windowH) {
@@ -1684,9 +1688,10 @@ void App::Impl::computeGrid(int windowW, int windowH) {
     // A live resize or a settings apply changes every pane rect; a divider
     // drag tied to the old layout must not continue.
     cancelDividerDrag();
+    const PaneSpan span = activeContentSpan();
     grid_ = GridGeometry::compute(windowW, windowH, renderer_.cellWidth(),
                                   renderer_.cellHeight(), cfg_.paddingPx,
-                                  tabBarHeight());
+                                  tabBarHeight(), span.widthPx, span.heightPx);
     relayoutPanes(windowW, windowH);
 }
 
@@ -1697,6 +1702,13 @@ PaneMinSize App::Impl::activeMinSize() const {
     return PaneMinSize{kPaneMinCols, kPaneMinRows};
 }
 
+PaneSpan App::Impl::activeContentSpan() const {
+    if (const Tab* tab = activeTabModel(); tab) {
+        return tab->tree.contentSpan(kPaneGutterPx, kPaneRightChromePx);
+    }
+    return {};
+}
+
 void App::Impl::updateWindowMinimum() {
     if (!window_) return;
     const WindowSize min = minimumWindowSize();
@@ -1705,12 +1717,18 @@ void App::Impl::updateWindowMinimum() {
 
 WindowSize App::Impl::minimumWindowSize() const {
     // A popup smaller than a prompt plus one line of output is unusable; the
-    // tree's minimum keeps every pane at least that large.
+    // tree's minimum keeps every pane at least that large. Gutter and chrome
+    // pixels are on top of the cell minimum: layout subtracts them before
+    // counting cells.
     const PaneMinSize min = activeMinSize();
-    return GridGeometry::windowSizeForCells(
+    const PaneSpan span = activeContentSpan();
+    WindowSize size = GridGeometry::windowSizeForCells(
         std::max(1, renderer_.cellWidth()),
         std::max(1, renderer_.cellHeight()), cfg_.paddingPx,
         tabBarHeight(), std::max(1, min.cols), std::max(1, min.rows));
+    size.w += span.widthPx;
+    size.h += span.heightPx;
+    return size;
 }
 
 WindowSize App::Impl::nearestWindowSize(int w, int h) const {
@@ -1719,14 +1737,19 @@ WindowSize App::Impl::nearestWindowSize(int w, int h) const {
     const int pad = std::max(0, cfg_.paddingPx);
     const int bar = std::max(0, tabBarHeight());
     const PaneMinSize min = activeMinSize();
+    const PaneSpan span = activeContentSpan();
     const int cols = std::max(
         min.cols, static_cast<int>(std::lround(
-                      static_cast<double>(w - 2 * pad) / cellW)));
+                      static_cast<double>(w - 2 * pad - span.widthPx) / cellW)));
     const int rows = std::max(
-        min.rows, static_cast<int>(std::lround(
-                      static_cast<double>(h - 2 * pad - bar) / cellH)));
-    return GridGeometry::windowSizeForCells(cellW, cellH, pad, bar, cols,
-                                            rows);
+        min.rows,
+        static_cast<int>(std::lround(
+            static_cast<double>(h - 2 * pad - bar - span.heightPx) / cellH)));
+    WindowSize size = GridGeometry::windowSizeForCells(cellW, cellH, pad, bar,
+                                                       cols, rows);
+    size.w += span.widthPx;
+    size.h += span.heightPx;
+    return size;
 }
 
 // A live edge drag leaves the frame at an arbitrary size. Once it settles,
@@ -2168,8 +2191,9 @@ int App::Impl::paneUnderPointer(float x, float y) const {
 const PaneDivider* App::Impl::dividerUnderPointer(float x, float y) const {
     const Tab* tab = activeTabModel();
     if (!tab) return nullptr;
-    // Chrome wins inside its own rect: the scrollbar's outer 3 px overlap the
-    // divider's 6 px band, and a visible 8 px bar must stay draggable.
+    // Chrome wins inside its own rect: a scrollbar or rail drawn against a
+    // pane edge stays draggable even if a future layout lets it touch the
+    // divider band.
     if (const PaneSlot* slot = focusedSlot()) {
         const GridGeometry geom = paneGeometry(*slot);
         const Rect bar = geom.scrollbarRect();
@@ -4314,7 +4338,9 @@ void App::Impl::renderFrame() {
                 const bool paneFocused = slot.paneId == tab->focused;
                 PaneScene pane;
                 pane.screen = &session->engine();
-                pane.rect = slot.rect;
+                // Clip text/images to the grid; the right chrome lane stays
+                // background so the scrollbar and rail never cover cells.
+                pane.rect = slot.grid;
                 pane.cols = slot.cols;
                 pane.rows = slot.rows;
                 pane.focused = paneFocused;

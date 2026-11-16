@@ -16,6 +16,11 @@ struct WindowSize {
     int h = 1;
 };
 
+// Width of the focused pane's overlay scrollbar, and the gap between it and
+// the marker rail. Both live in the pane's reserved right chrome lane.
+inline constexpr int kScrollbarWidthPx = 8;
+inline constexpr int kRailScrollbarGapPx = 2;
+
 struct GridGeometry {
     int cellW = 1;
     int cellH = 1;
@@ -23,6 +28,17 @@ struct GridGeometry {
     int tabBarHeight = 0;
     int cols = 2;
     int rows = 2;
+    // Pixels the window spends outside the cell grid (split gutters and the
+    // side-by-side panes' right chrome lanes). compute() subtracts them
+    // before counting cells, so a window that holds N cells plus G extra
+    // pixels reports N columns and contentWidth() returns the same pixel
+    // width it was measured from.
+    int extraW = 0;
+    int extraH = 0;
+    // Pane only: pixels reserved to the right of the text cells for the
+    // scrollbar/rail lane. Chrome overlays anchor to the right edge of the
+    // pane, not to the last text cell.
+    int rightInsetPx = 0;
     // Top-left of the grid in window points. compute() sets these from
     // padding and the tab bar; forPane() sets them to a split pane's rect, so
     // every geometry method below works in window coordinates for both the
@@ -31,15 +47,22 @@ struct GridGeometry {
     int originY = 0;
 
     // Clamps the metrics to usable values and fits as many whole cells as the
-    // window holds, with a 2x2 floor so the grid is never empty.
+    // window holds, with a 2x2 floor so the grid is never empty. `extraW` and
+    // `extraH` are pixels the window reserves outside the cells (split
+    // gutters and pane chrome lanes); they are kept in
+    // contentWidth()/contentHeight().
     static GridGeometry compute(int windowW, int windowH, int cellW, int cellH,
-                                int padding, int tabBarHeight);
+                                int padding, int tabBarHeight, int extraW = 0,
+                                int extraH = 0);
 
-    // One pane's grid: an exact whole-cell rect (cols*cellW by rows*cellH)
-    // whose origin is already in window coordinates. padding/tabBarHeight are
-    // zero because the pane rect has absorbed them.
+    // One pane's grid: an exact whole-cell text rect (cols*cellW by
+    // rows*cellH) whose origin is already in window coordinates.
+    // `rightInsetPx` is the pane's reserved right chrome lane: the scrollbar
+    // and rail are anchored to the far edge of that lane, not to the last
+    // text cell. padding/tabBarHeight are zero because the pane rect has
+    // absorbed them.
     static GridGeometry forPane(int originX, int originY, int cellW, int cellH,
-                                int cols, int rows);
+                                int cols, int rows, int rightInsetPx = 0);
 
     // Smallest window that still shows minCols x minRows whole cells, padding
     // and tab bar included. Used for the window's resize minimum.
@@ -70,23 +93,25 @@ struct GridGeometry {
     // overlap the tab strip.
     Rect searchBarRect(int widthCells) const;
 
-    // Overlay scrollbar track: up to `widthPx` wide on the right edge of the
-    // grid cells, spanning the full grid height. It overlays the rightmost
-    // column (the search panel already reserves one cell at the right edge,
-    // so the two stay side by side; a cell narrower than the requested width
-    // narrows the bar instead of covering the panel). Empty when the metrics
+    // Overlay scrollbar track: up to `widthPx` wide, spanning the full grid
+    // height. With a pane's right chrome inset it sits past the last text
+    // cell; without one it falls back to overlaying the rightmost column (the
+    // search panel already reserves one cell there). Empty when the metrics
     // are degenerate or the bar would cover the whole grid.
-    Rect scrollbarRect(int widthPx = 8) const;
+    Rect scrollbarRect(int widthPx = kScrollbarWidthPx) const;
 
-    // Dedicated marker-rail lane: up to `widthPx` wide, immediately left of
-    // the scrollbar with a small gap -- two separate columns, the way the
-    // reference harnesses draw them. Overlay like the bar (compute() takes
-    // no rail input, so appearing or disappearing never changes the column
+    // Marker-rail lane: up to `widthPx` wide, immediately left of the
+    // scrollbar with the shared gap -- two separate columns, the way the
+    // reference harnesses draw them. Overlay like the bar (compute() takes no
+    // rail input, so appearing or disappearing never changes the column
     // count). Empty when the bar is degenerate or the grid is too narrow to
     // fit both lanes. The rail's own width constant lives in core/Rail.h;
     // callers pass it so this geometry stays a plain rect function.
     Rect railRect(int widthPx) const;
 
+private:
+    // Right edge of the pane's whole area: text cells plus chrome inset.
+    int rightEdge() const { return originX + cols * cellW + rightInsetPx; }
 };
 
 }  // namespace pt

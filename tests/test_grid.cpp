@@ -54,6 +54,26 @@ void testWindow900x420() {
     CHECK(both.contentHeight() == 406);
 }
 
+void testGutterExtras() {
+    // 880 px holding 109 cells (872 px) plus an 8 px split gutter: the grid
+    // reports the cells without the gutter, and the content size adds it back
+    // so the window is measured at the width it actually is.
+    const GridGeometry g = GridGeometry::compute(880, 420, 8, 18, 0, 0, 8, 0);
+    CHECK(g.extraW == 8);
+    CHECK(g.extraH == 0);
+    CHECK(g.cols == 109);
+    CHECK(g.rows == 23);
+    CHECK(g.contentWidth() == 880);
+    CHECK(g.contentHeight() == 414);
+
+    // Negative extras clamp to zero instead of growing the cell count.
+    const GridGeometry clamped =
+        GridGeometry::compute(900, 420, 8, 18, 0, 0, -8, -8);
+    CHECK(clamped.extraW == 0);
+    CHECK(clamped.extraH == 0);
+    CHECK(clamped.cols == 112);
+}
+
 void testMinimumTwoByTwo() {
     // Tiny or negative windows still get a usable 2x2 grid, never an empty one.
     const int windows[][2] = {{0, 0}, {1, 1}, {10, 10}, {15, 17}, {-50, -50}};
@@ -167,6 +187,20 @@ void testPaneGeometry() {
     CHECK((pane.scrollbarRect() == Rect{792, 0, 8, 396}));
     CHECK((pane.railRect(20) == Rect{770, 0, 20, 396}));
 
+    // A pane with a reserved right chrome lane anchors the scrollbar and
+    // rail past the last text cell: the rail starts exactly where the text
+    // ends and the 8 px bar ends at the pane's right edge.
+    const GridGeometry lanned =
+        GridGeometry::forPane(400, 0, 8, 18, 50, 22, 30);
+    CHECK(lanned.rightInsetPx == 30);
+    CHECK((lanned.scrollbarRect() == Rect{822, 0, 8, 396}));
+    CHECK((lanned.railRect(20) == Rect{800, 0, 20, 396}));
+    CHECK(lanned.railRect(20).x ==
+          lanned.gridLeft() + lanned.cols * lanned.cellW);
+    // A track wider than the lane narrows to the lane instead of covering
+    // the text cells.
+    CHECK((lanned.scrollbarRect(40) == Rect{800, 0, 30, 396}));
+
     // A narrow pane can be degenerate without producing negative rects.
     const GridGeometry empty = GridGeometry::forPane(10, 20, 8, 18, 0, 0);
     CHECK(empty.scrollbarRect().w == 0);
@@ -270,6 +304,7 @@ void testWindowHitZones() {
 
 int main() {
     testWindow900x420();
+    testGutterExtras();
     testMinimumTwoByTwo();
     testContentSizeAtLeastOne();
     testCellCoordinatesClamp();

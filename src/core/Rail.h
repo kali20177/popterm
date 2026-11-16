@@ -84,10 +84,12 @@ std::vector<RailCommand> pairRailCommands(std::span<const CommandMark> marks);
 // history exceeds one viewport (below that a rail adds nothing worth a
 // chrome strip, per the spec's 条件式浮现), only when the shell integration
 // produced at least two command anchors (a one-row ladder is not a
-// navigator), only when the pane is wide enough for the 30 px right-edge
-// chrome and only while the user has not turned rail.show off.
-// A split pane narrower than kRailMinPaneCols hides the rail: the lane would
-// cover about a fifth of a 20-column pane.
+// navigator), only when the pane is wide enough for the rail next to its text
+// grid and only while the user has not turned rail.show off.
+// A split pane narrower than kRailMinPaneCols hides the rail: a 20-column
+// pane should keep its text width, and the ladder is not worth the strip. The
+// pane's right chrome lane is reserved either way, so hiding the rail never
+// reflows the grid or covers cells.
 inline constexpr int kRailMinPaneCols = 30;
 bool railVisible(bool altScreen, int historyLines, int viewportRows,
                  int commandCount, int paneCols, bool railShow);

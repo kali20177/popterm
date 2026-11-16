@@ -53,8 +53,9 @@ struct FrameScene {
     // Visible panes of the active tab, in tree order. The renderer clips each
     // one to its own grid rect.
     std::span<const PaneScene> panes;
-    // Split dividers (1 px lines) and the focused pane's 1 px border. The
-    // divider whose split id equals `hoveredDivider` is drawn highlighted.
+    // Split dividers (a gutter band plus a 1 px line) and the focused pane's
+    // 1 px border. The divider whose split id equals `hoveredDivider` is drawn
+    // highlighted.
     std::span<const PaneDivider> dividers;
     int hoveredDivider = 0;
     const PaneBorderRects* focusBorder = nullptr;

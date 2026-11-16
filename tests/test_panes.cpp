@@ -33,12 +33,16 @@ void testLeafLayout() {
     const PaneLayout layout = tree.layout(context(800, 400));
     CHECK(layout.panes.size() == 1);
     CHECK(layout.panes[0].paneId == 7);
-    CHECK(layout.panes[0].cols == 100);
+    // 30 px of right chrome, then 96 whole cells.
+    CHECK(layout.panes[0].cols == 96);
     CHECK(layout.panes[0].rows == 22);  // 400 / 18 = 22.22
-    CHECK((layout.panes[0].rect == Rect{0, 0, 800, 396}));
-    CHECK(layout.totalCols == 100);
+    CHECK((layout.panes[0].grid == Rect{0, 0, 768, 396}));
+    CHECK((layout.panes[0].rect == Rect{0, 0, 800, 400}));
+    CHECK(layout.totalCols == 96);
     CHECK(layout.totalRows == 22);
     CHECK(layout.dividers.empty());
+    CHECK(layout.gutterPx == kPaneGutterPx);
+    CHECK(layout.chromePx == kPaneRightChromePx);
 
     const PaneMinSize min = tree.minSize();
     CHECK(min.cols == 20);
@@ -51,78 +55,94 @@ void testSplitColumns() {
     CHECK(tree.paneCount() == 2);
     CHECK(tree.contains(1) && tree.contains(2));
 
+    // 800 px: 2 chrome lanes (60) + gutter (8) + 91 cells. The split costs
+    // about five columns because both panes need their own lane.
     const PaneLayout layout = tree.layout(context(800, 400));
     CHECK(layout.panes.size() == 2);
     CHECK(layout.panes[0].paneId == 1);
-    CHECK(layout.panes[0].cols == 50);
-    CHECK((layout.panes[0].rect == Rect{0, 0, 400, 396}));
+    CHECK(layout.panes[0].cols == 46);
+    CHECK((layout.panes[0].grid == Rect{0, 0, 368, 396}));
+    CHECK((layout.panes[0].rect == Rect{0, 0, 398, 400}));
+    CHECK(layout.panes[0].rect.w - layout.panes[0].grid.w ==
+          kPaneRightChromePx);
     CHECK(layout.panes[1].paneId == 2);
-    CHECK(layout.panes[1].cols == 50);
-    CHECK((layout.panes[1].rect == Rect{400, 0, 400, 396}));
+    CHECK(layout.panes[1].cols == 45);
+    CHECK((layout.panes[1].grid == Rect{406, 0, 360, 396}));
+    CHECK((layout.panes[1].rect == Rect{406, 0, 390, 400}));
 
     CHECK(layout.dividers.size() == 1);
     const PaneDivider& divider = layout.dividers[0];
     CHECK(divider.axis == SplitAxis::Columns);
-    CHECK((divider.rect == Rect{400, 0, 1, 396}));
-    CHECK((divider.hit == Rect{397, 0, 6, 396}));
-    CHECK(divider.firstCells == 50);
-    CHECK(divider.secondCells == 50);
-    CHECK(divider.totalCells == 100);
+    CHECK((divider.band == Rect{398, 0, 8, 400}));
+    CHECK((divider.rect == Rect{402, 0, 1, 400}));
+    CHECK((divider.hit == divider.band));
+    CHECK(divider.firstCells == 46);
+    CHECK(divider.secondCells == 45);
+    CHECK(divider.totalCells == 91);
+    CHECK(divider.firstSpanPx == kPaneRightChromePx);
 
-    // The focused pane's right border is the divider pixel.
+    // The focused pane's right border wraps its chrome lane, not the text.
     const PaneBorderRects border = paneBorderRects(layout.panes[0].rect);
-    CHECK(border.right == divider.rect);
-    CHECK((border.left == Rect{-1, 0, 1, 396}));
-    CHECK((border.top == Rect{0, -1, 400, 1}));
-    CHECK((border.bottom == Rect{0, 396, 400, 1}));
+    CHECK((border.right == Rect{398, 0, 1, 400}));
+    CHECK((border.left == Rect{-1, 0, 1, 400}));
+    CHECK((border.top == Rect{0, -1, 398, 1}));
+    CHECK((border.bottom == Rect{0, 400, 398, 1}));
 
     CHECK(paneAt(layout, 100, 100) == 1);
-    CHECK(paneAt(layout, 400, 100) == 2);  // boundary pixel is the second pane
+    CHECK(paneAt(layout, 390, 100) == 1);  // chrome lane belongs to pane 1
+    CHECK(paneAt(layout, 398, 100) == 0);  // the gutter belongs to no pane
+    CHECK(paneAt(layout, 406, 100) == 2);
+    CHECK(paneAt(layout, 796, 100) == 0);  // leftover pixels after pane 2
     CHECK(paneAt(layout, 900, 100) == 0);
-    CHECK(dividerAt(layout, 397, 100) == &layout.dividers[0]);
-    CHECK(dividerAt(layout, 400, 100) == &layout.dividers[0]);
+    CHECK(dividerAt(layout, 398, 100) == &layout.dividers[0]);
     CHECK(dividerAt(layout, 402, 100) == &layout.dividers[0]);
-    CHECK(dividerAt(layout, 396, 100) == nullptr);
-    CHECK(dividerAt(layout, 403, 100) == nullptr);
+    CHECK(dividerAt(layout, 405, 100) == &layout.dividers[0]);
+    CHECK(dividerAt(layout, 397, 100) == nullptr);
+    CHECK(dividerAt(layout, 406, 100) == nullptr);
 }
 
 void testSplitRows() {
     PaneTree tree(1);
     CHECK(tree.splitLeaf(1, SplitAxis::Rows, 2));
 
+    // 400 px holds 21 rows plus the 8 px gutter; chrome only affects width.
     const PaneLayout layout = tree.layout(context(800, 400));
     CHECK(layout.panes.size() == 2);
     CHECK(layout.panes[0].rows == 11);
+    CHECK((layout.panes[0].grid == Rect{0, 0, 768, 198}));
     CHECK((layout.panes[0].rect == Rect{0, 0, 800, 198}));
-    CHECK(layout.panes[1].rows == 11);
-    CHECK((layout.panes[1].rect == Rect{0, 198, 800, 198}));
+    CHECK(layout.panes[1].rows == 10);
+    CHECK((layout.panes[1].grid == Rect{0, 206, 768, 180}));
+    CHECK((layout.panes[1].rect == Rect{0, 206, 800, 180}));
 
     CHECK(layout.dividers.size() == 1);
     const PaneDivider& divider = layout.dividers[0];
     CHECK(divider.axis == SplitAxis::Rows);
-    CHECK((divider.rect == Rect{0, 198, 800, 1}));
-    CHECK((divider.hit == Rect{0, 195, 800, 6}));
+    CHECK((divider.band == Rect{0, 198, 800, 8}));
+    CHECK((divider.rect == Rect{0, 202, 800, 1}));
+    CHECK((divider.hit == divider.band));
     CHECK(divider.firstCells == 11);
-    CHECK(divider.secondCells == 11);
-    CHECK(divider.totalCells == 22);
+    CHECK(divider.secondCells == 10);
+    CHECK(divider.totalCells == 21);
+    CHECK(divider.firstSpanPx == 0);
 
     const PaneBorderRects border = paneBorderRects(layout.panes[0].rect);
-    CHECK(border.bottom == divider.rect);
+    CHECK((border.bottom == Rect{0, 198, 800, 1}));
 }
 
 void testOddCells() {
     PaneTree tree(1);
     CHECK(tree.splitLeaf(1, SplitAxis::Columns, 2));
-    // 808 / 8 = 101 columns: lround(50.5) gives the first child 51.
+    // 92 cells (808 px minus two lanes and the gutter) split evenly.
     PaneLayout layout = tree.layout(context(808, 400));
-    CHECK(layout.panes[0].cols == 51);
-    CHECK(layout.panes[1].cols == 50);
+    CHECK(layout.panes[0].cols == 46);
+    CHECK(layout.panes[1].cols == 46);
 
     PaneTree rows(1);
     CHECK(rows.splitLeaf(1, SplitAxis::Rows, 2));
-    // 414 / 18 = 23 rows: lround(11.5) gives the first child 12.
+    // 22 rows (414 px minus the gutter): 11/11.
     layout = rows.layout(context(800, 414));
-    CHECK(layout.panes[0].rows == 12);
+    CHECK(layout.panes[0].rows == 11);
     CHECK(layout.panes[1].rows == 11);
 }
 
@@ -134,17 +154,95 @@ void testNestedLayout() {
     const PaneLayout layout = tree.layout(context(800, 400));
     CHECK(layout.panes.size() == 3);
     CHECK(layout.panes[0].paneId == 1);
-    CHECK((layout.panes[0].rect == Rect{0, 0, 400, 396}));
+    CHECK((layout.panes[0].rect == Rect{0, 0, 398, 400}));
+    CHECK((layout.panes[0].grid == Rect{0, 0, 368, 396}));
     CHECK(layout.panes[1].paneId == 2);
-    CHECK((layout.panes[1].rect == Rect{400, 0, 400, 198}));
+    CHECK((layout.panes[1].rect == Rect{406, 0, 390, 198}));
+    CHECK((layout.panes[1].grid == Rect{406, 0, 360, 198}));
     CHECK(layout.panes[2].paneId == 3);
-    CHECK((layout.panes[2].rect == Rect{400, 198, 400, 198}));
+    CHECK((layout.panes[2].rect == Rect{406, 206, 390, 180}));
+    CHECK((layout.panes[2].grid == Rect{406, 206, 360, 180}));
 
     CHECK(layout.dividers.size() == 2);
     CHECK(layout.dividers[0].axis == SplitAxis::Columns);
-    CHECK((layout.dividers[0].rect == Rect{400, 0, 1, 396}));
+    CHECK((layout.dividers[0].band == Rect{398, 0, 8, 400}));
+    CHECK((layout.dividers[0].rect == Rect{402, 0, 1, 400}));
     CHECK(layout.dividers[1].axis == SplitAxis::Rows);
-    CHECK((layout.dividers[1].rect == Rect{400, 198, 400, 1}));
+    CHECK((layout.dividers[1].band == Rect{406, 198, 390, 8}));
+    CHECK((layout.dividers[1].rect == Rect{406, 202, 390, 1}));
+}
+
+// Nested Columns splits on both sides: each subtree's rect carries the
+// gutters and chrome lanes of its own splits, so the three text grids still
+// sum to the root's cell count (86 after 3 lanes and 2 gutters).
+void testNestedColumns() {
+    PaneTree first(1);
+    CHECK(first.splitLeaf(1, SplitAxis::Columns, 2));
+    CHECK(first.splitLeaf(1, SplitAxis::Columns, 3));
+    const PaneLayout left = first.layout(context(800, 400));
+    CHECK(left.panes.size() == 3);
+    CHECK(left.panes[0].paneId == 1);
+    CHECK((left.panes[0].rect == Rect{0, 0, 206, 400}));
+    CHECK((left.panes[0].grid == Rect{0, 0, 176, 396}));
+    CHECK(left.panes[1].paneId == 3);
+    CHECK((left.panes[1].rect == Rect{214, 0, 198, 400}));
+    CHECK((left.panes[1].grid == Rect{214, 0, 168, 396}));
+    CHECK(left.panes[2].paneId == 2);
+    CHECK((left.panes[2].rect == Rect{420, 0, 374, 400}));
+    CHECK((left.panes[2].grid == Rect{420, 0, 344, 396}));
+    CHECK(left.panes[0].cols + left.panes[1].cols + left.panes[2].cols == 86);
+    CHECK((left.dividers[0].band == Rect{412, 0, 8, 400}));
+    CHECK((left.dividers[1].band == Rect{206, 0, 8, 400}));
+
+    PaneTree second(1);
+    CHECK(second.splitLeaf(1, SplitAxis::Columns, 2));
+    CHECK(second.splitLeaf(2, SplitAxis::Columns, 3));
+    const PaneLayout right = second.layout(context(800, 400));
+    CHECK(right.panes.size() == 3);
+    CHECK(right.panes[0].paneId == 1);
+    CHECK((right.panes[0].rect == Rect{0, 0, 374, 400}));
+    CHECK((right.panes[0].grid == Rect{0, 0, 344, 396}));
+    CHECK(right.panes[1].paneId == 2);
+    CHECK((right.panes[1].rect == Rect{382, 0, 206, 400}));
+    CHECK((right.panes[1].grid == Rect{382, 0, 176, 396}));
+    CHECK(right.panes[2].paneId == 3);
+    CHECK((right.panes[2].rect == Rect{596, 0, 198, 400}));
+    CHECK((right.panes[2].grid == Rect{596, 0, 168, 396}));
+    CHECK(right.panes[0].cols + right.panes[1].cols + right.panes[2].cols ==
+          86);
+    CHECK((right.dividers[0].band == Rect{374, 0, 8, 400}));
+    CHECK((right.dividers[1].band == Rect{588, 0, 8, 400}));
+}
+
+// Rows root with a Columns child: the chrome lane width is the wider child's,
+// not the sum, while the horizontal divider still spans the whole width.
+void testRowsRootMixed() {
+    PaneTree tree(1);
+    CHECK(tree.splitLeaf(1, SplitAxis::Rows, 2));    // 1 above, 2 below
+    CHECK(tree.splitLeaf(1, SplitAxis::Columns, 3)); // 1 | 3 in the top row
+
+    const PaneLayout layout = tree.layout(context(800, 400));
+    CHECK(layout.panes.size() == 3);
+    CHECK(layout.panes[0].paneId == 1);
+    CHECK((layout.panes[0].rect == Rect{0, 0, 398, 198}));
+    CHECK((layout.panes[0].grid == Rect{0, 0, 368, 198}));
+    CHECK(layout.panes[1].paneId == 3);
+    CHECK((layout.panes[1].rect == Rect{406, 0, 390, 198}));
+    CHECK((layout.panes[1].grid == Rect{406, 0, 360, 198}));
+    CHECK(layout.panes[2].paneId == 2);
+    CHECK((layout.panes[2].rect == Rect{0, 206, 800, 180}));
+    CHECK((layout.panes[2].grid == Rect{0, 206, 768, 180}));
+
+    const PaneSpan span = tree.contentSpan();
+    CHECK(span.widthPx == 2 * kPaneRightChromePx + kPaneGutterPx);
+    CHECK(span.heightPx == kPaneGutterPx);
+
+    CHECK(layout.dividers.size() == 2);
+    CHECK(layout.dividers[0].axis == SplitAxis::Rows);
+    CHECK((layout.dividers[0].band == Rect{0, 198, 800, 8}));
+    CHECK((layout.dividers[0].rect == Rect{0, 202, 800, 1}));
+    CHECK(layout.dividers[1].axis == SplitAxis::Columns);
+    CHECK((layout.dividers[1].band == Rect{398, 0, 8, 198}));
 }
 
 void testRatioPreserved() {
@@ -155,20 +253,20 @@ void testRatioPreserved() {
     CHECK(tree.setRatio(splitId, 0.7f));
 
     PaneLayout layout = tree.layout(context(800, 400));
-    CHECK(layout.panes[0].cols == 70);
-    CHECK(layout.panes[1].cols == 30);
+    CHECK(layout.panes[0].cols == 64);
+    CHECK(layout.panes[1].cols == 27);
 
-    // 60 cells: 0.7 would be 42/18, but the second child keeps its minimum,
-    // so the layout clamps to 40/20 without rewriting the stored ratio.
+    // 51 cells: 0.7 would be 36/15, but the second child keeps its minimum,
+    // so the layout clamps to 31/20 without rewriting the stored ratio.
     layout = tree.layout(context(480, 400));
-    CHECK(layout.panes[0].cols == 40);
+    CHECK(layout.panes[0].cols == 31);
     CHECK(layout.panes[1].cols == 20);
     layout = tree.layout(context(1600, 400));
-    CHECK(layout.panes[0].cols == 140);
-    CHECK(layout.panes[1].cols == 60);
+    CHECK(layout.panes[0].cols == 134);
+    CHECK(layout.panes[1].cols == 57);
     layout = tree.layout(context(800, 400));
-    CHECK(layout.panes[0].cols == 70);
-    CHECK(layout.panes[1].cols == 30);
+    CHECK(layout.panes[0].cols == 64);
+    CHECK(layout.panes[1].cols == 27);
 
     CHECK(!tree.setRatio(9999, 0.5f));
 }
@@ -178,49 +276,61 @@ void testMinSize() {
     PaneMinSize min = tree.minSize();
     CHECK(min.cols == 20);
     CHECK(min.rows == 3);
+    PaneSpan span = tree.contentSpan();
+    CHECK(span.widthPx == kPaneRightChromePx);
+    CHECK(span.heightPx == 0);
 
     CHECK(tree.splitLeaf(1, SplitAxis::Columns, 2));
     min = tree.minSize();
     CHECK(min.cols == 40);
     CHECK(min.rows == 3);
+    span = tree.contentSpan();
+    CHECK(span.widthPx == 2 * kPaneRightChromePx + kPaneGutterPx);
+    CHECK(span.heightPx == 0);
 
     CHECK(tree.splitLeaf(2, SplitAxis::Rows, 3));
     min = tree.minSize();
     CHECK(min.cols == 40);
     CHECK(min.rows == 6);
+    span = tree.contentSpan();
+    CHECK(span.widthPx == 2 * kPaneRightChromePx + kPaneGutterPx);
+    CHECK(span.heightPx == kPaneGutterPx);
 
     PaneTree empty;
     min = empty.minSize();
     CHECK(min.cols == 0);
     CHECK(min.rows == 0);
+    span = empty.contentSpan();
+    CHECK(span.widthPx == 0);
+    CHECK(span.heightPx == 0);
 }
 
 void testSplitPreview() {
     PaneTree tree(1);
-    PaneLayout layout = tree.layout(context(800, 400));  // 100 cols, 22 rows
+    PaneLayout layout = tree.layout(context(800, 400));  // 96 cols, 22 rows
 
     PaneSplitPreview preview =
         splitPreview(layout, 1, SplitAxis::Columns);
     CHECK(preview.ok);
-    CHECK(preview.cols == 50);
+    // 91 cells after two lanes and the new gutter.
+    CHECK(preview.cols == 45);
     CHECK(preview.rows == 22);
 
     preview = splitPreview(layout, 1, SplitAxis::Rows);
     CHECK(preview.ok);
-    CHECK(preview.cols == 100);
-    CHECK(preview.rows == 11);
+    CHECK(preview.cols == 96);
+    CHECK(preview.rows == 10);  // 21 rows after the new gutter
 
-    // Odd cells go to the existing (first) pane, matching splitLeaf's 0.5
-    // ratio.
-    layout = tree.layout(context(808, 400));  // 101 cols
+    // Even cells split evenly; the first (existing) pane keeps its half.
+    layout = tree.layout(context(808, 400));  // 92 cells after the reservations
     preview = splitPreview(layout, 1, SplitAxis::Columns);
     CHECK(preview.ok);
-    CHECK(preview.cols == 50);
+    CHECK(preview.cols == 46);
 
     // Below two minimum leaves the preview is refused.
     layout = tree.layout(context(312, 108));  // 39 cols, 6 rows
     CHECK(!splitPreview(layout, 1, SplitAxis::Columns).ok);
-    CHECK(splitPreview(layout, 1, SplitAxis::Rows).ok);
+    CHECK(!splitPreview(layout, 1, SplitAxis::Rows).ok);
     CHECK(!splitPreview(layout, 99, SplitAxis::Columns).ok);
 }
 
@@ -291,17 +401,19 @@ void testResizePane() {
     CHECK(!tree.resizePane(1, PaneDirection::Left, ctx));
     CHECK(tree.resizePane(1, PaneDirection::Right, ctx));
     PaneLayout layout = tree.layout(ctx);
-    CHECK(layout.panes[0].cols == 51);
-    CHECK(layout.panes[1].cols == 49);
+    CHECK(layout.panes[0].cols == 47);
+    CHECK(layout.panes[1].cols == 44);
 
     // Pane 2 is the second child: Left grows it back.
     CHECK(tree.resizePane(2, PaneDirection::Left, ctx));
     layout = tree.layout(ctx);
-    CHECK(layout.panes[0].cols == 50);
-    CHECK(layout.panes[1].cols == 50);
+    CHECK(layout.panes[0].cols == 46);
+    CHECK(layout.panes[1].cols == 45);
 
     // At the minimum the move is refused instead of clamping silently.
-    const PaneLayoutContext small = context(320, 400);  // 40 cols, 20/20
+    // 388 px = 40 cells + two chrome lanes + the gutter, so each side holds
+    // exactly 20 text cells.
+    const PaneLayoutContext small = context(388, 400);
     PaneTree minimum(1);
     CHECK(minimum.splitLeaf(1, SplitAxis::Columns, 2));
     CHECK(!minimum.resizePane(1, PaneDirection::Right, small));
@@ -319,14 +431,14 @@ void testResizeNested() {
     CHECK(!tree.resizePane(2, PaneDirection::Right, ctx));
     CHECK(tree.resizePane(2, PaneDirection::Left, ctx));
     PaneLayout layout = tree.layout(ctx);
-    CHECK(layout.panes[1].cols == 51);
-    CHECK(layout.panes[2].cols == 51);
+    CHECK(layout.panes[1].cols == 46);
+    CHECK(layout.panes[2].cols == 46);
 
     // Down moves the Rows divider inside the right column.
     CHECK(tree.resizePane(2, PaneDirection::Down, ctx));
     layout = tree.layout(ctx);
     CHECK(layout.panes[1].rows == 12);
-    CHECK(layout.panes[2].rows == 10);
+    CHECK(layout.panes[2].rows == 9);
 }
 
 void testDragDivider() {
@@ -335,20 +447,20 @@ void testDragDivider() {
     const PaneLayoutContext ctx = context(800, 400);
     const int splitId = tree.layout(ctx).dividers[0].splitId;
 
-    CHECK(tree.dragDivider(splitId, 600, ctx));  // 600 / 8 = 75
+    CHECK(tree.dragDivider(splitId, 600, ctx));  // (600 - 30 - 4) / 8 -> 71
     PaneLayout layout = tree.layout(ctx);
-    CHECK(layout.panes[0].cols == 75);
-    CHECK(layout.panes[1].cols == 25);
+    CHECK(layout.panes[0].cols == 71);
+    CHECK(layout.panes[1].cols == 20);
 
     CHECK(!tree.dragDivider(splitId, 600, ctx));  // unchanged
-    CHECK(tree.dragDivider(splitId, 0, ctx));     // clamp to 20/80
+    CHECK(tree.dragDivider(splitId, 0, ctx));     // clamp to 20/71
     layout = tree.layout(ctx);
     CHECK(layout.panes[0].cols == 20);
-    CHECK(layout.panes[1].cols == 80);
+    CHECK(layout.panes[1].cols == 71);
 
-    CHECK(tree.dragDivider(splitId, 800, ctx));  // clamp to 80/20
+    CHECK(tree.dragDivider(splitId, 800, ctx));  // clamp to 71/20
     layout = tree.layout(ctx);
-    CHECK(layout.panes[0].cols == 80);
+    CHECK(layout.panes[0].cols == 71);
     CHECK(layout.panes[1].cols == 20);
 
     CHECK(!tree.dragDivider(9999, 100, ctx));
@@ -356,10 +468,10 @@ void testDragDivider() {
     PaneTree rows(1);
     CHECK(rows.splitLeaf(1, SplitAxis::Rows, 2));
     const int rowSplit = rows.layout(ctx).dividers[0].splitId;
-    CHECK(rows.dragDivider(rowSplit, 100, ctx));  // 100 / 18 = 5
+    CHECK(rows.dragDivider(rowSplit, 100, ctx));  // (100 - 4) / 18 = 5.33 -> 5
     layout = rows.layout(ctx);
     CHECK(layout.panes[0].rows == 5);
-    CHECK(layout.panes[1].rows == 17);
+    CHECK(layout.panes[1].rows == 16);
 }
 
 void testDegenerateSizes() {
@@ -380,6 +492,10 @@ void testDegenerateSizes() {
     for (const PaneSlot& slot : layout.panes) {
         CHECK(slot.rect.w >= 0);
         CHECK(slot.rect.h >= 0);
+        CHECK(slot.rect.x >= 0);
+        CHECK(slot.rect.x + slot.rect.w <= 10);
+        CHECK(slot.grid.x + slot.grid.w <= slot.rect.x + slot.rect.w);
+        CHECK(slot.grid.y + slot.grid.h <= slot.rect.y + slot.rect.h);
         CHECK(slot.cols >= 0);
         CHECK(slot.rows >= 0);
     }
@@ -389,6 +505,11 @@ void testDegenerateSizes() {
     layout = tree.layout(context(100, 40));
     CHECK(layout.panes.size() == 2);
     CHECK(layout.panes[0].cols + layout.panes[1].cols <= 12);
+    for (const PaneSlot& slot : layout.panes) {
+        CHECK(slot.grid.w == slot.cols * layout.cellW);
+        CHECK(slot.grid.h == slot.rows * layout.cellH);
+        CHECK(slot.grid.x + slot.grid.w <= slot.rect.x + slot.rect.w);
+    }
 }
 
 }  // namespace
@@ -399,6 +520,8 @@ int main() {
     testSplitRows();
     testOddCells();
     testNestedLayout();
+    testNestedColumns();
+    testRowsRootMixed();
     testRatioPreserved();
     testMinSize();
     testSplitPreview();

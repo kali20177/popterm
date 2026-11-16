@@ -11,9 +11,11 @@
 //     the config key `split_vertical` (new pane to the right).
 //   * SplitAxis::Rows: children stacked, divider horizontal. This is
 //     `split_horizontal` (new pane below).
-//   * Pane rects are the exact grid area in window points: panes tile the
-//     content rect in whole cells and the divider is drawn on the boundary
-//     pixel at the first child's right/bottom edge, with no gap reserved.
+//   * Pane rects are the pane's whole area in window points. Each split
+//     reserves a fixed pixel gutter between its children and every pane
+//     reserves a right-edge chrome lane; the 1 px divider line is centered in
+//     the gutter, and the text grid stops before the chrome lane, so neither
+//     the line nor the overlay scrollbar/rail ever touches a cell.
 //   * Ratios are the first child's share of the cells along the axis. Layout
 //     rounds to whole cells and clamps to the minimum, but never rewrites the
 //     stored ratio, so a window shrunk below the clamp restores the user's
@@ -38,50 +40,84 @@ enum class PaneDirection { Left, Right, Up, Down };
 inline constexpr int kPaneMinCols = 20;
 inline constexpr int kPaneMinRows = 3;
 
+// Blank band reserved between the two children of every split. The divider
+// line is drawn in the middle of it, leaving the panes' text a few pixels
+// clear of the line on both sides.
+inline constexpr int kPaneGutterPx = 8;
+
+// Right-edge chrome reserved inside every pane: the marker rail (20 px), its
+// 2 px gap and the scrollbar (8 px). The text grid stops before this lane, so
+// neither overlay can cover a cell. Constants live in core/Rail.h and
+// core/GridGeometry.h; PaneTree.cpp static_asserts they still fit.
+inline constexpr int kPaneRightChromePx = 30;
+
 struct PaneMinSize {
     int cols = 0;
     int rows = 0;
 };
 
-// One leaf in a laid-out tree.
+// One leaf in a laid-out tree. `rect` is the whole pane (text plus the right
+// chrome lane) and is what hit-testing, the focus frame and divider spacing
+// use. `grid` is the exact text area inside it: cols x rows whole cells,
+// ending before the chrome lane.
 struct PaneSlot {
     int paneId = 0;
-    Rect rect;     // exact grid area in window points
-    int cols = 0;  // whole cells the rect holds
+    Rect rect;
+    Rect grid;
+    int cols = 0;
     int rows = 0;
 };
 
-// One split's divider in a laid-out tree. `rect` is the 1 px line (the first
-// pixel column/row of the second child); `hit` is the 6 px drag band centered
-// on it. `area` is the split's full rect and the cell counts are the values
-// the layout used, so a drag can turn a pointer coordinate into cells without
-// re-deriving the tree.
+// One split's divider in a laid-out tree. `band` is the gutter between the
+// children; `rect` is the 1 px line centered in it; `hit` is the band itself
+// (the drag target). `area` is the split's full rect, `firstSpanPx` is the
+// first child's non-cell pixels along the axis (gutter + chrome lane), and
+// the cell counts are the values the layout used, so a drag can turn a
+// pointer coordinate into cells without re-deriving the tree.
 struct PaneDivider {
     int splitId = 0;
     SplitAxis axis = SplitAxis::Columns;
+    Rect band;
     Rect rect;
     Rect hit;
     Rect area;
     int firstCells = 0;
     int secondCells = 0;
     int totalCells = 0;
+    int firstSpanPx = 0;
 };
 
 struct PaneLayout {
     std::vector<PaneSlot> panes;  // tree order (depth-first)
     std::vector<PaneDivider> dividers;
-    int totalCols = 0;  // whole cells in the content rect
+    // Whole text cells across the content rect, gutters and chrome removed.
+    int totalCols = 0;
     int totalRows = 0;
+    int cellW = 1;  // metrics the layout used; splitPreview needs them
+    int cellH = 1;
+    int gutterPx = kPaneGutterPx;
+    int chromePx = kPaneRightChromePx;
+};
+
+// Pixels outside the text cells in a laid-out tree: split gutters plus every
+// pane's right chrome lane. A window sized exactly to `cells * cell + span`
+// shows every text grid without leftover pixels.
+struct PaneSpan {
+    int widthPx = 0;
+    int heightPx = 0;
 };
 
 // Layout input: the window content area (padding and tab bar already
-// removed), the cell metrics and the leaf minimum.
+// removed), the cell metrics, the leaf minimum, the split gutter and the
+// per-pane right chrome lane.
 struct PaneLayoutContext {
     Rect content;
     int cellW = 1;
     int cellH = 1;
     int minCols = kPaneMinCols;
     int minRows = kPaneMinRows;
+    int gutterPx = kPaneGutterPx;
+    int rightChromePx = kPaneRightChromePx;
 };
 
 class PaneTree {
@@ -122,9 +158,14 @@ public:
     // (no negative cells, no out-of-bounds rects).
     PaneLayout layout(const PaneLayoutContext& ctx) const;
 
-    // Smallest content size in cells for the whole tree.
+    // Smallest content size in cells for the whole tree. Gutters and chrome
+    // lanes are not included; contentSpan() reports those pixels.
     PaneMinSize minSize(int minCols = kPaneMinCols,
                         int minRows = kPaneMinRows) const;
+
+    // Pixels the tree spends outside its text cells. Empty tree: zero.
+    PaneSpan contentSpan(int gutterPx = kPaneGutterPx,
+                         int chromePx = kPaneRightChromePx) const;
 
     // Keyboard resize: finds the nearest ancestor split whose divider is the
     // focused pane's edge in `dir` and moves it by one cell. Returns true when
@@ -147,6 +188,7 @@ private:
 
     static int firstLeafOf(const Node& node);
     static int countLeaves(const Node& node);
+    static PaneSpan spanOf(const Node& node, int gutterPx, int chromePx);
     static bool containsPane(const Node& node, int paneId);
     static Node* findLeaf(Node& node, int paneId);
     static Node* findSplit(Node& node, int splitId);
@@ -193,9 +235,9 @@ struct PaneBorderRects {
 PaneBorderRects paneBorderRects(const Rect& pane);
 
 // Hit-testing helpers. `paneAt` returns 0 when the point is outside every
-// pane (padding, leftover pixels, tab bar); `dividerAt` returns the divider
-// whose 6 px band contains the point, or nullptr. Callers check dividers
-// first so a drag never starts a selection.
+// pane (padding, gutter, leftover pixels, tab bar); `dividerAt` returns the
+// divider whose gutter band contains the point, or nullptr. Callers check
+// dividers first so a drag never starts a selection.
 int paneAt(const PaneLayout& layout, int x, int y);
 const PaneDivider* dividerAt(const PaneLayout& layout, int x, int y);
 

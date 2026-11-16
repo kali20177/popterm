@@ -6,27 +6,32 @@
 namespace pt {
 
 GridGeometry GridGeometry::compute(int windowW, int windowH, int cellW,
-                                   int cellH, int padding, int tabBarHeight) {
+                                   int cellH, int padding, int tabBarHeight,
+                                   int extraW, int extraH) {
     GridGeometry g;
     g.cellW = std::max(1, cellW);
     g.cellH = std::max(1, cellH);
     g.padding = std::max(0, padding);
     g.tabBarHeight = std::max(0, tabBarHeight);
-    g.cols = std::max(2, (windowW - 2 * g.padding) / g.cellW);
-    g.rows =
-        std::max(2, (windowH - 2 * g.padding - g.tabBarHeight) / g.cellH);
+    g.extraW = std::max(0, extraW);
+    g.extraH = std::max(0, extraH);
+    g.cols = std::max(2, (windowW - 2 * g.padding - g.extraW) / g.cellW);
+    g.rows = std::max(
+        2, (windowH - 2 * g.padding - g.tabBarHeight - g.extraH) / g.cellH);
     g.originX = g.padding;
     g.originY = g.padding + g.tabBarHeight;
     return g;
 }
 
 GridGeometry GridGeometry::forPane(int originX, int originY, int cellW,
-                                   int cellH, int cols, int rows) {
+                                   int cellH, int cols, int rows,
+                                   int rightInsetPx) {
     GridGeometry g;
     g.cellW = std::max(1, cellW);
     g.cellH = std::max(1, cellH);
     g.cols = std::max(0, cols);
     g.rows = std::max(0, rows);
+    g.rightInsetPx = std::max(0, rightInsetPx);
     g.originX = originX;
     g.originY = originY;
     return g;
@@ -45,11 +50,11 @@ WindowSize GridGeometry::windowSizeForCells(int cellW, int cellH, int padding,
 }
 
 int GridGeometry::contentWidth() const {
-    return std::max(1, cols * cellW + 2 * padding);
+    return std::max(1, cols * cellW + 2 * padding + extraW);
 }
 
 int GridGeometry::contentHeight() const {
-    return std::max(1, rows * cellH + 2 * padding + tabBarHeight);
+    return std::max(1, rows * cellH + 2 * padding + tabBarHeight + extraH);
 }
 
 int GridGeometry::gridLeft() const { return originX; }
@@ -89,24 +94,32 @@ Rect GridGeometry::scrollbarRect(int widthPx) const {
     }
     const int gridW = cols * cellW;
     const int gridH = rows * cellH;
-    // A bar as wide as the grid (or an empty one) is degenerate: the caller
-    // would paint over every column instead of a slim edge overlay.
-    if (gridH <= 0 || widthPx >= gridW) return Rect{};
-    const int right = originX + gridW;
-    // Keep the bar right of the search panel's reserved one-cell inset. On a
-    // cell narrower than the nominal track the bar narrows instead of
-    // covering the panel.
-    const int minX = originX + (cols - 1) * cellW;
-    const int x = std::max(right - widthPx, minX);
+    if (gridH <= 0) return Rect{};
+    // In a pane with a chrome lane the bar lives entirely in that lane; the
+    // lane caps its width, so it can never cover a text cell.
+    const int barW =
+        rightInsetPx > 0 ? std::min(widthPx, rightInsetPx) : widthPx;
+    // A bar as wide as the text grid (or an empty one) is degenerate: the
+    // caller would paint over every column instead of a slim edge overlay.
+    if (barW >= gridW) return Rect{};
+    const int right = rightEdge();
+    int x = right - barW;
+    if (rightInsetPx == 0) {
+        // Without a lane, keep the bar right of the search panel's reserved
+        // one-cell inset; a narrow cell narrows the bar instead.
+        x = std::max(x, originX + (cols - 1) * cellW);
+    }
     return Rect{x, originY, right - x, gridH};
 }
 
 Rect GridGeometry::railRect(int widthPx) const {
-    const Rect bar = scrollbarRect(widthPx);
+    // Anchor the rail to the actual scrollbar, not to a bar as wide as the
+    // rail: with a chrome lane the rail must start exactly at the text edge.
+    const Rect bar = scrollbarRect(kScrollbarWidthPx);
     if (bar.w <= 0) return Rect{};
-    // Own column, 2 px of separation from the scrollbar: the rail is chrome
-    // the user aims at, not a decoration painted onto the bar.
-    const int x = bar.x - widthPx - 2;
+    // Own column, kRailScrollbarGapPx of separation from the scrollbar: the
+    // rail is chrome the user aims at, not a decoration painted onto the bar.
+    const int x = bar.x - widthPx - kRailScrollbarGapPx;
     if (x < originX) return Rect{};
     return Rect{x, bar.y, widthPx, bar.h};
 }
