@@ -7,6 +7,7 @@
 #include <string>
 #include <vector>
 
+#include "app/AppInput.h"
 #include "app/InputRouter.h"
 
 #include "core/Rail.h"
@@ -226,6 +227,17 @@ void testPaneBindings() {
     CHECK(has(actions, InputActionType::ResizePaneUp));
     actions = press(SDLK_DOWN, SDL_KMOD_ALT | SDL_KMOD_SHIFT);
     CHECK(has(actions, InputActionType::ResizePaneDown));
+}
+
+void testTextInputSuppression() {
+    // A bound chord's composed character (Option+Shift+= -> ±) is swallowed
+    // while a consumed press is pending. Search text and IME commits are real
+    // user input and must never be swallowed.
+    CHECK(textInputConsumedByBinding(false, false, 1));
+    CHECK(textInputConsumedByBinding(false, false, 2));
+    CHECK(!textInputConsumedByBinding(false, false, 0));
+    CHECK(!textInputConsumedByBinding(true, false, 1));
+    CHECK(!textInputConsumedByBinding(false, true, 1));
 }
 
 void testMenuOwnershipAndSwallow() {
@@ -1388,6 +1400,7 @@ void testRailWheelScrollsLadder() {
 int main() {
     testKeyRepeatAndFallthrough();
     testPaneBindings();
+    testTextInputSuppression();
     testMenuOwnershipAndSwallow();
     testTabBarPressRelease();
     testDragOwnsReleaseOverStrip();

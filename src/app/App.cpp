@@ -276,6 +276,12 @@ struct App::Impl {
     // that opened it). Their release must be swallowed even if the field
     // closed on the press (Escape, click), or the shell sees an orphan key-up.
     std::vector<SDL_Keycode> searchConsumedKeys_;
+    // Keycodes whose press a binding consumed. macOS composes Option+Shift+=
+    // into "±" and still sends SDL_EVENT_TEXT_INPUT after the consumed
+    // key-down; that composed text must not reach the PTY. Entries are removed
+    // by their key-up, or by a later unbound key-down that proves the entry is
+    // stale (no text event followed).
+    std::vector<SDL_Keycode> pendingTextKeys_;
     // A press inside the bar owns its release, so the terminal never sees a
     // stray mouse-up from the search panel.
     bool searchClickConsumed_ = false;
@@ -1475,6 +1481,8 @@ void App::Impl::clearWindowUiState() {
     // Key releases may never arrive while the window is hidden/focus is lost;
     // stale entries would swallow a later, legitimate release of the same key.
     searchConsumedKeys_.clear();
+    // A chord's composed text event may also be lost with the window.
+    pendingTextKeys_.clear();
 }
 
 void App::Impl::hideWindow() {
@@ -2258,6 +2266,9 @@ void App::Impl::openSearch() {
     closeContextMenu();
     clearSelection();
     clearPreedit();
+    // The search field owns text now; a chord's pending composed character
+    // must not be mistaken for the first query keystroke.
+    pendingTextKeys_.clear();
     searchOpen_ = true;
     searchQuery_.clear();
     searchMatches_.clear();
@@ -2271,6 +2282,7 @@ void App::Impl::openSearch() {
 void App::Impl::closeSearch() {
     if (!searchOpen_) return;
     searchOpen_ = false;
+    pendingTextKeys_.clear();
     searchQuery_.clear();
     searchMatches_.clear();
     searchCurrent_ = -1;
@@ -2542,7 +2554,28 @@ void App::Impl::handleKeyDown(const SDL_Event& event) {
     // Keyboard actions target the focused pane; a pointer target from the
     // previous event must not leak into a scroll binding.
     actionTarget_ = nullptr;
-    runActions(input_.keyDown(in, bindings_, !tabs_.empty(), searchOpen_));
+    const InputActions actions =
+        input_.keyDown(in, bindings_, !tabs_.empty(), searchOpen_);
+    // A binding consumes the key-down, but macOS still emits the composed
+    // character for Option chords (Alt+Shift+= -> ±). Remember the keycode so
+    // the matching TEXT_INPUT can be swallowed.
+    bool consumedBinding = false;
+    for (const InputAction& action : actions) {
+        if (action.type == InputActionType::Consume && action.key != 0) {
+            consumedBinding = true;
+            const SDL_Keycode key = static_cast<SDL_Keycode>(action.key);
+            if (std::find(pendingTextKeys_.begin(), pendingTextKeys_.end(),
+                          key) == pendingTextKeys_.end()) {
+                pendingTextKeys_.push_back(key);
+            }
+        }
+    }
+    if (!consumedBinding) {
+        // An unbound press (or a search/menu consume) proves any pending
+        // chord produced no text; do not let a stale entry eat real input.
+        pendingTextKeys_.clear();
+    }
+    runActions(actions);
 }
 
 void App::Impl::handleMouseMotion(const SDL_Event& event) {
@@ -3456,6 +3489,11 @@ void App::Impl::handleEvent(const SDL_Event& event) {
             // the shell never receives an orphan key-up. The field staying
             // open keeps owning every release.
             const SDL_Keycode key = event.key.key;
+            const auto pending =
+                std::find(pendingTextKeys_.begin(), pendingTextKeys_.end(), key);
+            if (pending != pendingTextKeys_.end()) {
+                pendingTextKeys_.erase(pending);
+            }
             const auto owned =
                 std::find(searchConsumedKeys_.begin(),
                           searchConsumedKeys_.end(), key);
@@ -3469,14 +3507,28 @@ void App::Impl::handleEvent(const SDL_Event& event) {
             break;
         }
 
-        case SDL_EVENT_TEXT_INPUT:
+        case SDL_EVENT_TEXT_INPUT: {
+            // An IME commit is real user text even when a chord was pressed
+            // just before it; capture the flag before clearing the preedit.
+            const bool imeCommit = preeditActive_;
             clearPreedit();
             if (searchOpen_) {
                 // The search field owns committed text; the PTY never sees it.
+                pendingTextKeys_.clear();
                 if (event.text.text) searchAppend(event.text.text);
                 dirty_ = true;
                 break;
             }
+            if (textInputConsumedByBinding(searchOpen_, imeCommit,
+                                           pendingTextKeys_.size())) {
+                // The binding already handled this key; drop the composed
+                // character macOS emitted for the same press.
+                pendingTextKeys_.erase(pendingTextKeys_.begin());
+                dirty_ = true;
+                break;
+            }
+            // A forwarded text event means no chord is waiting for it.
+            pendingTextKeys_.clear();
             if (event.text.text) {
                 engine().scrollToBottom();
                 engine().textInput(event.text.text);
@@ -3484,6 +3536,7 @@ void App::Impl::handleEvent(const SDL_Event& event) {
             }
             dirty_ = true;
             break;
+        }
 
         case SDL_EVENT_TEXT_EDITING:
             // The search bar shows committed text only; swallowing preedit

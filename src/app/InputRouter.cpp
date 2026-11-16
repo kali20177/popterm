@@ -807,7 +807,11 @@ InputActions InputRouter::keyDown(const KeyInput& in,
                           bool repeatable = false) {
         const bool matched = hotkeyMatches(spec, in.key, in.mods);
         if (!bindingConsumed(matched, in.repeat)) return false;
-        push(actions, InputActionType::Consume);
+        // The keycode marks this Consume as a binding match: App uses it to
+        // swallow the composed TEXT_INPUT macOS emits for Option chords.
+        InputAction& consume = push(actions, InputActionType::Consume);
+        consume.key = in.key;
+        consume.mods = in.mods;
         if (repeatable || bindingAllowed(in.repeat)) push(actions, type);
         return true;
     };

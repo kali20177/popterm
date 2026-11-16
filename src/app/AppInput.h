@@ -29,6 +29,15 @@ inline bool bindingConsumed(bool matched, bool keyRepeat) {
     return matched;
 }
 
+// A bound chord consumes its key-down, but macOS still delivers the composed
+// character as SDL_EVENT_TEXT_INPUT (Option+Shift+= -> ±). The text belongs to
+// the consumed press when one is pending; the search field and an IME commit
+// own their text and must never be swallowed.
+inline bool textInputConsumedByBinding(bool searchOpen, bool imeCommit,
+                                       std::size_t pendingPresses) {
+    return !searchOpen && !imeCommit && pendingPresses > 0;
+}
+
 // The close cross is always painted for the active tab and for the hovered
 // tab. A click in the reserved close area of an idle tab that was not hovered
 // must activate it instead: only a cross the user could actually see closes.
