@@ -130,8 +130,9 @@ readline，zsh 用 ZLE。popterm 只负责把组合键编码成字节并原样�
 打开设置面板（macOS `super+comma`，其他平台 `ctrl+comma`）；`search` 打开搜索
 栏（macOS `super+f`，其他平台 `ctrl+shift+f`）。
 
-按其他任何键都会把视口拉回实时画面。在 `[term]` 里设
-`scrollback_bytes = 0` 则关闭历史。
+按其他任何键都会把视口拉回实时画面并取消选区；单独按修饰键（Cmd、Ctrl、
+Option、Shift）不算，否则 Cmd+C 里先按下的 Cmd 会把要复制的选区清掉。在
+`[term]` 里设 `scrollback_bytes = 0` 则关闭历史。
 
 ## 窗格
 

@@ -205,6 +205,44 @@ void testKeyRepeatAndFallthrough() {
     CHECK(!has(actions, InputActionType::ForwardKey));
 }
 
+void testModifierKeysAreNotTerminalInput() {
+    InputBindings bindings;
+    bindings.copy = HotkeySpec{"super+c", SDLK_C, kModSuper};
+    InputRouter router;
+
+    // SDL reports a modifier press as a KEY_DOWN. Forwarding it would scroll
+    // to the live screen and clear the selection, so Cmd+C would lose the
+    // range between the Cmd press and the c press. No action at all is right.
+    const struct {
+        uint32_t key;
+        uint16_t mods;
+    } modifiers[] = {
+        {SDLK_LSHIFT, SDL_KMOD_LSHIFT}, {SDLK_RSHIFT, SDL_KMOD_RSHIFT},
+        {SDLK_LCTRL, SDL_KMOD_LCTRL},   {SDLK_RCTRL, SDL_KMOD_RCTRL},
+        {SDLK_LALT, SDL_KMOD_LALT},     {SDLK_RALT, SDL_KMOD_RALT},
+        {SDLK_LGUI, SDL_KMOD_LGUI},     {SDLK_RGUI, SDL_KMOD_RGUI},
+    };
+    for (const auto& modifier : modifiers) {
+        KeyInput in;
+        in.key = modifier.key;
+        in.mods = modifier.mods;
+        const InputActions actions = router.keyDown(in, bindings, true);
+        CHECK(actions.empty());
+    }
+
+    // The chord itself still copies, including the auto-repeat swallow.
+    KeyInput chord;
+    chord.key = SDLK_C;
+    chord.mods = SDL_KMOD_GUI;
+    InputActions actions = router.keyDown(chord, bindings, true);
+    CHECK(has(actions, InputActionType::Copy));
+    CHECK(has(actions, InputActionType::Consume));
+    chord.repeat = true;
+    actions = router.keyDown(chord, bindings, true);
+    CHECK(!has(actions, InputActionType::Copy));
+    CHECK(has(actions, InputActionType::Consume));
+}
+
 void testPaneBindings() {
     InputBindings bindings;
     bindings.splitVertical =
@@ -1567,6 +1605,7 @@ void testRailWheelScrollsLadder() {
 
 int main() {
     testKeyRepeatAndFallthrough();
+    testModifierKeysAreNotTerminalInput();
     testWindowBindings();
     testPaneBindings();
     testClearScreenBinding();

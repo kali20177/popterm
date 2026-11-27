@@ -25,6 +25,25 @@ bool scrollbarHit(const ScrollbarMetrics& metrics, float x, float y) {
            metrics.track.contains(static_cast<int>(x), static_cast<int>(y));
 }
 
+// SDL reports a Command/Control/Option/Shift press as an ordinary KEY_DOWN.
+// A bare modifier is not terminal input; keyDown() drops it before the
+// ForwardKey path can scroll and clear the selection.
+bool isModifierKeycode(uint32_t key) {
+    switch (key) {
+        case SDLK_LSHIFT:
+        case SDLK_RSHIFT:
+        case SDLK_LCTRL:
+        case SDLK_RCTRL:
+        case SDLK_LALT:
+        case SDLK_RALT:
+        case SDLK_LGUI:
+        case SDLK_RGUI:
+            return true;
+        default:
+            return false;
+    }
+}
+
 }  // namespace
 
 uint16_t openLinkModifierMask() {
@@ -806,6 +825,14 @@ InputActions InputRouter::keyDown(const KeyInput& in,
             return actions;
         }
     }
+
+    // A modifier on its own says nothing to the shell. Dropping it here keeps
+    // it out of ForwardKey, which scrolls to the live screen and clears the
+    // selection: otherwise the Command half of Cmd+C destroys the range the
+    // chord is about to copy (and a chord cannot copy from history while the
+    // viewport is scrolled back). The chord's own key still arrives as a
+    // separate event with this modifier in `mods`.
+    if (isModifierKeycode(in.key)) return actions;
 
     // Bindings are edge-triggered, decided by the two helpers in AppInput.h:
     // bindingConsumed() swallows every matched chord (press and auto-repeat)
