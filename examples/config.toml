@@ -69,6 +69,9 @@ paste = "super+v"
 settings = "super+comma"
 # In-terminal search over the scrollback and the live screen.
 search = "super+f"           # Linux: ctrl+shift+f
+# Clear the local scrollback and selection, then send Ctrl+L so the shell
+# redraws the screen. Defaults: super+k on macOS, ctrl+shift+k on Linux.
+# clear_screen = "super+k"
 # Tabs: "+" and the tab strip are clickable; these are the keyboard paths.
 new_tab = "super+t"          # Linux: ctrl+shift+t
 # Closes the focused pane; the last pane closes the tab.
@@ -80,10 +83,13 @@ prev_tab = "ctrl+shift+tab"
 # the new pane on the right, split_horizontal below.
 split_vertical = "alt+shift+equal"
 split_horizontal = "alt+shift+minus"
-focus_pane_left = "alt+left"
-focus_pane_right = "alt+right"
-focus_pane_up = "alt+up"
-focus_pane_down = "alt+down"
+# Pane focus differs by platform: macOS uses super+alt+arrow (Cmd+Option),
+# Linux uses alt+arrow. Writing a value here overrides the platform default
+# on both platforms, so uncomment deliberately.
+# focus_pane_left = "alt+left"       # Linux default; macOS: super+alt+left
+# focus_pane_right = "alt+right"     # Linux default; macOS: super+alt+right
+# focus_pane_up = "alt+up"           # Linux default; macOS: super+alt+up
+# focus_pane_down = "alt+down"       # Linux default; macOS: super+alt+down
 resize_pane_left = "alt+shift+left"
 resize_pane_right = "alt+shift+right"
 resize_pane_up = "alt+shift+up"
@@ -114,6 +120,13 @@ scrollback_bytes = 8388608
 cursor_style = "block"   # block | underline | bar
 cursor_blink = true
 bell = "visual"          # visual | audible | off
+
+[input]
+# macOS only. By default Option stays a typing key: Option+letter composes a
+# character (Option+B -> ∫) and Option+arrow moves by word. Set true to make
+# Option a Meta key: Option+letter sends an ESC prefix and stops composing.
+# Linux parses and stores the key but ignores it at runtime.
+# mac_option_as_meta = false
 
 [misc]
 padding = 10

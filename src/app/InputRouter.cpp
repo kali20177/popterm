@@ -913,6 +913,9 @@ InputActions InputRouter::keyDown(const KeyInput& in,
     if (tryBinding(bindings.pageDown, InputActionType::PageDown)) {
         return actions;
     }
+    if (tryBinding(bindings.clearScreen, InputActionType::ClearScreen)) {
+        return actions;
+    }
 
     // Everything else belongs to the application and brings the live screen
     // back into view.

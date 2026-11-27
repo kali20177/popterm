@@ -74,10 +74,12 @@ IPC 的 reload 命令会让常驻实例重新读取文件；没有文件监听�
 | `[term] cursor_style` | `block` / `underline` / `bar` | 默认光标；应用发的 DECSCUSR 优先 |
 | `[term] cursor_blink` | `true` / `false` | 光标闪烁 |
 | `[term] bell` | `visual` / `audible` / `off` | BEL 怎么处理 |
+| `[input] mac_option_as_meta` | `true` / `false` | 仅 macOS：`true` 时 Option 是 Meta 键，`Option+字母` 发 ESC 前缀；默认 `false`，保留键盘布局合成的字符（见下文「macOS 的 Option 键」） |
 | `[misc] padding` | 0..10000 | 终端网格四周的内边距，单位 pt（默认 8） |
 | `[keys] hotkey` | 组合键 | 全局显隐热键（默认 `super+grave`） |
+| `[keys] clear_screen` | 组合键或 `""` | 清空本地回滚历史和选区，再向 shell 发送 `Ctrl+L` 重画屏幕（macOS 默认 `super+k`，Linux 默认 `ctrl+shift+k`；空即关闭） |
 | `[keys] scroll_up`、`scroll_down`、`page_up`、`page_down`、`scroll_top`、`scroll_bottom`、`copy`、`paste`、`search`、`settings`、`new_tab`、`close_tab`、`next_tab`、`prev_tab` | 组合键或 `""` | 终端快捷键（空即关闭） |
-| `[keys] split_vertical`、`split_horizontal`、`focus_pane_left`、`focus_pane_right`、`focus_pane_up`、`focus_pane_down`、`resize_pane_left`、`resize_pane_right`、`resize_pane_up`、`resize_pane_down` | 组合键或 `""` | 窗格分屏、焦点和大小（默认跟 Windows Terminal；`split_vertical` = 新窗格在右，`split_horizontal` = 新窗格在下；空即关闭） |
+| `[keys] split_vertical`、`split_horizontal`、`focus_pane_left`、`focus_pane_right`、`focus_pane_up`、`focus_pane_down`、`resize_pane_left`、`resize_pane_right`、`resize_pane_up`、`resize_pane_down` | 组合键或 `""` | 窗格分屏、焦点和大小（分屏和调整大小默认跟 Windows Terminal；焦点在 macOS 默认 `super+alt+方向键`，Linux 默认 `alt+方向键`；`split_vertical` = 新窗格在右，`split_horizontal` = 新窗格在下；空即关闭） |
 | `[keys] toggle_zoom`、`minimize_window`、`hide_window`、`quit_app` | 组合键或 `""` | 窗口管理：最大化/还原、最小化、隐藏、退出（macOS 默认 `super+ctrl+m`、`super+m`、`super+h`、`super+q`；Linux 默认 `alt+f10`、`alt+f9`、空、`ctrl+shift+q`；最小化和隐藏都收起弹窗，全局热键再次召出） |
 | `[tabs] show` | `true` / `false` | 显示 tab 条（右端就是设置齿轮） |
 | `[tabs] height` | 0..200 | 条带高度，单位 pt；0 表示按字体行高 |
@@ -90,10 +92,82 @@ IPC 的 reload 命令会让常驻实例重新读取文件；没有文件监听�
 | `[theme] palette` | 16 个颜色 | ANSI 色板覆盖；第 16 个之后的条目会被忽略 |
 | `[colors.*]` | Alacritty 块 | `[colors.primary]`、`[colors.normal]`、`[colors.bright]`、`[colors.cursor]`、`[colors.selection]` |
 
-窗格的默认绑定跟 Windows Terminal 一致：`alt+shift+equal`（Alt+Shift+=，
-即 WT 的 Alt+Shift++）、`alt+shift+minus`、`alt+方向键`、`alt+shift+方向键`。
+分屏和调整大小的默认绑定跟 Windows Terminal 一致：`alt+shift+equal`
+（Alt+Shift+=，即 WT 的 Alt+Shift++）、`alt+shift+minus`、`alt+shift+方向键`。
+焦点分平台：macOS 是 `super+alt+方向键`（Cmd+Option），Linux 是 `alt+方向键`。
+macOS 这样把 `Option+方向键` 留给 shell 的按词移动。已经显式写了
+`focus_pane_*` 的配置保持用户的值，不会迁移；想用平台默认值就删掉那几行。
 SDL3 的按键事件上报未按 Shift 的键码，所以配置里写 `equal` 而不是 `plus`。
 `close_tab` 先关聚焦窗格，最后一个窗格时关 tab。
+
+## macOS 的 Option 键
+
+`[input] mac_option_as_meta` 决定 macOS 上 Option 的语义，默认 `false`：
+
+- `false`：Option 是打字键。`Option+字母` 按当前键盘布局合成字符，例如
+  `Option+B = ∫`、`Option+E = ´`；中文输入法下可能什么都不发生。
+- `true`：Option 是 Meta 键。`Option+字母` 发 ESC 前缀，`Option+B/F/D` 就是
+  `ESC b`/`ESC f`/`ESC d`，shell 的按词后退、前进、删词直接可用；这一步之后
+  不再有组合字符。
+
+`Option+←/→` 与开关无关：默认窗格焦点下，两种取值都发 `ESC b`/`ESC f`。方向键
+的特判是独立的：不会因为打开 Meta 就把按词移动弄坏。`Option+↑/↓` 和
+`Option+Shift+方向键` 不在此列，仍发带修饰的方向键序列，窗格调整大小继续用
+后者。
+
+这个键只在 macOS 上生效。macOS 的设置面板里有对应的勾选框；Linux 会照常解析、
+校验并原样写回，运行时忽略，设置面板也不显示这一行，所以同一份配置可以在两台
+机器间同步。按词移动、删词和历史这些行编辑快捷键由 shell 的 readline/ZLE
+提供，不是终端实现的；终端只负责编码和送达，细节见
+[usage.md](usage.md#终端按键)。运行时切换是否立即生效见
+[limitations.md](limitations.md)。
+
+## 传统控制字节与 macOS 的 Cmd 编辑键
+
+Ctrl 组合在传统终端里发送的是**控制字节**，也就是 0x00–0x1F 和 0x7F 这些
+单字节编码。popterm 在终端引擎里按这套规则编码，而不是让 libvterm 发送
+`CSI u`（`ESC [ 码 ; 修饰 u` 形式的现代键盘协议），因为默认的 zsh/bash
+readline 不认识 `CSI u`。映射只在 Ctrl 置位、Alt 和 Cmd 都不置位时生效。
+Shift 允许：字母、数字和多数符号仍按未按 Shift 的键码匹配，只有 Slash 和
+Minus 用 Shift 决定发哪个字节。
+
+| 按键 | 发送 | 含义 |
+|---|---|---|
+| `Ctrl+I` | `0x09` | Tab |
+| `Ctrl+J` | `0x0A` | LF（换行） |
+| `Ctrl+M` | `0x0D` | CR（回车） |
+| `Ctrl+2`、`Ctrl+Space` | `0x00` | `Ctrl+@` |
+| `Ctrl+4` | `0x1C` | `Ctrl+\` |
+| `Ctrl+6` | `0x1E` | `Ctrl+^` |
+| `Ctrl+[` | `0x1B` | Esc |
+| `Ctrl+]` | `0x1D` | |
+| `Ctrl+\` | `0x1C` | |
+| `Ctrl+/`、`Ctrl+_` | `0x1F` | zsh/readline 的 undo |
+| `Ctrl+?` | `0x7F` | DEL |
+| `Ctrl+Backspace` | `0x08` | 退格（xterm 惯例） |
+| `Ctrl+Enter` | `0x0D` | 回车 |
+
+表里写的是美式布局的键：`Ctrl+_` 是 Shift+Minus，`Ctrl+?` 是 Shift+Slash。
+非美式布局可能把 Shift+数字映射成别的字符，那些组合不一定命中。`Ctrl+Minus`
+（不带 Shift）不在表里，仍走原有编码。Alt 或 Cmd 参与的组合也不在表里，保留
+原有编码。
+
+`Ctrl+Backspace` 只发一个退格字节，不会按词删除。按词删除用 `Alt+⌫` 或
+shell 的 `Ctrl+W`。`Ctrl+I`/`Ctrl+J`/`Ctrl+M` 也因此和 Tab、LF、回车不可
+区分；要区分它们需要 modifyOtherKeys 或 kitty 键盘协议，目前都没有实现。
+
+macOS 上（`[input] mac_option_as_meta` 取 `false` 或 `true` 都一样）还会把
+Cmd 编辑键翻译成行编辑控制字节，和系统文本框的行为一致：
+
+| 按键 | 发送 | 动作 |
+|---|---|---|
+| `Cmd+←` | `0x01` | 回到行首（`^A`） |
+| `Cmd+→` | `0x05` | 到行尾（`^E`） |
+| `Cmd+⌫` | `0x15` | 删到行首（`^U`） |
+| `Cmd+Delete` | `0x0B` | 删到行尾（`^K`） |
+
+只在 Cmd 置位、Ctrl 和 Option 不置位时生效，Shift 允许。`Cmd+Option+方向键`
+仍按窗格焦点绑定处理，`Cmd+Ctrl+...` 回到原有编码。Linux 不处理 Cmd。
 
 ## 主题
 

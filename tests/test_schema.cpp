@@ -159,7 +159,7 @@ Config changedFor(const Config& base, const ConfigKey& key,
 
 void testTableShape() {
     const auto keys = configKeys();
-    CHECK(std::size(keys) == 87);
+    CHECK(std::size(keys) == 89);
     for (std::size_t i = 0; i < keys.size(); ++i) {
         CHECK(keys[i].section != nullptr && *keys[i].section != '\0');
         CHECK(keys[i].key != nullptr && *keys[i].key != '\0');
@@ -296,12 +296,14 @@ void testDefaults() {
     CHECK(defaultConfig().keyCopy == Config{}.keyCopy);
 #if defined(__APPLE__)
     CHECK(defaultConfig().keySearch == "super+f");
+    CHECK(defaultConfig().keyClearScreen == "super+k");
     CHECK(defaultConfig().keyToggleZoom == "super+ctrl+m");
     CHECK(defaultConfig().keyMinimizeWindow == "super+m");
     CHECK(defaultConfig().keyHideWindow == "super+h");
     CHECK(defaultConfig().keyQuitApp == "super+q");
 #else
     CHECK(defaultConfig().keySearch == "ctrl+shift+f");
+    CHECK(defaultConfig().keyClearScreen == "ctrl+shift+k");
     CHECK(defaultConfig().keyToggleZoom == "alt+f10");
     CHECK(defaultConfig().keyMinimizeWindow == "alt+f9");
     CHECK(defaultConfig().keyHideWindow.empty());
@@ -389,9 +391,14 @@ void testCompleteness() {
     }
     CHECK(settingsKeys(SettingsTab::Appearance).size() == 6);
     CHECK(settingsKeys(SettingsTab::Window).size() == 12);
+#if defined(__APPLE__)
+    CHECK(settingsKeys(SettingsTab::Terminal).size() == 6);
+#else
+    // input.mac_option_as_meta is macOS-only in the panel.
     CHECK(settingsKeys(SettingsTab::Terminal).size() == 5);
+#endif
     CHECK(settingsKeys(SettingsTab::Behavior).size() == 3);
-    CHECK(settingsKeys(SettingsTab::Shortcuts).size() == 29);
+    CHECK(settingsKeys(SettingsTab::Shortcuts).size() == 30);
 }
 
 // The marker-rail switch rides the standard table: one Bool row, Terminal-tab
@@ -408,7 +415,7 @@ void testRailShowRow() {
     CHECK(key->deprecatedSince == 0);
     CHECK(key->widget == SettingsWidget::Checkbox);
     CHECK(key->tab == SettingsTab::Terminal);
-    CHECK(key->panelOrder == 4);
+    CHECK(key->panelOrder == 5);
     CHECK(key->labelEn != nullptr && key->labelZh != nullptr);
 
     // Loading the spelling flips the member; a bad value leaves it alone.
@@ -421,6 +428,51 @@ void testRailShowRow() {
     const Config bad = loadConfig(path, &err);
     CHECK(!err.empty());
     CHECK(bad.railShow == true);
+    std::remove(path.c_str());
+    std::remove((path + ".bak").c_str());
+}
+
+// The macOS Option switch is one Bool row: default off, Terminal-tab checkbox
+// right after the bell row, shown only on macOS. The key still loads on every
+// host, because a shared config must round-trip on Linux too.
+void testMacOptionAsMetaRow() {
+    const ConfigKey* key = findConfigKey("input", "mac_option_as_meta");
+    CHECK(key != nullptr);
+    if (!key) return;
+    CHECK(key->kind == ConfigValueKind::Bool);
+    CHECK(key->boolField == &Config::macOptionAsMeta);
+    CHECK(key->defaultValueText() == "false");
+    CHECK(key->emitInDiff);
+    CHECK(key->deprecatedSince == 0);
+    CHECK(key->widget == SettingsWidget::Checkbox);
+    CHECK(key->tab == SettingsTab::Terminal);
+    CHECK(key->panelOrder == 4);
+    CHECK(key->macOnly);
+    CHECK(key->labelEn != nullptr && key->labelZh != nullptr);
+    CHECK(key->tooltipEn != nullptr && key->tooltipZh != nullptr);
+
+    auto panelHas = [](const char* name) {
+        for (const ConfigKey* row : settingsKeys(SettingsTab::Terminal)) {
+            if (configKeyName(*row) == name) return true;
+        }
+        return false;
+    };
+#if defined(__APPLE__)
+    CHECK(panelHas("input.mac_option_as_meta"));
+#else
+    CHECK(!panelHas("input.mac_option_as_meta"));
+#endif
+
+    // Loading the spelling flips the member; a bad value leaves it alone.
+    const std::string path = "/tmp/popterm-schema-mac-option.toml";
+    writeAll(path, "[input]\nmac_option_as_meta = true\n");
+    const Config on = loadConfig(path, nullptr);
+    CHECK(on.macOptionAsMeta == true);
+    writeAll(path, "[input]\nmac_option_as_meta = \"maybe\"\n");
+    std::string err;
+    const Config bad = loadConfig(path, &err);
+    CHECK(!err.empty());
+    CHECK(bad.macOptionAsMeta == false);
     std::remove(path.c_str());
     std::remove((path + ".bak").c_str());
 }
@@ -588,6 +640,16 @@ void testPanelMetadata() {
         "window.opacity",    "tabs.show",         "tabs.height"};
     CHECK(names(SettingsTab::Window) == window);
 
+    std::vector<std::string> terminal{
+        "term.scrollback_bytes", "term.cursor_style", "term.cursor_blink",
+        "term.bell", "rail.show"};
+#if defined(__APPLE__)
+    // The macOS Option switch sits right after the bell row; other hosts
+    // drop it and keep the remaining rows in the same order.
+    terminal.insert(terminal.begin() + 4, "input.mac_option_as_meta");
+#endif
+    CHECK(names(SettingsTab::Terminal) == terminal);
+
     const std::vector<std::string> shortcuts{
         "keys.hotkey",      "keys.settings",  "keys.search",
         "keys.scroll_up",   "keys.scroll_down", "keys.page_up",
@@ -600,7 +662,7 @@ void testPanelMetadata() {
         "keys.resize_pane_left", "keys.resize_pane_right",
         "keys.resize_pane_up", "keys.resize_pane_down",
         "keys.toggle_zoom", "keys.minimize_window", "keys.hide_window",
-        "keys.quit_app"};
+        "keys.quit_app", "keys.clear_screen"};
     CHECK(names(SettingsTab::Shortcuts) == shortcuts);
 
     struct Range {
@@ -644,6 +706,7 @@ int main() {
     testInvalidValues();
     testCompleteness();
     testRailShowRow();
+    testMacOptionAsMetaRow();
     testAnimationRow();
     testPanelMetadata();
     testTomlScanner();

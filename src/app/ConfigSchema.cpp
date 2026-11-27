@@ -687,6 +687,26 @@ constexpr ConfigKey kConfigKeys[] = {
      .labelEn = "Bell",
      .labelZh = "响铃"},
 
+    // ----- [input] ---------------------------------------------------------
+    // Keyboard input semantics. The row is macOS-only in the panel, but the
+    // key parses, validates and diffs on every platform so one config file
+    // can be shared between machines.
+    {.section = "input",
+     .key = "mac_option_as_meta",
+     .kind = ConfigValueKind::Bool,
+     .boolField = &Config::macOptionAsMeta,
+     .valueError = "expected true/false for {name}",
+     .tab = SettingsTab::Terminal,
+     .panelOrder = 4,
+     .macOnly = true,
+     .widget = SettingsWidget::Checkbox,
+     .labelEn = "Option as Meta key",
+     .labelZh = "Option 作为 Meta 键",
+     .tooltipEn = "macOS only: hold Option for ESC-prefixed word editing "
+                  "instead of composing characters.",
+     .tooltipZh = "仅 macOS：按住 Option 发送 ESC 前缀，用于按词编辑，"
+                  "不再合成字符。"},
+
     // ----- [misc] ----------------------------------------------------------
     {.section = "misc",
      .key = "padding",
@@ -738,7 +758,7 @@ constexpr ConfigKey kConfigKeys[] = {
      .boolField = &Config::railShow,
      .valueError = "expected true/false for {name}",
      .tab = SettingsTab::Terminal,
-     .panelOrder = 4,
+     .panelOrder = 5,
      .widget = SettingsWidget::Checkbox,
      .labelEn = "Show command marks",
      .labelZh = "显示命令标记",
@@ -1058,6 +1078,19 @@ constexpr ConfigKey kConfigKeys[] = {
      .labelZh = "退出 popterm",
      .tooltipEn = "Stops the resident process and closes every shell.",
      .tooltipZh = "退出常驻进程，关闭所有 shell。"},
+    {.section = "keys",
+     .key = "clear_screen",
+     .kind = ConfigValueKind::String,
+     .stringField = &Config::keyClearScreen,
+     .tab = SettingsTab::Shortcuts,
+     .group = SettingsGroup::None,
+     .panelOrder = 29,
+     .widget = SettingsWidget::Hotkey,
+     .labelEn = "Clear screen",
+     .labelZh = "清屏",
+     .tooltipEn = "Clears the scrollback and sends Ctrl+L so the shell "
+                  "redraws the screen.",
+     .tooltipZh = "清空回滚历史，并向 shell 发送 Ctrl+L 重画屏幕。"},
 
     // ----- [theme] ---------------------------------------------------------
     {.section = "theme",
@@ -1345,7 +1378,7 @@ constexpr bool hasThemeColor(Color Theme::*member) {
     return false;
 }
 
-static_assert(std::size(kConfigKeys) == 87,
+static_assert(std::size(kConfigKeys) == 89,
               "update the config schema table-size check when adding a key");
 
 static_assert(hasRootMember(&Config::configVersion));
@@ -1357,6 +1390,7 @@ static_assert(hasRootMember(&Config::prewarm));
 static_assert(hasRootMember(&Config::hideOnFocusLoss));
 static_assert(hasRootMember(&Config::quitOnShellExit));
 static_assert(hasRootMember(&Config::cursorBlink));
+static_assert(hasRootMember(&Config::macOptionAsMeta));
 static_assert(hasRootMember(&Config::showTabBar));
 static_assert(hasRootMember(&Config::railShow));
 static_assert(hasRootMember(&Config::language));
@@ -1382,6 +1416,7 @@ static_assert(hasRootMember(&Config::keyToggleZoom));
 static_assert(hasRootMember(&Config::keyMinimizeWindow));
 static_assert(hasRootMember(&Config::keyHideWindow));
 static_assert(hasRootMember(&Config::keyQuitApp));
+static_assert(hasRootMember(&Config::keyClearScreen));
 
 static_assert(hasWindowMember(&WindowSpec::widthPx));
 static_assert(hasWindowMember(&WindowSpec::heightPx));
@@ -1565,6 +1600,11 @@ const std::vector<const ConfigKey*>& settingsKeys(SettingsTab tab) {
                 if (key.widget == SettingsWidget::None) continue;
                 if (key.tab == SettingsTab::None) continue;
                 if (key.panelOrder < 0) continue;
+#if !defined(__APPLE__)
+                // The key still loads and diffs here (configs stay portable);
+                // it is just not a control that does anything on this host.
+                if (key.macOnly) continue;
+#endif
                 out[std::to_underlying(key.tab)].push_back(&key);
             }
             for (std::vector<const ConfigKey*>& list : out) {

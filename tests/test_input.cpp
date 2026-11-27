@@ -274,6 +274,53 @@ void testPaneBindings() {
     CHECK(has(actions, InputActionType::ResizePaneDown));
 }
 
+// clear_screen rides the ordinary binding table: the chord is consumed and
+// fires once, repeat is swallowed, an empty binding falls through, and there
+// is no action without a live session to clear.
+void testClearScreenBinding() {
+    InputBindings bindings;
+    bindings.clearScreen = HotkeySpec{"super+k", SDLK_K, kModSuper};
+    InputRouter router;
+
+    KeyInput key;
+    key.key = SDLK_K;
+    key.mods = SDL_KMOD_GUI;
+    InputActions actions = router.keyDown(key, bindings, true);
+    CHECK(has(actions, InputActionType::ClearScreen));
+    CHECK(has(actions, InputActionType::Consume));
+    CHECK(!has(actions, InputActionType::ForwardKey));
+
+    // Auto-repeat is swallowed but must not clear again.
+    key.repeat = true;
+    actions = router.keyDown(key, bindings, true);
+    CHECK(!has(actions, InputActionType::ClearScreen));
+    CHECK(has(actions, InputActionType::Consume));
+    CHECK(!has(actions, InputActionType::ForwardKey));
+
+    // The Linux default chord is Ctrl-modified; it must not leak a control
+    // byte to the shell.
+    bindings.clearScreen =
+        HotkeySpec{"ctrl+shift+k", SDLK_K, kModCtrl | kModShift};
+    KeyInput linux;
+    linux.key = SDLK_K;
+    linux.mods = SDL_KMOD_CTRL | SDL_KMOD_SHIFT;
+    actions = router.keyDown(linux, bindings, true);
+    CHECK(has(actions, InputActionType::ClearScreen));
+    CHECK(has(actions, InputActionType::Consume));
+    CHECK(!has(actions, InputActionType::ForwardKey));
+
+    // No live session: nothing to clear and no shell to redraw.
+    actions = router.keyDown(linux, bindings, false);
+    CHECK(!has(actions, InputActionType::ClearScreen));
+    CHECK(!has(actions, InputActionType::ForwardKey));
+
+    // An empty binding ("") must not match anything.
+    bindings.clearScreen = HotkeySpec{};
+    actions = router.keyDown(linux, bindings, true);
+    CHECK(!has(actions, InputActionType::ClearScreen));
+    CHECK(has(actions, InputActionType::ForwardKey));
+}
+
 void testTextInputSuppression() {
     // A bound chord's composed character (Option+Shift+= -> ±) is swallowed
     // while a consumed press is pending. Search text and IME commits are real
@@ -1522,6 +1569,7 @@ int main() {
     testKeyRepeatAndFallthrough();
     testWindowBindings();
     testPaneBindings();
+    testClearScreenBinding();
     testTextInputSuppression();
     testMenuOwnershipAndSwallow();
     testTabBarPressRelease();

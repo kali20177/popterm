@@ -35,10 +35,35 @@ public:
     // both existing and future lines.
     void setScrollbackLimit(size_t bytes);
 
+    // Drops the scrollback and returns the viewport to the live screen, like
+    // the shell sending CSI 3J: command marks anchored in history vanish with
+    // their content, grid marks re-anchor onto the live rows. The whole grid is
+    // marked dirty and the damage generation advances.
+    void clearScrollback();
+
     // Cursor style used until the application sends DECSCUSR. shape is
     // 1 = block, 2 = underline, 3 = bar. Call before init() to seed the
     // initial state; calling it later applies immediately (config reload).
     void setCursorDefaults(int shape, bool blink);
+
+    // How Option/Alt combinations are encoded. The platform layer selects the
+    // policy, so this module never has to know which OS it runs on.
+    enum class OptionKeyMode {
+        // Alt is a plain modifier: Alt+Left -> CSI 1;3D, Alt+B -> ESC b.
+        Native,
+        // macOS "Option is a typing key": Option+Left/Right -> ESC b / ESC f,
+        // Option+printable emits nothing so SDL's TEXT_INPUT can deliver the
+        // composed character (Option+B -> ∫). Special keys and Ctrl
+        // combinations keep the Native encoding.
+        MacCompose,
+        // macOS "Option is Meta": Option+Left/Right -> ESC b / ESC f, the rest
+        // matches Native (Option+B -> ESC b).
+        MacMeta,
+    };
+
+    // Defaults to Native. Safe to call before init(); the setting survives
+    // re-initialisation and applies to the next key event.
+    void setOptionKeyMode(OptionKeyMode mode);
 
     void feed(std::string_view bytes);
     void resize(int cols, int rows);

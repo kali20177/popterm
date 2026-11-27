@@ -110,6 +110,20 @@ bool pumpUntilExit(IoThread& io, TerminalSession& session, PumpState* state,
     }
 }
 
+// Platform + [input] mac_option_as_meta -> engine policy. macOS composes by
+// default and switches to Meta when asked; every other host keeps the native
+// encoding so the portable config key has no runtime effect there.
+void testOptionKeyModeResolution() {
+    using Mode = VTermEngine::OptionKeyMode;
+    CHECK(resolveOptionKeyMode(false, false) == Mode::Native);
+    CHECK(resolveOptionKeyMode(false, true) == Mode::Native);
+    CHECK(resolveOptionKeyMode(true, false) == Mode::MacCompose);
+    CHECK(resolveOptionKeyMode(true, true) == Mode::MacMeta);
+
+    // A default-constructed session option keeps the engine's current policy.
+    CHECK(TerminalSessionOptions{}.optionKeyMode == Mode::Native);
+}
+
 void testCreateFeedExitAndIdempotentClose() {
     IoThread io;
     CHECK(io.start());
@@ -217,6 +231,7 @@ int main(int argc, char** argv) {
 
     ChildReaper::instance().start();
 
+    testOptionKeyModeResolution();
     testCreateFeedExitAndIdempotentClose();
     testCreateWithMissingShellFails();
     testTitleAndNumberAccessors();

@@ -167,6 +167,10 @@ struct ConfigKey {
     SettingsTab tab = SettingsTab::None;
     SettingsGroup group = SettingsGroup::None;
     int panelOrder = -1;  // row order inside the tab; -1 = not shown
+    // macOS-only row. The loader, validation and diff still accept the key on
+    // every platform (config files stay portable); settingsKeys() drops the
+    // row elsewhere because the setting has no effect there.
+    bool macOnly = false;
     SettingsWidget widget = SettingsWidget::None;
     const char* labelEn = nullptr;
     const char* labelZh = nullptr;

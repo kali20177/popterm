@@ -39,8 +39,7 @@
   把窗格移到别的 tab、duplicate、read-only、profile/自定义启动命令、继承当前
   工作目录、布局跨重启保存、双击分隔线复位 50/50、右键菜单里的分屏项、tab 栏
   分屏按钮都没有做。每个窗格最小 20 列 × 3 行，分不下时按键没有效果。标记条在
-  窗格窄于 30 列或高度装不下两条命令时隐藏。macOS 上默认的 `Option+方向键`
-  会盖掉 shell 的按词移动，可以在 `[keys]` 里改。Linux 的窗格路径只做了构建和
+  窗格窄于 30 列或高度装不下两条命令时隐藏。Linux 的窗格路径只做了构建和
   headless 测试，没有真机验证。
 - 设置面板把一份 CJK 字体（约等于简体常用字范围）合并进 ImGui 图集，以便运行时
   在中英文之间切换。上下文和图集在面板打开时创建、关闭时销毁（包括「取消」、
@@ -95,8 +94,25 @@
   一致都会让 SDL 重新缩放整帧，每个字形都被重采样，看起来发虚。
 - `SDL_SetWindowOpacity` 的语义随合成器变化；要完全不透明就保持
   `opacity = 1.0`。
+- macOS 的 `[input] mac_option_as_meta` 只在 macOS 生效：Linux 会解析、校验并
+  原样写回，但运行时忽略，设置面板也不显示这一行。默认 `false` 时
+  `Option+字母` 走键盘布局合成（`Option+B` = `∫`），打开 Meta 后改发 ESC
+  前缀，组合字符随之失去，两者不能同时要。默认窗格焦点下，`Option+←/→` 在两种
+  取值下都发 `ESC b`/`ESC f`；`Option+Shift+方向键` 仍编码成带修饰的方向键，
+  继续用于调整窗格大小。macOS 自带的 zsh 5.9 和 bash 3.2 默认不认
+  `CSI 1;3D` / `CSI 1;5D`，所以那里 `Ctrl+←/→` 不会按词移动，按词移动只有
+  `ESC b`/`ESC f` 能用。
+- `modifyOtherKeys` 和 kitty 键盘协议都没有实现，`Ctrl+Shift+字母` 仍退化成
+  `Ctrl+字母`。`Ctrl+I`/`Ctrl+J`/`Ctrl+M` 现在分别等价于 Tab、LF、回车，
+  `Ctrl+Enter` 等价于回车；它们和传统终端一致，但不再能和这些键本身区分。
+- 本批没有实现：`Shift+方向键`/`Shift+Home`/`Shift+End` 的终端键盘选择、
+  `Cmd+±`/`Cmd+0` 字号缩放、`Cmd+1..9`/`Ctrl+1..9` 按序号切 tab、
+  `Option+click` 移动 shell 光标、Linux 中键粘贴和 `Shift+Insert` 粘贴、选中
+  即复制、`Option+Shift+方向键` 让给 shell（现在仍用于调整窗格大小）。
 - 键盘输入通过 libvterm 的编码单测验证；端到端注入按键需要一个带辅助功能权限的
-  GUI 会话。
+  GUI 会话。`OptionKeyMode` 的三种策略也有单测覆盖，但设置面板切换
+  `mac_option_as_meta` 后 SDL 的 `SDL_HINT_MAC_OPTION_AS_ALT` 是否立即停止
+  合成字符，还没在 macOS 真机确认；未确认前按“可能要重启常驻实例”处理。
 - 滚动历史视口、选择和复制粘贴由 `popterm_term_tests` 覆盖（`scrollback_bytes`
   的字节记账、软换行拼接、宽字符保持、粘性滚动、备用屏幕）。
 - 滚动条由 `popterm_scrollbar_tests` 覆盖（滑块比例与 16px 下限、到底为偏移 0 /

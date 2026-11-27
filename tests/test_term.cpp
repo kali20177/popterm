@@ -68,6 +68,20 @@ bool sameCell(const Cell& a, const Cell& b) {
            a.flags == b.flags;
 }
 
+// SDL3 key codes and modifier bits from SDL_keycode.h. The test does not
+// include SDL headers: popterm_term keeps SDL as a private dependency, and
+// these values are part of SDL's stable ABI.
+constexpr uint32_t kSdlKeyLeft = 0x40000050u;
+constexpr uint32_t kSdlKeyRight = 0x4000004fu;
+constexpr uint32_t kSdlKeyUp = 0x40000052u;
+constexpr uint32_t kSdlKeyBackspace = 0x08u;
+constexpr uint32_t kSdlKeyDelete = 0x7fu;
+constexpr uint32_t kSdlKeyKpEnter = 0x40000058u;
+constexpr uint16_t kSdlModShift = 0x0003u;
+constexpr uint16_t kSdlModCtrl = 0x00c0u;
+constexpr uint16_t kSdlModAlt = 0x0300u;
+constexpr uint16_t kSdlModGui = 0x0c00u;
+
 // ScreenView::row() is ephemeral, so snapshot it before touching cell().
 void checkRowMatchesCells(const Engine& t, int y) {
     const std::span<const Cell> span = t.engine.row(y);
@@ -286,6 +300,267 @@ void testPasteUsesPtyOutput() {
     t.feed("\x1b[?2004h");
     t.engine.sendPaste("hi");
     CHECK_EQ_STR(t.output, "\x1b[200~hi\x1b[201~");
+}
+
+void testOptionKeyModeNative() {
+    Engine t;
+    CHECK(t.init(10, 3));
+
+    // The default policy reproduces the long-standing encoding.
+    t.engine.keyEvent(kSdlKeyLeft, kSdlModAlt, true);
+    CHECK_EQ_STR(t.output, "\x1b[1;3D");
+    t.output.clear();
+    t.engine.keyEvent(kSdlKeyRight, kSdlModAlt, true);
+    CHECK_EQ_STR(t.output, "\x1b[1;3C");
+    t.output.clear();
+    t.engine.keyEvent('b', kSdlModAlt, true);
+    CHECK_EQ_STR(t.output, "\x1b" "b");
+    t.output.clear();
+    t.engine.keyEvent(kSdlKeyBackspace, kSdlModAlt, true);
+    CHECK_EQ_STR(t.output, "\x1b\x7f");
+}
+
+void testOptionKeyModeMacCompose() {
+    Engine t;
+    // The policy is injected before init() by the platform layer.
+    t.engine.setOptionKeyMode(VTermEngine::OptionKeyMode::MacCompose);
+    CHECK(t.init(10, 3));
+
+    // Pure Option+Left/Right is word motion, not a modified cursor key.
+    t.engine.keyEvent(kSdlKeyLeft, kSdlModAlt, true);
+    CHECK_EQ_STR(t.output, "\x1b" "b");
+    t.output.clear();
+    t.engine.keyEvent(kSdlKeyRight, kSdlModAlt, true);
+    CHECK_EQ_STR(t.output, "\x1b" "f");
+    t.output.clear();
+
+    // Printable keys are left to TEXT_INPUT so the layout can compose them;
+    // Shift does not change that.
+    t.engine.keyEvent('b', kSdlModAlt, true);
+    CHECK_EQ_STR(t.output, "");
+    t.engine.keyEvent('B', kSdlModAlt | kSdlModShift, true);
+    CHECK_EQ_STR(t.output, "");
+
+    // Special keys keep the Native encoding.
+    t.engine.keyEvent(kSdlKeyBackspace, kSdlModAlt, true);
+    CHECK_EQ_STR(t.output, "\x1b\x7f");
+    t.output.clear();
+    t.engine.keyEvent(kSdlKeyDelete, kSdlModAlt, true);
+    CHECK_EQ_STR(t.output, "\x1b[3;3~");
+    t.output.clear();
+
+    // Ctrl combinations (and GUI chords) are not composition.
+    t.engine.keyEvent('b', kSdlModCtrl | kSdlModAlt, true);
+    CHECK_EQ_STR(t.output, "\x1b\x02");
+    t.output.clear();
+    t.engine.keyEvent(kSdlKeyLeft, kSdlModGui | kSdlModAlt, true);
+    CHECK_EQ_STR(t.output, "\x1b[1;3D");
+    t.output.clear();
+
+    // Only the unshifted Option+arrow form is rewritten.
+    t.engine.keyEvent(kSdlKeyUp, kSdlModAlt, true);
+    CHECK_EQ_STR(t.output, "\x1b[1;3A");
+    t.output.clear();
+    t.engine.keyEvent(kSdlKeyLeft, kSdlModAlt | kSdlModShift, true);
+    CHECK_EQ_STR(t.output, "\x1b[1;4D");
+}
+
+void testOptionKeyModeMacMeta() {
+    Engine t;
+    CHECK(t.init(10, 3));
+    // A config reload may switch the policy on a live session.
+    t.engine.setOptionKeyMode(VTermEngine::OptionKeyMode::MacMeta);
+
+    t.engine.keyEvent(kSdlKeyLeft, kSdlModAlt, true);
+    CHECK_EQ_STR(t.output, "\x1b" "b");
+    t.output.clear();
+    t.engine.keyEvent(kSdlKeyRight, kSdlModAlt, true);
+    CHECK_EQ_STR(t.output, "\x1b" "f");
+    t.output.clear();
+    // Meta keeps the ESC-prefixed letter encoding.
+    t.engine.keyEvent('b', kSdlModAlt, true);
+    CHECK_EQ_STR(t.output, "\x1b" "b");
+    t.output.clear();
+    t.engine.keyEvent(kSdlKeyBackspace, kSdlModAlt, true);
+    CHECK_EQ_STR(t.output, "\x1b\x7f");
+}
+
+void testOptionKeyModeModifiedArrows() {
+    const VTermEngine::OptionKeyMode modes[] = {
+        VTermEngine::OptionKeyMode::Native,
+        VTermEngine::OptionKeyMode::MacCompose,
+        VTermEngine::OptionKeyMode::MacMeta,
+    };
+    for (const VTermEngine::OptionKeyMode mode : modes) {
+        Engine t;
+        t.engine.setOptionKeyMode(mode);
+        CHECK(t.init(10, 3));
+
+        t.engine.keyEvent(kSdlKeyLeft, kSdlModShift, true);
+        CHECK_EQ_STR(t.output, "\x1b[1;2D");
+        t.output.clear();
+        t.engine.keyEvent(kSdlKeyLeft, kSdlModCtrl, true);
+        CHECK_EQ_STR(t.output, "\x1b[1;5D");
+        t.output.clear();
+
+        // DECCKM: unmodified arrows switch to SS3, while the macOS policies
+        // still take pure Option+Left to the word-motion path.
+        t.feed("\x1b[?1h");
+        t.output.clear();
+        t.engine.keyEvent(kSdlKeyLeft, 0, true);
+        CHECK_EQ_STR(t.output, "\x1bOD");
+        t.output.clear();
+        t.engine.keyEvent(kSdlKeyLeft, kSdlModAlt, true);
+        if (mode == VTermEngine::OptionKeyMode::Native) {
+            CHECK_EQ_STR(t.output, "\x1b[1;3D");
+        } else {
+            CHECK_EQ_STR(t.output, "\x1b" "b");
+        }
+    }
+}
+
+std::string hexBytes(std::string_view bytes) {
+    std::string out;
+    char buf[4];
+    for (const unsigned char ch : bytes) {
+        std::snprintf(buf, sizeof(buf), "%02x ", ch);
+        out += buf;
+    }
+    if (!out.empty()) out.pop_back();
+    return out;
+}
+
+// Sends one key press and compares the exact bytes written to the PTY. The
+// hex dump keeps the NUL/ESC bytes in the control-byte table readable.
+void checkKeyOutput(Engine& t, uint32_t key, uint16_t mod,
+                    std::string_view expected) {
+    t.output.clear();
+    t.engine.keyEvent(key, mod, true);
+    if (t.output == expected) return;
+    std::fprintf(stderr, "key 0x%x mod 0x%x: expected [%s], got [%s]\n", key,
+                 mod, hexBytes(expected).c_str(), hexBytes(t.output).c_str());
+    ++gFailures;
+}
+
+void testCtrlLegacyControlBytes() {
+    Engine t;
+    CHECK(t.init(10, 3));
+
+    // Ctrl+letters that have a traditional control byte; Shift does not
+    // change the match.
+    checkKeyOutput(t, 'i', kSdlModCtrl, "\x09");
+    checkKeyOutput(t, 'i', kSdlModCtrl | kSdlModShift, "\x09");
+    checkKeyOutput(t, 'j', kSdlModCtrl, "\x0a");
+    checkKeyOutput(t, 'm', kSdlModCtrl, "\x0d");
+    checkKeyOutput(t, 'm', kSdlModCtrl | kSdlModShift, "\x0d");
+
+    // Ctrl+digits/punctuation is matched by the unshifted keycode.
+    checkKeyOutput(t, '2', kSdlModCtrl, std::string_view("\x00", 1));
+    checkKeyOutput(t, '2', kSdlModCtrl | kSdlModShift,
+                   std::string_view("\x00", 1));
+    checkKeyOutput(t, '4', kSdlModCtrl, "\x1c");
+    checkKeyOutput(t, '6', kSdlModCtrl, "\x1e");
+    checkKeyOutput(t, '[', kSdlModCtrl, "\x1b");
+    checkKeyOutput(t, ']', kSdlModCtrl, "\x1d");
+    checkKeyOutput(t, '\\', kSdlModCtrl, "\x1c");
+    checkKeyOutput(t, '\\', kSdlModCtrl | kSdlModShift, "\x1c");
+    checkKeyOutput(t, '/', kSdlModCtrl, "\x1f");
+    checkKeyOutput(t, '/', kSdlModCtrl | kSdlModShift, "\x7f");
+    checkKeyOutput(t, '-', kSdlModCtrl | kSdlModShift, "\x1f");
+
+    // Ctrl+Backspace/Enter/Space.
+    checkKeyOutput(t, kSdlKeyBackspace, kSdlModCtrl, "\x08");
+    checkKeyOutput(t, kSdlKeyBackspace, kSdlModCtrl | kSdlModShift, "\x08");
+    checkKeyOutput(t, '\r', kSdlModCtrl, "\x0d");
+    checkKeyOutput(t, '\r', kSdlModCtrl | kSdlModShift, "\x0d");
+    checkKeyOutput(t, kSdlKeyKpEnter, kSdlModCtrl, "\x0d");
+    checkKeyOutput(t, ' ', kSdlModCtrl, std::string_view("\x00", 1));
+
+    // Ctrl+Minus without Shift has no traditional byte and keeps libvterm's
+    // encoding.
+    checkKeyOutput(t, '-', kSdlModCtrl, "\x1b[45;5u");
+
+    // Alt/GUI combinations are not rewritten; the existing encodings apply.
+    checkKeyOutput(t, 'i', kSdlModCtrl | kSdlModAlt, "\x1b[105;7u");
+    checkKeyOutput(t, kSdlKeyBackspace, kSdlModCtrl | kSdlModAlt,
+                   "\x1b[127;7u");
+    checkKeyOutput(t, '\r', kSdlModCtrl | kSdlModAlt, "\x1b[13;7u");
+    checkKeyOutput(t, '/', kSdlModCtrl | kSdlModAlt, "\x1b[47;7u");
+    checkKeyOutput(t, 'i', kSdlModCtrl | kSdlModGui, "\x1b[105;5u");
+
+    // Pre-existing correct paths stay byte-identical.
+    checkKeyOutput(t, ' ', kSdlModCtrl, std::string_view("\x00", 1));
+    checkKeyOutput(t, '\\', kSdlModCtrl, "\x1c");
+    checkKeyOutput(t, ']', kSdlModCtrl, "\x1d");
+    checkKeyOutput(t, kSdlKeyBackspace, kSdlModAlt, "\x1b\x7f");
+}
+
+void testCtrlLegacyControlBytesAllModes() {
+    const VTermEngine::OptionKeyMode modes[] = {
+        VTermEngine::OptionKeyMode::Native,
+        VTermEngine::OptionKeyMode::MacCompose,
+        VTermEngine::OptionKeyMode::MacMeta,
+    };
+    for (const VTermEngine::OptionKeyMode mode : modes) {
+        Engine t;
+        t.engine.setOptionKeyMode(mode);
+        CHECK(t.init(10, 3));
+
+        checkKeyOutput(t, 'i', kSdlModCtrl, "\x09");
+        checkKeyOutput(t, '/', kSdlModCtrl, "\x1f");
+        checkKeyOutput(t, '/', kSdlModCtrl | kSdlModShift, "\x7f");
+        checkKeyOutput(t, '-', kSdlModCtrl | kSdlModShift, "\x1f");
+        checkKeyOutput(t, '6', kSdlModCtrl | kSdlModShift, "\x1e");
+        checkKeyOutput(t, '[', kSdlModCtrl, "\x1b");
+        checkKeyOutput(t, kSdlKeyBackspace, kSdlModCtrl, "\x08");
+        checkKeyOutput(t, '\r', kSdlModCtrl | kSdlModShift, "\x0d");
+        checkKeyOutput(t, kSdlKeyKpEnter, kSdlModCtrl, "\x0d");
+        checkKeyOutput(t, ' ', kSdlModCtrl, std::string_view("\x00", 1));
+    }
+}
+
+void testCmdEditKeysMac() {
+    const VTermEngine::OptionKeyMode modes[] = {
+        VTermEngine::OptionKeyMode::MacCompose,
+        VTermEngine::OptionKeyMode::MacMeta,
+    };
+    for (const VTermEngine::OptionKeyMode mode : modes) {
+        Engine t;
+        t.engine.setOptionKeyMode(mode);
+        CHECK(t.init(10, 3));
+
+        checkKeyOutput(t, kSdlKeyLeft, kSdlModGui, "\x01");
+        checkKeyOutput(t, kSdlKeyRight, kSdlModGui, "\x05");
+        checkKeyOutput(t, kSdlKeyBackspace, kSdlModGui, "\x15");
+        checkKeyOutput(t, kSdlKeyDelete, kSdlModGui, "\x0b");
+        // Shift does not change the Cmd edit keys.
+        checkKeyOutput(t, kSdlKeyLeft, kSdlModGui | kSdlModShift, "\x01");
+        checkKeyOutput(t, kSdlKeyBackspace, kSdlModGui | kSdlModShift,
+                       "\x15");
+
+        // Cmd+Option+arrow keeps the existing word motion; Cmd+Ctrl keeps the
+        // modified-cursor encoding. Neither turns into a Cmd edit byte.
+        checkKeyOutput(t, kSdlKeyLeft, kSdlModGui | kSdlModAlt, "\x1b[1;3D");
+        checkKeyOutput(t, kSdlKeyLeft, kSdlModGui | kSdlModCtrl,
+                       "\x1b[1;5D");
+        checkKeyOutput(t, kSdlKeyBackspace, kSdlModGui | kSdlModAlt,
+                       "\x1b\x7f");
+        checkKeyOutput(t, kSdlKeyBackspace, kSdlModGui | kSdlModCtrl,
+                       "\x1b[127;5u");
+    }
+}
+
+void testCmdEditKeysNative() {
+    Engine t;
+    CHECK(t.init(10, 3));
+
+    // Native (Linux) has no Cmd semantics: GUI is ignored and the plain key
+    // encoding is used.
+    checkKeyOutput(t, kSdlKeyLeft, kSdlModGui, "\x1b[D");
+    checkKeyOutput(t, kSdlKeyRight, kSdlModGui, "\x1b[C");
+    checkKeyOutput(t, kSdlKeyBackspace, kSdlModGui, "\x7f");
+    checkKeyOutput(t, kSdlKeyDelete, kSdlModGui, "\x1b[3~");
+    checkKeyOutput(t, kSdlKeyLeft, kSdlModGui | kSdlModShift, "\x1b[1;2D");
 }
 
 void testRowSpanLiveRows() {
@@ -1361,6 +1636,44 @@ void testCommandMarksClearScrollback() {
     checkSingleMark(t, MarkEvent::CommandDone, 1, 3);
 }
 
+// The public clearScrollback() must match the shell-driven CSI 3J path:
+// history gone, viewport live, history marks dropped, grid marks re-anchored,
+// and the damage generation advanced so the renderer repaints.
+void testClearScrollbackMethod() {
+    Engine t;
+    CHECK(t.init(20, 2));
+    feedCommandRound(t, "P>", "out", 3);
+    CHECK(t.engine.historyLines() == 1);
+    CHECK(markRow(t, 0, MarkEvent::PromptStart) == 0);
+    CHECK(markRow(t, 0, MarkEvent::PromptEnd) == 0);
+    CHECK(markRow(t, 0, MarkEvent::CommandStart) == 0);
+    CHECK(markRow(t, 0, MarkEvent::CommandDone) == 2);
+
+    t.engine.setScrollOffset(1);
+    CHECK(t.engine.scrollOffset() == 1);
+    t.engine.clearDamage();
+    CHECK(!t.engine.anyDirty());
+    const uint64_t generation = t.engine.damageGeneration();
+
+    t.engine.clearScrollback();
+    CHECK(t.engine.historyLines() == 0);
+    CHECK(t.engine.scrollOffset() == 0);
+    CHECK(t.engine.anyDirty());
+    CHECK(t.engine.damageGeneration() > generation);
+    // Marks in the evicted prefix die with their content; the grid mark
+    // re-anchors onto the live row.
+    CHECK(markRow(t, 0, MarkEvent::PromptStart) == -1);
+    CHECK(markRow(t, 0, MarkEvent::PromptEnd) == -1);
+    CHECK(markRow(t, 0, MarkEvent::CommandStart) == -1);
+    checkSingleMark(t, MarkEvent::CommandDone, 1, 3);
+
+    // Calling again with no history is safe and keeps the live mark.
+    t.engine.clearScrollback();
+    CHECK(t.engine.historyLines() == 0);
+    CHECK(t.engine.scrollOffset() == 0);
+    checkSingleMark(t, MarkEvent::CommandDone, 1, 3);
+}
+
 void testRailJumpKeepsTextAnchored() {
     // The click-jump the rail performs is setScrollOffset(history -
     // anchorRow): the prompt row lands at the viewport top. Regression for
@@ -1733,6 +2046,14 @@ int main() {
     testResizeKeepsHistorySane();
     testTitleAndBell();
     testPasteUsesPtyOutput();
+    testOptionKeyModeNative();
+    testOptionKeyModeMacCompose();
+    testOptionKeyModeMacMeta();
+    testOptionKeyModeModifiedArrows();
+    testCtrlLegacyControlBytes();
+    testCtrlLegacyControlBytesAllModes();
+    testCmdEditKeysMac();
+    testCmdEditKeysNative();
     testRowSpanLiveRows();
     testRowSpanHistoryAndWide();
     testRowSpanOutOfRangeAndRefresh();
@@ -1761,6 +2082,7 @@ int main() {
     testCommandMarksHistoryEviction();
     testCommandMarksAltScreen();
     testCommandMarksClearScrollback();
+    testClearScrollbackMethod();
     testRailJumpKeepsTextAnchored();
     testCommandMarksMalformed();
     testCommandInputTextSingleLine();

@@ -13,6 +13,12 @@
 
 namespace pt {
 
+VTermEngine::OptionKeyMode resolveOptionKeyMode(bool macOS, bool optionAsMeta) {
+    if (!macOS) return VTermEngine::OptionKeyMode::Native;
+    return optionAsMeta ? VTermEngine::OptionKeyMode::MacMeta
+                        : VTermEngine::OptionKeyMode::MacCompose;
+}
+
 TerminalSession::TerminalSession(int id, int number)
     : id_(id), number_(number) {}
 
@@ -38,6 +44,7 @@ Result<std::unique_ptr<TerminalSession>> TerminalSession::create(
         return fail("terminal engine init failed: " + err);
     }
 
+    session->engine_->setOptionKeyMode(options.optionKeyMode);
     session->engine_->setScrollbackLimit(
         static_cast<size_t>(std::max(0, options.scrollbackBytes)));
     session->engine_->setCursorDefaults(options.cursorShape,

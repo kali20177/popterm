@@ -15,10 +15,14 @@
 #include "core/Result.h"
 #include "term/IoThread.h"
 #include "term/Pty.h"
+#include "term/VTermEngine.h"
 
 namespace pt {
 
-class VTermEngine;
+// Platform + [input] mac_option_as_meta -> engine policy. `macOS` is passed in
+// instead of read from a macro so the mapping is testable on any host and the
+// terminal layer never sees a platform check.
+VTermEngine::OptionKeyMode resolveOptionKeyMode(bool macOS, bool optionAsMeta);
 
 struct TerminalSessionOptions {
     PtyOptions pty;
@@ -27,6 +31,10 @@ struct TerminalSessionOptions {
     int scrollbackBytes = 8 * 1024 * 1024;
     int cursorShape = 1;  // 1 = block, 2 = underline, 3 = bar
     bool cursorBlink = true;
+    // How the engine encodes Option/Alt combinations. The app picks this from
+    // the platform and mac_option_as_meta; the engine stays platform-free.
+    VTermEngine::OptionKeyMode optionKeyMode =
+        VTermEngine::OptionKeyMode::Native;
 };
 
 class TerminalSession final {

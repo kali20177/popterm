@@ -87,6 +87,12 @@ struct Config {
     bool cursorBlink = true;
     BellMode bell = BellMode::Visual;
 
+    // [input] keyboard semantics. On macOS, true makes Option a Meta key (ESC
+    // prefixes) instead of a character-composing key. Parsed, validated and
+    // diffed on every platform so one config file stays portable; the
+    // terminal engine only consults it on macOS.
+    bool macOptionAsMeta = false;
+
     // [keys] bindings, parsed with the core/Hotkey.h syntax. An empty string
     // disables that binding.
     std::string keyScrollUp = "ctrl+shift+up";
@@ -102,6 +108,9 @@ struct Config {
     std::string keyNewTab = "super+t";
     std::string keyCloseTab = "super+w";
     std::string keySearch = "super+f";
+    // Cmd+K matches Terminal.app: clear the local scrollback and ask the
+    // shell to redraw the screen.
+    std::string keyClearScreen = "super+k";
     // Window management follows the macOS defaults: Cmd+M minimize, Cmd+H
     // hide, Cmd+Q quit. Zoom has no system-wide chord (the standard gesture
     // is the title-bar double-click), so popterm uses Cmd+Ctrl+M.
@@ -116,6 +125,8 @@ struct Config {
     std::string keyNewTab = "ctrl+shift+t";
     std::string keyCloseTab = "ctrl+shift+w";
     std::string keySearch = "ctrl+shift+f";
+    // Same action as macOS Cmd+K; Ctrl+L stays with the shell.
+    std::string keyClearScreen = "ctrl+shift+k";
     // Classic WM conventions: Alt+F10 maximize/restore, Alt+F9 minimize.
     // Linux has no app-hide convention, so hide stays unbound. Ctrl+Shift+Q
     // is the common "quit" chord (Ctrl+Q would take XON from the terminal).
@@ -127,15 +138,24 @@ struct Config {
     std::string keyNextTab = "ctrl+tab";
     std::string keyPrevTab = "ctrl+shift+tab";
 
-    // Pane split/focus/resize bindings. Defaults follow Windows Terminal;
-    // SDL3 key events report the unshifted keycode, so WT's Alt+Shift++ is
-    // spelled `alt+shift+equal` here.
+    // Pane split/focus/resize bindings. Split and resize defaults follow
+    // Windows Terminal; SDL3 key events report the unshifted keycode, so WT's
+    // Alt+Shift++ is spelled `alt+shift+equal` here. Focus differs by
+    // platform: macOS keeps Option+arrows for the shell's word motion and uses
+    // Cmd+Option, while Linux keeps Alt+arrows.
     std::string keySplitVertical = "alt+shift+equal";
     std::string keySplitHorizontal = "alt+shift+minus";
+#if defined(__APPLE__)
+    std::string keyFocusPaneLeft = "super+alt+left";
+    std::string keyFocusPaneRight = "super+alt+right";
+    std::string keyFocusPaneUp = "super+alt+up";
+    std::string keyFocusPaneDown = "super+alt+down";
+#else
     std::string keyFocusPaneLeft = "alt+left";
     std::string keyFocusPaneRight = "alt+right";
     std::string keyFocusPaneUp = "alt+up";
     std::string keyFocusPaneDown = "alt+down";
+#endif
     std::string keyResizePaneLeft = "alt+shift+left";
     std::string keyResizePaneRight = "alt+shift+right";
     std::string keyResizePaneUp = "alt+shift+up";

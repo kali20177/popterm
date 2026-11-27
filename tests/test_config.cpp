@@ -258,8 +258,12 @@ void testPaneConfig() {
     CHECK(cfg.keySplitHorizontal.empty());
     CHECK(cfg.keyFocusPaneLeft == "f1");
     CHECK(cfg.keyResizePaneDown == "ctrl+alt+down");
-    // Untouched pane keys keep their Windows Terminal defaults.
+    // Untouched pane keys keep their platform defaults.
+#if defined(__APPLE__)
+    CHECK(cfg.keyFocusPaneRight == "super+alt+right");
+#else
     CHECK(cfg.keyFocusPaneRight == "alt+right");
+#endif
     CHECK(cfg.keyResizePaneLeft == "alt+shift+left");
 
     const Config base;
@@ -270,6 +274,115 @@ void testPaneConfig() {
     CHECK(valueOf(diff, "keys.resize_pane_down") == "\"ctrl+alt+down\"");
 
     std::remove(path.c_str());
+}
+
+// Pane focus defaults are platform-specific: macOS reserves Option+arrows for
+// the shell's word motion and focuses panes with Cmd+Option; Linux keeps
+// Alt+arrows. Split and resize stay the same on both platforms.
+void testPaneDefaultBindings() {
+    const Config defaults;
+#if defined(__APPLE__)
+    CHECK(defaults.keyFocusPaneLeft == "super+alt+left");
+    CHECK(defaults.keyFocusPaneRight == "super+alt+right");
+    CHECK(defaults.keyFocusPaneUp == "super+alt+up");
+    CHECK(defaults.keyFocusPaneDown == "super+alt+down");
+#else
+    CHECK(defaults.keyFocusPaneLeft == "alt+left");
+    CHECK(defaults.keyFocusPaneRight == "alt+right");
+    CHECK(defaults.keyFocusPaneUp == "alt+up");
+    CHECK(defaults.keyFocusPaneDown == "alt+down");
+#endif
+    CHECK(defaults.keyResizePaneLeft == "alt+shift+left");
+    CHECK(defaults.keyResizePaneRight == "alt+shift+right");
+    CHECK(defaults.keyResizePaneUp == "alt+shift+up");
+    CHECK(defaults.keyResizePaneDown == "alt+shift+down");
+    CHECK(defaults.keySplitVertical == "alt+shift+equal");
+    CHECK(defaults.keySplitHorizontal == "alt+shift+minus");
+}
+
+// [keys] clear_screen: platform default, load, and diff/patch round-trip.
+// The chord itself is platform-dependent but the key loads everywhere.
+void testClearScreenConfig() {
+    const Config defaults;
+#if defined(__APPLE__)
+    CHECK(defaults.keyClearScreen == "super+k");
+#else
+    CHECK(defaults.keyClearScreen == "ctrl+shift+k");
+#endif
+
+    const std::string path = "/tmp/popterm-config-clear-screen.toml";
+    writeAll(path, "[keys]\nclear_screen = \"ctrl+alt+k\"\n");
+    std::string err;
+    const Config cfg = loadConfig(path, &err);
+    CHECK(err.empty());
+    CHECK(cfg.keyClearScreen == "ctrl+alt+k");
+
+    Config base;
+    base.theme = makeDefaultTheme();
+    const auto updates = cfg.diff(base);
+    CHECK(valueOf(updates, "keys.clear_screen") == "\"ctrl+alt+k\"");
+
+    // patchFile updates the chord in place; the reload reads it back.
+    writeAll(path, "[keys]\nclear_screen = \"f12\"\n");
+    CHECK(Config::patchFile(path, updates));
+    std::string reloadErr;
+    const Config reloaded = loadConfig(path, &reloadErr);
+    CHECK(reloadErr.empty());
+    CHECK(reloaded.keyClearScreen == "ctrl+alt+k");
+
+    // "" disables the binding and round-trips as an empty value.
+    writeAll(path, "[keys]\nclear_screen = \"\"\n");
+    std::string emptyErr;
+    const Config disabled = loadConfig(path, &emptyErr);
+    CHECK(emptyErr.empty());
+    CHECK(disabled.keyClearScreen.empty());
+    const auto disableUpdates = disabled.diff(base);
+    CHECK(valueOf(disableUpdates, "keys.clear_screen") == "\"\"");
+
+    std::remove(path.c_str());
+}
+
+// [input] mac_option_as_meta is parsed and diffed on every platform (only
+// macOS consumes it at runtime), so one config file stays portable.
+void testMacOptionAsMetaConfig() {
+    const std::string path = "/tmp/popterm-config-mac-option.toml";
+    writeAll(path, "[input]\nmac_option_as_meta = true\n");
+    std::string err;
+    const Config cfg = loadConfig(path, &err);
+    CHECK(err.empty());
+    CHECK(cfg.macOptionAsMeta);
+
+    // Missing or explicitly false: no diff against the defaults.
+    Config base;
+    base.theme = makeDefaultTheme();  // load() starts from the preset palette
+    CHECK(!base.macOptionAsMeta);
+    writeAll(path, "[input]\nmac_option_as_meta = false\n");
+    std::string offErr;
+    const Config off = loadConfig(path, &offErr);
+    CHECK(offErr.empty());
+    CHECK(off.diff(base).empty());
+
+    // diff emits the key only when it changed, and the value round-trips
+    // through patchFile.
+    const auto updates = cfg.diff(base);
+    CHECK(valueOf(updates, "input.mac_option_as_meta") == "true");
+    std::remove(path.c_str());
+    CHECK(Config::patchFile(path, updates));
+    std::string reloadErr;
+    const Config reloaded = loadConfig(path, &reloadErr);
+    CHECK(reloadErr.empty());
+    CHECK(reloaded.macOptionAsMeta);
+
+    // A malformed value warns and leaves the default in place.
+    writeAll(path, "[input]\nmac_option_as_meta = \"maybe\"\n");
+    std::string badErr;
+    const Config bad = loadConfig(path, &badErr);
+    CHECK(contains(badErr, "input.mac_option_as_meta"));
+    CHECK(contains(badErr, "expected true/false"));
+    CHECK(!bad.macOptionAsMeta);
+
+    std::remove(path.c_str());
+    std::remove((path + ".bak").c_str());
 }
 
 void testThemeConfig() {
@@ -1193,6 +1306,9 @@ int main() {
     testPatchFile();
     testTabsConfig();
     testPaneConfig();
+    testPaneDefaultBindings();
+    testClearScreenConfig();
+    testMacOptionAsMetaConfig();
     testThemeConfig();
     testThemeFileConfig();
     testInvalidKeyKeepsValid();

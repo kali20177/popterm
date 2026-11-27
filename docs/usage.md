@@ -94,10 +94,36 @@ tab 栏点击、点击窗格、拖动窗格分隔线）是固定的。
 | `Cmd+W` / `Ctrl+Shift+W` | 关闭聚焦窗格；最后一个窗格时关闭 tab（`close_tab`） |
 | `Ctrl+Tab` / `Ctrl+Shift+Tab` | 下一个 / 上一个 tab（`next_tab` / `prev_tab`） |
 | `Alt+Shift+=` / `Alt+Shift+-` | 向右 / 向下分屏（`split_vertical` / `split_horizontal`），新 shell 出现在右侧 / 下方 |
-| `Alt+方向键` | 在窗格之间移动焦点（`focus_pane_left` / `right` / `up` / `down`） |
+| `Cmd+Option+方向键`（macOS）/ `Alt+方向键`（Linux） | 在窗格之间移动焦点（`focus_pane_left` / `right` / `up` / `down`） |
 | `Alt+Shift+方向键` | 调整聚焦窗格的大小（`resize_pane_left` / `right` / `up` / `down`），按住连续调整 |
+| `Ctrl+←/→` | 发送 `CSI 1;5D` / `CSI 1;5C`；GNU readline 8 认这套做按词移动，macOS 自带的 zsh 和 bash 默认不认 |
+| `Ctrl+/` / `Ctrl+_` | 发送 `0x1F`，zsh/readline 的 undo（撤销当前行的编辑）；`Ctrl+?`（Shift+Slash）发送 `0x7F`（DEL） |
+| `Ctrl+Backspace` | 发送 `0x08`，等于退格，不按词删除；按词删除用 `Alt+⌫` 或 `Ctrl+W` |
+| `Ctrl+Enter` | 发送 `0x0D`，等于回车 |
+| `Ctrl+I` / `Ctrl+J` / `Ctrl+M` | 分别发送 `0x09` / `0x0A` / `0x0D`，等价 Tab / LF / 回车 |
+| `Ctrl+2` / `Ctrl+Space` | 发送 `0x00`（`Ctrl+@`） |
+| `Ctrl+4` / `Ctrl+\` | 发送 `0x1C` |
+| `Ctrl+6` / `Ctrl+^` | 发送 `0x1E` |
+| `Ctrl+[` / `Ctrl+]` | 发送 `0x1B`（Esc）/ `0x1D` |
+| `Cmd+←` / `Cmd+→`（macOS） | 发送 `0x01` / `0x05`，回到行首 / 到行尾 |
+| `Cmd+⌫` / `Cmd+Delete`（macOS） | 发送 `0x15` / `0x0B`，删到行首 / 删到行尾 |
+| `Cmd+K`（macOS）/ `Ctrl+Shift+K`（Linux） | 清屏（`clear_screen`）：清空本地回滚历史和选区，再向 shell 发送 `Ctrl+L` |
+| `Option+←/→`（macOS） | 发送 `ESC b` / `ESC f`，默认 zsh/bash 直接按词移动；窗格焦点默认是 `Cmd+Option+方向键`，两者不冲突 |
+| `Option+字母`（macOS） | 默认按键盘布局合成字符（`Option+B` = `∫`）；`[input] mac_option_as_meta = true` 后改发 ESC 前缀（`Option+B` 发 `ESC b`），readline/ZLE 的按词快捷键生效 |
 | 点击窗格 | 聚焦该窗格；这次点击照常发给它的 shell |
 | 拖动窗格之间的分隔线 | 调整两侧大小，两侧 PTY 实时 resize |
+
+这些 Ctrl 组合按未按 Shift 的键码匹配，用的是美式布局的对应关系；非美式布局
+的 Shift+数字可能落到别的字符上。`Ctrl+Shift+字母` 仍退化成 `Ctrl+字母`，
+因为 kitty 键盘协议和 modifyOtherKeys 都还没有实现。完整的字节表和 macOS 的
+Cmd 编辑键见
+[configuration.md](configuration.md#传统控制字节与-macos-的-cmd-编辑键)。
+
+按词移动、删词、历史这些行编辑快捷键由 shell 的行编辑器提供：bash 用
+readline，zsh 用 ZLE。popterm 只负责把组合键编码成字节并原样送达，按键本身
+不算终端功能。macOS 自带的 zsh 5.9 和 bash 3.2 默认只认 `ESC b`/`ESC f`，
+不认 `CSI 1;3D` 这类带修饰的方向键，所以 macOS 上 `Option+←/→` 特判成前一种，
+`Ctrl+←/→` 发的是后一种。Linux 的 GNU readline 8 两种都认。
 
 复制和粘贴在 macOS 上默认是 `super+c` / `super+v`，其他平台是
 `ctrl+shift+c` / `ctrl+shift+v`。绑定写成空字符串即关闭该动作。`settings`
@@ -114,7 +140,8 @@ tab 栏点击、点击窗格、拖动窗格分隔线）是固定的。
 窗格。窗格可以继续嵌套，直到每个窗格至少 20 列 × 3 行；分不下时按键没有效果，
 只写一条日志。
 
-焦点用 `Alt+方向键` 或点击移动；`Alt+Shift+方向键` 或拖动分隔线调整大小。
+焦点用 `Cmd+Option+方向键`（macOS）或 `Alt+方向键`（Linux），也可以点击窗格；
+`Alt+Shift+方向键` 或拖动分隔线调整大小。
 每个窗格右侧固定留 30px 给滚动条和标记条，分隔线两侧再各留一半 8px 间隙，
 所以文字不会贴着 chrome 或分隔线。分屏本身不改窗口大小，每条车道和间隙会
 让窗格少约 4–5 列文本；拖动窗口边缘松手后，窗口重新吸附到整格，各窗格按
@@ -123,10 +150,12 @@ tab 栏点击、点击窗格、拖动窗格分隔线）是固定的。
 搜索框只出现在聚焦窗格。切窗格会关闭搜索框并清空选择。tab 栏的 `×` 仍然关闭
 整个 tab（含所有窗格）。布局只在本次运行内保留，重启回到单窗格。
 
-默认快捷键与 Windows Terminal 一致，可以在 `[keys]` 里改。SDL3 上报的是未按
-Shift 的键码，所以 Windows Terminal 的 `Alt+Shift++` 在这里写成
-`alt+shift+equal`；`Alt+Shift+-` 写成 `alt+shift+minus`。平台限制和已知缺口
-见 [limitations.md](limitations.md)。
+分屏和调整大小的默认快捷键跟 Windows Terminal 一致；焦点默认分平台，macOS 用
+`Cmd+Option+方向键`，Linux 用 `Alt+方向键`。这些都能在 `[keys]` 里改。已经显式
+写了 `focus_pane_*` 的配置保持原值，不会自动迁移；想用平台默认值就删掉那几行。
+SDL3 上报的是未按 Shift 的键码，所以 Windows Terminal 的 `Alt+Shift++` 在这里
+写成 `alt+shift+equal`；`Alt+Shift+-` 写成 `alt+shift+minus`。平台限制和已知
+缺口见 [limitations.md](limitations.md)。
 
 ## 设置面板
 

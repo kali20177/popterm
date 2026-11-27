@@ -47,6 +47,19 @@
 namespace pt {
 namespace {
 
+#if defined(__APPLE__)
+constexpr bool kIsMacOS = true;
+
+// Option composes characters (Option+B -> ∫) unless the user asks for Meta.
+// SDL's hint keeps the Alt modifier in both cases; "both" only stops
+// composition so Option+letter reaches the engine as an ESC prefix.
+void setMacOptionAsAltHint(bool optionAsMeta) {
+    SDL_SetHint(SDL_HINT_MAC_OPTION_AS_ALT, optionAsMeta ? "both" : "none");
+}
+#else
+constexpr bool kIsMacOS = false;
+#endif
+
 // A live edge drag is snapped once the pointer has been still for this long;
 // a running show/hide transition retries after the shorter delay.
 constexpr uint64_t kResizeSnapDelayMs = 150;
@@ -651,6 +664,9 @@ int App::Impl::run(std::string_view initialCommand) {
 #if defined(__APPLE__)
     // Menu-bar agent behaviour: no Dock icon, no app-switcher entry.
     SDL_SetHint(SDL_HINT_MAC_BACKGROUND_APP, "1");
+    // Must run before SDL_Init. "none" keeps Option as a composing key;
+    // "both" stops composition so Option+letter arrives as Meta.
+    setMacOptionAsAltHint(cfg_.macOptionAsMeta);
 #endif
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS)) {
         logError("SDL_Init failed: {}", SDL_GetError());
@@ -1191,6 +1207,8 @@ std::unique_ptr<TerminalSession> App::Impl::newSession(int cols, int rows) {
     options.scrollbackBytes = cfg_.scrollbackBytes;
     options.cursorShape = cfg_.cursorShape;
     options.cursorBlink = cfg_.cursorBlink;
+    options.optionKeyMode =
+        resolveOptionKeyMode(kIsMacOS, cfg_.macOptionAsMeta);
 
     logDebug("session {}: spawning shell '{}' at {}x{}", id,
              options.pty.shell.empty() ? "$SHELL" : options.pty.shell.c_str(),
@@ -3336,6 +3354,20 @@ void App::Impl::runActions(const InputActions& actions) {
             case InputActionType::Paste:
                 pasteClipboard();
                 break;
+            case InputActionType::ClearScreen: {
+                TerminalSession* target = activeSession();
+                if (!target) break;
+                // Drop the local scrollback first: the shell's Ctrl+L redraw
+                // then paints the live screen, and the next frame shows it.
+                target->engine().clearScrollback();
+                clearSelection();
+                // The rail's hovered mark may have been anchored in the
+                // history that just went away.
+                input_.clearRailHover();
+                target->engine().keyEvent(SDLK_L, SDL_KMOD_CTRL, true);
+                dirty_ = true;
+                break;
+            }
             case InputActionType::NextTab:
                 if (tabs_.size() > 1) {
                     activateTab((active_ + 1) % tabs_.size());
@@ -3776,6 +3808,8 @@ void App::Impl::loadBindings() {
          &InputBindings::resizePaneUp},
         {&Config::keyResizePaneDown, "resize_pane_down",
          &InputBindings::resizePaneDown},
+        {&Config::keyClearScreen, "clear_screen",
+         &InputBindings::clearScreen},
     };
     const Config& defaults = defaultConfig();
     for (const Binding& binding : kBindings) {
@@ -3912,14 +3946,23 @@ void App::Impl::applyConfig(Config next) {
              cfg_.window.widthPx, cfg_.window.heightPx,
              static_cast<double>(cfg_.window.opacity), cfg_.hideOnFocusLoss);
 
+    const VTermEngine::OptionKeyMode optionMode =
+        resolveOptionKeyMode(kIsMacOS, cfg_.macOptionAsMeta);
     for (const std::unique_ptr<Tab>& tab : tabs_) {
         for (auto& [paneId, session] : tab->sessions) {
+            session->engine().setOptionKeyMode(optionMode);
             session->engine().setScrollbackLimit(
                 static_cast<size_t>(std::max(0, cfg_.scrollbackBytes)));
             session->engine().setCursorDefaults(cfg_.cursorShape,
                                                 cfg_.cursorBlink);
         }
     }
+#if defined(__APPLE__)
+    // SDL documents this hint as settable at any time. Whether composition
+    // changes immediately without a restart still needs manual verification
+    // on a Mac; the docs do not promise it.
+    setMacOptionAsAltHint(cfg_.macOptionAsMeta);
+#endif
     loadBindings();
     clearSelection();
     clearHoverLink();

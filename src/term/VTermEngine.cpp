@@ -121,6 +121,11 @@ struct Core {
     int defaultShape = 1;
     bool defaultBlink = true;
 
+    // Injected by the platform layer; kept outside the vterm objects so it can
+    // be set before init() and survives a session re-initialisation.
+    VTermEngine::OptionKeyMode optionKeyMode =
+        VTermEngine::OptionKeyMode::Native;
+
     // Grapheme cluster side cache for the live grid, keyed by absolute row
     // (historyLines() + gridY) and column. Only cells with extra codepoints are
     // stored, and every content mutation clears the map, so an entry can never
@@ -908,6 +913,35 @@ VTermModifier toVTermMods(uint16_t sdlMod) {
     return static_cast<VTermModifier>(mods);
 }
 
+// Ctrl combinations that stock shells expect as traditional control bytes
+// instead of the CSI u encoding libvterm emits for them. Matched by the
+// unshifted keycode, so Ctrl+_ or Ctrl+? (Shift+Minus/Slash on a US layout)
+// still hit the same key; `shift` only picks between the two forms of Slash
+// and enables the Ctrl+_ byte.
+std::optional<uint8_t> legacyControlByte(uint32_t keycode, bool shift) {
+    if (keycode >= 'A' && keycode <= 'Z') keycode += 0x20;
+    switch (keycode) {
+        case SDLK_I: return 0x09;  // Tab
+        case SDLK_J: return 0x0A;  // LF
+        case SDLK_M: return 0x0D;  // CR
+        case SDLK_2: return 0x00;  // Ctrl+@
+        case SDLK_4: return 0x1C;  // Ctrl+backslash
+        case SDLK_6: return 0x1E;  // Ctrl+^
+        case SDLK_LEFTBRACKET: return 0x1B;  // ESC
+        case SDLK_RIGHTBRACKET: return 0x1D;
+        case SDLK_BACKSLASH: return 0x1C;
+        case SDLK_SLASH: return shift ? 0x7F : 0x1F;  // Ctrl+? / Ctrl+/
+        case SDLK_MINUS:
+            if (shift) return 0x1F;  // Ctrl+_ (undo)
+            return std::nullopt;
+        case SDLK_BACKSPACE: return 0x08;  // xterm's Ctrl+Backspace
+        case SDLK_RETURN:
+        case SDLK_KP_ENTER: return 0x0D;
+        case SDLK_SPACE: return 0x00;
+        default: return std::nullopt;
+    }
+}
+
 VTermKey mapSpecialKey(uint32_t keycode) {
     switch (keycode) {
         case SDLK_RETURN:
@@ -1165,6 +1199,23 @@ void VTermEngine::setScrollbackLimit(size_t bytes) {
     clampScroll(c);
 }
 
+void VTermEngine::clearScrollback() {
+    Core& c = *impl_;
+    // Same anchoring rule as onSbClear(): every history line disappears, so
+    // marks in the saved prefix go with their content and grid marks shift
+    // down by the evicted count.
+    const int evicted = static_cast<int>(c.history.size());
+    c.history.clear();
+    c.historyBytes = 0;
+    c.scrollOffset = 0;
+    clearClusters(c);
+    evictCommandMarks(c, evicted);
+    // The rendered rows may have come from the saved lines and the rail's
+    // anchors moved: repaint the whole grid and announce the generation.
+    markAllDirty();
+    ++c.generation;
+}
+
 void VTermEngine::setCursorDefaults(int shape, bool blink) {
     Core& c = *impl_;
     c.defaultShape = (shape >= 1 && shape <= 3) ? shape : 1;
@@ -1176,6 +1227,10 @@ void VTermEngine::setCursorDefaults(int shape, bool blink) {
     c.cursorBlink = c.defaultBlink;
     markAllDirty();
     ++c.generation;
+}
+
+void VTermEngine::setOptionKeyMode(OptionKeyMode mode) {
+    impl_->optionKeyMode = mode;
 }
 
 void VTermEngine::feed(std::string_view bytes) {
@@ -1310,6 +1365,74 @@ void VTermEngine::keyEvent(uint32_t sdlKeycode, uint16_t sdlMod,
     Core& c = *impl_;
     if (!c.vt || !pressed) return;
 
+    const bool hasShift = (sdlMod & SDL_KMOD_SHIFT) != 0;
+    const bool hasCtrl = (sdlMod & SDL_KMOD_CTRL) != 0;
+    const bool hasAlt = (sdlMod & SDL_KMOD_ALT) != 0;
+    const bool hasGui = (sdlMod & SDL_KMOD_GUI) != 0;
+
+    // Single bytes go straight to the PTY queue so they keep their order with
+    // the bytes libvterm emits for neighbouring keys.
+    const auto emitByte = [&c](uint8_t byte) {
+        if (!c.output) return;
+        const char ch = static_cast<char>(byte);
+        c.output(std::string_view(&ch, 1));
+    };
+
+    if (c.optionKeyMode != OptionKeyMode::Native) {
+        // Both macOS policies map pure Option+Left/Right to the word-motion
+        // sequences Terminal.app uses. Meta mode shares this rule so enabling
+        // Meta never breaks word movement.
+        if (hasAlt && !hasCtrl && !hasGui && !hasShift &&
+            (sdlKeycode == SDLK_LEFT || sdlKeycode == SDLK_RIGHT)) {
+            if (c.output) {
+                c.output(sdlKeycode == SDLK_LEFT ? "\x1b" "b" : "\x1b" "f");
+            }
+            return;
+        }
+        // Compose mode: pure Option+printable belongs to SDL's TEXT_INPUT,
+        // which delivers the layout's composed character. Special keys
+        // (Backspace, Delete, arrows, ...) stay below; Ctrl/GUI combinations
+        // are not composition either.
+        if (c.optionKeyMode == OptionKeyMode::MacCompose && hasAlt &&
+            !hasCtrl && !hasGui && sdlKeycode >= 0x20 && sdlKeycode <= 0x7e) {
+            return;
+        }
+    }
+
+    // macOS Cmd editing keys: readline line motion and kill commands, matching
+    // the system text fields. Only the two Mac policies translate GUI; Linux's
+    // Native mode never sees Cmd semantics. Shift is allowed (Cmd+Shift+Left
+    // still means line start).
+    if (c.optionKeyMode != OptionKeyMode::Native && hasGui && !hasCtrl &&
+        !hasAlt) {
+        uint8_t byte = 0;
+        bool matched = true;
+        switch (sdlKeycode) {
+            case SDLK_LEFT: byte = 0x01; break;      // ^A
+            case SDLK_RIGHT: byte = 0x05; break;     // ^E
+            case SDLK_BACKSPACE: byte = 0x15; break; // ^U
+            case SDLK_DELETE: byte = 0x0B; break;    // ^K
+            default: matched = false; break;
+        }
+        if (matched) {
+            emitByte(byte);
+            return;
+        }
+    }
+
+    // Traditional control bytes for Ctrl combinations (Ctrl+I/J/M, Ctrl+[,
+    // Ctrl+Backspace, Ctrl+Enter, ...). libvterm's CSI u encoding for these is
+    // not understood by stock zsh/bash readline, so emit the legacy byte
+    // directly. Alt and GUI combinations keep their own encodings; Shift is
+    // matched against the unshifted keycode.
+    if (hasCtrl && !hasAlt && !hasGui) {
+        if (const std::optional<uint8_t> byte =
+                legacyControlByte(sdlKeycode, hasShift)) {
+            emitByte(*byte);
+            return;
+        }
+    }
+
     const VTermModifier mods = toVTermMods(sdlMod);
     const VTermKey key = mapSpecialKey(sdlKeycode);
     if (key != VTERM_KEY_NONE) {
@@ -1319,8 +1442,6 @@ void VTermEngine::keyEvent(uint32_t sdlKeycode, uint16_t sdlMod,
 
     // Plain printable keys arrive through SDL_EVENT_TEXT_INPUT; only the
     // modified forms (Ctrl/Alt) need to be encoded here.
-    const bool hasCtrl = (sdlMod & SDL_KMOD_CTRL) != 0;
-    const bool hasAlt = (sdlMod & SDL_KMOD_ALT) != 0;
     if (!hasCtrl && !hasAlt) return;
 
     uint32_t cp = sdlKeycode;

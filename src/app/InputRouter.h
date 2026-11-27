@@ -43,6 +43,8 @@ struct InputBindings {
     HotkeySpec scrollBottom;
     HotkeySpec copy;
     HotkeySpec paste;
+    // Clears the local scrollback and asks the shell to redraw its screen.
+    HotkeySpec clearScreen;
     HotkeySpec settings;
     HotkeySpec search;
     HotkeySpec newTab;
@@ -191,6 +193,7 @@ enum class InputActionType {
     ClearSelection,
     Copy,
     Paste,
+    ClearScreen,
     NextTab,
     PrevTab,
     SplitVertical,
