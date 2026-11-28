@@ -78,6 +78,11 @@ struct PlatformCapabilities {
     bool windowChrome = false;
     bool audibleBell = false;
     bool tray = false;
+    // A desktop-notification backend is compiled in. The flag says the
+    // platform has an implementation, not that the user granted permission or
+    // that a notification daemon is running: notify() reports the actual
+    // outcome.
+    bool notifications = false;
 
     // The app can position the window itself (macOS, X11). False on a Wayland
     // toplevel, where only the compositor decides placement.
@@ -131,6 +136,16 @@ public:
 
     // Audible bell (terminal BEL when [term] bell = "audible").
     virtual void beep() {}
+
+    // Desktop notification for a terminal event while the window is not
+    // focused. Returns true when the backend submitted it; false when the
+    // platform has no implementation, permission is missing/undecided or the
+    // daemon is unreachable, so the caller can fall back to flashing the
+    // window. Never blocks waiting for the user to answer a permission
+    // prompt; text is UTF-8 and must not be logged.
+    virtual bool notify(std::string_view /*title*/, std::string_view /*body*/) {
+        return false;
+    }
 
     // Current working directory of `pid`, or an empty string when it cannot
     // be read. A new tab/pane starts in the focused shell's directory; the

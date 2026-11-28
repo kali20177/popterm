@@ -308,6 +308,42 @@ void testCopyOnSelectConfig() {
     std::remove((path + ".bak").c_str());
 }
 
+// [term] notifications defaults to true (old configs keep the new behaviour
+// without an entry) and round-trips through diff/patch/load. An unknown
+// spelling warns and keeps the default.
+void testNotificationsConfig() {
+    Config defaults;
+    defaults.theme = makeDefaultTheme();
+    CHECK(defaults.notifications);
+
+    const std::string path = "/tmp/popterm-config-notifications-test.toml";
+    std::remove(path.c_str());
+    writeAll(path, "[term]\nnotifications = false\n");
+
+    std::string err;
+    const Config cfg = loadConfig(path, &err);
+    CHECK(err.empty());
+    CHECK(!cfg.notifications);
+
+    const auto diff = cfg.diff(defaults);
+    CHECK(valueOf(diff, "term.notifications") == "false");
+    CHECK(diff.size() == 1);
+    CHECK(Config::patchFile(path, diff));
+
+    const Config reloaded = loadConfig(path);
+    CHECK(!reloaded.notifications);
+
+    writeAll(path, "[term]\nnotifications = \"sometimes\"\n");
+    std::string warnings;
+    const Config bad = loadConfig(path, &warnings);
+    CHECK(!warnings.empty());
+    CHECK(bad.notifications);
+    CHECK(bad.diff(defaults).empty());
+
+    std::remove(path.c_str());
+    std::remove((path + ".bak").c_str());
+}
+
 void testPaneConfig() {
     const std::string path = "/tmp/popterm-config-panes-test.toml";
     std::remove(path.c_str());
@@ -1463,6 +1499,7 @@ int main() {
     testTabsConfig();
     testOsc52Config();
     testCopyOnSelectConfig();
+    testNotificationsConfig();
     testPaneConfig();
     testPaneDefaultBindings();
     testClearScreenConfig();

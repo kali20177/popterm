@@ -30,7 +30,8 @@ if(APPLE)
         PRIVATE ${POPTERM_SDL3_TARGET}
                 "-framework Cocoa"
                 "-framework Carbon"
-                "-framework CoreFoundation")
+                "-framework CoreFoundation"
+                "-framework UserNotifications")
     set_target_properties(popterm_platform_os PROPERTIES
         OBJCXX_STANDARD 23
         OBJCXX_STANDARD_REQUIRED ON
@@ -39,6 +40,7 @@ if(APPLE)
 elseif(UNIX)
     add_library(popterm_platform_os STATIC
         linux/LinuxPlatform.cpp
+        linux/LinuxNotifications.cpp
         linux/LinuxTray.cpp
     )
     add_library(popterm::platform_os ALIAS popterm_platform_os)
@@ -51,12 +53,12 @@ elseif(UNIX)
         PUBLIC popterm_platform
         PRIVATE ${POPTERM_SDL3_TARGET} X11::X11)
 
-    # Optional tray dependency: the StatusNotifierItem backend in
-    # LinuxTray.cpp needs libdbus-1. Detection is never fatal - without it the
-    # file compiles to a documented no-op and capabilities().tray stays false,
-    # so a plain build (or a system without D-Bus development headers) keeps
-    # working.
-    # DBus detection needs pkg-config; without it the tray is simply disabled.
+    # Optional D-Bus dependency: the StatusNotifierItem tray (LinuxTray.cpp)
+    # and desktop notifications (LinuxNotifications.cpp) need libdbus-1.
+    # Detection is never fatal - without it both files compile to documented
+    # no-ops and capabilities().tray/notifications stay false, so a plain build
+    # (or a system without D-Bus development headers) keeps working.
+    # DBus detection needs pkg-config; without it both are simply disabled.
     set(DBUS_FOUND FALSE)
     if(PKG_CONFIG_FOUND)
         pkg_check_modules(DBUS QUIET IMPORTED_TARGET dbus-1)
@@ -67,11 +69,12 @@ elseif(UNIX)
             PRIVATE POPTERM_HAVE_DBUS=1)
         message(STATUS
             "popterm: dbus-1 ${DBUS_VERSION} found -> Linux tray "
-            "(StatusNotifierItem) enabled")
+            "(StatusNotifierItem) and desktop notifications enabled")
     else()
         message(STATUS
-            "popterm: dbus-1 not found -> Linux tray disabled "
-            "(hotkey/IPC still work; install libdbus-1-dev to enable it)")
+            "popterm: dbus-1 not found -> Linux tray and desktop "
+            "notifications disabled (hotkey/IPC still work; install "
+            "libdbus-1-dev to enable them)")
     endif()
 
 else()

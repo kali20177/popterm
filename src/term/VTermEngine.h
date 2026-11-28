@@ -130,6 +130,24 @@ public:
     // Number of BELs received since the last call (visual bell / notification).
     int takeBellCount();
 
+    // One desktop notification reported by the running program through OSC 9
+    // ("9;MESSAGE") or OSC 777 ("777;notify;TITLE;BODY"). OSC 9 leaves the
+    // title empty; both fields are valid UTF-8 and at most 4096 bytes (a
+    // longer field is truncated on a codepoint boundary).
+    struct Notification {
+        std::string title;
+        std::string body;
+    };
+
+    // Oldest queued notification, or nullopt when the queue is empty. The
+    // queue holds at most 16 entries and drops the oldest when full, so a
+    // program that spams the sequences cannot grow memory.
+    std::optional<Notification> takeNotification();
+
+    // Moves every queued notification out, oldest first. The application
+    // drains this once per frame and applies its own rate limit.
+    std::vector<Notification> drainNotifications();
+
     // ScreenView -------------------------------------------------------------
     int cols() const override;
     int rows() const override;

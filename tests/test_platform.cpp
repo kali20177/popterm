@@ -91,6 +91,7 @@ void testCapabilitiesDefaultFalse() {
     CHECK(!caps.windowChrome);
     CHECK(!caps.audibleBell);
     CHECK(!caps.tray);
+    CHECK(!caps.notifications);
     CHECK(!caps.nativePlacement);
     CHECK(!caps.layerShell);
     CHECK(!caps.globalShortcutsPortal);
@@ -106,6 +107,7 @@ void testCapabilitiesCanBeSet() {
     caps.windowChrome = true;
     caps.audibleBell = true;
     caps.tray = true;
+    caps.notifications = true;
     caps.nativePlacement = true;
     caps.layerShell = true;
     caps.globalShortcutsPortal = true;
@@ -121,6 +123,7 @@ void testCapabilitiesCanBeSet() {
     CHECK(got.windowChrome);
     CHECK(got.audibleBell);
     CHECK(got.tray);
+    CHECK(got.notifications);
     CHECK(got.nativePlacement);
     CHECK(got.layerShell);
     CHECK(got.globalShortcutsPortal);
@@ -135,6 +138,10 @@ void testDefaultMethodsAreSafeNoOps() {
     platform.pollEvents();
     platform.applyWindowChrome(nullptr, 12, true);
     platform.beep();
+    // No backend, no permission: the notification call is a false no-op, so
+    // the caller can fall back to flashing the window.
+    CHECK(!platform.notify("title", "body"));
+    CHECK(!platform.notify("", ""));
 
     CHECK(platform.hotkey() == nullptr);
     CHECK(platform.tray() == nullptr);

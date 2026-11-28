@@ -95,6 +95,12 @@ struct Config {
     // copy binding and the selection highlight are unaffected.
     bool copyOnSelect = false;
 
+    // Desktop notifications for OSC 9 / OSC 777 while the window is not
+    // focused. The engine always parses the sequences; this only decides
+    // whether the platform sees them. A platform without notification support
+    // falls back to flashing the window instead.
+    bool notifications = true;
+
     // [input] keyboard semantics. On macOS, true makes Option a Meta key (ESC
     // prefixes) instead of a character-composing key. Parsed, validated and
     // diffed on every platform so one config file stays portable; the

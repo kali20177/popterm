@@ -159,7 +159,7 @@ Config changedFor(const Config& base, const ConfigKey& key,
 
 void testTableShape() {
     const auto keys = configKeys();
-    CHECK(std::size(keys) == 94);
+    CHECK(std::size(keys) == 95);
     for (std::size_t i = 0; i < keys.size(); ++i) {
         CHECK(keys[i].section != nullptr && *keys[i].section != '\0');
         CHECK(keys[i].key != nullptr && *keys[i].key != '\0');
@@ -392,10 +392,10 @@ void testCompleteness() {
     CHECK(settingsKeys(SettingsTab::Appearance).size() == 6);
     CHECK(settingsKeys(SettingsTab::Window).size() == 12);
 #if defined(__APPLE__)
-    CHECK(settingsKeys(SettingsTab::Terminal).size() == 8);
+    CHECK(settingsKeys(SettingsTab::Terminal).size() == 9);
 #else
     // input.mac_option_as_meta is macOS-only in the panel.
-    CHECK(settingsKeys(SettingsTab::Terminal).size() == 7);
+    CHECK(settingsKeys(SettingsTab::Terminal).size() == 8);
 #endif
     CHECK(settingsKeys(SettingsTab::Behavior).size() == 3);
     CHECK(settingsKeys(SettingsTab::Shortcuts).size() == 33);
@@ -489,6 +489,37 @@ void testCopyOnSelectRow() {
     const Config bad = loadConfig(path, &err);
     CHECK(!err.empty());
     CHECK(bad.copyOnSelect == false);
+    std::remove(path.c_str());
+    std::remove((path + ".bak").c_str());
+}
+
+// [term] notifications is one Bool row: default on, Terminal-tab checkbox at
+// the end of the tab. Old config files without the key keep the enabled
+// default, which is what makes the new behaviour opt-out.
+void testNotificationsRow() {
+    const ConfigKey* key = findConfigKey("term", "notifications");
+    CHECK(key != nullptr);
+    if (!key) return;
+    CHECK(key->kind == ConfigValueKind::Bool);
+    CHECK(key->boolField == &Config::notifications);
+    CHECK(key->defaultValueText() == "true");
+    CHECK(key->emitInDiff);
+    CHECK(key->deprecatedSince == 0);
+    CHECK(key->widget == SettingsWidget::Checkbox);
+    CHECK(key->tab == SettingsTab::Terminal);
+    CHECK(key->panelOrder == 8);
+    CHECK(key->labelEn != nullptr && key->labelZh != nullptr);
+    CHECK(key->tooltipEn != nullptr && key->tooltipZh != nullptr);
+
+    // Loading the spelling flips the member; a bad value leaves it alone.
+    const std::string path = "/tmp/popterm-schema-notifications.toml";
+    writeAll(path, "[term]\nnotifications = false\n");
+    CHECK(loadConfig(path, nullptr).notifications == false);
+    writeAll(path, "[term]\nnotifications = \"sometimes\"\n");
+    std::string err;
+    const Config bad = loadConfig(path, &err);
+    CHECK(!err.empty());
+    CHECK(bad.notifications == true);
     std::remove(path.c_str());
     std::remove((path + ".bak").c_str());
 }
@@ -761,7 +792,8 @@ void testPanelMetadata() {
 
     std::vector<std::string> terminal{
         "term.scrollback_bytes", "term.cursor_style", "term.cursor_blink",
-        "term.bell", "rail.show", "term.osc52", "term.copy_on_select"};
+        "term.bell", "rail.show", "term.osc52", "term.copy_on_select",
+        "term.notifications"};
 #if defined(__APPLE__)
     // The macOS Option switch sits right after the bell row; other hosts
     // drop it and keep the remaining rows in the same order.
@@ -828,6 +860,7 @@ int main() {
     testRailShowRow();
     testOsc52Row();
     testCopyOnSelectRow();
+    testNotificationsRow();
     testFontZoomRows();
     testMacOptionAsMetaRow();
     testAnimationRow();

@@ -68,6 +68,12 @@ constexpr bool kIsMacOS = false;
 constexpr uint64_t kResizeSnapDelayMs = 150;
 constexpr uint64_t kResizeSnapRetryMs = 50;
 
+// Desktop notifications from OSC 9 / OSC 777 are rate limited globally: one
+// system alert per this window, so a program that spams the sequences cannot
+// flood the notification center. The excess is dropped and counted in a
+// debug line; the content itself is never logged.
+constexpr uint64_t kNotificationIntervalMs = 500;
+
 // OSC 52 hooks: the terminal engine stays SDL-free, so these two functions are
 // the only place a program's clipboard request reaches the platform. SDL calls
 // must run on the main thread, which is where feed() runs.
@@ -255,6 +261,10 @@ struct App::Impl {
     bool running_ = false;
     bool dirty_ = true;
     bool focused_ = false;
+    // Earliest time the next OSC 9/777 notification may leave the process.
+    // The limiter is global: every tab and pane shares this deadline, so one
+    // chatty program cannot starve the others indefinitely.
+    uint64_t nextNotificationMs_ = 0;
     // The platform can position the window itself (macOS/X11); Wayland cannot,
     // so the tab-bar drag stays disabled there.
     bool windowMovable_ = false;
@@ -678,6 +688,10 @@ struct App::Impl {
     // screen comes back. Shared by the binding and the context menu.
     void clearScreen();
     void resetCursorBlink();
+    // Drains the OSC 9 / OSC 777 queue of every pane and hands at most one
+    // notification per limiter window to the platform. Focused windows, a
+    // disabled switch and a missing backend never reach notify().
+    void drainNotifications();
     void syncTitle();
     int cellX(float windowX) const;
     int cellY(float windowY) const;
@@ -878,10 +892,11 @@ int App::Impl::run(std::string_view initialCommand) {
     }
     const PlatformCapabilities caps = platform_->capabilities();
     logInfo("platform: hotkey={} screenBounds={} activateApp={} pollEvents={} "
-            "windowChrome={} audibleBell={} tray={} nativePlacement={} "
-            "layerShell={} globalShortcutsPortal={} xdgActivation={}",
+            "windowChrome={} audibleBell={} tray={} notifications={} "
+            "nativePlacement={} layerShell={} globalShortcutsPortal={} "
+            "xdgActivation={}",
             caps.hotkey, caps.screenBounds, caps.activateApp, caps.pollEvents,
-            caps.windowChrome, caps.audibleBell, caps.tray,
+            caps.windowChrome, caps.audibleBell, caps.tray, caps.notifications,
             caps.nativePlacement, caps.layerShell, caps.globalShortcutsPortal,
             caps.xdgActivation);
     // Wayland cannot position a toplevel itself; keep the tab-bar drag
@@ -1068,6 +1083,9 @@ int App::Impl::run(std::string_view initialCommand) {
                     break;
             }
         }
+        // The engines queued OSC 9 / OSC 777 notifications while the feeds
+        // above ran; hand them to the platform in the same frame.
+        drainNotifications();
         syncTitle();
 
         // Do not reap here: waitpid() consumes the status that the IoThread
@@ -3116,6 +3134,41 @@ void App::Impl::clearScreen() {
     // program enabled kitty/modifyOtherKeys.
     target->engine().sendControlByte(0x0C);
     dirty_ = true;
+}
+
+void App::Impl::drainNotifications() {
+    // Drain every pane even when the feature is off or the user is looking:
+    // the queue is bounded, but stale entries must not survive a config
+    // reload and fire later. Only the notification that wins the limiter
+    // reaches the platform.
+    const uint64_t nowMs = SDL_GetTicks();
+    int dropped = 0;
+    for (const std::unique_ptr<Tab>& tab : tabs_) {
+        for (auto& [paneId, session] : tab->sessions) {
+            for (VTermEngine::Notification& note :
+                 session->engine().drainNotifications()) {
+                // A focused window already has the user's attention, and the
+                // switch being off means "no alerts at all", not "flash
+                // instead".
+                if (!cfg_.notifications || focused_) continue;
+                if (nowMs < nextNotificationMs_) {
+                    ++dropped;
+                    continue;
+                }
+                nextNotificationMs_ = nowMs + kNotificationIntervalMs;
+                const bool shown =
+                    platform_ && platform_->capabilities().notifications &&
+                    platform_->notify(note.title, note.body);
+                // Without a backend, permission or a reachable daemon the
+                // alert degrades to the same brief flash as the visual bell.
+                if (!shown) SDL_FlashWindow(window_, SDL_FLASH_BRIEFLY);
+            }
+        }
+    }
+    if (dropped > 0) {
+        logDebug("notify: dropped {} notification(s) under the {} ms limit",
+                 dropped, kNotificationIntervalMs);
+    }
 }
 
 void App::Impl::syncTitle() {

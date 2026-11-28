@@ -727,6 +727,21 @@ constexpr ConfigKey kConfigKeys[] = {
      .tooltipEn = "Write a mouse selection to the clipboard as soon as the "
                   "button is released. Keyboard copy is unchanged.",
      .tooltipZh = "鼠标松开后立即把选区写入剪贴板；键盘复制行为不变。"},
+    {.section = "term",
+     .key = "notifications",
+     .kind = ConfigValueKind::Bool,
+     .boolField = &Config::notifications,
+     .valueError = "expected true/false for {name}",
+     .tab = SettingsTab::Terminal,
+     .panelOrder = 8,
+     .widget = SettingsWidget::Checkbox,
+     .labelEn = "Desktop notifications",
+     .labelZh = "桌面通知",
+     .tooltipEn = "Show a system notification for OSC 9 / OSC 777 while the "
+                  "window is not focused; without a notification backend the "
+                  "window flashes instead.",
+     .tooltipZh = "窗口未聚焦时用系统通知显示 OSC 9 / OSC 777；"
+                  "系统没有通知能力时改为闪窗。"},
 
     // ----- [input] ---------------------------------------------------------
     // Keyboard input semantics. The row is macOS-only in the panel, but the
@@ -1460,7 +1475,7 @@ constexpr bool hasThemeColor(Color Theme::*member) {
     return false;
 }
 
-static_assert(std::size(kConfigKeys) == 94,
+static_assert(std::size(kConfigKeys) == 95,
               "update the config schema table-size check when adding a key");
 
 static_assert(hasRootMember(&Config::configVersion));
@@ -1473,6 +1488,7 @@ static_assert(hasRootMember(&Config::hideOnFocusLoss));
 static_assert(hasRootMember(&Config::quitOnShellExit));
 static_assert(hasRootMember(&Config::cursorBlink));
 static_assert(hasRootMember(&Config::copyOnSelect));
+static_assert(hasRootMember(&Config::notifications));
 static_assert(hasRootMember(&Config::macOptionAsMeta));
 static_assert(hasRootMember(&Config::showTabBar));
 static_assert(hasRootMember(&Config::railShow));

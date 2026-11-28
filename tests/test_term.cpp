@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <initializer_list>
 #include <limits>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -2919,6 +2920,221 @@ void testOsc7AltScreenAndReinit() {
     CHECK(t.engine.workingDirectory().empty());
 }
 
+std::string osc9(std::string_view message) {
+    return "\x1b]9;" + std::string(message) + "\x1b\\";
+}
+
+std::string osc777Notify(std::string_view title, std::string_view body) {
+    return "\x1b]777;notify;" + std::string(title) + ";" + std::string(body) +
+           "\x1b\\";
+}
+
+void checkNotification(Engine& t,
+                       std::string_view expectedTitle,
+                       std::string_view expectedBody) {
+    const std::optional<VTermEngine::Notification> note =
+        t.engine.takeNotification();
+    if (!note) {
+        std::fprintf(stderr, "expected a notification\n");
+        ++gFailures;
+        return;
+    }
+    CHECK_EQ_STR(note->title, std::string(expectedTitle));
+    CHECK_EQ_STR(note->body, std::string(expectedBody));
+}
+
+void testOsc9Notification() {
+    Engine t;
+    CHECK(t.init(40, 4));
+
+    // The payload does not print: the sequence is consumed, not echoed.
+    t.feed("before");
+    t.feed(osc9("build finished"));
+    t.feed(" after");
+    CHECK_EQ_STR(t.row(0), "before after");
+    checkNotification(t, "", "build finished");
+    CHECK(!t.engine.takeNotification());
+
+    // BEL terminates the string as well as ST.
+    t.feed("\x1b]9;done\x07");
+    checkNotification(t, "", "done");
+
+    // Only the command's first semicolon is a separator; the rest belongs to
+    // the message.
+    t.feed(osc9("one;two;three"));
+    checkNotification(t, "", "one;two;three");
+
+    // UTF-8 passes through unchanged.
+    t.feed(osc9("\xE4\xB8\xAD\xE6\x96\x87 ok"));
+    checkNotification(t, "", "\xE4\xB8\xAD\xE6\x96\x87 ok");
+}
+
+void testOsc777Notification() {
+    Engine t;
+    CHECK(t.init(40, 4));
+    CHECK(!t.engine.takeNotification());
+
+    t.feed(osc777Notify("Build", "finished"));
+    checkNotification(t, "Build", "finished");
+
+    // The body keeps every semicolon after the second separator.
+    t.feed(osc777Notify("Deploy", "prod; eu-west; now"));
+    checkNotification(t, "Deploy", "prod; eu-west; now");
+
+    // An empty field is allowed as long as the structure is there: some
+    // programs send a title-only alert.
+    t.feed(osc777Notify("Title only", ""));
+    checkNotification(t, "Title only", "");
+    t.feed(osc777Notify("", "body only"));
+    checkNotification(t, "", "body only");
+    t.feed("\x1b]777;notify;bel;terminated\x07");
+    checkNotification(t, "bel", "terminated");
+}
+
+void testNotificationFragments() {
+    Engine t;
+    CHECK(t.init(40, 4));
+
+    // Split inside the introducer, the command, the payload and inside ST.
+    t.feed("\x1b");
+    t.feed("]9;half");
+    CHECK(!t.engine.takeNotification());  // not final yet
+    t.feed(" a message");
+    CHECK(!t.engine.takeNotification());
+    t.feed("\x1b");
+    t.feed("\\");
+    checkNotification(t, "", "half a message");
+
+    // The 777 subcommand and both separators may arrive in different
+    // fragments.
+    t.feed("\x1b]77");
+    t.feed("7;not");
+    t.feed("ify;Split");
+    t.feed(" title;Split");
+    t.feed(" body\x07");
+    checkNotification(t, "Split title", "Split body");
+}
+
+void testNotificationTruncation() {
+    Engine t;
+    CHECK(t.init(40, 4));
+
+    // 4096 bytes fit exactly; the next byte is truncated away.
+    const std::string limit(4096, 'a');
+    t.feed(osc9(limit));
+    checkNotification(t, "", limit);
+    t.feed(osc9(limit + "rest"));
+    checkNotification(t, "", limit);
+
+    // The title has its own cap, independent of the body.
+    const std::string longTitle(5000, 't');
+    t.feed(osc777Notify(longTitle, "body"));
+    checkNotification(t, std::string(4096, 't'), "body");
+
+    // A cut that would split a UTF-8 codepoint backs off to the boundary:
+    // 4095 'a' plus a 3-byte character cannot keep the partial character.
+    const std::string boundary = std::string(4095, 'a') + "\xE4\xB8\xAD";
+    t.feed(osc9(boundary));
+    checkNotification(t, "", std::string(4095, 'a'));
+
+    // A body over the cap is truncated, not dropped.
+    t.feed(osc777Notify("t", std::string(6000, 'b')));
+    checkNotification(t, "t", std::string(4096, 'b'));
+}
+
+void testNotificationQueueLimit() {
+    Engine t;
+    CHECK(t.init(40, 4));
+
+    for (int i = 0; i < 20; ++i) {
+        t.feed(osc777Notify("n" + std::to_string(i), "b" + std::to_string(i)));
+    }
+    // The queue holds the newest 16, oldest dropped: n4 .. n19.
+    const std::vector<VTermEngine::Notification> notes =
+        t.engine.drainNotifications();
+    CHECK(notes.size() == 16);
+    if (notes.size() == 16) {
+        CHECK_EQ_STR(notes.front().title, "n4");
+        CHECK_EQ_STR(notes.back().title, "n19");
+        for (size_t i = 0; i < notes.size(); ++i) {
+            CHECK_EQ_STR(notes[i].title, "n" + std::to_string(i + 4));
+        }
+    }
+    CHECK(t.engine.drainNotifications().empty());
+}
+
+void testNotificationInvalidPayload() {
+    Engine t;
+    CHECK(t.init(40, 4));
+
+    // Empty message, unknown 777 subcommand, missing separators, empty
+    // subcommand: none of these produce a notification.
+    t.feed("\x1b]9;\x07");
+    t.feed("\x1b]9\x07");
+    t.feed("\x1b]777;notify\x07");
+    t.feed("\x1b]777;notify;title\x07");
+    t.feed("\x1b]777;notify;;\x07");
+    t.feed("\x1b]777;foo;title;body\x07");
+    t.feed("\x1b]777;;title;body\x07");
+    t.feed("\x1b]777;\x07");
+    t.feed("\x1b]9;still\x07");
+    checkNotification(t, "", "still");
+
+    // A 777 payload interrupted by CAN is discarded and the next sequence
+    // parses from a clean state.
+    t.feed("\x1b]777;notify;cut\x18\x07");
+    CHECK(!t.engine.takeNotification());
+    t.feed(osc777Notify("after", "reset"));
+    checkNotification(t, "after", "reset");
+
+    // An oversized subcommand is unknown, not a match.
+    t.feed("\x1b]777;" + std::string(40, 'x') + ";t;b\x07");
+    CHECK(!t.engine.takeNotification());
+}
+
+void testNotificationDrain() {
+    Engine t;
+    CHECK(t.init(40, 4));
+
+    // takeNotification pops in order, oldest first.
+    t.feed(osc9("first"));
+    t.feed(osc9("second"));
+    checkNotification(t, "", "first");
+    checkNotification(t, "", "second");
+    CHECK(!t.engine.takeNotification());
+
+    // drainNotifications returns everything in order and empties the queue.
+    t.feed(osc9("a"));
+    t.feed(osc9("b"));
+    t.feed(osc9("c"));
+    const std::vector<VTermEngine::Notification> notes =
+        t.engine.drainNotifications();
+    CHECK(notes.size() == 3);
+    if (notes.size() == 3) {
+        CHECK_EQ_STR(notes[0].body, "a");
+        CHECK_EQ_STR(notes[1].body, "b");
+        CHECK_EQ_STR(notes[2].body, "c");
+    }
+    CHECK(t.engine.drainNotifications().empty());
+    CHECK(!t.engine.takeNotification());
+
+    // Draining a notification does not disturb the terminal: the title set
+    // through OSC 0 and the screen text stay as they were.
+    t.feed("kept");
+    t.feed("\x1b]0;window title\x07");
+    t.feed(osc9("note"));
+    CHECK_EQ_STR(t.engine.title(), "window title");
+    CHECK_EQ_STR(t.row(0), "kept");
+    t.engine.drainNotifications();
+    CHECK_EQ_STR(t.engine.title(), "window title");
+    CHECK_EQ_STR(t.row(0), "kept");
+
+    // shutdown() drops anything left, so a rebuilt engine starts clean.
+    t.feed(osc9("stale"));
+    t.engine.shutdown();
+    CHECK(!t.engine.takeNotification());
+}
+
 void attachClipboard(Engine& t, ClipboardRecorder* rec) {
     t.engine.setClipboardHooks(
         [rec](VTermEngine::ClipboardTarget target, std::string_view text) {
@@ -3654,6 +3870,13 @@ int main() {
     testOsc7RejectsMalformed();
     testOsc7LengthLimits();
     testOsc7AltScreenAndReinit();
+    testOsc9Notification();
+    testOsc777Notification();
+    testNotificationFragments();
+    testNotificationTruncation();
+    testNotificationQueueLimit();
+    testNotificationInvalidPayload();
+    testNotificationDrain();
     testOsc52WritesDecodedText();
     testOsc52FragmentedWrite();
     testOsc52Targets();

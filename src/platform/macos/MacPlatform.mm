@@ -1,5 +1,5 @@
-// macOS platform layer: Carbon global hotkeys, SDL screen geometry and app
-// activation.
+// macOS platform layer: Carbon global hotkeys, SDL screen geometry, app
+// activation and user notifications.
 //
 // Hotkeys are registered through Carbon's RegisterEventHotKey. Carbon is
 // formally deprecated but still supported, and it is the only public API that
@@ -12,8 +12,10 @@
 
 #include <Cocoa/Cocoa.h>
 #include <Carbon/Carbon.h>
+#include <UserNotifications/UserNotifications.h>
 #include <SDL3/SDL.h>
 
+#include <atomic>
 #include <functional>
 #include <algorithm>
 #include <cmath>
@@ -483,6 +485,124 @@ void activateApplication() {
 }
 
 // ---------------------------------------------------------------------------
+// Desktop notifications
+// ---------------------------------------------------------------------------
+
+// UNUserNotificationCenter is asynchronous by design: authorization is only
+// granted through a completion handler, and a submitted request is queued
+// rather than shown. notify() therefore never waits for the user. It reports
+// false until the answer is known -- the app flashes the window meanwhile --
+// and true once the request was handed to the system.
+std::atomic<bool> g_notificationSettingsKnown{false};
+std::atomic<bool> g_notificationAuthorized{false};
+std::atomic<bool> g_notificationAuthorizationRequested{false};
+std::atomic<bool> g_notificationSettingsQueried{false};
+
+// One UTF-8 field as an NSString, or nil when the bytes are not valid UTF-8.
+// The engine truncates on a codepoint boundary, but a program can still send
+// junk; the caller turns nil into the window-flash fallback.
+NSString* notificationString(std::string_view text) {
+    if (text.empty()) return @"";
+    return [[[NSString alloc] initWithBytes:text.data()
+                                     length:text.size()
+                                   encoding:NSUTF8StringEncoding] autorelease];
+}
+
+// Reads the current authorization status without prompting, once per process.
+// createPlatform() calls this at startup, long before the first OSC 9, so a
+// grant from an earlier run lets the first notification submit directly.
+void queryNotificationAuthorization() {
+    if (g_notificationSettingsQueried.exchange(true)) return;
+    if ([NSBundle mainBundle].bundleIdentifier == nil) return;
+
+    [[UNUserNotificationCenter currentNotificationCenter]
+        getNotificationSettingsWithCompletionHandler:^(
+            UNNotificationSettings* settings) {
+            const UNAuthorizationStatus status = settings.authorizationStatus;
+            if (status == UNAuthorizationStatusAuthorized ||
+                status == UNAuthorizationStatusProvisional) {
+                g_notificationAuthorized.store(true);
+            }
+            g_notificationSettingsKnown.store(true);
+        }];
+}
+
+// Asks once per process, on the first notification that would have been shown.
+// A denial is final for this run; the authorization state is re-read only on
+// the next launch. The completion handler runs on a private queue, hence the
+// atomics.
+void requestNotificationAuthorization() {
+    if (g_notificationAuthorizationRequested.exchange(true)) return;
+
+    UNUserNotificationCenter* center =
+        [UNUserNotificationCenter currentNotificationCenter];
+    const UNAuthorizationOptions options =
+        UNAuthorizationOptionAlert | UNAuthorizationOptionSound;
+    [center requestAuthorizationWithOptions:options
+                          completionHandler:^(BOOL granted, NSError* error) {
+        g_notificationAuthorized.store(granted ? true : false);
+        g_notificationSettingsKnown.store(true);
+        if (error != nil) {
+            const char* message = error.localizedDescription.UTF8String;
+            logWarn("platform: notification authorization failed: {}",
+                    message ? message : "unknown error");
+        } else if (!granted) {
+            logInfo("platform: notification permission not granted; the "
+                    "window flash stays the fallback");
+        }
+    }];
+}
+
+bool postNotification(std::string_view title, std::string_view body) {
+    // UNUserNotificationCenter requires an application bundle identity; a
+    // bare executable has no bundle identifier and the center raises.
+    if ([NSBundle mainBundle].bundleIdentifier == nil) return false;
+    if (title.empty() && body.empty()) return false;
+
+    if (!g_notificationAuthorized.load()) {
+        if (g_notificationSettingsKnown.load()) {
+            // Undecided or denied: asking is a no-op once it was denied.
+            requestNotificationAuthorization();
+        } else {
+            // The startup query missed (for example an unbundled launch that
+            // acquired an identity later); retry it rather than prompting.
+            queryNotificationAuthorization();
+        }
+        return false;  // fall back to the flash for this notification
+    }
+
+    @autoreleasepool {
+        NSString* titleText = notificationString(title);
+        NSString* bodyText = notificationString(body);
+        if (titleText == nil || bodyText == nil) return false;
+
+        UNMutableNotificationContent* content =
+            [[UNMutableNotificationContent alloc] init];
+        if (!title.empty()) content.title = titleText;
+        content.body = bodyText;
+        content.sound = nil;  // silent: terminal output can already be noisy
+
+        UNNotificationRequest* request = [UNNotificationRequest
+            requestWithIdentifier:[[NSUUID UUID] UUIDString]
+                          content:content
+                          trigger:nil];  // nil delivers immediately
+        [content release];
+
+        UNUserNotificationCenter* center =
+            [UNUserNotificationCenter currentNotificationCenter];
+        [center addNotificationRequest:request
+                 withCompletionHandler:^(NSError* error) {
+            if (error != nil) {
+                const char* message = error.localizedDescription.UTF8String;
+                logWarn("platform: notification delivery failed: {}",
+                        message ? message : "unknown error");
+            }
+        }];
+    }
+    return true;
+}
+
+// ---------------------------------------------------------------------------
 // IPlatform implementation
 // ---------------------------------------------------------------------------
 
@@ -502,6 +622,9 @@ public:
                                     .audibleBell = true,
                                     // NSStatusItem in the menu bar (MacTray).
                                     .tray = true,
+                                    // UNUserNotificationCenter; the user's
+                                    // permission is checked per call.
+                                    .notifications = true,
                                     // AppKit positions the panel itself.
                                     // layerShell/globalShortcutsPortal/
                                     // xdgActivation stay at their false
@@ -563,6 +686,10 @@ public:
 
     void beep() override { NSBeep(); }
 
+    bool notify(std::string_view title, std::string_view body) override {
+        return postNotification(title, body);
+    }
+
     std::string processCwd(int pid) override {
         return processWorkingDirectory(pid);
     }
@@ -584,6 +711,7 @@ std::unique_ptr<IPlatform> createPlatform() {
 
     ensureActivationPolicy();
     installHotkeyHandler();
+    queryNotificationAuthorization();
 
     return std::make_unique<MacPlatform>();
 }

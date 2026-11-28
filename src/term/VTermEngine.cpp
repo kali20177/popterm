@@ -148,6 +148,124 @@ struct KittyKeyStack {
     }
 };
 
+// OSC 9 ("9;MESSAGE") and OSC 777 ("777;notify;TITLE;BODY") desktop
+// notifications.
+//
+// libvterm hands the payload after the command's semicolon over in fragments,
+// so the parser splits it as the bytes arrive instead of joining the whole
+// payload first: a program that never terminates the string would otherwise
+// grow the buffer without bound. OSC 9 keeps every byte after the first
+// semicolon in the body. OSC 777 is split on the first two semicolons of its
+// payload, so a body may contain ';'; a missing separator is a malformed
+// sequence and produces no notification. Each field is capped at
+// kMaxNotificationBytes and a longer one is truncated, not rejected.
+constexpr size_t kMaxNotifications = 16;
+constexpr size_t kMaxNotificationBytes = 4096;
+// The only 777 subcommand this engine understands; nothing longer can match
+// it, so the field never needs room for more than its own spelling.
+constexpr size_t kMaxNotificationSubcommandBytes = 32;
+constexpr std::string_view kNotificationSubcommand = "notify";
+
+// Drops a trailing incomplete UTF-8 sequence. The byte cap can cut a
+// multi-byte character in half, and the platform APIs accept valid UTF-8 only.
+std::string completeUtf8Prefix(std::string text) {
+    size_t lead = text.size();
+    for (size_t back = 1; back <= 4 && back <= text.size(); ++back) {
+        const unsigned char byte =
+            static_cast<unsigned char>(text[text.size() - back]);
+        if ((byte & 0xC0) != 0x80) {
+            lead = text.size() - back;
+            break;
+        }
+    }
+    if (lead == text.size()) return text;  // no multibyte tail
+    const unsigned char leadByte = static_cast<unsigned char>(text[lead]);
+    size_t expected = 0;
+    if (leadByte < 0x80) {
+        expected = 1;
+    } else if ((leadByte & 0xE0) == 0xC0) {
+        expected = 2;
+    } else if ((leadByte & 0xF0) == 0xE0) {
+        expected = 3;
+    } else if ((leadByte & 0xF8) == 0xF0) {
+        expected = 4;
+    }
+    if (expected == 0 || text.size() - lead < expected) text.resize(lead);
+    return text;
+}
+
+struct NotificationParser {
+    enum class Stage { Subcommand, Title, Body };
+
+    bool osc777 = false;
+    Stage stage = Stage::Body;
+    std::string subcommand;
+    std::string title;
+    std::string body;
+    bool subcommandOverflow = false;
+
+    // `isOsc777` selects the three-field form; OSC 9 starts directly in the
+    // body stage, because its first semicolon already belongs to the command.
+    void begin(bool isOsc777) {
+        osc777 = isOsc777;
+        stage = isOsc777 ? Stage::Subcommand : Stage::Body;
+        subcommand.clear();
+        title.clear();
+        body.clear();
+        subcommandOverflow = false;
+    }
+
+    void reset() { begin(false); }
+
+    void append(std::string_view bytes) {
+        for (const char ch : bytes) {
+            switch (stage) {
+                case Stage::Subcommand:
+                    if (ch == ';') {
+                        stage = Stage::Title;
+                    } else if (subcommand.size() <
+                               kMaxNotificationSubcommandBytes) {
+                        subcommand.push_back(ch);
+                    } else {
+                        subcommandOverflow = true;
+                    }
+                    break;
+                case Stage::Title:
+                    if (ch == ';') {
+                        stage = Stage::Body;
+                    } else if (title.size() < kMaxNotificationBytes) {
+                        title.push_back(ch);
+                    }
+                    break;
+                case Stage::Body:
+                    if (body.size() < kMaxNotificationBytes) {
+                        body.push_back(ch);
+                    }
+                    break;
+            }
+        }
+    }
+
+    // Turns the accumulated string into one notification. A 777 payload only
+    // counts when its subcommand is "notify" and both separators arrived, so
+    // an unknown subcommand and a truncated payload stay silent. An empty
+    // title and body is not worth a system alert.
+    std::optional<VTermEngine::Notification> finish() {
+        if (osc777) {
+            if (stage != Stage::Body) return std::nullopt;
+            if (subcommandOverflow ||
+                subcommand != kNotificationSubcommand) {
+                return std::nullopt;
+            }
+        }
+        if (title.empty() && body.empty()) return std::nullopt;
+        return VTermEngine::Notification{
+            .title = completeUtf8Prefix(std::move(title)),
+            .body = completeUtf8Prefix(std::move(body)),
+        };
+    }
+};
+
 struct Core {
     // Unique per engine construction within the process; see
     // ScreenView::graphicsEpoch(). Zero is reserved for backends that do not
@@ -178,6 +296,12 @@ struct Core {
 
     std::string title;
     int bells = 0;
+
+    // Desktop notifications parsed from OSC 9 / OSC 777, oldest first, and
+    // the payload of the string currently arriving. The application drains
+    // the queue; nothing here touches the screen.
+    std::deque<VTermEngine::Notification> notifications;
+    NotificationParser notification;
 
     // Last working directory reported through OSC 7, percent-decoded. Only
     // init()/shutdown() clear it: switching to the alternate screen and back
@@ -1146,6 +1270,10 @@ int onGraphicsApc(VTermStringFragment frag, void* user) {
 // payload is in. An OSC aborted by a stray ESC never produces a final
 // fragment; the next sequence's initial fragment discards the stale bytes.
 constexpr int kOscShellIntegration = 133;
+// Desktop-notification channels. Both reach the fallback: libvterm owns only
+// OSC 0/1/2/52.
+constexpr int kOscNotification = 9;
+constexpr int kOscNotification777 = 777;
 // A legitimate 133 payload (event letter, optional exit code, optional
 // FinalTerm-style parameters) is a few dozen bytes; the cap only bounds a
 // hostile stream that never terminates.
@@ -1695,6 +1823,16 @@ void feedSequences(Core& c, std::string_view bytes) {
     feedSegment(c, data.substr(segmentStart));
 }
 
+// Appends one notification, dropping the oldest when the queue is full. The
+// content is never logged; only the queue bound keeps a spamming program from
+// growing memory.
+void pushNotification(Core& c, VTermEngine::Notification note) {
+    if (c.notifications.size() >= kMaxNotifications) {
+        c.notifications.pop_front();
+    }
+    c.notifications.push_back(std::move(note));
+}
+
 int onOscFallback(int command, VTermStringFragment frag, void* user) {
     auto& c = *static_cast<Core*>(user);
     if (command == kOscWorkingDirectory) {
@@ -1720,6 +1858,22 @@ int onOscFallback(int command, VTermStringFragment frag, void* user) {
         }
         c.osc7.clear();
         c.osc7Overflow = false;
+        return 1;
+    }
+    if (command == kOscNotification || command == kOscNotification777) {
+        if (frag.initial) {
+            c.notification.begin(command == kOscNotification777);
+        }
+        if (frag.str && frag.len > 0) {
+            c.notification.append(std::string_view(frag.str, frag.len));
+        }
+        if (!frag.final) return 1;
+
+        if (std::optional<VTermEngine::Notification> note =
+                c.notification.finish()) {
+            pushNotification(c, std::move(*note));
+        }
+        c.notification.reset();
         return 1;
     }
     if (command != kOscShellIntegration) return 0;
@@ -2295,6 +2449,8 @@ void VTermEngine::shutdown() {
     c.scrollOffset = 0;
     c.title.clear();
     c.bells = 0;
+    c.notifications.clear();
+    c.notification.reset();
     c.marks.clear();
     c.osc133.clear();
     c.osc133Overflow = false;
@@ -2807,6 +2963,23 @@ int VTermEngine::takeBellCount() {
     const int count = impl_->bells;
     impl_->bells = 0;
     return count;
+}
+
+std::optional<VTermEngine::Notification> VTermEngine::takeNotification() {
+    if (impl_->notifications.empty()) return std::nullopt;
+    Notification note = std::move(impl_->notifications.front());
+    impl_->notifications.pop_front();
+    return note;
+}
+
+std::vector<VTermEngine::Notification> VTermEngine::drainNotifications() {
+    std::vector<Notification> out;
+    out.reserve(impl_->notifications.size());
+    while (!impl_->notifications.empty()) {
+        out.push_back(std::move(impl_->notifications.front()));
+        impl_->notifications.pop_front();
+    }
+    return out;
 }
 
 void VTermEngine::setCellPixelSize(int width, int height) {

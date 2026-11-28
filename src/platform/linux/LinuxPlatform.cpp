@@ -18,13 +18,15 @@
 //      SDL_Init and then uses the normal X11 placement/hotkey path.
 //
 // This file deliberately does not depend on Wayland protocols or D-Bus. The
-// optional StatusNotifierItem tray lives in LinuxTray.cpp and only compiles its
-// D-Bus path when configure found dbus-1. See the seam notes below for the
-// exact interfaces the deferred backends need.
+// optional D-Bus backends live in LinuxTray.cpp (StatusNotifierItem tray) and
+// LinuxNotifications.cpp (org.freedesktop.Notifications); both only compile
+// their D-Bus paths when configure found dbus-1. See the seam notes below for
+// the exact interfaces the deferred backends need.
 
 #include "platform/IPlatform.h"
 #include "platform/PlatformStartup.h"
 #include "platform/ProcessCwd.h"
+#include "platform/linux/LinuxNotifications.h"
 #include "platform/linux/LinuxTray.h"
 
 #include <SDL3/SDL.h>
@@ -424,6 +426,10 @@ public:
         caps.audibleBell = audibleBell_;
         // Real StatusNotifierItem when built with dbus-1, otherwise false.
         caps.tray = linuxTrayCompiledIn();
+        // D-Bus org.freedesktop.Notifications when built with dbus-1. The
+        // flag reports the backend, not a running daemon: notify() returns
+        // false when the service name has no owner.
+        caps.notifications = linuxNotificationsCompiledIn();
         // Placement: only X11 lets the app move its own toplevel. Layer-shell
         // and the portal are deferred seams (see the top of this file).
         caps.nativePlacement = x11;
@@ -469,6 +475,10 @@ public:
 
     std::string processCwd(int pid) override {
         return processWorkingDirectory(pid);
+    }
+
+    bool notify(std::string_view title, std::string_view body) override {
+        return sendLinuxNotification(title, body);
     }
 
     ITray* tray() override { return tray_.get(); }
