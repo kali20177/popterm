@@ -208,11 +208,11 @@ void testInputHelpers() {
 // translate only the visible row range when the scrollback grows under it.
 void testSearchHelpers() {
     const SearchMatch matches[] = {
-        {.row = 0, .startCol = 1, .endCol = 2},
-        {.row = 2, .startCol = 5, .endCol = 7},
-        {.row = 2, .startCol = 9, .endCol = 9},
-        {.row = 5, .startCol = 0, .endCol = 3},
-        {.row = 9, .startCol = 4, .endCol = 4},
+        {.row = 0, .startCol = 1, .endRow = 0, .endCol = 2},
+        {.row = 2, .startCol = 5, .endRow = 2, .endCol = 7},
+        {.row = 2, .startCol = 9, .endRow = 2, .endCol = 9},
+        {.row = 5, .startCol = 0, .endRow = 7, .endCol = 3},  // soft wrap
+        {.row = 9, .startCol = 4, .endRow = 9, .endCol = 4},
     };
     const std::span<const SearchMatch> all(matches);
 
@@ -222,18 +222,81 @@ void testSearchHelpers() {
     CHECK(nearestSearchMatch(all, -4, 0) == 0);
     CHECK(nearestSearchMatch({}, 0, 0) == -1);
 
-    auto range = visibleSearchMatchRange(all, 2, 7);  // rows [2, 9)
+    CHECK(searchMatchSpanRows(all) == 3);
+    CHECK(searchMatchSpanRows({}) == 1);
+
+    auto range = visibleSearchMatchRange(all, 2, 7, 1);  // start rows in [2, 9)
     CHECK(range.first == 1);
     CHECK(range.second == 4);
-    range = visibleSearchMatchRange(all, 10, 3);  // past the end
+    // The wrapping match starts one row above the viewport but reaches it.
+    range = visibleSearchMatchRange(all, 6, 2, 3);
+    CHECK(range.first == 3);
+    CHECK(range.second == 4);
+    range = visibleSearchMatchRange(all, 100, 3, 3);  // past the end
     CHECK(range.first == 5);
     CHECK(range.second == 5);
-    range = visibleSearchMatchRange(all, -10, 5);  // before the first row
+    range = visibleSearchMatchRange(all, -10, 5, 3);  // before the first row
     CHECK(range.first == 0);
     CHECK(range.second == 0);
-    range = visibleSearchMatchRange({}, 0, 10);
+    range = visibleSearchMatchRange({}, 0, 10, 1);
     CHECK(range.first == 0);
     CHECK(range.second == 0);
+}
+
+// A wrapping match is painted on every row it covers, clipped to the viewport,
+// and the result stays sorted by display row for GridPainter.
+void testSearchHighlightRows() {
+    const SearchMatch wrapped[] = {
+        {.row = 5, .startCol = 2, .endRow = 7, .endCol = 3},
+    };
+    const std::span<const SearchMatch> span(wrapped);
+    const int spanRows = searchMatchSpanRows(span);
+    CHECK(spanRows == 3);
+
+    // Viewport rows 6..9: the match starts one row above. The first visible
+    // row is a full-width continuation row; the last one ends at endCol.
+    auto highlights = visibleSearchHighlights(span, 6, 4, 10, 0, spanRows);
+    CHECK(highlights.size() == 2);
+    if (highlights.size() == 2) {
+        CHECK(highlights[0].row == 0);
+        CHECK(highlights[0].startCol == 0 && highlights[0].endCol == 9);
+        CHECK(highlights[0].current);
+        CHECK(highlights[1].row == 1);
+        CHECK(highlights[1].startCol == 0 && highlights[1].endCol == 3);
+        CHECK(highlights[1].current);
+    }
+
+    // A viewport showing only the wrapped-into row still gets its part.
+    highlights = visibleSearchHighlights(span, 7, 1, 10, -1, spanRows);
+    CHECK(highlights.size() == 1);
+    if (highlights.size() == 1) {
+        CHECK(highlights[0].row == 0 && highlights[0].startCol == 0 &&
+              highlights[0].endCol == 3 && !highlights[0].current);
+    }
+
+    // A later match that starts inside a wrapping match's rows is still
+    // emitted after the wrapping match's earlier rows.
+    const SearchMatch overlapping[] = {
+        {.row = 0, .startCol = 4, .endRow = 2, .endCol = 1},
+        {.row = 1, .startCol = 2, .endRow = 1, .endCol = 3},
+    };
+    highlights = visibleSearchHighlights(overlapping, 0, 3, 10, 0, 3);
+    CHECK(highlights.size() == 4);
+    if (highlights.size() == 4) {
+        CHECK(highlights[0].row == 0 && highlights[0].startCol == 4 &&
+              highlights[0].endCol == 9 && highlights[0].current);
+        CHECK(highlights[1].row == 1 && highlights[1].startCol == 0 &&
+              highlights[1].endCol == 9 && highlights[1].current);
+        CHECK(highlights[2].row == 1 && highlights[2].startCol == 2 &&
+              highlights[2].endCol == 3 && !highlights[2].current);
+        CHECK(highlights[3].row == 2 && highlights[3].startCol == 0 &&
+              highlights[3].endCol == 1 && highlights[3].current);
+    }
+
+    // Degenerate inputs paint nothing.
+    CHECK(visibleSearchHighlights({}, 0, 10, 10, 0, 1).empty());
+    CHECK(visibleSearchHighlights(span, 0, 0, 10, 0, spanRows).empty());
+    CHECK(visibleSearchHighlights(span, 0, 10, 0, 0, spanRows).empty());
 }
 
 }  // namespace
@@ -249,6 +312,7 @@ int main() {
     testCodepointWidth();
     testInputHelpers();
     testSearchHelpers();
+    testSearchHighlightRows();
 
     if (gFailures) {
         std::fprintf(stderr, "%d test(s) failed\n", gFailures);

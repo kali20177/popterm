@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <span>
 #include <utility>
+#include <vector>
 
 #include "term/ScreenView.h"
 
@@ -90,21 +91,74 @@ inline int nearestSearchMatch(std::span<const SearchMatch> matches, int row,
     return best;
 }
 
-// Half-open index range [begin, end) of matches whose absolute row lies in
-// [firstRow, firstRow + rowCount). Matches are row-sorted, so the range is two
-// binary searches even when the scrollback holds thousands of hits.
+// Number of rows the widest match spans, at least 1. A match can cross a soft
+// wrap, so one that starts above the viewport may still reach a visible row;
+// the visible-range scan uses this bound to look back far enough.
+inline int searchMatchSpanRows(std::span<const SearchMatch> matches) {
+    int span = 1;
+    for (const SearchMatch& match : matches) {
+        span = std::max(span, match.endRow - match.row + 1);
+    }
+    return span;
+}
+
+// Half-open index range [begin, end) of matches that may touch the rows
+// [firstRow, firstRow + rowCount). Matches are sorted by start row. `spanRows`
+// is searchMatchSpanRows(): the begin search looks back far enough that a
+// match starting above the viewport and continuing into it is still returned;
+// the caller clips each match to the viewport.
 inline std::pair<std::size_t, std::size_t> visibleSearchMatchRange(
-    std::span<const SearchMatch> matches, int firstRow, int rowCount) {
+    std::span<const SearchMatch> matches, int firstRow, int rowCount,
+    int spanRows) {
     if (matches.empty() || rowCount <= 0) return {0, 0};
     const auto byRow = [](const SearchMatch& match, int row) {
         return match.row < row;
     };
-    const auto begin =
-        std::lower_bound(matches.begin(), matches.end(), firstRow, byRow);
+    const int lookback = std::max(0, spanRows - 1);
+    const auto begin = std::lower_bound(matches.begin(), matches.end(),
+                                        firstRow - lookback, byRow);
     const auto end = std::lower_bound(begin, matches.end(),
                                       firstRow + rowCount, byRow);
     return {static_cast<std::size_t>(begin - matches.begin()),
             static_cast<std::size_t>(end - matches.begin())};
+}
+
+// One frame's search highlights in display coordinates. Every match that
+// touches the viewport is split into one SearchHighlight per row it covers:
+// the first row starts at match.startCol, the last ends at match.endCol, and
+// the rows in between span the full width (a soft wrap fills the row). Rows
+// outside the viewport are clipped. The result is sorted by display row
+// because GridPainter walks it with a forward cursor; stable sorting keeps
+// match order within a row. `currentIndex` marks the selected match (-1 when
+// there is none).
+inline std::vector<SearchHighlight> visibleSearchHighlights(
+    std::span<const SearchMatch> matches, int firstRow, int rowCount, int cols,
+    int currentIndex, int spanRows) {
+    std::vector<SearchHighlight> highlights;
+    if (matches.empty() || rowCount <= 0 || cols <= 0) return highlights;
+
+    const auto [first, last] =
+        visibleSearchMatchRange(matches, firstRow, rowCount, spanRows);
+    highlights.reserve(std::min<std::size_t>(
+        last - first, static_cast<std::size_t>(rowCount) * 8));
+    for (std::size_t i = first; i < last; ++i) {
+        const SearchMatch& match = matches[i];
+        const int from = std::max(match.row, firstRow);
+        const int to = std::min(match.endRow, firstRow + rowCount - 1);
+        for (int absRow = from; absRow <= to; ++absRow) {
+            SearchHighlight highlight;
+            highlight.row = absRow - firstRow;
+            highlight.startCol = absRow == match.row ? match.startCol : 0;
+            highlight.endCol = absRow == match.endRow ? match.endCol : cols - 1;
+            highlight.current = static_cast<int>(i) == currentIndex;
+            highlights.push_back(highlight);
+        }
+    }
+    std::stable_sort(highlights.begin(), highlights.end(),
+                     [](const SearchHighlight& a, const SearchHighlight& b) {
+                         return a.row < b.row;
+                     });
+    return highlights;
 }
 
 }  // namespace pt

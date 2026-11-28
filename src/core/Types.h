@@ -196,9 +196,11 @@ struct SearchOverlay {
     bool focused = true;
 };
 
-// One search match translated to display coordinates (y == 0 is the top of
-// the current viewport). Columns are inclusive; a wide CJK match covers both
-// of its cell halves. `current` marks the selected match, painted stronger.
+// One row of a search match translated to display coordinates (y == 0 is the
+// top of the current viewport). A match that crosses a soft wrap contributes
+// one SearchHighlight per covered row. Columns are inclusive; a wide CJK match
+// covers both of its cell halves. `current` marks the selected match, painted
+// stronger.
 struct SearchHighlight {
     int row = 0;
     int startCol = 0;

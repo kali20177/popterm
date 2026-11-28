@@ -580,18 +580,33 @@ uint32_t foldAscii(uint32_t cp) {
     return (cp >= 'A' && cp <= 'Z') ? cp + ('a' - 'A') : cp;
 }
 
-// Materialises one row as the codepoint sequence the user sees. Wide-cell
-// right halves and zero-width cells are skipped, so every entry has a real
-// start column and the inclusive end column of the cell it came from.
-struct SearchRow {
+// Materialises one logical line -- the codepoint sequence the user sees when
+// soft-wrapped rows are read as one line -- for search. Rows are joined
+// without a separator. Wide-cell right halves and zero-width cells are
+// skipped, so every entry has a real start column and the inclusive end column
+// of the cell it came from. Row segments record which absolute row each
+// codepoint came from, so a match can be reported as start row/column plus end
+// row/column.
+struct SearchLine {
+    struct Segment {
+        int row = 0;
+        size_t begin = 0;  // index of the first codepoint from this row
+    };
+
     std::vector<uint32_t> cps;
     std::vector<int> startCols;
     std::vector<int> endCols;
+    std::vector<Segment> segments;
 
     void clear() {
         cps.clear();
         startCols.clear();
         endCols.clear();
+        segments.clear();
+    }
+
+    void beginRow(int absRow) {
+        segments.push_back(Segment{absRow, cps.size()});
     }
 
     void append(const Cell& cell, int col) {
@@ -599,6 +614,17 @@ struct SearchRow {
         cps.push_back(cell.cp);
         startCols.push_back(col);
         endCols.push_back(col + static_cast<int>(cell.width()) - 1);
+    }
+
+    // Segment holding codepoint `index`, which must be a live index. Segments
+    // are ordered by begin; a row that stored no codepoints (an all-blank
+    // scrollback continuation line) shares its begin with the next segment, so
+    // upper_bound lands on the row that actually owns the codepoint.
+    const Segment& segmentAt(size_t index) const {
+        const auto it = std::upper_bound(
+            segments.begin(), segments.end(), index,
+            [](size_t i, const Segment& segment) { return i < segment.begin; });
+        return *(it - 1);
     }
 };
 
@@ -2861,6 +2887,68 @@ std::string VTermEngine::toUtf8(int x0, int y0, int x1, int y1) const {
     return out;
 }
 
+// Appends the displayed cells of one absolute row to the search line. History
+// lines drop their trailing blanks; a row that continues on the next row is
+// full-width by definition (the soft-wrap seam keeps its blanks), so its tail
+// is padded back. A row that ends a logical line keeps the stored width, which
+// preserves the single-row search behaviour.
+void appendSearchRow(const Core& c, int absRow, bool continues,
+                     SearchLine* line) {
+    line->beginRow(absRow);
+    const int historyCount = static_cast<int>(c.history.size());
+    if (absRow < historyCount) {
+        const HistoryLine& stored = c.history[static_cast<size_t>(absRow)];
+        const int storedCount = static_cast<int>(stored.cells.size());
+        const int count = continues ? c.cols : std::min(storedCount, c.cols);
+        for (int x = 0; x < count; ++x) {
+            line->append(x < storedCount ? stored.cells[static_cast<size_t>(x)]
+                                         : blankCell(),
+                         x);
+        }
+        return;
+    }
+    const int gridY = absRow - historyCount;
+    for (int x = 0; x < c.cols; ++x) {
+        VTermScreenCell vc{};
+        if (vterm_screen_get_cell(c.screen, VTermPos{.row = gridY, .col = x},
+                                  &vc)) {
+            line->append(cellFromVTerm(vc), x);
+        } else {
+            line->append(blankCell(), x);
+        }
+    }
+}
+
+// Searches one materialised logical line and reports each hit in absolute
+// row/column space. Overlapping occurrences count: "aa" matches twice in
+// "aaa".
+void searchLogicalLine(const SearchLine& line,
+                       const std::vector<uint32_t>& needle,
+                       std::vector<SearchMatch>* matches) {
+    const size_t lineLen = line.cps.size();
+    const size_t needleLen = needle.size();
+    if (needleLen == 0 || needleLen > lineLen) return;
+
+    for (size_t i = 0; i + needleLen <= lineLen; ++i) {
+        bool found = true;
+        for (size_t j = 0; j < needleLen; ++j) {
+            if (foldAscii(line.cps[i + j]) != foldAscii(needle[j])) {
+                found = false;
+                break;
+            }
+        }
+        if (!found) continue;
+
+        SearchMatch match;
+        match.row = line.segmentAt(i).row;
+        match.startCol = line.startCols[i];
+        match.endRow = line.segmentAt(i + needleLen - 1).row;
+        match.endCol = line.endCols[i + needleLen - 1];
+        matches->push_back(match);
+        if (matches->size() >= kMaxSearchMatches) return;
+    }
+}
+
 std::vector<SearchMatch> VTermEngine::search(std::string_view query) const {
     std::vector<SearchMatch> matches;
     const Core& c = *impl_;
@@ -2871,48 +2959,23 @@ std::vector<SearchMatch> VTermEngine::search(std::string_view query) const {
 
     const int historyCount = static_cast<int>(c.history.size());
     const int totalRows = historyCount + c.rows;
-    SearchRow row;
+    SearchLine line;
 
+    // Rows joined by a soft wrap form one logical line: the continuation flag
+    // lives on the row that was wrapped to, so a row is continued while the
+    // next row is marked. A hard line break (or the last row) ends the line.
+    // The alternate screen's grid is a different buffer, so its first row
+    // never continues the primary screen's last history line.
     for (int absRow = 0; absRow < totalRows; ++absRow) {
-        row.clear();
-        if (absRow < historyCount) {
-            const HistoryLine& line = c.history[static_cast<size_t>(absRow)];
-            for (size_t x = 0; x < line.cells.size(); ++x) {
-                row.append(line.cells[x], static_cast<int>(x));
-            }
-        } else {
-            const int gridY = absRow - historyCount;
-            for (int x = 0; x < c.cols; ++x) {
-                VTermScreenCell vc{};
-                if (vterm_screen_get_cell(
-                        c.screen, VTermPos{.row = gridY, .col = x}, &vc)) {
-                    row.append(cellFromVTerm(vc), x);
-                }
-            }
-        }
-
-        const size_t rowLen = row.cps.size();
-        const size_t needleLen = needle.size();
-        if (needleLen > rowLen) continue;
-
-        // Overlapping occurrences count: "aa" matches twice in "aaa".
-        for (size_t i = 0; i + needleLen <= rowLen; ++i) {
-            bool found = true;
-            for (size_t j = 0; j < needleLen; ++j) {
-                if (foldAscii(row.cps[i + j]) != foldAscii(needle[j])) {
-                    found = false;
-                    break;
-                }
-            }
-            if (!found) continue;
-
-            SearchMatch match;
-            match.row = absRow;
-            match.startCol = row.startCols[i];
-            match.endCol = row.endCols[i + needleLen - 1];
-            matches.push_back(match);
-            if (matches.size() >= kMaxSearchMatches) return matches;
-        }
+        const bool crossesBuffer =
+            c.modes.altScreen && absRow + 1 == historyCount;
+        const bool continues = absRow + 1 < totalRows && !crossesBuffer &&
+                               absRowWrapped(c, absRow + 1);
+        appendSearchRow(c, absRow, continues, &line);
+        if (continues) continue;
+        searchLogicalLine(line, needle, &matches);
+        if (matches.size() >= kMaxSearchMatches) return matches;
+        line.clear();
     }
     return matches;
 }

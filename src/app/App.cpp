@@ -311,6 +311,10 @@ struct App::Impl {
     bool searchOpen_ = false;
     std::string searchQuery_;
     std::vector<SearchMatch> searchMatches_;
+    // Widest row span among searchMatches_ (see searchMatchSpanRows()), kept
+    // so the per-frame highlight build only scans matches near the viewport
+    // instead of the whole result list.
+    int searchMaxSpanRows_ = 1;
     int searchCurrent_ = -1;
     // Set when the active tab produced output while the field is open. The
     // re-search is deferred to the next frame and throttled so a busy shell
@@ -2398,6 +2402,7 @@ void App::Impl::openSearch() {
     logDebug("search: opened");
     searchQuery_.clear();
     searchMatches_.clear();
+    searchMaxSpanRows_ = 1;
     searchCurrent_ = -1;
     searchDirty_ = false;
     searchRefreshEarliestMs_ = 0;
@@ -2412,6 +2417,7 @@ void App::Impl::closeSearch() {
     pendingTextKeys_.clear();
     searchQuery_.clear();
     searchMatches_.clear();
+    searchMaxSpanRows_ = 1;
     searchCurrent_ = -1;
     searchDirty_ = false;
     searchRefreshEarliestMs_ = 0;
@@ -2430,6 +2436,7 @@ void App::Impl::refreshSearchMatches(bool preserveCurrent) {
     TerminalSession* tab = activeSession();
     if (!tab) {
         searchMatches_.clear();
+        searchMaxSpanRows_ = 1;
         searchCurrent_ = -1;
         dirty_ = true;
         return;
@@ -2449,6 +2456,7 @@ void App::Impl::refreshSearchMatches(bool preserveCurrent) {
     }
 
     searchMatches_ = term.search(searchQuery_);
+    searchMaxSpanRows_ = searchMatchSpanRows(searchMatches_);
     if (searchMatches_.empty()) {
         searchCurrent_ = -1;
         dirty_ = true;
@@ -2495,10 +2503,18 @@ void App::Impl::searchStep(int delta) {
     searchCurrent_ = ((searchCurrent_ + delta) % total + total) % total;
     logDebug("search: match {}/{}", searchCurrent_ + 1, total);
     if (TerminalSession* tab = activeSession()) {
-        tab->engine().revealRow(
-            searchMatches_[static_cast<size_t>(searchCurrent_)].row);
-        // revealRow may scroll the viewport.
-        clearHoverLink();
+        VTermEngine& term = tab->engine();
+        const int matchRow =
+            searchMatches_[static_cast<size_t>(searchCurrent_)].row;
+        // Only scroll when the match's first row is off screen; stepping
+        // through matches already in view must not re-centre the viewport.
+        const int displayRow =
+            matchRow - (term.historyLines() - term.scrollOffset());
+        if (displayRow < 0 || displayRow >= term.rows()) {
+            term.revealRow(matchRow);
+            // revealRow may scroll the viewport.
+            clearHoverLink();
+        }
     }
     resetCursorBlink();
     dirty_ = true;
@@ -2534,35 +2550,20 @@ void App::Impl::searchAppend(std::string_view text) {
     }
 }
 
-// Absolute match rows -> display rows for the current viewport. Sorted by row
-// because searchMatches_ is (top-to-bottom); GridPainter relies on that. The
-// visible range is found by binary search instead of scanning every hit on
-// every frame.
+// Absolute match rows -> display rows for the current viewport. A match that
+// crosses a soft wrap contributes one highlight per visible row; the helper
+// also clips a match whose start row is above the viewport and sorts by row,
+// which GridPainter relies on.
 std::vector<SearchHighlight> App::Impl::buildSearchHighlights() const {
-    std::vector<SearchHighlight> highlights;
-    if (!searchOpen_ || searchMatches_.empty()) return highlights;
+    if (!searchOpen_ || searchMatches_.empty()) return {};
     const TerminalSession* tab = activeSession();
-    if (!tab) return highlights;
+    if (!tab) return {};
 
     const VTermEngine& term = tab->engine();
     const int firstAbsolute = term.historyLines() - term.scrollOffset();
-    const int rows = term.rows();
-    const auto [first, last] =
-        visibleSearchMatchRange(searchMatches_, firstAbsolute, rows);
-    // Only visible matches end up in the span; a large scrollback search must
-    // not reserve room for all 10,000 hits on every frame.
-    highlights.reserve(
-        std::min(last - first, static_cast<std::size_t>(rows) * 8));
-    for (std::size_t i = first; i < last; ++i) {
-        const SearchMatch& match = searchMatches_[i];
-        SearchHighlight highlight;
-        highlight.row = match.row - firstAbsolute;
-        highlight.startCol = match.startCol;
-        highlight.endCol = match.endCol;
-        highlight.current = static_cast<int>(i) == searchCurrent_;
-        highlights.push_back(highlight);
-    }
-    return highlights;
+    return visibleSearchHighlights(searchMatches_, firstAbsolute, term.rows(),
+                                   term.cols(), searchCurrent_,
+                                   searchMaxSpanRows_);
 }
 
 void App::Impl::shiftSelection(int dy) {

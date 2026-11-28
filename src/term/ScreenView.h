@@ -27,14 +27,16 @@ inline constexpr std::size_t kMaxSearchMatches = 10000;
 
 // One match found by ScreenView::search().
 //
-// `row` is an absolute row: 0 is the oldest scrollback line and
-// historyLines()..historyLines()+rows()-1 are the live grid rows. The columns
-// are inclusive cell columns inside that row; a match covering a wide (CJK)
-// cell includes both of its halves, so `endCol` is startCol + width - 1 for the
-// last matched codepoint.
+// `row`/`endRow` are absolute rows: 0 is the oldest scrollback line and
+// historyLines()..historyLines()+rows()-1 are the live grid rows. A match can
+// cross a soft wrap, so it starts on `row` and ends on `endRow` inclusively;
+// a single-row match has endRow == row. The columns are inclusive cell columns
+// inside their row. On `row` the match starts at `startCol`; on `endRow` it
+// ends at `endCol`, which includes the right half of a wide (CJK) cell.
 struct SearchMatch {
     int row = 0;
     int startCol = 0;
+    int endRow = 0;
     int endCol = 0;
 };
 
@@ -133,15 +135,16 @@ public:
     // line. Wide-cell right halves are skipped.
     virtual std::string toUtf8(int x0, int y0, int x1, int y1) const = 0;
 
-    // Finds `query` in the scrollback and the live grid. Matching is
-    // single-row only (a match never spans a line break or a soft wrap), and
-    // ASCII letters compare case-insensitively; every other codepoint compares
-    // exactly. Matches are returned top-to-bottom, left-to-right, capped at
-    // kMaxSearchMatches. An empty query (or a backend without cell storage)
-    // returns no matches.
+    // Finds `query` in the scrollback and the live grid. Matching runs over
+    // logical lines: rows joined by a soft wrap are concatenated without a
+    // separator (trailing blanks at the seam stay in), while a hard line break
+    // starts a new line. ASCII letters compare case-insensitively; every other
+    // codepoint compares exactly. Matches are returned top-to-bottom,
+    // left-to-right, capped at kMaxSearchMatches. An empty query (or a backend
+    // without cell storage) returns no matches.
     //
     // Rows use the same absolute coordinate space as SearchMatch::row, so a
-    // caller can map a result to a display row with
+    // caller can map a result's start to a display row with
     // displayRow = match.row - (historyLines() - scrollOffset()).
     virtual std::vector<SearchMatch> search(std::string_view /*query*/) const {
         return {};

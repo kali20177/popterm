@@ -979,11 +979,11 @@ void testSearchAsciiCaseInsensitive() {
     CHECK(upper.size() == 3);
     if (upper.size() == 3) {
         CHECK(upper[0].row == 0 && upper[0].startCol == 0 &&
-              upper[0].endCol == 2);
+              upper[0].endCol == 2 && upper[0].endRow == 0);
         CHECK(upper[1].row == 0 && upper[1].startCol == 4 &&
-              upper[1].endCol == 6);
+              upper[1].endCol == 6 && upper[1].endRow == 0);
         CHECK(upper[2].row == 0 && upper[2].startCol == 8 &&
-              upper[2].endCol == 10);
+              upper[2].endCol == 10 && upper[2].endRow == 0);
     }
     const std::vector<SearchMatch> lower = t.engine.search("foo");
     CHECK(lower.size() == 3);
@@ -994,6 +994,9 @@ void testSearchAsciiCaseInsensitive() {
     CHECK(t.engine.search("\xC3\xA4").empty());  // ä
     const std::vector<SearchMatch> umlaut = t.engine.search("\xC3\x84");
     CHECK(umlaut.size() == 1);
+    if (umlaut.size() == 1) {
+        CHECK(umlaut[0].row == 1 && umlaut[0].endRow == 1);
+    }
 
     // Empty query (and an engine that never initialised) has no matches.
     CHECK(t.engine.search("").empty());
@@ -1016,35 +1019,176 @@ void testSearchWideCells() {
     CHECK(wide.size() == 1);
     if (wide.size() == 1) {
         CHECK(wide[0].startCol == 0 && wide[0].endCol == 1);
+        CHECK(wide[0].endRow == wide[0].row);
     }
     const std::vector<SearchMatch> pair =
         t.engine.search("a" "\xE5\xA5\xBD");
     CHECK(pair.size() == 1);
     if (pair.size() == 1) {
         CHECK(pair[0].startCol == 2 && pair[0].endCol == 4);
+        CHECK(pair[0].endRow == pair[0].row);
     }
     const std::vector<SearchMatch> last = t.engine.search("\xE5\xA5\xBD");
     CHECK(last.size() == 1);
     if (last.size() == 1) {
         CHECK(last[0].startCol == 3 && last[0].endCol == 4);
+        CHECK(last[0].endRow == last[0].row);
     }
 }
 
-void testSearchDoesNotCrossLines() {
+void testSearchDoesNotCrossHardBreaks() {
     Engine t;
     CHECK(t.init(10, 3));
     t.feed("ab\r\ncd");
-    // Single-row matching: the tail of one row never joins the next row's
-    // head, not even for a soft wrap.
+    // A hard line break ends the logical line: the tail of one row never joins
+    // the next row's head.
     CHECK(t.engine.search("bc").empty());
     CHECK(t.engine.search("b").size() == 1);
     CHECK(t.engine.search("c").size() == 1);
 
-    Engine wrapped;
-    CHECK(wrapped.init(4, 3));
-    wrapped.feed("abcde");
-    CHECK(wrapped.engine.rowWrapped(1));
-    CHECK(wrapped.engine.search("de").empty());
+    // Blanks before a hard break belong to the first row only, so a query must
+    // not step over the break to reach the next row.
+    Engine padded;
+    CHECK(padded.init(4, 3));
+    padded.feed("ab  \r\ncd");
+    CHECK(!padded.engine.rowWrapped(1));
+    CHECK(padded.engine.search("ab  cd").empty());
+}
+
+void testSearchCrossesSoftWrap() {
+    Engine t;
+    CHECK(t.init(4, 3));
+    t.feed("abcde");
+    CHECK(t.engine.rowWrapped(1));
+
+    // "de" starts in the last column of row 0 and ends in row 1.
+    const std::vector<SearchMatch> de = t.engine.search("de");
+    CHECK(de.size() == 1);
+    if (de.size() == 1) {
+        CHECK(de[0].row == 0 && de[0].startCol == 3);
+        CHECK(de[0].endRow == 1 && de[0].endCol == 0);
+    }
+
+    // A match that starts before the seam and ends after it.
+    const std::vector<SearchMatch> bcde = t.engine.search("bcde");
+    CHECK(bcde.size() == 1);
+    if (bcde.size() == 1) {
+        CHECK(bcde[0].row == 0 && bcde[0].startCol == 1);
+        CHECK(bcde[0].endRow == 1 && bcde[0].endCol == 0);
+    }
+
+    // A hit inside one row of the logical line keeps endRow == row.
+    const std::vector<SearchMatch> cd = t.engine.search("cd");
+    CHECK(cd.size() == 1);
+    if (cd.size() == 1) {
+        CHECK(cd[0].row == 0 && cd[0].startCol == 2 && cd[0].endCol == 3);
+        CHECK(cd[0].endRow == 0);
+    }
+}
+
+void testSearchCrossesThreeRows() {
+    Engine t;
+    CHECK(t.init(4, 4));
+    t.feed("abcdefghij");
+    CHECK(t.engine.rowWrapped(1));
+    CHECK(t.engine.rowWrapped(2));
+
+    // Row 0 "abcd", row 1 "efgh", row 2 "ij": the hit starts in row 0 and ends
+    // in row 2.
+    const std::vector<SearchMatch> match = t.engine.search("cdefghij");
+    CHECK(match.size() == 1);
+    if (match.size() == 1) {
+        CHECK(match[0].row == 0 && match[0].startCol == 2);
+        CHECK(match[0].endRow == 2 && match[0].endCol == 1);
+    }
+}
+
+void testSearchKeepsSeamBlanks() {
+    Engine t;
+    CHECK(t.init(5, 3));
+    t.feed("ab   cd");
+    CHECK(t.engine.rowWrapped(1));
+
+    // The blanks that filled row 0 before the soft wrap stay in the logical
+    // line; the query may match across them.
+    const std::vector<SearchMatch> spaced = t.engine.search("ab   cd");
+    CHECK(spaced.size() == 1);
+    if (spaced.size() == 1) {
+        CHECK(spaced[0].row == 0 && spaced[0].startCol == 0);
+        CHECK(spaced[0].endRow == 1 && spaced[0].endCol == 1);
+    }
+    CHECK(t.engine.search("abcd").empty());
+
+    // Once the line scrolls into history its trailing blanks are trimmed in
+    // storage; the seam is padded back for the cross-row match.
+    t.feed("\r\n\r\n\r\n");
+    CHECK(t.engine.historyLines() == 2);
+    const std::vector<SearchMatch> historical = t.engine.search("ab   cd");
+    CHECK(historical.size() == 1);
+    if (historical.size() == 1) {
+        CHECK(historical[0].row == 0 && historical[0].startCol == 0);
+        CHECK(historical[0].endRow == 1 && historical[0].endCol == 1);
+    }
+}
+
+void testSearchAcrossHistoryBoundary() {
+    Engine t;
+    CHECK(t.init(4, 3));
+    t.feed("abcdefgh");
+    CHECK(t.engine.rowWrapped(1));
+    // One scroll pushes row 0 "abcd" into history; the first live row is its
+    // continuation "efgh".
+    t.feed("\r\n\r\n");
+    CHECK(t.engine.historyLines() == 1);
+    CHECK(t.engine.rowWrapped(0));
+
+    const std::vector<SearchMatch> match = t.engine.search("cdef");
+    CHECK(match.size() == 1);
+    if (match.size() == 1) {
+        CHECK(match[0].row == 0 && match[0].startCol == 2);
+        CHECK(match[0].endRow == 1 && match[0].endCol == 1);
+    }
+}
+
+void testSearchWideCellsAcrossWrap() {
+    Engine t;
+    CHECK(t.init(4, 3));
+    t.feed("ab\xE4\xBD\xA0\xE5\xA5\xBD");  // ab你 then 好 wraps
+    CHECK(t.engine.rowWrapped(1));
+    CHECK(t.engine.cell(0, 1).cp == 0x597D);
+    CHECK(t.engine.cell(1, 1).isWideRight());
+
+    // 你 sits in row 0 and 好 in row 1: the hit ends on the wide right half.
+    const std::vector<SearchMatch> pair =
+        t.engine.search("\xE4\xBD\xA0\xE5\xA5\xBD");
+    CHECK(pair.size() == 1);
+    if (pair.size() == 1) {
+        CHECK(pair[0].row == 0 && pair[0].startCol == 2);
+        CHECK(pair[0].endRow == 1 && pair[0].endCol == 1);
+    }
+
+    // A wide glyph is still only found on its left half.
+    const std::vector<SearchMatch> last = t.engine.search("\xE5\xA5\xBD");
+    CHECK(last.size() == 1);
+    if (last.size() == 1) {
+        CHECK(last[0].row == 1 && last[0].startCol == 0 &&
+              last[0].endCol == 1);
+        CHECK(last[0].endRow == 1);
+    }
+}
+
+void testSearchOverlappingMatches() {
+    Engine t;
+    CHECK(t.init(5, 2));
+    t.feed("aaa");
+    const std::vector<SearchMatch> matches = t.engine.search("aa");
+    CHECK(matches.size() == 2);
+    if (matches.size() == 2) {
+        CHECK(matches[0].row == 0 && matches[0].startCol == 0 &&
+              matches[0].endCol == 1 && matches[0].endRow == 0);
+        CHECK(matches[1].row == 0 && matches[1].startCol == 1 &&
+              matches[1].endCol == 2 && matches[1].endRow == 0);
+    }
 }
 
 void testSearchHistoryAndLiveRows() {
@@ -1056,18 +1200,23 @@ void testSearchHistoryAndLiveRows() {
     // Absolute rows: 0 = oldest history line, historyLines() = first live row.
     const std::vector<SearchMatch> two = t.engine.search("two");
     CHECK(two.size() == 1);
-    if (two.size() == 1) CHECK(two[0].row == 1);
+    if (two.size() == 1) {
+        CHECK(two[0].row == 1 && two[0].endRow == 1);
+    }
 
     const std::vector<SearchMatch> three = t.engine.search("three");
     CHECK(three.size() == 1);
     if (three.size() == 1) {
         CHECK(three[0].row == 2);
         CHECK(three[0].startCol == 0 && three[0].endCol == 4);
+        CHECK(three[0].endRow == 2);
     }
 
     const std::vector<SearchMatch> four = t.engine.search("four");
     CHECK(four.size() == 1);
-    if (four.size() == 1) CHECK(four[0].row == 3);
+    if (four.size() == 1) {
+        CHECK(four[0].row == 3 && four[0].endRow == 3);
+    }
 
     // Results are top-to-bottom, left-to-right and independent of the current
     // scroll offset.
@@ -1078,6 +1227,8 @@ void testSearchHistoryAndLiveRows() {
         CHECK(all[0].row == 0 && all[0].startCol == 0);  // one
         CHECK(all[1].row == 1 && all[1].startCol == 2);  // two
         CHECK(all[2].row == 3 && all[2].startCol == 1);  // four
+        CHECK(all[0].endRow == 0 && all[1].endRow == 1 &&
+              all[2].endRow == 3);
     }
 }
 
@@ -1190,6 +1341,18 @@ void testSearchResultLimit() {
     for (int i = 0; i < 3000; ++i) t.feed("aaaa\r\n");
     const std::vector<SearchMatch> matches = t.engine.search("a");
     CHECK(matches.size() == kMaxSearchMatches);
+}
+
+void testSearchResultLimitAcrossWraps() {
+    Engine t;
+    CHECK(t.init(4, 2, 4u << 20));
+    // No hard breaks: one very long logical line. The cap still stops the
+    // scan while the line is being searched.
+    for (int i = 0; i < 3000; ++i) t.feed("aaaa");
+    CHECK(t.engine.rowWrapped(1));
+    const std::vector<SearchMatch> matches = t.engine.search("a");
+    CHECK(matches.size() == kMaxSearchMatches);
+    CHECK(!matches.empty() && matches.front().row == 0);
 }
 
 void testGraphemeClusterLive() {
@@ -3100,10 +3263,17 @@ int main() {
     testRowSpanOutOfRangeAndRefresh();
     testSearchAsciiCaseInsensitive();
     testSearchWideCells();
-    testSearchDoesNotCrossLines();
+    testSearchDoesNotCrossHardBreaks();
+    testSearchCrossesSoftWrap();
+    testSearchCrossesThreeRows();
+    testSearchKeepsSeamBlanks();
+    testSearchAcrossHistoryBoundary();
+    testSearchWideCellsAcrossWrap();
+    testSearchOverlappingMatches();
     testSearchHistoryAndLiveRows();
     testSearchRevealRow();
     testSearchResultLimit();
+    testSearchResultLimitAcrossWraps();
     testSetScrollOffset();
     testGraphemeClusterLive();
     testGraphemeClusterWideCells();
