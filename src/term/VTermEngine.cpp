@@ -2667,6 +2667,13 @@ void VTermEngine::sendPaste(std::string_view text) {
     vterm_keyboard_end_paste(c.vt);
 }
 
+void VTermEngine::sendControlByte(uint8_t byte) {
+    Core& c = *impl_;
+    if (!c.vt || !c.output) return;
+    const char ch = static_cast<char>(byte);
+    c.output(std::string_view(&ch, 1));
+}
+
 const TermModes& VTermEngine::modes() const { return impl_->modes; }
 
 const std::string& VTermEngine::title() const { return impl_->title; }

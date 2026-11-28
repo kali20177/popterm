@@ -112,7 +112,7 @@ void testWindowBindings() {
         in.key = key;
         in.mods = mods;
         in.repeat = repeat;
-        return router.keyDown(in, bindings, true);
+        return router.keyDown(in, bindings, 3);
     };
 
     InputActions actions = press(SDLK_M, SDL_KMOD_GUI | SDL_KMOD_CTRL);
@@ -153,7 +153,7 @@ void testKeyRepeatAndFallthrough() {
     key.key = SDLK_T;
     key.mods = SDL_KMOD_GUI;
 
-    InputActions actions = router.keyDown(key, bindings, true);
+    InputActions actions = router.keyDown(key, bindings, 3);
     CHECK(has(actions, InputActionType::NewTab));
     CHECK(has(actions, InputActionType::Consume));
     CHECK(!has(actions, InputActionType::ForwardKey));
@@ -162,7 +162,7 @@ void testKeyRepeatAndFallthrough() {
     // Auto-repeat is swallowed but must not fire the action again, and it
     // must not leak the chord (Ctrl-Tab etc.) into the terminal.
     key.repeat = true;
-    actions = router.keyDown(key, bindings, true);
+    actions = router.keyDown(key, bindings, 3);
     CHECK(!has(actions, InputActionType::NewTab));
     CHECK(has(actions, InputActionType::Consume));
     CHECK(!has(actions, InputActionType::ForwardKey));
@@ -172,11 +172,11 @@ void testKeyRepeatAndFallthrough() {
     // match order, not just the first one.
     key.key = SDLK_C;
     key.repeat = false;
-    actions = router.keyDown(key, bindings, true);
+    actions = router.keyDown(key, bindings, 3);
     CHECK(has(actions, InputActionType::Copy));
     CHECK(has(actions, InputActionType::Consume));
     key.repeat = true;
-    actions = router.keyDown(key, bindings, true);
+    actions = router.keyDown(key, bindings, 3);
     CHECK(!has(actions, InputActionType::Copy));
     CHECK(has(actions, InputActionType::Consume));
     CHECK(!has(actions, InputActionType::ForwardKey));
@@ -185,22 +185,22 @@ void testKeyRepeatAndFallthrough() {
     // An unbound key keeps its normal terminal press and repeat.
     KeyInput plain;
     plain.key = SDLK_X;
-    actions = router.keyDown(plain, bindings, true);
+    actions = router.keyDown(plain, bindings, 3);
     CHECK(has(actions, InputActionType::ForwardKey));
     CHECK(!has(actions, InputActionType::Consume));
     CHECK(actions.size() == 1u);
     plain.repeat = true;
-    actions = router.keyDown(plain, bindings, true);
+    actions = router.keyDown(plain, bindings, 3);
     CHECK(has(actions, InputActionType::ForwardKey));
     CHECK(!has(actions, InputActionType::Consume));
 
     // No live session: settings/new-tab still fire, terminal bindings do not.
     key.key = SDLK_T;
     key.repeat = false;
-    actions = router.keyDown(key, bindings, false);
+    actions = router.keyDown(key, bindings, 0);
     CHECK(has(actions, InputActionType::NewTab));
     key.key = SDLK_C;
-    actions = router.keyDown(key, bindings, false);
+    actions = router.keyDown(key, bindings, 0);
     CHECK(!has(actions, InputActionType::Copy));
     CHECK(!has(actions, InputActionType::ForwardKey));
 }
@@ -226,7 +226,7 @@ void testModifierKeysAreNotTerminalInput() {
         KeyInput in;
         in.key = modifier.key;
         in.mods = modifier.mods;
-        const InputActions actions = router.keyDown(in, bindings, true);
+        const InputActions actions = router.keyDown(in, bindings, 3);
         CHECK(actions.empty());
     }
 
@@ -234,11 +234,11 @@ void testModifierKeysAreNotTerminalInput() {
     KeyInput chord;
     chord.key = SDLK_C;
     chord.mods = SDL_KMOD_GUI;
-    InputActions actions = router.keyDown(chord, bindings, true);
+    InputActions actions = router.keyDown(chord, bindings, 3);
     CHECK(has(actions, InputActionType::Copy));
     CHECK(has(actions, InputActionType::Consume));
     chord.repeat = true;
-    actions = router.keyDown(chord, bindings, true);
+    actions = router.keyDown(chord, bindings, 3);
     CHECK(!has(actions, InputActionType::Copy));
     CHECK(has(actions, InputActionType::Consume));
 }
@@ -269,7 +269,7 @@ void testPaneBindings() {
         in.key = key;
         in.mods = mods;
         in.repeat = repeat;
-        return router.keyDown(in, bindings, true);
+        return router.keyDown(in, bindings, 3);
     };
 
     InputActions actions = press(SDLK_EQUALS, SDL_KMOD_ALT | SDL_KMOD_SHIFT);
@@ -323,14 +323,14 @@ void testClearScreenBinding() {
     KeyInput key;
     key.key = SDLK_K;
     key.mods = SDL_KMOD_GUI;
-    InputActions actions = router.keyDown(key, bindings, true);
+    InputActions actions = router.keyDown(key, bindings, 3);
     CHECK(has(actions, InputActionType::ClearScreen));
     CHECK(has(actions, InputActionType::Consume));
     CHECK(!has(actions, InputActionType::ForwardKey));
 
     // Auto-repeat is swallowed but must not clear again.
     key.repeat = true;
-    actions = router.keyDown(key, bindings, true);
+    actions = router.keyDown(key, bindings, 3);
     CHECK(!has(actions, InputActionType::ClearScreen));
     CHECK(has(actions, InputActionType::Consume));
     CHECK(!has(actions, InputActionType::ForwardKey));
@@ -342,19 +342,19 @@ void testClearScreenBinding() {
     KeyInput linux;
     linux.key = SDLK_K;
     linux.mods = SDL_KMOD_CTRL | SDL_KMOD_SHIFT;
-    actions = router.keyDown(linux, bindings, true);
+    actions = router.keyDown(linux, bindings, 3);
     CHECK(has(actions, InputActionType::ClearScreen));
     CHECK(has(actions, InputActionType::Consume));
     CHECK(!has(actions, InputActionType::ForwardKey));
 
     // No live session: nothing to clear and no shell to redraw.
-    actions = router.keyDown(linux, bindings, false);
+    actions = router.keyDown(linux, bindings, 0);
     CHECK(!has(actions, InputActionType::ClearScreen));
     CHECK(!has(actions, InputActionType::ForwardKey));
 
     // An empty binding ("") must not match anything.
     bindings.clearScreen = HotkeySpec{};
-    actions = router.keyDown(linux, bindings, true);
+    actions = router.keyDown(linux, bindings, 3);
     CHECK(!has(actions, InputActionType::ClearScreen));
     CHECK(has(actions, InputActionType::ForwardKey));
 }
@@ -374,7 +374,7 @@ void testFontZoomBindings() {
         in.key = key;
         in.mods = mods;
         in.repeat = repeat;
-        return router.keyDown(in, bindings, true);
+        return router.keyDown(in, bindings, 3);
     };
 
     InputActions actions = press(SDLK_EQUALS, SDL_KMOD_GUI);
@@ -419,12 +419,110 @@ void testFontZoomBindings() {
     KeyInput noTab;
     noTab.key = SDLK_EQUALS;
     noTab.mods = SDL_KMOD_CTRL | SDL_KMOD_SHIFT;
-    actions = router.keyDown(noTab, bindings, false);
+    actions = router.keyDown(noTab, bindings, 0);
     CHECK(has(actions, InputActionType::FontZoomIn));
     CHECK(has(actions, InputActionType::Consume));
     bindings.fontZoomIn = HotkeySpec{};
-    actions = router.keyDown(noTab, bindings, false);
+    actions = router.keyDown(noTab, bindings, 0);
     CHECK(!has(actions, InputActionType::FontZoomIn));
+}
+
+// The fixed tab-number chords: only the platform default modifiers match,
+// every digit maps to its 0-based tab position, and an index past the open
+// tabs is swallowed without switching. A user binding on the same chord wins.
+void testTabIndexBindings() {
+    const InputBindings bindings;
+    InputRouter router;
+    const uint16_t mods = tabIndexModifierMask();
+#if defined(__APPLE__)
+    CHECK(mods == SDL_KMOD_GUI);
+#else
+    CHECK(mods == static_cast<uint16_t>(SDL_KMOD_CTRL | SDL_KMOD_SHIFT));
+#endif
+
+    auto press = [&](SDL_Keycode key, uint16_t chordMods,
+                     std::size_t tabCount, bool repeat = false) {
+        KeyInput in;
+        in.key = key;
+        in.mods = chordMods;
+        in.repeat = repeat;
+        return router.keyDown(in, bindings, tabCount);
+    };
+
+    for (int digit = 1; digit <= 9; ++digit) {
+        const InputActions actions = press(
+            static_cast<SDL_Keycode>(SDLK_1 + digit - 1), mods, 9);
+        const InputAction* action =
+            find(actions, InputActionType::ActivateTabIndex);
+        CHECK(action != nullptr);
+        CHECK(action != nullptr && action->index == digit - 1);
+        CHECK(has(actions, InputActionType::Consume));
+        CHECK(!has(actions, InputActionType::ForwardKey));
+    }
+
+    // Past the last tab: consumed, but no switch.
+    InputActions actions = press(SDLK_3, mods, 2);
+    CHECK(!has(actions, InputActionType::ActivateTabIndex));
+    CHECK(has(actions, InputActionType::Consume));
+    CHECK(!has(actions, InputActionType::ForwardKey));
+
+    // Auto-repeat is swallowed and does not switch again.
+    actions = press(SDLK_3, mods, 3, true);
+    CHECK(!has(actions, InputActionType::ActivateTabIndex));
+    CHECK(has(actions, InputActionType::Consume));
+    CHECK(!has(actions, InputActionType::ForwardKey));
+
+    // No tab: nothing to switch, nothing forwarded.
+    actions = press(SDLK_3, mods, 0);
+    CHECK(!has(actions, InputActionType::ActivateTabIndex));
+    CHECK(!has(actions, InputActionType::ForwardKey));
+
+    // Only digits 1..9 on the platform chord count.
+    actions = press(SDLK_0, mods, 9);
+    CHECK(!has(actions, InputActionType::ActivateTabIndex));
+    CHECK(has(actions, InputActionType::ForwardKey));
+
+    KeyInput keypad;  // keypad digits are not the fixed chord
+    keypad.key = SDLK_KP_1;
+    keypad.mods = mods;
+    actions = router.keyDown(keypad, bindings, 9);
+    CHECK(!has(actions, InputActionType::ActivateTabIndex));
+    CHECK(has(actions, InputActionType::ForwardKey));
+
+    // The other platform's default modifiers are not a tab switch.
+    KeyInput foreign;
+    foreign.key = SDLK_1;
+#if defined(__APPLE__)
+    foreign.mods = SDL_KMOD_CTRL | SDL_KMOD_SHIFT;
+#else
+    foreign.mods = SDL_KMOD_GUI;
+#endif
+    actions = router.keyDown(foreign, bindings, 9);
+    CHECK(!has(actions, InputActionType::ActivateTabIndex));
+    CHECK(has(actions, InputActionType::ForwardKey));
+
+    // An extra modifier disqualifies the chord.
+    KeyInput extra;
+    extra.key = SDLK_1;
+    extra.mods = static_cast<uint16_t>(mods | SDL_KMOD_ALT);
+    actions = router.keyDown(extra, bindings, 9);
+    CHECK(!has(actions, InputActionType::ActivateTabIndex));
+    CHECK(has(actions, InputActionType::ForwardKey));
+
+    // A user binding on the same chord wins.
+    InputBindings user;
+#if defined(__APPLE__)
+    user.fontZoomIn = HotkeySpec{"super+1", SDLK_1, kModSuper};
+#else
+    user.fontZoomIn =
+        HotkeySpec{"ctrl+shift+1", SDLK_1, kModCtrl | kModShift};
+#endif
+    KeyInput first;
+    first.key = SDLK_1;
+    first.mods = mods;
+    actions = router.keyDown(first, user, 9);
+    CHECK(has(actions, InputActionType::FontZoomIn));
+    CHECK(!has(actions, InputActionType::ActivateTabIndex));
 }
 
 void testTextInputSuppression() {
@@ -453,6 +551,9 @@ void testMenuOwnershipAndSwallow() {
     CHECK(geometry.y == 200);
     CHECK(geometry.w > 0 && geometry.h > 0);
     CHECK(geometry.itemHeight > 0);
+    // The panel grows with the fixed row count, not with the old 3 rows.
+    CHECK(geometry.h ==
+          geometry.itemHeight * kMenuItemCount + 2 * kMenuPadding);
 
     // Choosing "Paste" closes the menu and consumes the press; the matching
     // release is still the menu's, not the grid's.
@@ -474,11 +575,13 @@ void testMenuOwnershipAndSwallow() {
     CHECK(!has(actions, InputActionType::SelectionFinish));
     CHECK(!has(actions, InputActionType::ForwardMouseButton));
 
-    // All three rows map to their action.
+    // All eight rows map to their action.
     const InputActionType expected[] = {
-        InputActionType::MenuCopy, InputActionType::MenuPaste,
-        InputActionType::MenuSettings};
-    for (int item = 0; item < 3; ++item) {
+        InputActionType::MenuCopy,        InputActionType::MenuPaste,
+        InputActionType::MenuNewTab,      InputActionType::MenuSplitRight,
+        InputActionType::MenuSplitDown,   InputActionType::MenuClosePane,
+        InputActionType::MenuClearScreen, InputActionType::MenuSettings};
+    for (int item = 0; item < kMenuItemCount; ++item) {
         router.pointerDown(pressAt(300.0f, 200.0f, kMouseRight), scene);
         PointerButtonInput row = pressAt(
             static_cast<float>(geometry.x + 4),
@@ -492,6 +595,45 @@ void testMenuOwnershipAndSwallow() {
         actions = router.pointerUp(row, scene);
         CHECK(has(actions, InputActionType::Consume));
     }
+
+    // A disabled row is not a hover target, swallows its click, stays open and
+    // fires nothing. An enabled row right below still works afterwards.
+    PointerScene disabled = scene;
+    disabled.menu.enabledMask = static_cast<uint8_t>(
+        0xFFu & ~(1u << static_cast<int>(MenuItem::Copy)));
+    InputRouter disabledRouter;
+    (void)disabledRouter.pointerDown(pressAt(300.0f, 200.0f, kMouseRight),
+                                     disabled);
+    CHECK(disabledRouter.menuOpen());
+    const float menuX = static_cast<float>(geometry.x + 4);
+    const float pasteRowY = static_cast<float>(
+        geometry.y + kMenuPadding + geometry.itemHeight + 2);
+    (void)disabledRouter.pointerMove(moveTo(menuX, pasteRowY), disabled);
+    CHECK(disabledRouter.menuHover() == 1);
+    (void)disabledRouter.pointerMove(
+        moveTo(menuX,
+               static_cast<float>(geometry.y + kMenuPadding + 2)),
+        disabled);
+    CHECK(disabledRouter.menuHover() == -1);
+
+    PointerButtonInput copyRow = pressAt(
+        menuX, static_cast<float>(geometry.y + kMenuPadding + 2));
+    actions = disabledRouter.pointerDown(copyRow, disabled);
+    CHECK(!has(actions, InputActionType::MenuCopy));
+    CHECK(!has(actions, InputActionType::CloseContextMenu));
+    CHECK(has(actions, InputActionType::Consume));
+    CHECK(disabledRouter.menuOpen());
+    copyRow.down = false;
+    actions = disabledRouter.pointerUp(copyRow, disabled);
+    CHECK(has(actions, InputActionType::Consume));
+    CHECK(!has(actions, InputActionType::SelectionFinish));
+
+    PointerButtonInput pasteRow = pressAt(menuX, pasteRowY);
+    actions = disabledRouter.pointerDown(pasteRow, disabled);
+    CHECK(has(actions, InputActionType::MenuPaste));
+    CHECK(has(actions, InputActionType::CloseContextMenu));
+    CHECK(!has(actions, InputActionType::MenuCopy));
+    CHECK(!disabledRouter.menuOpen());
 
     // While the menu is open it owns a click that lands where a tab is drawn:
     // the strip must not activate or close it underneath.
@@ -1087,7 +1229,7 @@ void testKeyboardSelection() {
         KeyInput in;
         in.key = key;
         in.mods = mods;
-        return router.keyDown(in, bindings, true, searchOpen);
+        return router.keyDown(in, bindings, 3, searchOpen);
     };
 
     for (const SDL_Keycode key : {SDLK_LEFT, SDLK_RIGHT, SDLK_UP, SDLK_DOWN,
@@ -1228,7 +1370,7 @@ void testMenuKeyDismiss() {
 
     KeyInput key;
     key.key = SDLK_A;
-    InputActions actions = router.keyDown(key, bindings, true);
+    InputActions actions = router.keyDown(key, bindings, 3);
     CHECK(has(actions, InputActionType::CloseContextMenu));
     CHECK(has(actions, InputActionType::ForwardKey));
     CHECK(!router.menuOpen());
@@ -1236,7 +1378,7 @@ void testMenuKeyDismiss() {
     (void)router.pointerDown(pressAt(300.0f, 200.0f, kMouseRight), scene);
     key.key = SDLK_ESCAPE;
     key.escape = true;
-    actions = router.keyDown(key, bindings, true);
+    actions = router.keyDown(key, bindings, 3);
     CHECK(has(actions, InputActionType::CloseContextMenu));
     CHECK(has(actions, InputActionType::Consume));
     CHECK(!has(actions, InputActionType::ForwardKey));
@@ -1251,7 +1393,7 @@ void testSearchRouting() {
     KeyInput chord;
     chord.key = SDLK_F;
     chord.mods = SDL_KMOD_GUI;
-    InputActions actions = router.keyDown(chord, bindings, true);
+    InputActions actions = router.keyDown(chord, bindings, 3);
     CHECK(has(actions, InputActionType::OpenSearch));
     CHECK(has(actions, InputActionType::Consume));
     CHECK(!has(actions, InputActionType::ForwardKey));
@@ -1259,7 +1401,7 @@ void testSearchRouting() {
 
     // Auto-repeat is swallowed but does not reopen the field.
     chord.repeat = true;
-    actions = router.keyDown(chord, bindings, true);
+    actions = router.keyDown(chord, bindings, 3);
     CHECK(!has(actions, InputActionType::OpenSearch));
     CHECK(has(actions, InputActionType::Consume));
     CHECK(!has(actions, InputActionType::ForwardKey));
@@ -1268,7 +1410,7 @@ void testSearchRouting() {
     // No live session: there is nothing to search, and the chord must not
     // leak to a shell either.
     chord.repeat = false;
-    actions = router.keyDown(chord, bindings, false);
+    actions = router.keyDown(chord, bindings, 0);
     CHECK(!has(actions, InputActionType::OpenSearch));
     CHECK(!has(actions, InputActionType::ForwardKey));
 
@@ -1276,30 +1418,30 @@ void testSearchRouting() {
     // terminal.
     KeyInput enter;
     enter.key = SDLK_RETURN;
-    actions = router.keyDown(enter, bindings, true, true);
+    actions = router.keyDown(enter, bindings, 3, true);
     CHECK(has(actions, InputActionType::SearchNext));
     CHECK(has(actions, InputActionType::Consume));
     CHECK(!has(actions, InputActionType::ForwardKey));
 
     enter.mods = SDL_KMOD_SHIFT;
-    actions = router.keyDown(enter, bindings, true, true);
+    actions = router.keyDown(enter, bindings, 3, true);
     CHECK(has(actions, InputActionType::SearchPrev));
     CHECK(!has(actions, InputActionType::ForwardKey));
 
     KeyInput backspace;
     backspace.key = SDLK_BACKSPACE;
-    actions = router.keyDown(backspace, bindings, true, true);
+    actions = router.keyDown(backspace, bindings, 3, true);
     CHECK(has(actions, InputActionType::SearchBackspace));
     CHECK(!has(actions, InputActionType::ForwardKey));
     // Held Backspace keeps deleting, like a text field.
     backspace.repeat = true;
-    actions = router.keyDown(backspace, bindings, true, true);
+    actions = router.keyDown(backspace, bindings, 3, true);
     CHECK(has(actions, InputActionType::SearchBackspace));
 
     KeyInput escape;
     escape.key = SDLK_ESCAPE;
     escape.escape = true;
-    actions = router.keyDown(escape, bindings, true, true);
+    actions = router.keyDown(escape, bindings, 3, true);
     CHECK(has(actions, InputActionType::SearchClose));
     CHECK(has(actions, InputActionType::Consume));
     CHECK(!has(actions, InputActionType::ForwardKey));
@@ -1308,14 +1450,14 @@ void testSearchRouting() {
     // Unbound printable keys are consumed by the field, never forwarded.
     KeyInput letter;
     letter.key = SDLK_X;
-    actions = router.keyDown(letter, bindings, true, true);
+    actions = router.keyDown(letter, bindings, 3, true);
     CHECK(has(actions, InputActionType::Consume));
     CHECK(!has(actions, InputActionType::ForwardKey));
     CHECK(actions.size() == 1u);
 
     // The search chord toggles the field closed instead of reopening it.
     chord.mods = SDL_KMOD_GUI;
-    actions = router.keyDown(chord, bindings, true, true);
+    actions = router.keyDown(chord, bindings, 3, true);
     CHECK(has(actions, InputActionType::SearchClose));
     CHECK(!has(actions, InputActionType::OpenSearch));
     CHECK(!has(actions, InputActionType::ForwardKey));
@@ -1787,6 +1929,7 @@ int main() {
     testPaneBindings();
     testClearScreenBinding();
     testFontZoomBindings();
+    testTabIndexBindings();
     testTextInputSuppression();
     testMenuOwnershipAndSwallow();
     testTabBarPressRelease();

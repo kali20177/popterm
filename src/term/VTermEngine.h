@@ -104,6 +104,13 @@ public:
     // Bracketed-paste aware paste.
     void sendPaste(std::string_view text);
 
+    // Writes one legacy control byte to the application, bypassing the
+    // keyboard protocols. Host actions that mean "send Ctrl+L" (clear screen)
+    // need the traditional byte even when a program enabled kitty or
+    // modifyOtherKeys; those protocols change user key encoding, not a host
+    // command.
+    void sendControlByte(uint8_t byte);
+
     // Cell metrics used to size kitty/sixel images in cells. The application
     // calls this after the renderer knows the font metrics; the defaults
     // (8x16) keep the engine usable before that.

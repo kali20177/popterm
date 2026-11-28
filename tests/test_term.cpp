@@ -939,6 +939,13 @@ void testKeyboardProtocolPriority() {
     checkKeyOutput(t, kSdlKeyReturn, kSdlModCtrl, "\x0d");
     checkKeyOutput(t, '/', kSdlModCtrl, "\x1f");
     checkKeyOutput(t, kSdlKeyTab, kSdlModShift, "\x1b[Z");
+
+    // Host control bytes bypass the protocols: clear-screen's Ctrl+L must
+    // stay 0x0C even while kitty flag 1 is active.
+    t.feed("\x1b[>1u");
+    t.output.clear();
+    t.engine.sendControlByte(0x0C);
+    CHECK_EQ_STR(t.output, "\x0c");
 }
 
 void testKeyboardProtocolAltScreen() {

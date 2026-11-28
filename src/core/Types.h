@@ -1,6 +1,7 @@
 // Core value types shared by the terminal core, renderer and UI shell.
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <span>
 #include <string>
@@ -144,10 +145,32 @@ struct PreeditOverlay {
     int y = 0;
 };
 
-// Inline context menu (SDL3 has no native menus). Items are fixed:
-// 0 = Copy, 1 = Paste, 2 = Settings. Labels are supplied by the app so they can
-// follow the UI language.
+// Inline context menu (SDL3 has no native menus). Rows are fixed and painted
+// top to bottom in this order. The app fills in the localized labels and the
+// per-row enabled flags every frame; a disabled row is painted grey and does
+// not accept a click.
 constexpr int kMenuPadding = 4;
+
+enum class MenuItem : uint8_t {
+    Copy = 0,
+    Paste,
+    NewTab,
+    SplitRight,
+    SplitDown,
+    ClosePane,
+    ClearScreen,
+    Settings,
+};
+
+inline constexpr int kMenuItemCount = 8;
+static_assert(static_cast<int>(MenuItem::Settings) == kMenuItemCount - 1);
+
+// Rows are indexed by their MenuItem value, so the app can hand the router one
+// enablement mask without also handing over the label list.
+inline bool menuItemEnabled(uint8_t enabledMask, int item) {
+    return item >= 0 && item < kMenuItemCount &&
+           ((enabledMask >> item) & 1u) != 0;
+}
 
 struct MenuOverlay {
     int x = 0;
@@ -155,11 +178,12 @@ struct MenuOverlay {
     int w = 0;
     int h = 0;
     int itemHeight = 0;
-    int hovered = -1;  // -1 = none, 0 = Copy, 1 = Paste, 2 = Settings
-    bool copyEnabled = false;
-    std::string copyLabel = "Copy";
-    std::string pasteLabel = "Paste";
-    std::string settingsLabel = "Settings";
+    int hovered = -1;  // -1 = none, otherwise a MenuItem index
+    std::array<std::string, kMenuItemCount> labels{
+        "Copy", "Paste", "New Tab", "Split Right",
+        "Split Down", "Close Pane", "Clear Screen", "Settings"};
+    std::array<bool, kMenuItemCount> enabled{
+        true, true, true, true, true, true, true, true};
 };
 
 // ---------------------------------------------------------------------------

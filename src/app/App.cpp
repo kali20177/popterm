@@ -3,6 +3,7 @@
 #include <SDL3/SDL.h>
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <chrono>
 #include <cmath>
@@ -203,6 +204,14 @@ struct Tab {
         }
         return 0;
     }
+};
+
+// One frame's context-menu contents: localized labels plus the enablement
+// mask the router and the painter both read. Built from one place so the
+// panel width, the hit area and the painted rows cannot disagree.
+struct MenuState {
+    std::array<std::string, kMenuItemCount> labels;
+    uint8_t enabledMask = 0;
 };
 
 struct App::Impl {
@@ -557,6 +566,9 @@ struct App::Impl {
     void startTextInput();
     void closeContextMenu();
     MenuMetrics menuMetrics() const;
+    // Localized rows and enablement for the context menu. Derived from the
+    // selection, the active tab and its focused pane.
+    MenuState menuState() const;
     // The rail overlay is frame-local (the marks span is only valid until the
     // next engine mutation), so pointer events rebuild it into a caller-owned
     // scratch: the returned scene points into it.
@@ -648,6 +660,9 @@ struct App::Impl {
     std::vector<SearchHighlight> buildSearchHighlights() const;
     void copySelection();
     void pasteClipboard();
+    // Drops the local scrollback and asks the shell for Ctrl+L, so the live
+    // screen comes back. Shared by the binding and the context menu.
+    void clearScreen();
     void resetCursorBlink();
     void syncTitle();
     int cellX(float windowX) const;
@@ -3037,6 +3052,22 @@ void App::Impl::pasteClipboard() {
     SDL_free(text);
 }
 
+void App::Impl::clearScreen() {
+    TerminalSession* target = activeSession();
+    if (!target) return;
+    // Drop the local scrollback first: the shell's Ctrl+L redraw then paints
+    // the live screen, and the next frame shows it.
+    target->engine().clearScrollback();
+    clearSelection();
+    // The rail's hovered mark may have been anchored in the history that just
+    // went away.
+    input_.clearRailHover();
+    // A host action, not a user key: send the legacy Ctrl+L even when the
+    // program enabled kitty/modifyOtherKeys.
+    target->engine().sendControlByte(0x0C);
+    dirty_ = true;
+}
+
 void App::Impl::syncTitle() {
     if (!window_) return;
 
@@ -3089,7 +3120,7 @@ void App::Impl::handleKeyDown(const SDL_Event& event) {
     // previous event must not leak into a scroll binding.
     actionTarget_ = nullptr;
     const InputActions actions =
-        input_.keyDown(in, bindings_, !tabs_.empty(), searchOpen_);
+        input_.keyDown(in, bindings_, tabs_.size(), searchOpen_);
     // A binding consumes the key-down, but macOS still emits the composed
     // character for Option chords (Alt+Shift+= -> ±). Remember the keycode so
     // the matching TEXT_INPUT can be swallowed.
@@ -3465,23 +3496,76 @@ void App::Impl::startTextInput() {
     }
 }
 
+// Context-menu contents for this frame. Splits are enabled only when the
+// focused pane can actually be split at the current window size; copy needs a
+// real selection, close/clear need a live session.
+MenuState App::Impl::menuState() const {
+    MenuState state;
+    const UiLanguage lang = uiLanguage_;
+    state.labels = {
+        tr(lang, "Copy", "复制"),
+        tr(lang, "Paste", "粘贴"),
+        tr(lang, "New Tab", "新建标签页"),
+        tr(lang, "Split Right", "向右分屏"),
+        tr(lang, "Split Down", "向下分屏"),
+        tr(lang, "Close Pane", "关闭窗格"),
+        tr(lang, "Clear Screen", "清屏"),
+        tr(lang, "Settings", "设置"),
+    };
+
+    uint8_t mask = 0;
+    const auto enable = [&mask](MenuItem item) {
+        mask |= static_cast<uint8_t>(1u << static_cast<int>(item));
+    };
+    const Tab* tab = activeTabModel();
+    if (hasSelection()) enable(MenuItem::Copy);
+    enable(MenuItem::Paste);
+    enable(MenuItem::NewTab);
+    if (tab != nullptr) {
+        if (splitPreview(tab->layout, tab->focused, SplitAxis::Columns,
+                         kPaneMinCols, kPaneMinRows)
+                .ok) {
+            enable(MenuItem::SplitRight);
+        }
+        if (splitPreview(tab->layout, tab->focused, SplitAxis::Rows,
+                         kPaneMinCols, kPaneMinRows)
+                .ok) {
+            enable(MenuItem::SplitDown);
+        }
+        if (tab->focusedSession() != nullptr) {
+            enable(MenuItem::ClosePane);
+            enable(MenuItem::ClearScreen);
+        }
+    }
+    enable(MenuItem::Settings);
+    state.enabledMask = mask;
+    return state;
+}
+
 // Panel inputs for the router. Labels can change while the menu is open (a
 // language reload): recomputing here keeps rendering and hit-testing in step.
 MenuMetrics App::Impl::menuMetrics() const {
     const int cw = std::max(1, renderer_.cellWidth());
     const int ch = std::max(1, renderer_.cellHeight());
-    const UiLanguage lang = uiLanguage_;
-    const int widest = std::max(
-        {tabTextWidth(tr(lang, "Copy", "复制"), cw),
-         tabTextWidth(tr(lang, "Paste", "粘贴"), cw),
-         tabTextWidth(tr(lang, "Settings", "设置"), cw)});
+    const MenuState state = menuState();
+    int widest = 0;
+    for (const std::string& label : state.labels) {
+        widest = std::max(widest, tabTextWidth(label, cw));
+    }
     int ww = cfg_.window.widthPx;
     int wh = cfg_.window.heightPx;
     if (window_ && !SDL_GetWindowSize(window_, &ww, &wh)) {
         ww = cfg_.window.widthPx;
         wh = cfg_.window.heightPx;
     }
-    return MenuMetrics{cw, ch, widest, ww, wh};
+    MenuMetrics metrics;
+    metrics.cellWidth = cw;
+    metrics.cellHeight = ch;
+    metrics.widestLabelPx = widest;
+    metrics.viewportWidth = ww;
+    metrics.viewportHeight = wh;
+    metrics.enabledMask = state.enabledMask;
+    return metrics;
 }
 
 MarkerRailOverlay App::Impl::buildMarkerRail() const {
@@ -3657,6 +3741,14 @@ void App::Impl::runActions(const InputActions& actions) {
                 if (index >= 0) activateTab(static_cast<size_t>(index));
                 break;
             }
+            case InputActionType::ActivateTabIndex:
+                // activateTab() ignores an index past the tab list; the router
+                // already swallowed the chord. Negative indices cannot be
+                // produced, but guard the cast anyway.
+                if (action.index >= 0) {
+                    activateTab(static_cast<size_t>(action.index));
+                }
+                break;
             case InputActionType::CloseTab:
                 if (action.tabId != 0) {
                     const int index = tabIndexById(action.tabId);
@@ -3770,6 +3862,25 @@ void App::Impl::runActions(const InputActions& actions) {
             case InputActionType::MenuPaste:
                 pasteClipboard();
                 break;
+            case InputActionType::MenuNewTab:
+                addTab();
+                break;
+            case InputActionType::MenuSplitRight:
+                splitFocusedPane(SplitAxis::Columns);
+                break;
+            case InputActionType::MenuSplitDown:
+                splitFocusedPane(SplitAxis::Rows);
+                break;
+            case InputActionType::MenuClosePane:
+                // Same path as the close binding: the focused pane, and the
+                // tab itself when it is the last one.
+                if (Tab* tab = activeTabModel()) {
+                    closePane(active_, tab->focused);
+                }
+                break;
+            case InputActionType::MenuClearScreen:
+                clearScreen();
+                break;
             case InputActionType::MenuSettings:
                 openSettings();
                 break;
@@ -3818,20 +3929,9 @@ void App::Impl::runActions(const InputActions& actions) {
             case InputActionType::Paste:
                 pasteClipboard();
                 break;
-            case InputActionType::ClearScreen: {
-                TerminalSession* target = activeSession();
-                if (!target) break;
-                // Drop the local scrollback first: the shell's Ctrl+L redraw
-                // then paints the live screen, and the next frame shows it.
-                target->engine().clearScrollback();
-                clearSelection();
-                // The rail's hovered mark may have been anchored in the
-                // history that just went away.
-                input_.clearRailHover();
-                target->engine().keyEvent(SDLK_L, SDL_KMOD_CTRL, true);
-                dirty_ = true;
+            case InputActionType::ClearScreen:
+                clearScreen();
                 break;
-            }
             case InputActionType::NextTab:
                 if (tabs_.size() > 1) {
                     activateTab((active_ + 1) % tabs_.size());
@@ -4883,7 +4983,9 @@ void App::Impl::renderFrame() {
         const MenuOverlay* menu = nullptr;
         if (input_.menuOpen()) {
             // Fit the panel to the current labels/font before drawing; the
-            // router owns the rectangle and the hovered row.
+            // router owns the rectangle and the hovered row. Labels and
+            // enablement come from the same state menuMetrics() used, so the
+            // painted rows match what the router will accept.
             input_.layoutContextMenu(menuMetrics());
             const MenuGeometry geometry = input_.menuGeometry();
             menuOverlay.x = geometry.x;
@@ -4892,11 +4994,12 @@ void App::Impl::renderFrame() {
             menuOverlay.h = geometry.h;
             menuOverlay.itemHeight = geometry.itemHeight;
             menuOverlay.hovered = input_.menuHover();
-            menuOverlay.copyEnabled = hasSelection();
-            const UiLanguage lang = uiLanguage_;
-            menuOverlay.copyLabel = tr(lang, "Copy", "复制");
-            menuOverlay.pasteLabel = tr(lang, "Paste", "粘贴");
-            menuOverlay.settingsLabel = tr(lang, "Settings", "设置");
+            const MenuState state = menuState();
+            menuOverlay.labels = state.labels;
+            for (size_t i = 0; i < menuOverlay.enabled.size(); ++i) {
+                menuOverlay.enabled[i] = menuItemEnabled(
+                    state.enabledMask, static_cast<int>(i));
+            }
             menu = &menuOverlay;
         }
 

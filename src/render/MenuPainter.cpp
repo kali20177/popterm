@@ -1,17 +1,10 @@
 // Context-menu layers, transcribed from the monolithic renderer.
 #include "render/MenuPainter.h"
 
-#include <string>
-
 #include "render/PaintMath.h"
 #include "render/TextPainter.h"
 
 namespace pt {
-namespace {
-
-constexpr int kMenuItemCount = 3;
-
-}  // namespace
 
 MenuPainter::MenuPainter(TextPainter& text, const Theme& theme)
     : text_(text), theme_(theme) {}
@@ -37,15 +30,13 @@ void MenuPainter::paint(QuadBatch& batch, const MenuOverlay& menu) const {
 
     const float itemLeft = x0 + 12.0f;
     const float itemRight = x1 - 12.0f;
-    const std::string labels[kMenuItemCount] = {
-        menu.copyLabel, menu.pasteLabel, menu.settingsLabel};
 
     // A clamped (very small) window may cut the panel short; never paint a row
     // outside it.
-    const int rows =
-        visibleMenuRows(menu.h, menu.itemHeight, kMenuPadding, kMenuItemCount);
+    const int rows = visibleMenuRows(menu.h, menu.itemHeight, kMenuPadding,
+                                     kMenuItemCount);
     for (int i = 0; i < rows; ++i) {
-        const bool enabled = i == 0 ? menu.copyEnabled : true;
+        const bool enabled = menu.enabled[static_cast<size_t>(i)];
         const float iy = y0 + static_cast<float>(kMenuPadding) +
                          static_cast<float>(i * menu.itemHeight);
         if (i == menu.hovered && enabled) {
@@ -59,8 +50,8 @@ void MenuPainter::paint(QuadBatch& batch, const MenuOverlay& menu) const {
             iy + (static_cast<float>(menu.itemHeight) -
                   static_cast<float>(cellH)) *
                      0.5f;
-        text_.drawText(batch, labels[i], itemLeft, textTop + ascent, itemRight,
-                       enabled ? fg : disabled);
+        text_.drawText(batch, menu.labels[static_cast<size_t>(i)], itemLeft,
+                       textTop + ascent, itemRight, enabled ? fg : disabled);
     }
 }
 

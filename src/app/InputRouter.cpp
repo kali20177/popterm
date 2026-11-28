@@ -79,6 +79,40 @@ GridRegion pointerGridRegion(float y, const PointerScene& scene) {
     return GridRegion::Inside;
 }
 
+// The fixed tab-number chord. Only the digit row counts, and no modifier
+// beyond the platform's two may be held: Cmd+Shift+1 / Ctrl+Alt+1 are not
+// tab switches.
+int tabIndexForKey(uint32_t key, uint16_t mods) {
+    constexpr uint16_t kModifierMask =
+        SDL_KMOD_CTRL | SDL_KMOD_SHIFT | SDL_KMOD_ALT | SDL_KMOD_GUI;
+    if ((mods & kModifierMask) != tabIndexModifierMask()) return -1;
+    if (key < SDLK_1 || key > SDLK_9) return -1;
+    return static_cast<int>(key - SDLK_1);
+}
+
+// Menu rows are fixed, so one row index maps to exactly one action.
+InputActionType menuActionType(int item) {
+    switch (static_cast<MenuItem>(item)) {
+        case MenuItem::Copy:
+            return InputActionType::MenuCopy;
+        case MenuItem::Paste:
+            return InputActionType::MenuPaste;
+        case MenuItem::NewTab:
+            return InputActionType::MenuNewTab;
+        case MenuItem::SplitRight:
+            return InputActionType::MenuSplitRight;
+        case MenuItem::SplitDown:
+            return InputActionType::MenuSplitDown;
+        case MenuItem::ClosePane:
+            return InputActionType::MenuClosePane;
+        case MenuItem::ClearScreen:
+            return InputActionType::MenuClearScreen;
+        case MenuItem::Settings:
+            return InputActionType::MenuSettings;
+    }
+    return InputActionType::None;
+}
+
 }  // namespace
 
 uint16_t openLinkModifierMask() {
@@ -91,6 +125,14 @@ uint16_t openLinkModifierMask() {
 
 bool openLinkModifier(uint16_t mods) {
     return (mods & openLinkModifierMask()) != 0;
+}
+
+uint16_t tabIndexModifierMask() {
+#if defined(__APPLE__)
+    return SDL_KMOD_GUI;  // Cmd+1 .. Cmd+9
+#else
+    return SDL_KMOD_CTRL | SDL_KMOD_SHIFT;  // Ctrl+Shift+1 .. Ctrl+Shift+9
+#endif
 }
 
 bool InputRouter::clearTabBarHover() {
@@ -413,7 +455,11 @@ InputActions InputRouter::pointerMove(const PointerMove& in,
     if (!scene.hasTabs) return actions;
     if (menuOpen_) {
         layoutContextMenu(scene.menu);
-        const int item = menuItemAt(in.x, in.y);
+        const int row = menuItemAt(in.x, in.y);
+        // A disabled row is visible but not a hover target: the painter only
+        // highlights a live row.
+        const int item =
+            menuItemEnabled(scene.menu.enabledMask, row) ? row : -1;
         if (item != menuHover_) {
             menuHover_ = item;
             push(actions, InputActionType::MenuHoverChanged).item = item;
@@ -527,15 +573,18 @@ InputActions InputRouter::pointerDown(const PointerButtonInput& in,
         // click, otherwise a menu item drawn near the top would activate a tab.
         if (menuOpen_) {
             const int item = menuItemAt(in.x, in.y);
-            closeContextMenu();
-            push(actions, InputActionType::CloseContextMenu);
-            if (item == 0) {
-                push(actions, InputActionType::MenuCopy);
-            } else if (item == 1) {
-                push(actions, InputActionType::MenuPaste);
-            } else if (item == 2) {
-                push(actions, InputActionType::MenuSettings);
+            if (item < 0) {
+                // Outside the panel: the click dismisses it, like before.
+                closeContextMenu();
+                push(actions, InputActionType::CloseContextMenu);
+            } else if (menuItemEnabled(scene.menu.enabledMask, item)) {
+                closeContextMenu();
+                push(actions, InputActionType::CloseContextMenu);
+                const InputActionType type = menuActionType(item);
+                if (type != InputActionType::None) push(actions, type);
             }
+            // A disabled row does nothing and leaves the panel open so the
+            // user can pick another one.
             menuClickConsumed_ = true;
             push(actions, InputActionType::Consume);
             push(actions, InputActionType::MarkDirty);
@@ -825,8 +874,8 @@ InputActions InputRouter::wheel(const WheelInput& in,
 }
 
 InputActions InputRouter::keyDown(const KeyInput& in,
-                                  const InputBindings& bindings, bool hasTabs,
-                                  bool searchOpen) {
+                                  const InputBindings& bindings,
+                                  std::size_t tabCount, bool searchOpen) {
     InputActions actions;
     // The search field owns the keyboard while it is open: it must never leak
     // a key to the shell. Text itself arrives through SDL_EVENT_TEXT_INPUT,
@@ -974,7 +1023,7 @@ InputActions InputRouter::keyDown(const KeyInput& in,
     if (tryBinding(bindings.fontZoomReset, InputActionType::FontZoomReset)) {
         return actions;
     }
-    if (!hasTabs) return actions;
+    if (tabCount == 0) return actions;
     if (tryBinding(bindings.search, InputActionType::OpenSearch)) {
         return actions;
     }
@@ -999,6 +1048,21 @@ InputActions InputRouter::keyDown(const KeyInput& in,
         return actions;
     }
     if (tryBinding(bindings.clearScreen, InputActionType::ClearScreen)) {
+        return actions;
+    }
+
+    // Fixed tab-number chords. They come after every configurable binding so
+    // a user chord on the same keys wins, and after the search/menu owners.
+    // The chord is always swallowed; an index past the last tab does nothing.
+    const int tabIndex = tabIndexForKey(in.key, in.mods);
+    if (tabIndex >= 0) {
+        InputAction& consume = push(actions, InputActionType::Consume);
+        consume.key = in.key;
+        consume.mods = in.mods;
+        if (bindingAllowed(in.repeat) &&
+            static_cast<std::size_t>(tabIndex) < tabCount) {
+            push(actions, InputActionType::ActivateTabIndex).index = tabIndex;
+        }
         return actions;
     }
 
@@ -1028,7 +1092,7 @@ void InputRouter::layoutContextMenu(const MenuMetrics& metrics) {
     const int ch = std::max(1, metrics.cellHeight);
     menuItemH_ = contextMenuItemHeight(ch);
     menuW_ = contextMenuWidth(cw, metrics.widestLabelPx);
-    menuH_ = menuItemH_ * 3 + 2 * kMenuPadding;
+    menuH_ = menuItemH_ * kMenuItemCount + 2 * kMenuPadding;
 
     const int ww = metrics.viewportWidth;
     const int wh = metrics.viewportHeight;
@@ -1055,7 +1119,8 @@ void InputRouter::openContextMenuAt(float x, float y,
     menuY_ = static_cast<int>(y);
     menuOpen_ = true;
     layoutContextMenu(metrics);
-    menuHover_ = menuItemAt(x, y);
+    const int row = menuItemAt(x, y);
+    menuHover_ = menuItemEnabled(metrics.enabledMask, row) ? row : -1;
     // The panel owns the pointer now; a bar or rail hover underneath must
     // not stay painted.
     scrollbarHovered_ = false;
@@ -1080,7 +1145,7 @@ int InputRouter::menuItemAt(float x, float y) const {
     const int local = static_cast<int>(y) - (menuY_ + kMenuPadding);
     if (local < 0) return -1;
     const int index = local / std::max(1, menuItemH_);
-    if (index < 0 || index >= 3) return -1;
+    if (index < 0 || index >= kMenuItemCount) return -1;
     // Rows cut off by a height-clamped panel are not drawn, so they must not
     // be clickable either.
     if ((index + 1) * menuItemH_ + kMenuPadding > menuH_) return -1;

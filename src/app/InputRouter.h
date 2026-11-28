@@ -8,6 +8,7 @@
 // re-deriving them per branch.
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -87,6 +88,10 @@ struct MenuMetrics {
     int widestLabelPx = 0;
     int viewportWidth = 0;
     int viewportHeight = 0;
+    // Bit i set = row i (MenuItem order) accepts a click. The app derives it
+    // from the selection, tab and pane state; the router leaves clear rows
+    // out of the hover and never fires their action.
+    uint8_t enabledMask = 0xFF;
 };
 
 struct MenuGeometry {
@@ -181,6 +186,7 @@ enum class InputActionType {
     BeginWindowMove,     // the tab-bar drag crossed the threshold; App moves
     ScrollTabs,          // delta (pixels, positive scrolls the row right)
     ActivateTab,         // tabId
+    ActivateTabIndex,    // index: 0-based position in the tab strip
     CloseTab,            // tabId (0 = active tab)
     NewTab,
     OpenSettings,
@@ -196,6 +202,11 @@ enum class InputActionType {
     CloseContextMenu,
     MenuCopy,
     MenuPaste,
+    MenuNewTab,
+    MenuSplitRight,   // split the focused pane along the columns axis
+    MenuSplitDown,    // split the focused pane along the rows axis
+    MenuClosePane,
+    MenuClearScreen,
     MenuSettings,
     MenuHoverChanged,    // item
     OpenUrl,             // url: Cmd/Ctrl+click on a hovered link
@@ -243,6 +254,7 @@ struct InputAction {
     InputActionType type = InputActionType::None;
     int tabId = 0;
     int item = -1;
+    int index = 0;  // ActivateTabIndex: 0-based position in the tab strip
     int x = 0;  // logical points for the menu, cells for selection/mouse
     int y = 0;
     // Raw window-point pointer position and grid region for a selection drag.
@@ -272,6 +284,10 @@ using InputActions = std::vector<InputAction>;
 uint16_t openLinkModifierMask();
 bool openLinkModifier(uint16_t mods);
 
+// The fixed tab-number chord: Cmd+1..9 on macOS, Ctrl+Shift+1..9 elsewhere.
+// Not configurable; a user binding on the same keys is matched first.
+uint16_t tabIndexModifierMask();
+
 class InputRouter {
 public:
     InputActions pointerMove(const PointerMove& in, const PointerScene& scene);
@@ -280,13 +296,14 @@ public:
     InputActions pointerUp(const PointerButtonInput& in,
                            const PointerScene& scene);
     InputActions wheel(const WheelInput& in, const PointerScene& scene);
-    // hasTabs mirrors App's "no live session" state: settings/new-tab/close
-    // chords still work there, terminal bindings and key forwarding do not.
+    // tabCount mirrors App's tab list: settings/new-tab/close and the
+    // window/chrome chords still work at zero, terminal bindings, key
+    // forwarding and tab-number switching do not.
     // searchOpen makes the search field own the keyboard: Enter/Shift+Enter,
     // Backspace and Escape become search actions and every other key is
     // swallowed instead of reaching the shell.
     InputActions keyDown(const KeyInput& in, const InputBindings& bindings,
-                         bool hasTabs, bool searchOpen = false);
+                         std::size_t tabCount, bool searchOpen = false);
 
     // Layout/render queries. App calls layoutContextMenu() before drawing so
     // a language or font change cannot leave the panel's hit area stale.
