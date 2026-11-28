@@ -29,6 +29,7 @@
 #include "core/Types.h"
 #include "core/WindowHitTest.h"
 #include "platform/IPlatform.h"
+#include "platform/ProcessCwd.h"
 #include "platform/macos/MacTray.h"
 
 // Carbon's hotkey API and -[NSApplication activateIgnoringOtherApps:] are
@@ -561,6 +562,10 @@ public:
     }
 
     void beep() override { NSBeep(); }
+
+    std::string processCwd(int pid) override {
+        return processWorkingDirectory(pid);
+    }
 
     ITray* tray() override { return tray_.get(); }
 

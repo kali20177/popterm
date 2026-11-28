@@ -24,6 +24,14 @@ namespace pt {
 // terminal layer never sees a platform check.
 VTermEngine::OptionKeyMode resolveOptionKeyMode(bool macOS, bool optionAsMeta);
 
+// Directory a new tab/pane starts in. `processCwd` (the focused shell's own
+// directory, read from the process table) wins over `osc7` (the shell's last
+// OSC 7 report); a candidate that is not an existing directory is skipped, so
+// a stale report or a deleted directory never reaches the PTY. Both empty
+// means "do not inherit": the PTY falls back to $HOME.
+std::string resolveInheritedDirectory(const std::string& processCwd,
+                                      const std::string& osc7);
+
 struct TerminalSessionOptions {
     PtyOptions pty;
     int cols = 80;

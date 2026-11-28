@@ -24,6 +24,7 @@
 
 #include "platform/IPlatform.h"
 #include "platform/PlatformStartup.h"
+#include "platform/ProcessCwd.h"
 #include "platform/linux/LinuxTray.h"
 
 #include <SDL3/SDL.h>
@@ -464,6 +465,10 @@ public:
         XFlush(display);
         XCloseDisplay(display);
 #endif
+    }
+
+    std::string processCwd(int pid) override {
+        return processWorkingDirectory(pid);
     }
 
     ITray* tray() override { return tray_.get(); }

@@ -1,11 +1,17 @@
 # popterm_platform is the platform seam: IPlatform.h plus the pure Wayland
-# startup decision. popterm_platform_os is the real backend (AppKit/Carbon or
-# X11/dbus) and is only linked by the application target.
+# startup decision and the process-directory query (a plain POSIX/libproc call
+# that pulls in no GUI toolkit, so the test binary can exercise it).
+# popterm_platform_os is the real backend (AppKit/Carbon or X11/dbus) and is
+# only linked by the application target.
 #
 # Keeping the seam separate lets test_platform exercise capability defaults and
 # startup decisions without pulling a GUI toolkit into the test binary.
 
-add_library(popterm_platform STATIC PlatformStartup.cpp DisplayBounds.cpp)
+add_library(popterm_platform STATIC
+    PlatformStartup.cpp
+    DisplayBounds.cpp
+    ProcessCwd.cpp
+)
 add_library(popterm::platform ALIAS popterm_platform)
 
 target_link_libraries(popterm_platform

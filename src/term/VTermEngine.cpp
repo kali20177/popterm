@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cctype>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -178,6 +179,11 @@ struct Core {
     std::string title;
     int bells = 0;
 
+    // Last working directory reported through OSC 7, percent-decoded. Only
+    // init()/shutdown() clear it: switching to the alternate screen and back
+    // must not forget where the shell is.
+    std::string workingDirectory;
+
     // OSC 133 shell-integration marks, ascending by absolute row. Anchored
     // at record time as historyLines() + cursor row and kept correct by the
     // eviction/remap paths below; see core/CommandMark.h.
@@ -189,6 +195,12 @@ struct Core {
     // past the cap is discarded at the final fragment instead of matched.
     std::string osc133;
     bool osc133Overflow = false;
+
+    // Pending OSC 7 payload. Same fragment mechanics as OSC 133; the raw
+    // payload cap is roomier because a fully percent-encoded path is up to
+    // three times its decoded length.
+    std::string osc7;
+    bool osc7Overflow = false;
 
     // OSC 8 hyperlinks, newest last. Bounds and the URI policy live in
     // core/Hyperlink.h. The open link is not in the vector until it closes;
@@ -1205,6 +1217,87 @@ void recordMark(Core& c, MarkEvent event, int exitCode) {
     ++c.generation;
 }
 
+// OSC 7 working-directory reporting ------------------------------------------
+//
+// Shell hooks emit `ESC ] 7 ; file://HOST/PATH ST` after every prompt. Only the
+// path is used: the host names the machine the shell runs on and is ignored (a
+// remote shell reports its own hostname, while the terminal that will start the
+// next tab lives on this one). The path is percent-decoded, so spaces and
+// non-ASCII bytes survive a shell hook that encodes them.
+//
+// A payload is rejected as a whole -- leaving the previous directory in place
+// -- when it is not a file URL, carries no absolute path, percent-decodes to
+// something malformed, or names a path over the size cap. The cap matches the
+// shell-integration convention of 4096 bytes for the decoded path.
+constexpr int kOscWorkingDirectory = 7;
+constexpr size_t kMaxOsc7PathBytes = 4096;
+// Three encoded bytes per path byte, plus the scheme and authority prefix.
+constexpr size_t kMaxOsc7PayloadBytes = 3 * kMaxOsc7PathBytes + 64;
+constexpr std::string_view kOsc7Scheme = "file:";
+
+int hexValue(char ch) {
+    if (ch >= '0' && ch <= '9') return ch - '0';
+    if (ch >= 'a' && ch <= 'f') return ch - 'a' + 10;
+    if (ch >= 'A' && ch <= 'F') return ch - 'A' + 10;
+    return -1;
+}
+
+// Scheme comparison is ASCII case-insensitive, per RFC 3986.
+bool hasFileScheme(std::string_view payload) {
+    if (payload.size() < kOsc7Scheme.size()) return false;
+    for (size_t i = 0; i < kOsc7Scheme.size(); ++i) {
+        if (std::tolower(static_cast<unsigned char>(payload[i])) !=
+            kOsc7Scheme[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Percent-decoding. Returns nullopt on a stray '%' or a non-hex pair: a path
+// the shell did not encode correctly is more likely garbage than a real name.
+std::optional<std::string> percentDecode(std::string_view text) {
+    std::string out;
+    out.reserve(text.size());
+    for (size_t i = 0; i < text.size(); ++i) {
+        if (text[i] != '%') {
+            out.push_back(text[i]);
+            continue;
+        }
+        if (i + 2 >= text.size()) return std::nullopt;
+        const int high = hexValue(text[i + 1]);
+        const int low = hexValue(text[i + 2]);
+        if (high < 0 || low < 0) return std::nullopt;
+        out.push_back(static_cast<char>((high << 4) | low));
+        i += 2;
+    }
+    return out;
+}
+
+// Classifies one complete OSC 7 payload. "file://HOST/PATH": the authority is
+// skipped, the path must start with '/'. Control bytes never reach a directory
+// name, so they mean the payload is not a real report.
+std::optional<std::string> parseOsc7Payload(std::string_view payload) {
+    if (!hasFileScheme(payload)) return std::nullopt;
+    std::string_view rest = payload.substr(kOsc7Scheme.size());
+    // The two slashes introduce the authority; `file:/path` and `file:path`
+    // are outside the shell-integration form and are not guessed at.
+    if (!rest.starts_with("//")) return std::nullopt;
+    rest.remove_prefix(2);
+    const size_t slash = rest.find('/');
+    if (slash == std::string_view::npos) return std::nullopt;
+
+    std::optional<std::string> decoded = percentDecode(rest.substr(slash));
+    if (!decoded) return std::nullopt;
+    if (decoded->empty() || decoded->front() != '/') return std::nullopt;
+    if (decoded->size() > kMaxOsc7PathBytes) return std::nullopt;
+    for (const char ch : *decoded) {
+        const unsigned char byte = static_cast<unsigned char>(ch);
+        if (byte < 0x20 || byte == 0x7f) return std::nullopt;
+    }
+    return decoded;
+}
+
 // OSC 8 hyperlink recording ------------------------------------------------
 //
 // libvterm would hand OSC 8 to the unrecognised-OSC fallback, but a link needs
@@ -1604,6 +1697,31 @@ void feedSequences(Core& c, std::string_view bytes) {
 
 int onOscFallback(int command, VTermStringFragment frag, void* user) {
     auto& c = *static_cast<Core*>(user);
+    if (command == kOscWorkingDirectory) {
+        if (frag.initial) {
+            c.osc7.clear();
+            c.osc7Overflow = false;
+        }
+        if (frag.str && frag.len > 0 && !c.osc7Overflow) {
+            if (frag.len <= kMaxOsc7PayloadBytes &&
+                c.osc7.size() + frag.len <= kMaxOsc7PayloadBytes) {
+                c.osc7.append(frag.str, frag.len);
+            } else {
+                c.osc7Overflow = true;
+            }
+        }
+        if (!frag.final) return 1;
+
+        // A rejected payload leaves the previous directory untouched.
+        if (!c.osc7Overflow) {
+            if (std::optional<std::string> path = parseOsc7Payload(c.osc7)) {
+                c.workingDirectory = std::move(*path);
+            }
+        }
+        c.osc7.clear();
+        c.osc7Overflow = false;
+        return 1;
+    }
     if (command != kOscShellIntegration) return 0;
     if (frag.initial) {
         c.osc133.clear();
@@ -2180,6 +2298,9 @@ void VTermEngine::shutdown() {
     c.marks.clear();
     c.osc133.clear();
     c.osc133Overflow = false;
+    c.workingDirectory.clear();
+    c.osc7.clear();
+    c.osc7Overflow = false;
     clearAllHyperlinks(c);
     c.osc8Pending.clear();
     c.osc8Discarding = false;
@@ -2677,6 +2798,10 @@ void VTermEngine::sendControlByte(uint8_t byte) {
 const TermModes& VTermEngine::modes() const { return impl_->modes; }
 
 const std::string& VTermEngine::title() const { return impl_->title; }
+
+const std::string& VTermEngine::workingDirectory() const {
+    return impl_->workingDirectory;
+}
 
 int VTermEngine::takeBellCount() {
     const int count = impl_->bells;

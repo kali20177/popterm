@@ -1,8 +1,12 @@
 // IPlatform/ITray seam: capability queries, no-op defaults and the tray hook.
 // Also covers the pure Wayland/XWayland startup decision, which is compiled on
-// every platform (no Linux session or SDL window required).
+// every platform (no Linux session or SDL window required), and the
+// process-working-directory query.
+#include <unistd.h>
+
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -14,6 +18,7 @@
 
 #include "platform/IPlatform.h"
 #include "platform/PlatformStartup.h"
+#include "platform/ProcessCwd.h"
 
 using namespace pt;
 
@@ -134,6 +139,30 @@ void testDefaultMethodsAreSafeNoOps() {
     CHECK(platform.hotkey() == nullptr);
     CHECK(platform.tray() == nullptr);
     CHECK(platform.activeScreenUsableBounds() == Rect{});
+    // The default backend cannot read another process's directory.
+    CHECK(platform.processCwd(::getpid()).empty());
+}
+
+// The real query reads the process's own view: this process's pid must report
+// exactly what getcwd() says. Failures are empty strings, never errors.
+void testProcessWorkingDirectory() {
+    char buffer[4096]{};
+    CHECK(::getcwd(buffer, sizeof(buffer)) != nullptr);
+    const std::string expected(buffer);
+
+    const std::string actual = processWorkingDirectory(::getpid());
+    if (actual != expected) {
+        std::fprintf(stderr,
+                     "processWorkingDirectory: expected \"%s\", got \"%s\"\n",
+                     expected.c_str(), actual.c_str());
+        ++gFailures;
+    }
+
+    // A pid that cannot exist, and the invalid values: empty, no throw and no
+    // log line.
+    CHECK(processWorkingDirectory(std::numeric_limits<int>::max()).empty());
+    CHECK(processWorkingDirectory(0).empty());
+    CHECK(processWorkingDirectory(-1).empty());
 }
 
 void testTrayDefaultsAreNoOps() {
@@ -378,6 +407,7 @@ int main() {
     testCapabilitiesDefaultFalse();
     testCapabilitiesCanBeSet();
     testDefaultMethodsAreSafeNoOps();
+    testProcessWorkingDirectory();
     testTrayDefaultsAreNoOps();
     testTrayActionsDispatch();
     testTrayBackendReceivesCalls();

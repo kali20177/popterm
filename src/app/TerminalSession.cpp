@@ -2,9 +2,11 @@
 
 #include <algorithm>
 #include <chrono>
+#include <filesystem>
 #include <memory>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <utility>
 
 #include "core/Log.h"
@@ -17,6 +19,20 @@ VTermEngine::OptionKeyMode resolveOptionKeyMode(bool macOS, bool optionAsMeta) {
     if (!macOS) return VTermEngine::OptionKeyMode::Native;
     return optionAsMeta ? VTermEngine::OptionKeyMode::MacMeta
                         : VTermEngine::OptionKeyMode::MacCompose;
+}
+
+std::string resolveInheritedDirectory(const std::string& processCwd,
+                                      const std::string& osc7) {
+    // filesystem with an error_code: a directory that vanished between the
+    // report and the spawn is a normal race, never an exception.
+    const auto usable = [](const std::string& path) {
+        if (path.empty()) return false;
+        std::error_code ec;
+        return std::filesystem::is_directory(path, ec);
+    };
+    if (usable(processCwd)) return processCwd;
+    if (usable(osc7)) return osc7;
+    return {};
 }
 
 TerminalSession::TerminalSession(int id, int number)

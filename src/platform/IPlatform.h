@@ -132,6 +132,11 @@ public:
     // Audible bell (terminal BEL when [term] bell = "audible").
     virtual void beep() {}
 
+    // Current working directory of `pid`, or an empty string when it cannot
+    // be read. A new tab/pane starts in the focused shell's directory; the
+    // process may already be gone, which is a normal race, not an error.
+    virtual std::string processCwd(int /*pid*/) { return {}; }
+
     // Tray seam for M3, or nullptr until a backend implements one.
     virtual ITray* tray() { return nullptr; }
 };

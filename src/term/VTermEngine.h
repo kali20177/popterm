@@ -121,6 +121,12 @@ public:
     // Window title set through OSC 0/2; empty until the application sets one.
     const std::string& title() const;
 
+    // Absolute path reported by the shell through OSC 7 ("file://HOST/PATH"),
+    // percent-decoded; empty until a valid report arrives. The alternate
+    // screen does not clear it (a full-screen program must not forget where
+    // the shell lives) and init()/shutdown() do.
+    const std::string& workingDirectory() const;
+
     // Number of BELs received since the last call (visual bell / notification).
     int takeBellCount();
 

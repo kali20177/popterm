@@ -7,9 +7,11 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <memory>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <thread>
 #include <utility>
 
@@ -190,6 +192,88 @@ void testCreateWithMissingShellFails() {
     io.stop();
 }
 
+// The inheritance order: the shell's own process directory, then its last
+// OSC 7 report, then nothing. A candidate that is not an existing directory is
+// skipped instead of being passed to the PTY.
+void testInheritedDirectoryPriority() {
+    CHECK(resolveInheritedDirectory("/tmp", "/") == "/tmp");
+    CHECK(resolveInheritedDirectory("", "/tmp") == "/tmp");
+    // A vanished directory falls through to the next source.
+    CHECK(resolveInheritedDirectory("/nonexistent/popterm-cwd", "/tmp") ==
+          "/tmp");
+    // A regular file is not a directory.
+    CHECK(resolveInheritedDirectory("/dev/null", "/tmp") == "/tmp");
+    CHECK(resolveInheritedDirectory("/tmp", "/dev/null") == "/tmp");
+    CHECK(resolveInheritedDirectory("/nonexistent/popterm-cwd", "/dev/null")
+              .empty());
+    CHECK(resolveInheritedDirectory("", "").empty());
+}
+
+// The inherited directory reaches the child: start `pwd -P` in a directory
+// and compare the physical path it reports. An empty directory must leave the
+// PTY on its $HOME fallback.
+void testSessionStartsWithInheritedCwd() {
+    IoThread io;
+    CHECK(io.start());
+
+    // Runs `pwd -P` in `cwd` and returns what it printed, empty on failure.
+    const auto printedCwd = [&io](int id, const std::string& cwd) {
+        TerminalSessionOptions options = shellOptions("pwd -P");
+        options.pty.cwd = cwd;
+        auto created = TerminalSession::create(id, 1, options, io);
+        if (!created) return std::string{};
+        std::unique_ptr<TerminalSession> session = std::move(*created);
+        PumpState state;
+        const bool exited = pumpUntilExit(io, *session, &state, 5000);
+        session->close();
+        if (!exited) return std::string{};
+        // The PTY turns the trailing newline into CRLF.
+        while (!state.output.empty() &&
+               (state.output.back() == '\n' || state.output.back() == '\r')) {
+            state.output.pop_back();
+        }
+        return state.output;
+    };
+
+    std::error_code ec;
+    const std::filesystem::path directory =
+        std::filesystem::temp_directory_path(ec);
+    CHECK(!ec);
+    if (ec) {
+        io.stop();
+        return;
+    }
+    const std::filesystem::path expected =
+        std::filesystem::canonical(directory, ec);
+    CHECK(!ec);
+    const std::string actual = printedCwd(9, directory.string());
+    if (actual != expected.string()) {
+        std::fprintf(stderr, "session cwd: expected \"%s\", got \"%s\"\n",
+                     expected.string().c_str(), actual.c_str());
+        ++gFailures;
+    }
+
+    // Nothing inherited: the PTY starts the shell in $HOME.
+    if (const char* home = std::getenv("HOME"); home && home[0] != '\0') {
+        std::error_code homeEc;
+        const std::filesystem::path homePath =
+            std::filesystem::canonical(home, homeEc);
+        if (!homeEc) {
+            const std::string homeActual = printedCwd(10, {});
+            if (homeActual != homePath.string()) {
+                std::fprintf(stderr,
+                             "session cwd fallback: expected \"%s\", got "
+                             "\"%s\"\n",
+                             homePath.string().c_str(), homeActual.c_str());
+                ++gFailures;
+            }
+        }
+    }
+
+    CHECK(waitForNoChildren(1000));
+    io.stop();
+}
+
 void testTitleAndNumberAccessors() {
     IoThread io;
     CHECK(io.start());
@@ -232,6 +316,8 @@ int main(int argc, char** argv) {
     ChildReaper::instance().start();
 
     testOptionKeyModeResolution();
+    testInheritedDirectoryPriority();
+    testSessionStartsWithInheritedCwd();
     testCreateFeedExitAndIdempotentClose();
     testCreateWithMissingShellFails();
     testTitleAndNumberAccessors();

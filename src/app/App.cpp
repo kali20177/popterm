@@ -481,7 +481,11 @@ struct App::Impl {
     TerminalSession* sessionForChannel(const IoThread::ChannelPtr& channel);
     int tabIndexForChannel(const IoThread::ChannelPtr& channel) const;
     int paneIdForChannel(const IoThread::ChannelPtr& channel) const;
-    std::unique_ptr<TerminalSession> newSession(int cols, int rows);
+    // Directory a new tab/pane should inherit from the focused shell, or empty
+    // to let the PTY fall back to $HOME. See resolveInheritedDirectory().
+    std::string inheritedDirectory();
+    std::unique_ptr<TerminalSession> newSession(int cols, int rows,
+                                                std::string cwd);
     std::unique_ptr<Tab> makeTab(std::unique_ptr<TerminalSession> session);
     void addTab();
     void closeTab(size_t index);
@@ -729,7 +733,7 @@ int App::Impl::run(std::string_view initialCommand) {
             logInfo("bench: spawn at {:.1f} ms",
                     static_cast<double>(steadyNs() - runStartNs_) / 1e6);
         }
-        std::unique_ptr<TerminalSession> first = newSession(100, 30);
+        std::unique_ptr<TerminalSession> first = newSession(100, 30, {});
         if (!first) return 1;
         tabs_.push_back(makeTab(std::move(first)));
         active_ = 0;
@@ -1302,9 +1306,26 @@ int App::Impl::paneIdForChannel(const IoThread::ChannelPtr& channel) const {
     return 0;
 }
 
+// The focused shell's directory: first what the process table reports for its
+// pid (the shell's own chdir calls), then the last OSC 7 report for shells
+// whose process directory is unreadable. The resolver checks that the winner
+// is an existing directory, so a deleted directory falls through to the next
+// level and then to $HOME.
+std::string App::Impl::inheritedDirectory() {
+    TerminalSession* session = activeSession();
+    if (!session) return {};
+    const std::string process =
+        platform_ ? platform_->processCwd(session->pty().pid()) : std::string{};
+    return resolveInheritedDirectory(process,
+                                     session->engine().workingDirectory());
+}
+
 // Spawns a shell and its engine. The first tab does this before SDL_Init so
-// the shell can warm up while SDL and the window are created.
-std::unique_ptr<TerminalSession> App::Impl::newSession(int cols, int rows) {
+// the shell can warm up while SDL and the window are created. `cwd` is the
+// directory inherited from the focused pane (empty: the PTY falls back to
+// $HOME); the prewarmed first shell has nothing to inherit from.
+std::unique_ptr<TerminalSession> App::Impl::newSession(int cols, int rows,
+                                                       std::string cwd) {
     // Ids and labels are consumed even when creation fails, so a failed spawn
     // never makes a later pane reuse a number the user already saw.
     const int id = nextPaneId_++;
@@ -1312,6 +1333,7 @@ std::unique_ptr<TerminalSession> App::Impl::newSession(int cols, int rows) {
 
     TerminalSessionOptions options;
     options.pty.shell = cfg_.shell;
+    options.pty.cwd = std::move(cwd);
     options.pty.cols = cols;
     options.pty.rows = rows;
     options.cols = cols;
@@ -1358,8 +1380,11 @@ std::unique_ptr<Tab> App::Impl::makeTab(
 // New tab from a bar click or a shortcut: create a single-pane tab, attach it
 // and switch to it.
 void App::Impl::addTab() {
+    // The current tab's focused pane is still active here: the new shell
+    // starts where the user is working now.
     std::unique_ptr<TerminalSession> session =
-        newSession(std::max(2, grid_.cols), std::max(2, grid_.rows));
+        newSession(std::max(2, grid_.cols), std::max(2, grid_.rows),
+                   inheritedDirectory());
     if (!session) return;
 
     TerminalSession* previous = activeSession();
@@ -1516,7 +1541,7 @@ void App::Impl::splitFocusedPane(SplitAxis axis) {
     }
 
     std::unique_ptr<TerminalSession> session =
-        newSession(preview.cols, preview.rows);
+        newSession(preview.cols, preview.rows, inheritedDirectory());
     if (!session) return;
     const int newPaneId = session->id();
     if (!tab->tree.splitLeaf(tab->focused, axis, newPaneId)) {
@@ -1613,10 +1638,11 @@ void App::Impl::activateTab(size_t index) {
 }
 
 // The popup may outlive its last shell: create a fresh tab on the next summon.
+// There is no pane left to inherit a directory from.
 bool App::Impl::ensureTab() {
     if (!tabs_.empty()) return true;
     std::unique_ptr<TerminalSession> session =
-        newSession(std::max(2, grid_.cols), std::max(2, grid_.rows));
+        newSession(std::max(2, grid_.cols), std::max(2, grid_.rows), {});
     if (!session) return false;
     tabs_.push_back(makeTab(std::move(session)));
     active_ = 0;

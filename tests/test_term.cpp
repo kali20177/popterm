@@ -2738,6 +2738,187 @@ struct ClipboardRecorder {
     std::string readText;
 };
 
+// OSC 7 working directory ----------------------------------------------------
+
+// One complete OSC 7 report, ST-terminated.
+std::string osc7(std::string_view payload) {
+    return "\x1b]7;" + std::string(payload) + "\x1b\\";
+}
+
+void testOsc7FileUrl() {
+    Engine t;
+    CHECK(t.init(20, 4));
+    CHECK(t.engine.workingDirectory().empty());
+
+    t.feed(osc7("file://localhost/Users/kali/projects"));
+    CHECK_EQ_STR(t.engine.workingDirectory(), "/Users/kali/projects");
+
+    // The host names the machine the shell runs on, not the tab's: it is
+    // ignored, so a remote shell's report still names a local path.
+    t.feed(osc7("file://build-host/srv/app"));
+    CHECK_EQ_STR(t.engine.workingDirectory(), "/srv/app");
+
+    // An empty authority is the same form.
+    t.feed(osc7("file:///tmp"));
+    CHECK_EQ_STR(t.engine.workingDirectory(), "/tmp");
+
+    // BEL terminates an OSC string as well as ST.
+    t.feed("\x1b]7;file://host/var/log\x07");
+    CHECK_EQ_STR(t.engine.workingDirectory(), "/var/log");
+
+    // The scheme is ASCII case-insensitive (RFC 3986).
+    t.feed(osc7("FILE://host/opt"));
+    CHECK_EQ_STR(t.engine.workingDirectory(), "/opt");
+
+    // The root directory is a valid report.
+    t.feed(osc7("file://host/"));
+    CHECK_EQ_STR(t.engine.workingDirectory(), "/");
+}
+
+void testOsc7Fragmented() {
+    Engine t;
+    CHECK(t.init(20, 4));
+
+    // Split inside the OSC introducer, inside the payload and inside ST.
+    t.feed("\x1b");
+    t.feed("]7;file://local");
+    t.feed("host/a/b c");
+    t.feed("\x1b");
+    t.feed("\\");
+    CHECK_EQ_STR(t.engine.workingDirectory(), "/a/b c");
+
+    // Split immediately after "7;" (empty initial payload) and again with the
+    // tail and the BEL terminator arriving in one later fragment.
+    t.feed("\x1b]7;");
+    t.feed("file://h/second\x07");
+    CHECK_EQ_STR(t.engine.workingDirectory(), "/second");
+
+    t.feed("\x1b]7;file://h/thi");
+    t.feed("rd\x07");
+    CHECK_EQ_STR(t.engine.workingDirectory(), "/third");
+}
+
+void testOsc7PercentDecoding() {
+    Engine t;
+    CHECK(t.init(20, 4));
+
+    t.feed(osc7("file://host/Users/a%20b"));
+    CHECK_EQ_STR(t.engine.workingDirectory(), "/Users/a b");
+
+    // %2F decodes to a separator, %25 to a literal percent.
+    t.feed(osc7("file://host/a%2Fb%25c"));
+    CHECK_EQ_STR(t.engine.workingDirectory(), "/a/b%c");
+
+    // UTF-8 bytes pass through the decode unchanged.
+    t.feed(osc7("file://host/%E4%B8%AD%E6%96%87"));
+    CHECK_EQ_STR(t.engine.workingDirectory(), "/\xE4\xB8\xAD\xE6\x96\x87");
+}
+
+void testOsc7RejectsMalformed() {
+    Engine t;
+    CHECK(t.init(20, 4));
+    t.feed(osc7("file://host/keep"));
+    CHECK_EQ_STR(t.engine.workingDirectory(), "/keep");
+
+    // Only the file scheme is accepted.
+    t.feed(osc7("http://host/elsewhere"));
+    CHECK_EQ_STR(t.engine.workingDirectory(), "/keep");
+    t.feed(osc7("mailto:someone@example.com"));
+    CHECK_EQ_STR(t.engine.workingDirectory(), "/keep");
+
+    // No absolute path after the authority; the single-slash and bare forms
+    // are outside the shell-integration shape and are not guessed at.
+    t.feed(osc7("file://host"));
+    CHECK_EQ_STR(t.engine.workingDirectory(), "/keep");
+    t.feed(osc7("file://hostrelative"));
+    CHECK_EQ_STR(t.engine.workingDirectory(), "/keep");
+    t.feed(osc7("file:/tmp"));
+    CHECK_EQ_STR(t.engine.workingDirectory(), "/keep");
+    t.feed(osc7("file:tmp"));
+    CHECK_EQ_STR(t.engine.workingDirectory(), "/keep");
+
+    // Empty and truncated payloads.
+    t.feed(osc7(""));
+    CHECK_EQ_STR(t.engine.workingDirectory(), "/keep");
+    t.feed(osc7("file:"));
+    CHECK_EQ_STR(t.engine.workingDirectory(), "/keep");
+
+    // Broken percent encodings: a stray '%', a truncated pair, a non-hex pair.
+    t.feed(osc7("file://host/bad%"));
+    CHECK_EQ_STR(t.engine.workingDirectory(), "/keep");
+    t.feed(osc7("file://host/bad%4"));
+    CHECK_EQ_STR(t.engine.workingDirectory(), "/keep");
+    t.feed(osc7("file://host/bad%zz"));
+    CHECK_EQ_STR(t.engine.workingDirectory(), "/keep");
+
+    // Control bytes in the decoded path. The raw ones never reach the payload
+    // (libvterm splits a string at NUL/DEL and treats other C0 as terminal
+    // controls), so the encoded forms are what a hook can actually send.
+    t.feed(osc7("file://host/bad%0Apath"));
+    CHECK_EQ_STR(t.engine.workingDirectory(), "/keep");
+    t.feed(osc7("file://host/bad%00path"));
+    CHECK_EQ_STR(t.engine.workingDirectory(), "/keep");
+    t.feed(osc7("file://host/bad%7Fpath"));
+    CHECK_EQ_STR(t.engine.workingDirectory(), "/keep");
+    t.feed(osc7("file://host/bad%1Bpath"));
+    CHECK_EQ_STR(t.engine.workingDirectory(), "/keep");
+
+    // A valid report still lands after the rejected ones.
+    t.feed(osc7("file://host/after"));
+    CHECK_EQ_STR(t.engine.workingDirectory(), "/after");
+}
+
+void testOsc7LengthLimits() {
+    Engine t;
+    CHECK(t.init(20, 4));
+    t.feed(osc7("file://host/keep"));
+    CHECK_EQ_STR(t.engine.workingDirectory(), "/keep");
+
+    // 4096 decoded bytes fit: "/" plus 4095 'a'.
+    const std::string fits = "/" + std::string(4095, 'a');
+    t.feed(osc7("file://host" + fits));
+    CHECK(t.engine.workingDirectory() == fits);
+
+    // 4097 decoded bytes are rejected and the stored path survives.
+    const std::string tooLong = "/" + std::string(4096, 'a');
+    t.feed(osc7("file://host" + tooLong));
+    CHECK(t.engine.workingDirectory() == fits);
+
+    // A payload that outgrows even the encoded-path accumulation cap is
+    // discarded without touching the stored path.
+    t.feed("\x1b]7;file://host/" + std::string(20000, 'a'));
+    t.feed("\x07");
+    CHECK(t.engine.workingDirectory() == fits);
+
+    // ... and the next valid report is parsed normally.
+    t.feed(osc7("file://host/recovered"));
+    CHECK_EQ_STR(t.engine.workingDirectory(), "/recovered");
+}
+
+void testOsc7AltScreenAndReinit() {
+    Engine t;
+    CHECK(t.init(20, 4));
+    t.feed(osc7("file://host/before"));
+    CHECK_EQ_STR(t.engine.workingDirectory(), "/before");
+
+    // The alternate screen keeps the state: a full-screen program must not
+    // erase where the shell lives, and its own report still counts.
+    t.feed("\x1b[?1049h");
+    CHECK_EQ_STR(t.engine.workingDirectory(), "/before");
+    t.feed(osc7("file://host/inside"));
+    CHECK_EQ_STR(t.engine.workingDirectory(), "/inside");
+    t.feed("\x1b[?1049l");
+    CHECK_EQ_STR(t.engine.workingDirectory(), "/inside");
+
+    // init() and shutdown() clear it: a rebuilt engine has no history.
+    CHECK(t.init(20, 4));
+    CHECK(t.engine.workingDirectory().empty());
+    t.feed(osc7("file://host/again"));
+    CHECK_EQ_STR(t.engine.workingDirectory(), "/again");
+    t.engine.shutdown();
+    CHECK(t.engine.workingDirectory().empty());
+}
+
 void attachClipboard(Engine& t, ClipboardRecorder* rec) {
     t.engine.setClipboardHooks(
         [rec](VTermEngine::ClipboardTarget target, std::string_view text) {
@@ -3467,6 +3648,12 @@ int main() {
     testCommandOutputTextStopsAtNextPrompt();
     testCommandOutputTextDoubleEmitter();
     testCommandOutputTextDegenerate();
+    testOsc7FileUrl();
+    testOsc7Fragmented();
+    testOsc7PercentDecoding();
+    testOsc7RejectsMalformed();
+    testOsc7LengthLimits();
+    testOsc7AltScreenAndReinit();
     testOsc52WritesDecodedText();
     testOsc52FragmentedWrite();
     testOsc52Targets();
