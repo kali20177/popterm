@@ -74,12 +74,17 @@ IPC 的 reload 命令会让常驻实例重新读取文件；没有文件监听�
 | `[term] cursor_style` | `block` / `underline` / `bar` | 默认光标；应用发的 DECSCUSR 优先 |
 | `[term] cursor_blink` | `true` / `false` | 光标闪烁 |
 | `[term] bell` | `visual` / `audible` / `off` | BEL 怎么处理 |
+| `[term] osc52` | `off` / `write` / `read-write` | 程序通过 OSC 52 访问剪贴板的策略（默认 `write`）：`off` 拒绝写入，`write` 只允许写，`read-write` 还允许读 |
+| `[term] copy_on_select` | `true` / `false` | 鼠标松开即把选区写入剪贴板（默认 `false`）；Linux 同时写主选区 |
+| `[term] notifications` | `true` / `false` | 窗口未聚焦时显示 OSC 9 / OSC 777 桌面通知（默认 `true`）；平台没有通知能力时退回闪窗 |
 | `[input] mac_option_as_meta` | `true` / `false` | 仅 macOS：`true` 时 Option 是 Meta 键，`Option+字母` 发 ESC 前缀；默认 `false`，保留键盘布局合成的字符（见下文「macOS 的 Option 键」） |
 | `[misc] padding` | 0..10000 | 终端网格四周的内边距，单位 pt（默认 8） |
 | `[keys] hotkey` | 组合键 | 全局显隐热键（默认 `super+grave`） |
 | `[keys] clear_screen` | 组合键或 `""` | 清空本地回滚历史和选区，再向 shell 发送 `Ctrl+L` 重画屏幕（macOS 默认 `super+k`，Linux 默认 `ctrl+shift+k`；空即关闭） |
 | `[keys] scroll_up`、`scroll_down`、`page_up`、`page_down`、`scroll_top`、`scroll_bottom`、`copy`、`paste`、`search`、`settings`、`new_tab`、`close_tab`、`next_tab`、`prev_tab` | 组合键或 `""` | 终端快捷键（空即关闭） |
 | `[keys] split_vertical`、`split_horizontal`、`focus_pane_left`、`focus_pane_right`、`focus_pane_up`、`focus_pane_down`、`resize_pane_left`、`resize_pane_right`、`resize_pane_up`、`resize_pane_down` | 组合键或 `""` | 窗格分屏、焦点和大小（分屏和调整大小默认跟 Windows Terminal；焦点在 macOS 默认 `super+alt+方向键`，Linux 默认 `alt+方向键`；`split_vertical` = 新窗格在右，`split_horizontal` = 新窗格在下；空即关闭） |
+| `[keys] toggle_pane_zoom` | 组合键或 `""` | 放大 / 恢复聚焦窗格（默认 `alt+shift+z`）；单窗格 tab 不放大 |
+| `[keys] font_zoom_in`、`font_zoom_out`、`font_zoom_reset` | 组合键或 `""` | 本次进程内放大 / 缩小 / 重置字号（macOS 默认 `super+equal`、`super+minus`、`super+0`；Linux 默认 `ctrl+shift+equal`、`ctrl+shift+minus`、`ctrl+shift+0`；空即关闭） |
 | `[keys] toggle_zoom`、`minimize_window`、`hide_window`、`quit_app` | 组合键或 `""` | 窗口管理：最大化/还原、最小化、隐藏、退出（macOS 默认 `super+ctrl+m`、`super+m`、`super+h`、`super+q`；Linux 默认 `alt+f10`、`alt+f9`、空、`ctrl+shift+q`；最小化和隐藏都收起弹窗，全局热键再次召出） |
 | `[tabs] show` | `true` / `false` | 显示 tab 条（右端就是设置齿轮） |
 | `[tabs] height` | 0..200 | 条带高度，单位 pt；0 表示按字体行高 |
@@ -91,6 +96,15 @@ IPC 的 reload 命令会让常驻实例重新读取文件；没有文件监听�
 | `[theme] background`、`foreground`、`cursor`、`selection` | `#rrggbb` / `#rrggbbaa` | 基础颜色；覆盖预设，alpha 被忽略 |
 | `[theme] palette` | 16 个颜色 | ANSI 色板覆盖；第 16 个之后的条目会被忽略 |
 | `[colors.*]` | Alacritty 块 | `[colors.primary]`、`[colors.normal]`、`[colors.bright]`、`[colors.cursor]`、`[colors.selection]` |
+
+字号缩放只改本次进程内生效的字号，不写回配置文件。步长 1 像素，范围 6–72；
+到边界后按键无效。配置里的 `[font] size` 本来就在范围外时，第一次缩放先夹到
+最近的边界；重置清除覆盖，回到 `[font] size`。缩放保持窗口矩形不变，只改格子
+数和 PTY 尺寸；新字号让窗口装不下窗格最小尺寸（20 列 × 3 行）时拒绝这次缩放。
+重新加载配置时，只有 `[font] size` 变了才清掉缩放；在设置面板里提交字号也按
+配置变更处理。按序号切 tab 是固定绑定（macOS `Cmd+1`..`Cmd+9`，Linux
+`Ctrl+Shift+1`..`Ctrl+Shift+9`），不新增配置键，超出范围时按键被吞掉。本批
+只新增配置键，没有改名或改语义，所以 `config_version` 仍是 1。
 
 分屏和调整大小的默认绑定跟 Windows Terminal 一致：`alt+shift+equal`
 （Alt+Shift+=，即 WT 的 Alt+Shift++）、`alt+shift+minus`、`alt+shift+方向键`。
@@ -125,9 +139,10 @@ SDL3 的按键事件上报未按 Shift 的键码，所以配置里写 `equal` �
 ## 传统控制字节与 macOS 的 Cmd 编辑键
 
 Ctrl 组合在传统终端里发送的是**控制字节**，也就是 0x00–0x1F 和 0x7F 这些
-单字节编码。popterm 在终端引擎里按这套规则编码，而不是让 libvterm 发送
-`CSI u`（`ESC [ 码 ; 修饰 u` 形式的现代键盘协议），因为默认的 zsh/bash
-readline 不认识 `CSI u`。映射只在 Ctrl 置位、Alt 和 Cmd 都不置位时生效。
+单字节编码。没有程序请求键盘协议时，popterm 在终端引擎里按这套规则编码，而
+不是让 libvterm 发送 `CSI u`（`ESC [ 码 ; 修饰 u` 形式的现代键盘协议），因为
+默认的 zsh/bash readline 不认识 `CSI u`。映射只在 Ctrl 置位、Alt 和 Cmd 都不
+置位时生效。
 Shift 允许：字母、数字和多数符号仍按未按 Shift 的键码匹配，只有 Slash 和
 Minus 用 Shift 决定发哪个字节。
 
@@ -153,8 +168,10 @@ Minus 用 Shift 决定发哪个字节。
 原有编码。
 
 `Ctrl+Backspace` 只发一个退格字节，不会按词删除。按词删除用 `Alt+⌫` 或
-shell 的 `Ctrl+W`。`Ctrl+I`/`Ctrl+J`/`Ctrl+M` 也因此和 Tab、LF、回车不可
-区分；要区分它们需要 modifyOtherKeys 或 kitty 键盘协议，目前都没有实现。
+shell 的 `Ctrl+W`。没有程序请求键盘协议时，`Ctrl+I`/`Ctrl+J`/`Ctrl+M` 也
+因此和 Tab、LF、回车不可区分。程序请求 kitty flag 1 或 modifyOtherKeys 第 2
+级后，这些组合改用协议编码；两套协议各支持到什么程度见
+[usage.md](usage.md#键盘协议)。
 
 macOS 上（`[input] mac_option_as_meta` 取 `false` 或 `true` 都一样）还会把
 Cmd 编辑键翻译成行编辑控制字节，和系统文本框的行为一致：

@@ -94,6 +94,9 @@ resize_pane_left = "alt+shift+left"
 resize_pane_right = "alt+shift+right"
 resize_pane_up = "alt+shift+up"
 resize_pane_down = "alt+shift+down"
+# Fill the tab with the focused pane; press again to restore the split layout.
+# Per tab and not saved.
+toggle_pane_zoom = "alt+shift+z"
 # Window management. Zoom fills the display's usable area; minimize and hide
 # both put the popup away (the global hotkey brings it back). Linux defaults
 # in comments; hide has no Linux default.
@@ -101,6 +104,11 @@ toggle_zoom = "super+ctrl+m"       # Linux: alt+f10
 minimize_window = "super+m"        # Linux: alt+f9
 hide_window = "super+h"            # Linux: unbound
 quit_app = "super+q"               # Linux: ctrl+shift+q
+# Font zoom is session-only: one pixel per press, 6-72 px, never written back.
+# Reset returns to the configured [font] size.
+font_zoom_in = "super+equal"       # Linux: ctrl+shift+equal
+font_zoom_out = "super+minus"      # Linux: ctrl+shift+minus
+font_zoom_reset = "super+0"        # Linux: ctrl+shift+0
 
 [tabs]
 # Thin strip above the grid with one entry per shell and a gear icon (top
@@ -120,6 +128,15 @@ scrollback_bytes = 8388608
 cursor_style = "block"   # block | underline | bar
 cursor_blink = true
 bell = "visual"          # visual | audible | off
+# OSC 52 clipboard access: off | write | read-write. The default write lets
+# programs set the clipboard but not read it; read-write also serves queries.
+osc52 = "write"
+# Copy a mouse selection as soon as the button is released (default false).
+# The explicit copy binding and the selection highlight are unchanged.
+copy_on_select = false
+# Show OS notifications for OSC 9 / OSC 777 while the window is not focused
+# (default true). Without a notification backend the window flashes instead.
+notifications = true
 
 [input]
 # macOS only. By default Option stays a typing key: Option+letter composes a

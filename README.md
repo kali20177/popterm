@@ -22,15 +22,18 @@ Linux 需要 SDL3 3.4 以上和 C++23 编译器。要装的包和 preset 见
   `XGrabKey`。
 - 六种窗口落点和六种登场动画，可以自由组合。
 - 基于 libvterm 的终端：256 色与真彩色、宽字符、按字节限制的滚动历史与粘性
-  视口、搜索、URL 悬停、输入法预编辑、多 tab；一个 tab 内可以向右/向下分屏，
-  每个窗格有自己的 PTY，支持键盘焦点/调整大小和鼠标拖分隔线。
+  视口、跨软换行搜索、OSC 8 链接、URL 悬停、输入法预编辑、多 tab；一个 tab
+  内可以向右/向下分屏，每个窗格有自己的 PTY，支持键盘焦点/调整大小、鼠标拖
+  分隔线和放大单个窗格。
+- OSC 52 剪贴板、kitty 键盘协议子集（flag 1）与 modifyOtherKeys 第 2 级，
+  新 tab/分屏继承当前目录，OSC 9/777 桌面通知，以及九项右键菜单。
 - Kitty 与 sixel 图片（有明确的协议子集），以及 OSC 133 命令标记条。
 - 直接读取 Alacritty、Windows Terminal、iTerm2 的主题文件；设置面板里的改动
   即时生效。
 - 文字按显示器像素密度渲染，带 CJK 和 emoji 回退链。
 
-没做的部分也照实列出：跨行搜索、bidi 与跨字素簇整形、完整的 kitty 图形协议、
-窗格的 zoom/swap/跨 tab 移动、Wayland layer-shell 与 GlobalShortcuts portal、
+没做的部分也照实列出：bidi 与跨字素簇整形、完整的 kitty 图形协议、窗格
+swap/跨 tab 移动/布局持久化、Wayland layer-shell 与 GlobalShortcuts portal、
 签名发布产物、apt 仓库、Sparkle 自动更新。详见
 [docs/limitations.md](docs/limitations.md)。
 

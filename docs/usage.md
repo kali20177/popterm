@@ -67,7 +67,8 @@ macOS 上不需要辅助功能权限。默认绑定是 `super+grave`（macOS 上
 ## 终端按键
 
 下表的键盘动作都是默认值，可以在 `[keys]` 里改。鼠标动作（滚轮、滚动条、右键、
-tab 栏点击、点击窗格、拖动窗格分隔线）是固定的。
+中键粘贴、tab 栏点击与拖动、点击窗格、拖动窗格分隔线）是固定约定；`Shift+Insert`
+和按序号切 tab 也是固定绑定，不占 `[keys]` 配置键。
 
 | 输入 | 动作 |
 |---|---|
@@ -77,13 +78,22 @@ tab 栏点击、点击窗格、拖动窗格分隔线）是固定的。
 | `Shift+PageUp` / `Shift+PageDown` | 上下滚动一页（`page_up` / `page_down`） |
 | `Ctrl+Shift+Home` / `Ctrl+Shift+End` | 跳到最早的历史 / 回到实时画面（`scroll_top` / `scroll_bottom`） |
 | `Cmd+F` / `Ctrl+Shift+F` | 搜索历史和实时画面（`search`）；回车与 Shift+回车上下一个，Esc 或同一组合键关闭 |
-| 拖动、双击、三击 | 选择范围、单词、整行 |
-| `Cmd+click` / `Ctrl+click` | 打开指针下的 URL（http、https、ftp、file、裸 `www.`）；普通点击仍然是选择，按住 Shift 保留旧行为 |
+| 拖动、双击、三击 | 选择范围、单词、整条逻辑行（软换行的续行一起选中） |
+| `Shift+方向键`、`Shift+Home`、`Shift+End` | 扩展选区；只认纯 Shift，键盘选择不会自动滚动视口 |
+| `Cmd+click` / `Ctrl+click` | 打开指针下的 OSC 8 链接或可见文本 URL（http、https、ftp、file、裸 `www.`）；普通点击仍然是选择，按住 Shift 保留旧行为 |
 | `Cmd+C` / `Ctrl+Shift+C` | 复制选区（`copy`） |
 | `Cmd+V` / `Ctrl+Shift+V` | 粘贴（`paste`） |
-| 右键 | 上下文菜单（复制 / 粘贴 / 设置）；全屏应用占住鼠标时用 Shift+右键 |
+| `Shift+Insert` | 粘贴普通剪贴板（固定绑定；搜索框打开时由搜索框消费） |
+| 网格中键 | 粘贴（Linux 优先主选区；程序开启鼠标上报时交给程序，按住 Shift 强制本地粘贴） |
+| tab 主体中键 | 关闭该 tab（关闭叉、加号、齿轮和空白处不响应中键） |
+| `Cmd+拖动` / `Ctrl+拖动` tab 主体 | 重新排序 tab；普通拖动仍然是移动窗口 |
+| 右键 | 九项上下文菜单（复制、粘贴、新建标签页、向右/向下分屏、关闭窗格、清屏、放大/恢复窗格、设置）；全屏应用占住鼠标时用 Shift+右键 |
 | `Cmd+,` / `Ctrl+,` | 打开设置面板（`settings`） |
 | 点击 tab / `×` / `+` | 切换、关闭、新建 tab（条带在终端网格上方） |
+| `Cmd+1`..`Cmd+9`（macOS）/ `Ctrl+Shift+1`..`Ctrl+Shift+9`（Linux） | 按序号切换 tab；超出范围时按键被吞掉，不占 `[keys]` 配置键 |
+| `Alt+Shift+Z` | 放大 / 恢复聚焦窗格（`toggle_pane_zoom`） |
+| `Cmd+=` / `Cmd+-` / `Cmd+0`（macOS） | 本次进程内放大 / 缩小 / 重置字号（`font_zoom_in` / `font_zoom_out` / `font_zoom_reset`） |
+| `Ctrl+Shift+=` / `Ctrl+Shift+-` / `Ctrl+Shift+0`（Linux） | 同上，放大 / 缩小 / 重置字号 |
 | 双击 tab 栏（标签或空白处） | 铺满当前显示器的可用区域，再双击恢复；不是 macOS 全屏 |
 | `Cmd+Ctrl+M` / `Alt+F10` | 最大化 / 还原窗口（`toggle_zoom`），等同双击 tab 栏 |
 | `Cmd+M` / `Alt+F9` | 最小化窗口（`minimize_window`）：收起弹窗，全局热键再召出 |
@@ -114,9 +124,9 @@ tab 栏点击、点击窗格、拖动窗格分隔线）是固定的。
 | 拖动窗格之间的分隔线 | 调整两侧大小，两侧 PTY 实时 resize |
 
 这些 Ctrl 组合按未按 Shift 的键码匹配，用的是美式布局的对应关系；非美式布局
-的 Shift+数字可能落到别的字符上。`Ctrl+Shift+字母` 仍退化成 `Ctrl+字母`，
-因为 kitty 键盘协议和 modifyOtherKeys 都还没有实现。完整的字节表和 macOS 的
-Cmd 编辑键见
+的 Shift+数字可能落到别的字符上。表里的传统字节只在没有程序请求键盘协议时
+适用；程序开启 kitty flag 1 或 modifyOtherKeys 第 2 级后，带修饰的键改用协议
+编码，见下文的[键盘协议](#键盘协议)。完整的字节表和 macOS 的 Cmd 编辑键见
 [configuration.md](configuration.md#传统控制字节与-macos-的-cmd-编辑键)。
 
 按词移动、删词、历史这些行编辑快捷键由 shell 的行编辑器提供：bash 用
@@ -134,12 +144,113 @@ readline，zsh 用 ZLE。popterm 只负责把组合键编码成字节并原样�
 Option、Shift）不算，否则 Cmd+C 里先按下的 Cmd 会把要复制的选区清掉。在
 `[term]` 里设 `scrollback_bytes = 0` 则关闭历史。
 
+## 键盘协议
+
+popterm 只实现两套键盘协议的一小部分：kitty 的 flag 1（区分转义码）和 xterm
+modifyOtherKeys 的第 2 级。两套都由运行中的程序用转义序列自己打开；默认的
+zsh/bash 不请求，终端仍按传统控制字节发送。
+
+- kitty：`CSI > flags u` 压栈、`CSI < n u` 弹栈、`CSI = flags ; mode u` 设置、
+  `CSI ? u` 查询；主屏幕和备用屏幕各有一套栈，栈深 16。popterm 只认 flag 1，
+  查询只回 `CSI ? 1 u`（未开启回 `0`），请求 2、4、8、16 会被屏蔽。
+- kitty flag 1 生效时，`Esc` 发 `CSI 27 u`，Ctrl/Alt 加可打印键发
+  `CSI 键码 ; 修饰 u`，方向键发 `CSI 1 ; 修饰 A/B/C/D`。`Enter`、`Tab`、
+  `Backspace` 按协议例外保留传统字节，所以仅靠 flag 1 仍分不开
+  `Shift+Enter`；`Ctrl+Shift+Tab` 按 fixterms 发 `CSI 9 ; 6 u`。
+- modifyOtherKeys 第 2 级把带修饰的 `Enter`、`Tab`、`Backspace` 和 Ctrl/Alt
+  加可打印键编成 `CSI 27 ; 修饰 ; 键码 ~`，因此能区分 `Shift+Enter`
+  （`27;2;13~`）和 `Ctrl+Enter`（`27;5;13~`）。第 1 级和其他级别不支持。
+- 修饰值按 kitty 公式 `1 + Shift(1) + Alt(2) + Ctrl(4) + Super(8)`。
+- macOS 的 Option 合成字符和 Cmd 编辑键仍先于两套协议处理；协议不会把合成
+  字符变回 Meta，是否发 ESC 前缀仍由 `[input] mac_option_as_meta` 决定。
+- 程序没请求协议时，`Ctrl+I`/`Ctrl+J`/`Ctrl+M` 仍分别等价于 Tab/LF/回车；
+  没有被应用绑定消费的 `Ctrl+Shift+字母` 仍退化成 `Ctrl+字母`。
+
+应用层的快捷键先于终端编码。Linux 默认的 `Ctrl+Shift+C`/`Ctrl+Shift+V`
+（复制/粘贴）和 `Ctrl+Tab`/`Ctrl+Shift+Tab`（下/上一个 tab）会在输入路由里被
+消费，程序收不到这些组合；要让程序拿到，需要在 `[keys]` 里改绑定或写成空串。
+macOS 的 `Cmd+C`/`Cmd+V` 同理。清屏这类宿主动作不算用户按键，向 shell 发的
+`Ctrl+L` 永远走传统 `0x0C`。
+
+程序在主屏幕开启协议后异常退出且没有弹栈时，后续输入会保持协议编码，直到
+切到备用屏幕再回来或关闭 tab。RIS 不会清理协议状态；这一点见
+[limitations.md](limitations.md)。
+
+## 鼠标、选区与剪贴板
+
+选区用绝对行坐标记录：拖出网格上下边缘时每 50ms 自动滚一行，可以跨越多屏，
+复制拿到完整文本。拖动过程中视口滚动不会把选区带跑。备用屏幕没有回滚历史，
+拖出网格不自动滚动。
+
+- 双击选单词，仍限制在一行内；三击选整条逻辑行，软换行续行一起选中。
+- `Shift+方向键`、`Shift+Home`、`Shift+End` 扩展选区；第一次按下时锚点取终端
+  光标。只认纯 Shift，带 Cmd/Super、Alt 或 Ctrl 的组合不进入选择。键盘选择
+  不会自动滚动视口，选区超出可见范围时用滚动键查看。
+- `Ctrl+Shift+方向键` 不进入选择：上下默认是 `scroll_up`/`scroll_down`，左右
+  按终端编码发给 shell；`Ctrl+Shift+Home`/`Ctrl+Shift+End` 同样默认是滚动绑定。
+- 开启 `[term] copy_on_select` 后，鼠标松开且选区非空时自动写普通剪贴板；
+  Linux 同时写主选区。键盘复制不受影响。
+- 网格里中键点击粘贴：Linux 先读主选区，读不到再读普通剪贴板；macOS 读普通
+  剪贴板。程序开启鼠标上报时中键交给程序，只有按住 Shift 才强制本地粘贴。
+- `Shift+Insert` 在所有模式粘贴普通剪贴板。它排在所有 `[keys]` 绑定之后，
+  搜索框打开时仍由搜索框消费。
+- tab 条上中键点击标签主体关闭该 tab；关闭叉、加号、齿轮和空白处不响应中键。
+- 按住 `Cmd`（macOS）或 `Ctrl`（Linux）拖动标签主体超过 4px 进入排序；普通
+  拖动仍是移动窗口。拖到条外或原地松开不改变顺序，活动 tab 和焦点跟着原 tab。
+- 右键打开九项菜单：复制、粘贴、新建标签页、向右分屏、向下分屏、关闭窗格、
+  清屏、放大/恢复窗格、设置。没有选区时“复制”不可用，没有 tab 时关闭和分屏
+  不可用，当前窗格分不下时对应分屏不可用；禁用项点击无动作，菜单保持打开。
+
+## 搜索
+
+`Cmd+F`（macOS）或 `Ctrl+Shift+F`（Linux）打开搜索框，查询从空开始，不恢复
+上次的查询。输入后按 200ms 节流刷新匹配；回车下一个、Shift+回车上一个，Esc
+或同一组合键关闭，点击搜索框外也会关闭。
+
+匹配按逻辑行进行：下一行是软换行续行时，连续的行拼成一条逻辑行，硬换行断开；
+回滚历史和实时画面使用同一规则。因此一条被折成多行的长命令可以整段搜到。
+高亮按匹配跨过的每一行绘制，当前匹配颜色更重。上一条/下一条只在匹配起始行
+不在视口内时滚动，已经在视口里就只换高亮。ASCII 字母忽略大小写，其他码点
+精确比较；允许重叠；结果上限 10,000 条。查询里的空格只匹配实际空格，不会
+凭空匹配软换行接缝。
+
+## 剪贴板与链接
+
+程序可以用 OSC 52 读写系统剪贴板。`[term] osc52` 有三档：
+
+- `off`：拒绝写入，查询回空。
+- `write`（默认）：接受写入，查询回空。
+- `read-write`：接受写入，查询返回当前剪贴板文本。
+
+目标 `c` 是普通剪贴板；`p`/`q` 在主选区可用时走主选区（Linux），macOS 退化成
+普通剪贴板；多个目标同时出现时只写普通剪贴板。单次传输上限 1 MiB，超出丢弃
+并记一条调试日志，内容不写日志。所有查询都会回包，`off`/`write` 回空串，避免
+程序等到超时。
+
+默认允许写入是远程复制的主要用途；读取默认关闭，因为 `read-write` 会让任何
+输出这些序列的程序读走本机剪贴板。不受信任的会话建议设成 `off`。
+
+OSC 8 超链接（`ESC ] 8 ; 参数 ; URI ST`）在悬停时显示手形光标和下划线，
+`Cmd+click`（macOS）或 `Ctrl+click`（Linux）打开。空 URI 结束当前链接；参数
+里的 `id` 不暴露，链接身份只看 URI。只有 http、https、ftp、file 和裸 `www.`
+会交给系统打开，其他协议按普通文本处理。没有 OSC 8 时仍按可见文本识别 URL，
+两者共用同一套打开逻辑。链接锚在绝对行上，滚到回滚历史里仍然可点；整屏擦除
+和备用屏幕切换会清掉实时网格里的链接，历史里的链接保留到被淘汰，RIS 清空
+全部链接。
+
 ## 窗格
 
 一个 tab 默认只有一个 shell。聚焦某个窗格后按 `Alt+Shift+=` 向右分屏、按
 `Alt+Shift+-` 向下分屏：原 shell 继续运行，新窗格起一个新 shell，焦点移到新
 窗格。窗格可以继续嵌套，直到每个窗格至少 20 列 × 3 行；分不下时按键没有效果，
 只写一条日志。
+
+`Alt+Shift+Z` 或右键菜单的“放大窗格”让聚焦窗格占满整个内容区，隐藏其他窗格
+和分隔线；再按一次恢复原布局。只有被放大的窗格会收到新的 PTY 尺寸，隐藏窗格
+保持原尺寸和历史。放大状态下分屏会先退出放大再执行；切换 tab、关闭被放大的
+窗格或把焦点移到别的窗格时也会退出。单窗格 tab 不放大，按键只写一条日志。
+放大状态按 tab 记录，只在本次运行内有效；窗口布局本身也不跨重启保存，重启
+回到单窗格。
 
 焦点用 `Cmd+Option+方向键`（macOS）或 `Alt+方向键`（Linux），也可以点击窗格；
 `Alt+Shift+方向键` 或拖动分隔线调整大小。
@@ -158,11 +269,67 @@ SDL3 上报的是未按 Shift 的键码，所以 Windows Terminal 的 `Alt+Shift
 写成 `alt+shift+equal`；`Alt+Shift+-` 写成 `alt+shift+minus`。平台限制和已知
 缺口见 [limitations.md](limitations.md)。
 
+## 工作目录
+
+新 tab 和分屏从聚焦窗格的 shell 继承目录，顺序是：
+
+1. shell 进程的工作目录（Linux 读 `/proc/<pid>/cwd`，macOS 用 `proc_pidinfo`），
+   路径存在且是目录时使用；
+2. 该 shell 最近一次 OSC 7 报告的目录（`file://主机/路径`，百分号解码后；只
+   接受 `file` 协议，路径上限 4096 字节）；
+3. 都没有时留空，由 PTY 回退到 `$HOME`。
+
+进程目录通常已经反映 shell 的 `cd`，所以默认不依赖 shell 配置。要用 OSC 7
+兜底（例如进程目录读不到），在 rc 里加钩子：
+
+```zsh
+# ~/.zshrc
+popterm_report_cwd() {
+    printf '\033]7;file://%s%s\a' "${HOST:-localhost}" "${PWD//\%/%25}"
+}
+autoload -Uz add-zsh-hook
+add-zsh-hook precmd popterm_report_cwd
+```
+
+```bash
+# ~/.bashrc
+popterm_report_cwd() {
+    printf '\033]7;file://%s%s\a' "${HOSTNAME:-localhost}" "${PWD//%/%25}"
+}
+PROMPT_COMMAND="popterm_report_cwd${PROMPT_COMMAND:+;$PROMPT_COMMAND}"
+```
+
+bash 5.1 起 `PROMPT_COMMAND` 也可以是数组；用数组时把 `popterm_report_cwd`
+加进数组，而不是拼字符串。
+
+第一个 shell（预热启动的那个）没有可继承的窗格，仍然从 `$HOME` 开始。主机名
+部分只用于兼容 `file://` 形式，popterm 只用路径；远端 shell 报告的路径在本机
+不存在时会被跳过。
+
+## 桌面通知
+
+程序可以用 OSC 9（`ESC ] 9 ; 消息 ST`）或 OSC 777
+（`ESC ] 777 ; notify ; 标题 ; 正文 ST`）请求桌面通知。popterm 始终解析这些
+序列，但只在窗口未聚焦、`[term] notifications = true` 且平台有通知能力时发送；
+窗口聚焦时不发，避免重复打扰。
+
+macOS 走 `UNUserNotificationCenter`，需要 bundle 标识和用户授权。授权结果未知
+时，第一条通知只闪窗，同时触发授权查询或请求；授权通过前不会显示系统通知。
+拒绝后本次运行不再弹系统通知，只闪窗。Linux 走 D-Bus 的
+`org.freedesktop.Notifications`，只在编译了 dbus 后端时可用；没有通知守护进程
+时同样退回闪窗。平台没有能力、发送失败或没有授权时都不报错，只闪窗。
+
+通知有全局限流：500ms 内最多一条，多余的在应用层丢弃并记调试日志。每个窗格的
+待发队列最多 16 条，满了丢最旧；标题和正文各截断到 4096 字节。通知内容不写
+日志。有些程序用 OSC 9 的 `9;4;...` 报告进度（ConEmu 约定），popterm 会把它
+当成一条普通通知，见 [limitations.md](limitations.md)。
+
 ## 设置面板
 
 用 `Cmd/Ctrl+,`、上下文菜单的「设置」，或 `popterm --settings` 打开。它是窗口
 内的浮层，编辑的就是文件里那些选项：字体、主题、落点/尺寸/动画、透明度、
-滚动历史、光标、响铃、失焦行为、语言和快捷键。
+滚动历史、光标、响铃、OSC 52 剪贴板、选中即复制、桌面通知、失焦行为、语言和
+快捷键。
 
 面板没有「应用」这一步。每次改动都会先校验，立即生效，并原地写回配置文件，
 所以「关闭」或 Esc 只是关掉面板，从不回滚任何改动。面板有自己的标题栏：可以拖
