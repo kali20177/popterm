@@ -35,6 +35,11 @@ struct TerminalSessionOptions {
     // the platform and mac_option_as_meta; the engine stays platform-free.
     VTermEngine::OptionKeyMode optionKeyMode =
         VTermEngine::OptionKeyMode::Native;
+    // OSC 52 hooks and policy. The hooks are re-injected after engine init
+    // (shutdown clears them); the app owns the SDL clipboard access.
+    VTermEngine::ClipboardWriteFn clipboardWrite;
+    VTermEngine::ClipboardReadFn clipboardRead;
+    Osc52Mode osc52Mode = Osc52Mode::Write;
 };
 
 class TerminalSession final {

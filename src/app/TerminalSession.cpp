@@ -49,6 +49,11 @@ Result<std::unique_ptr<TerminalSession>> TerminalSession::create(
         static_cast<size_t>(std::max(0, options.scrollbackBytes)));
     session->engine_->setCursorDefaults(options.cursorShape,
                                         options.cursorBlink);
+    // init() starts with a shutdown that clears the hooks, so they must be
+    // attached after it rather than before.
+    session->engine_->setClipboardHooks(options.clipboardWrite,
+                                        options.clipboardRead);
+    session->engine_->setOsc52Mode(options.osc52Mode);
 
     if (!session->pty_.resize(options.cols, options.rows)) {
         session->close();

@@ -57,6 +57,12 @@ void bellSet(Config& cfg, int value) {
     cfg.bell = static_cast<BellMode>(value);
 }
 
+int osc52Get(const Config& cfg) { return std::to_underlying(cfg.osc52); }
+
+void osc52Set(Config& cfg, int value) {
+    cfg.osc52 = static_cast<Osc52Mode>(value);
+}
+
 int languageGet(const Config& cfg) {
     if (cfg.language == "zh") return 1;
     if (cfg.language == "en") return 2;
@@ -104,6 +110,12 @@ constexpr ConfigEnumValue kBellValues[] = {
     {"visual", 0, "visual", "视觉"},
     {"audible", 1, "audible", "声音"},
     {"off", 2, "off", "关闭"},
+};
+
+constexpr ConfigEnumValue kOsc52Values[] = {
+    {"off", 0, "off", "关闭"},
+    {"write", 1, "write", "写入"},
+    {"read-write", 2, "read-write", "读写"},
 };
 
 constexpr ConfigEnumValue kLanguageValues[] = {
@@ -686,6 +698,22 @@ constexpr ConfigKey kConfigKeys[] = {
      .widget = SettingsWidget::Combo,
      .labelEn = "Bell",
      .labelZh = "响铃"},
+    {.section = "term",
+     .key = "osc52",
+     .kind = ConfigValueKind::Enum,
+     .enumGet = osc52Get,
+     .enumSet = osc52Set,
+     .enumValues = kOsc52Values,
+     .enumCount = countOf(kOsc52Values),
+     .valueError = "expected off|write|read-write for {name}",
+     .tab = SettingsTab::Terminal,
+     .panelOrder = 6,
+     .widget = SettingsWidget::Combo,
+     .labelEn = "OSC 52 clipboard",
+     .labelZh = "OSC 52 剪贴板",
+     .tooltipEn = "Let programs write the clipboard; read-write also lets "
+                  "them read it.",
+     .tooltipZh = "允许程序写入剪贴板；read-write 还允许读取。"},
 
     // ----- [input] ---------------------------------------------------------
     // Keyboard input semantics. The row is macOS-only in the panel, but the
@@ -1378,7 +1406,7 @@ constexpr bool hasThemeColor(Color Theme::*member) {
     return false;
 }
 
-static_assert(std::size(kConfigKeys) == 89,
+static_assert(std::size(kConfigKeys) == 90,
               "update the config schema table-size check when adding a key");
 
 static_assert(hasRootMember(&Config::configVersion));

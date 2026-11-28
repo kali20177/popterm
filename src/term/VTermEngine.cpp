@@ -17,6 +17,8 @@
 #include <utility>
 #include <vector>
 
+#include "core/Log.h"
+
 namespace pt {
 namespace {
 
@@ -125,6 +127,21 @@ struct Core {
     // be set before init() and survives a session re-initialisation.
     VTermEngine::OptionKeyMode optionKeyMode =
         VTermEngine::OptionKeyMode::Native;
+
+    // OSC 52 clipboard policy and hooks. The policy survives shutdown() like
+    // the Option-key mode; the hooks do not, because they reference the
+    // application object that owns this engine.
+    Osc52Mode osc52Mode = Osc52Mode::Write;
+    VTermEngine::ClipboardWriteFn clipboardWrite;
+    VTermEngine::ClipboardReadFn clipboardRead;
+
+    // Decoded OSC 52 payload. libvterm has already removed the base64 and
+    // delivers the bytes in fragments; these fields join them across calls and
+    // cap the whole transfer at 1 MiB. `selectionBuffer` is the scratch buffer
+    // libvterm requires for decoding and for encoding query replies.
+    std::string osc52Payload;
+    bool osc52Overflow = false;
+    std::array<char, 4096> selectionBuffer{};
 
     // Grapheme cluster side cache for the live grid, keyed by absolute row
     // (historyLines() + gridY) and column. Only cells with extra codepoints are
@@ -905,6 +922,106 @@ const VTermStateFallbacks kUnrecognisedFallbacks = {
     .sos = nullptr,
 };
 
+// OSC 52: libvterm decodes the base64 before calling `set`, so the fragments
+// here are plain bytes. A single transfer is capped at 1 MiB; the content is
+// never logged, only the fact that a transfer was dropped.
+constexpr size_t kMaxOsc52Bytes = 1024u * 1024u;
+
+// `c` is the clipboard; a lone `p`/`q` is the primary selection. Any
+// combination of target bits only touches the clipboard, matching the spec's
+// "multiple targets serve the clipboard" rule. `s` and the cut buffers have no
+// SDL equivalent, so they take the clipboard too.
+VTermEngine::ClipboardTarget clipboardTargetFor(VTermSelectionMask mask) {
+    const unsigned bits = static_cast<unsigned>(mask);
+    if (bits == VTERM_SELECTION_PRIMARY || bits == VTERM_SELECTION_SECONDARY) {
+        return VTermEngine::ClipboardTarget::Primary;
+    }
+    return VTermEngine::ClipboardTarget::Clipboard;
+}
+
+// vterm_state_send_selection picks the reply letter from the c/p/q/s bits; a
+// mask with only `s` or a cut-buffer bit would index past that table, so those
+// queries are answered as clipboard queries.
+VTermSelectionMask selectionReplyMask(VTermSelectionMask mask) {
+    const unsigned known = mask & (VTERM_SELECTION_CLIPBOARD |
+                                   VTERM_SELECTION_PRIMARY |
+                                   VTERM_SELECTION_SECONDARY);
+    if (!known) return VTERM_SELECTION_CLIPBOARD;
+    return static_cast<VTermSelectionMask>(known);
+}
+
+int onSelectionSet(VTermSelectionMask mask, VTermStringFragment frag,
+                   void* user) {
+    auto& c = *static_cast<Core*>(user);
+    if (frag.initial) {
+        c.osc52Payload.clear();
+        c.osc52Overflow = false;
+    }
+    if (frag.str && frag.len > 0 && !c.osc52Overflow) {
+        if (frag.len > kMaxOsc52Bytes ||
+            c.osc52Payload.size() + frag.len > kMaxOsc52Bytes) {
+            c.osc52Overflow = true;
+            c.osc52Payload.clear();
+        } else {
+            c.osc52Payload.append(frag.str, frag.len);
+        }
+    }
+    if (!frag.final) return 1;
+
+    if (c.osc52Overflow) {
+        logDebug("osc52: clipboard write dropped, payload exceeds {} bytes",
+                 kMaxOsc52Bytes);
+        c.osc52Payload.clear();
+        c.osc52Overflow = false;
+        return 1;
+    }
+    std::string payload = std::move(c.osc52Payload);
+    c.osc52Payload.clear();
+
+    if (c.osc52Mode == Osc52Mode::Off) {
+        logDebug("osc52: clipboard write rejected, osc52 = off");
+        return 1;
+    }
+    if (!c.clipboardWrite) {
+        logDebug("osc52: clipboard write dropped, no hook ({} bytes)",
+                 payload.size());
+        return 1;
+    }
+    c.clipboardWrite(clipboardTargetFor(mask), payload);
+    return 1;
+}
+
+int onSelectionQuery(VTermSelectionMask mask, void* user) {
+    auto& c = *static_cast<Core*>(user);
+    std::string text;
+    if (c.osc52Mode == Osc52Mode::ReadWrite && c.clipboardRead) {
+        text = c.clipboardRead(clipboardTargetFor(mask));
+        if (text.size() > kMaxOsc52Bytes) {
+            logDebug("osc52: clipboard read dropped, payload exceeds {} bytes",
+                     kMaxOsc52Bytes);
+            text.clear();
+        }
+    }
+    // Off/Write, a missing hook and an oversized read all answer with an empty
+    // payload: the querying application must always get a reply.
+    if (!c.state) return 1;
+    const VTermStringFragment reply{
+        .str = text.empty() ? nullptr : text.data(),
+        .len = text.size(),
+        .initial = true,
+        .final = true,
+    };
+    vterm_state_send_selection(c.state, selectionReplyMask(mask), reply);
+    return 1;
+}
+
+// The state-level selection table: libvterm owns OSC 52 parsing and base64
+// decoding, this engine owns the policy, the hooks and the size cap.
+const VTermSelectionCallbacks kSelectionCallbacks = {
+    .set = &onSelectionSet,
+    .query = &onSelectionQuery,
+};
+
 VTermModifier toVTermMods(uint16_t sdlMod) {
     int mods = VTERM_MOD_NONE;
     if (sdlMod & SDL_KMOD_SHIFT) mods |= VTERM_MOD_SHIFT;
@@ -1130,6 +1247,12 @@ bool VTermEngine::init(int cols, int rows, OutputFn output,
     vterm_screen_set_callbacks(c.screen, &kScreenCallbacks, &c);
     vterm_screen_set_unrecognised_fallbacks(c.screen, &kUnrecognisedFallbacks,
                                             &c);
+    // OSC 52 needs a scratch buffer for base64 decoding and for encoding query
+    // replies. Core owns it so libvterm's pointer stays valid for the whole
+    // engine lifetime.
+    vterm_state_set_selection_callbacks(c.state, &kSelectionCallbacks, &c,
+                                        c.selectionBuffer.data(),
+                                        c.selectionBuffer.size());
     vterm_screen_enable_altscreen(c.screen, 1);
     vterm_screen_enable_reflow(c.screen, 1);
     vterm_screen_set_damage_merge(c.screen, VTERM_DAMAGE_ROW);
@@ -1173,6 +1296,12 @@ void VTermEngine::shutdown() {
     c.marks.clear();
     c.osc133.clear();
     c.osc133Overflow = false;
+    // The hooks reference the application; clearing them here guarantees a
+    // torn-down engine can never call back into it.
+    c.clipboardWrite = nullptr;
+    c.clipboardRead = nullptr;
+    c.osc52Payload.clear();
+    c.osc52Overflow = false;
     c.reflowInProgress = false;
     c.reflowEvictedLines = 0;
     c.graphics.reset();
@@ -1231,6 +1360,16 @@ void VTermEngine::setCursorDefaults(int shape, bool blink) {
 
 void VTermEngine::setOptionKeyMode(OptionKeyMode mode) {
     impl_->optionKeyMode = mode;
+}
+
+void VTermEngine::setClipboardHooks(ClipboardWriteFn write,
+                                    ClipboardReadFn read) {
+    impl_->clipboardWrite = std::move(write);
+    impl_->clipboardRead = std::move(read);
+}
+
+void VTermEngine::setOsc52Mode(Osc52Mode mode) {
+    impl_->osc52Mode = mode;
 }
 
 void VTermEngine::feed(std::string_view bytes) {

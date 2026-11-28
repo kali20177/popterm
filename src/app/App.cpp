@@ -65,6 +65,39 @@ constexpr bool kIsMacOS = false;
 constexpr uint64_t kResizeSnapDelayMs = 150;
 constexpr uint64_t kResizeSnapRetryMs = 50;
 
+// OSC 52 hooks: the terminal engine stays SDL-free, so these two functions are
+// the only place a program's clipboard request reaches the platform. SDL calls
+// must run on the main thread, which is where feed() runs.
+void writeSystemClipboard(VTermEngine::ClipboardTarget target,
+                          std::string_view text) {
+    const std::string value(text);
+    // macOS has no primary selection; the Linux primary falls back to the
+    // clipboard when SDL cannot serve it.
+    if (target == VTermEngine::ClipboardTarget::Primary && !kIsMacOS &&
+        SDL_SetPrimarySelectionText(value.c_str())) {
+        return;
+    }
+    if (!SDL_SetClipboardText(value.c_str())) {
+        logWarn("clipboard write failed: {}", SDL_GetError());
+    }
+}
+
+std::string readSystemClipboard(VTermEngine::ClipboardTarget target) {
+    char* text = nullptr;
+    if (target == VTermEngine::ClipboardTarget::Primary && !kIsMacOS) {
+        text = SDL_GetPrimarySelectionText();
+    }
+    // Also the fallback when the platform has no primary selection.
+    if (!text) text = SDL_GetClipboardText();
+    if (!text) {
+        logWarn("clipboard read failed: {}", SDL_GetError());
+        return {};
+    }
+    std::string value(text);
+    SDL_free(text);
+    return value;
+}
+
 struct Rgb {
     uint8_t r = 0;
     uint8_t g = 0;
@@ -1209,6 +1242,9 @@ std::unique_ptr<TerminalSession> App::Impl::newSession(int cols, int rows) {
     options.cursorBlink = cfg_.cursorBlink;
     options.optionKeyMode =
         resolveOptionKeyMode(kIsMacOS, cfg_.macOptionAsMeta);
+    options.clipboardWrite = &writeSystemClipboard;
+    options.clipboardRead = &readSystemClipboard;
+    options.osc52Mode = cfg_.osc52;
 
     logDebug("session {}: spawning shell '{}' at {}x{}", id,
              options.pty.shell.empty() ? "$SHELL" : options.pty.shell.c_str(),
@@ -3955,6 +3991,11 @@ void App::Impl::applyConfig(Config next) {
                 static_cast<size_t>(std::max(0, cfg_.scrollbackBytes)));
             session->engine().setCursorDefaults(cfg_.cursorShape,
                                                 cfg_.cursorBlink);
+            // A reload must not lose the OSC 52 wiring; the hook reset is
+            // cheap and keeps re-initialised engines consistent.
+            session->engine().setClipboardHooks(&writeSystemClipboard,
+                                                &readSystemClipboard);
+            session->engine().setOsc52Mode(cfg_.osc52);
         }
     }
 #if defined(__APPLE__)

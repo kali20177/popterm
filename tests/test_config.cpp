@@ -239,6 +239,39 @@ void testTabsConfig() {
     std::remove(path.c_str());
 }
 
+// [term] osc52 defaults to write and round-trips through diff/patch/load; an
+// unknown spelling warns and keeps the default instead of rejecting the file.
+void testOsc52Config() {
+    Config defaults;
+    defaults.theme = makeDefaultTheme();
+    CHECK(defaults.osc52 == Osc52Mode::Write);
+
+    const std::string path = "/tmp/popterm-config-osc52-test.toml";
+    std::remove(path.c_str());
+    writeAll(path, "[term]\nosc52 = \"read-write\"\n");
+
+    const Config cfg = loadConfig(path);
+    CHECK(cfg.osc52 == Osc52Mode::ReadWrite);
+
+    const auto diff = cfg.diff(defaults);
+    CHECK(valueOf(diff, "term.osc52") == "\"read-write\"");
+    CHECK(diff.size() == 1);
+    CHECK(Config::patchFile(path, diff));
+
+    const Config reloaded = loadConfig(path);
+    CHECK(reloaded.osc52 == Osc52Mode::ReadWrite);
+
+    writeAll(path, "[term]\nosc52 = \"sometimes\"\n");
+    std::string warnings;
+    const Config bad = loadConfig(path, &warnings);
+    CHECK(!warnings.empty());
+    CHECK(bad.osc52 == Osc52Mode::Write);
+    CHECK(bad.diff(defaults).empty());
+
+    std::remove(path.c_str());
+    std::remove((path + ".bak").c_str());
+}
+
 void testPaneConfig() {
     const std::string path = "/tmp/popterm-config-panes-test.toml";
     std::remove(path.c_str());
@@ -1305,6 +1338,7 @@ int main() {
     testDiff();
     testPatchFile();
     testTabsConfig();
+    testOsc52Config();
     testPaneConfig();
     testPaneDefaultBindings();
     testClearScreenConfig();

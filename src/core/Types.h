@@ -306,6 +306,16 @@ int matchThemePreset(const Theme& theme);
 // ---------------------------------------------------------------------------
 // Mode bits captured from the emulator (used by the renderer / input encoder)
 // ---------------------------------------------------------------------------
+
+// [term] osc52 policy. Off rejects writes and answers queries with an empty
+// string; Write accepts writes but still answers queries empty; ReadWrite also
+// returns the current clipboard text.
+enum class Osc52Mode {
+    Off,
+    Write,
+    ReadWrite,
+};
+
 struct TermModes {
     bool bracketedPaste = false;
     bool focusEvents = false;

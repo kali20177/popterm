@@ -159,7 +159,7 @@ Config changedFor(const Config& base, const ConfigKey& key,
 
 void testTableShape() {
     const auto keys = configKeys();
-    CHECK(std::size(keys) == 89);
+    CHECK(std::size(keys) == 90);
     for (std::size_t i = 0; i < keys.size(); ++i) {
         CHECK(keys[i].section != nullptr && *keys[i].section != '\0');
         CHECK(keys[i].key != nullptr && *keys[i].key != '\0');
@@ -392,10 +392,10 @@ void testCompleteness() {
     CHECK(settingsKeys(SettingsTab::Appearance).size() == 6);
     CHECK(settingsKeys(SettingsTab::Window).size() == 12);
 #if defined(__APPLE__)
-    CHECK(settingsKeys(SettingsTab::Terminal).size() == 6);
+    CHECK(settingsKeys(SettingsTab::Terminal).size() == 7);
 #else
     // input.mac_option_as_meta is macOS-only in the panel.
-    CHECK(settingsKeys(SettingsTab::Terminal).size() == 5);
+    CHECK(settingsKeys(SettingsTab::Terminal).size() == 6);
 #endif
     CHECK(settingsKeys(SettingsTab::Behavior).size() == 3);
     CHECK(settingsKeys(SettingsTab::Shortcuts).size() == 30);
@@ -428,6 +428,37 @@ void testRailShowRow() {
     const Config bad = loadConfig(path, &err);
     CHECK(!err.empty());
     CHECK(bad.railShow == true);
+    std::remove(path.c_str());
+    std::remove((path + ".bak").c_str());
+}
+
+// [term] osc52 is one enum row: default write, Terminal-tab combo at the end
+// of the tab. All three spellings load; an unknown value keeps the default.
+void testOsc52Row() {
+    const ConfigKey* key = findConfigKey("term", "osc52");
+    CHECK(key != nullptr);
+    if (!key) return;
+    CHECK(key->kind == ConfigValueKind::Enum);
+    CHECK(key->enumCount == 3);
+    CHECK(key->defaultValueText() == "\"write\"");
+    CHECK(key->emitInDiff);
+    CHECK(key->deprecatedSince == 0);
+    CHECK(key->widget == SettingsWidget::Combo);
+    CHECK(key->tab == SettingsTab::Terminal);
+    CHECK(key->panelOrder == 6);
+    CHECK(key->labelEn != nullptr && key->labelZh != nullptr);
+    CHECK(key->tooltipEn != nullptr && key->tooltipZh != nullptr);
+
+    const std::string path = "/tmp/popterm-schema-osc52.toml";
+    writeAll(path, "[term]\nosc52 = \"off\"\n");
+    CHECK(loadConfig(path, nullptr).osc52 == Osc52Mode::Off);
+    writeAll(path, "[term]\nosc52 = \"read-write\"\n");
+    CHECK(loadConfig(path, nullptr).osc52 == Osc52Mode::ReadWrite);
+    writeAll(path, "[term]\nosc52 = \"sometimes\"\n");
+    std::string err;
+    const Config bad = loadConfig(path, &err);
+    CHECK(!err.empty());
+    CHECK(bad.osc52 == Osc52Mode::Write);
     std::remove(path.c_str());
     std::remove((path + ".bak").c_str());
 }
@@ -642,7 +673,7 @@ void testPanelMetadata() {
 
     std::vector<std::string> terminal{
         "term.scrollback_bytes", "term.cursor_style", "term.cursor_blink",
-        "term.bell", "rail.show"};
+        "term.bell", "rail.show", "term.osc52"};
 #if defined(__APPLE__)
     // The macOS Option switch sits right after the bell row; other hosts
     // drop it and keep the remaining rows in the same order.
@@ -706,6 +737,7 @@ int main() {
     testInvalidValues();
     testCompleteness();
     testRailShowRow();
+    testOsc52Row();
     testMacOptionAsMetaRow();
     testAnimationRow();
     testPanelMetadata();

@@ -1,6 +1,7 @@
 // Terminal-core tests: parse real byte streams through libvterm and check the
 // scrollback viewport, soft-wrap info and text extraction the renderer and
 // clipboard rely on.
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <initializer_list>
@@ -2031,6 +2032,265 @@ void testCommandOutputTextDegenerate() {
     CHECK(bare.engine.commandOutputText(0).empty());
 }
 
+// ---------------------------------------------------------------------------
+// OSC 52 clipboard
+// ---------------------------------------------------------------------------
+
+constexpr size_t kOsc52Limit = 1024u * 1024u;
+
+// libvterm decodes base64 itself, so the tests only need an encoder.
+std::string base64Encode(std::string_view input) {
+    static constexpr char kAlphabet[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    out.reserve(((input.size() + 2) / 3) * 4);
+    size_t i = 0;
+    while (i + 3 <= input.size()) {
+        const uint32_t v = (static_cast<uint8_t>(input[i]) << 16) |
+                           (static_cast<uint8_t>(input[i + 1]) << 8) |
+                           static_cast<uint8_t>(input[i + 2]);
+        out.push_back(kAlphabet[(v >> 18) & 0x3F]);
+        out.push_back(kAlphabet[(v >> 12) & 0x3F]);
+        out.push_back(kAlphabet[(v >> 6) & 0x3F]);
+        out.push_back(kAlphabet[v & 0x3F]);
+        i += 3;
+    }
+    const size_t rest = input.size() - i;
+    if (rest == 1) {
+        const uint32_t v = static_cast<uint8_t>(input[i]) << 16;
+        out.push_back(kAlphabet[(v >> 18) & 0x3F]);
+        out.push_back(kAlphabet[(v >> 12) & 0x3F]);
+        out += "==";
+    } else if (rest == 2) {
+        const uint32_t v = (static_cast<uint8_t>(input[i]) << 16) |
+                           (static_cast<uint8_t>(input[i + 1]) << 8);
+        out.push_back(kAlphabet[(v >> 18) & 0x3F]);
+        out.push_back(kAlphabet[(v >> 12) & 0x3F]);
+        out.push_back(kAlphabet[(v >> 6) & 0x3F]);
+        out.push_back('=');
+    }
+    return out;
+}
+
+std::string osc52Set(std::string_view targets, std::string_view payload) {
+    std::string seq = "\x1b]52;";
+    seq += targets;
+    seq.push_back(';');
+    seq += base64Encode(payload);
+    seq += "\x1b\\";
+    return seq;
+}
+
+std::string osc52Query(std::string_view targets) {
+    std::string seq = "\x1b]52;";
+    seq += targets;
+    seq += ";?\x1b\\";
+    return seq;
+}
+
+struct ClipboardRecorder {
+    int writes = 0;
+    int reads = 0;
+    VTermEngine::ClipboardTarget target =
+        VTermEngine::ClipboardTarget::Clipboard;
+    VTermEngine::ClipboardTarget readTarget =
+        VTermEngine::ClipboardTarget::Clipboard;
+    std::string text;
+    std::string readText;
+};
+
+void attachClipboard(Engine& t, ClipboardRecorder* rec) {
+    t.engine.setClipboardHooks(
+        [rec](VTermEngine::ClipboardTarget target, std::string_view text) {
+            ++rec->writes;
+            rec->target = target;
+            rec->text.assign(text);
+        },
+        [rec](VTermEngine::ClipboardTarget target) {
+            ++rec->reads;
+            rec->readTarget = target;
+            return rec->readText;
+        });
+}
+
+void testOsc52WritesDecodedText() {
+    Engine t;
+    CHECK(t.init(20, 4));
+    ClipboardRecorder rec;
+    attachClipboard(t, &rec);
+
+    t.feed(osc52Set("c", "hello"));
+    CHECK(rec.writes == 1);
+    CHECK(rec.target == VTermEngine::ClipboardTarget::Clipboard);
+    CHECK_EQ_STR(rec.text, "hello");
+    CHECK_EQ_STR(t.output, "");  // a set never produces output
+
+    // BEL is accepted as the OSC terminator too.
+    t.feed("\x1b]52;c;aGVsbG8=\x07");
+    CHECK(rec.writes == 2);
+    CHECK_EQ_STR(rec.text, "hello");
+
+    // An empty payload clears the clipboard instead of being ignored.
+    t.feed(osc52Set("c", ""));
+    CHECK(rec.writes == 3);
+    CHECK_EQ_STR(rec.text, "");
+}
+
+void testOsc52FragmentedWrite() {
+    Engine t;
+    CHECK(t.init(20, 4));
+    ClipboardRecorder rec;
+    attachClipboard(t, &rec);
+
+    // Split inside the base64 body and again inside the ST terminator.
+    t.feed("\x1b]52;c;aGVs");
+    t.feed("bG8=");
+    t.feed("\x1b");
+    t.feed("\\");
+    CHECK(rec.writes == 1);
+    CHECK_EQ_STR(rec.text, "hello");
+
+    // Split inside the OSC command itself.
+    rec.text.clear();
+    t.feed("\x1b]52;");
+    t.feed("p;aGVsbG8=\x1b\\");
+    CHECK(rec.writes == 2);
+    CHECK_EQ_STR(rec.text, "hello");
+    CHECK(rec.target == VTermEngine::ClipboardTarget::Primary);
+}
+
+void testOsc52Targets() {
+    Engine t;
+    CHECK(t.init(20, 4));
+    ClipboardRecorder rec;
+    attachClipboard(t, &rec);
+
+    t.feed(osc52Set("p", "one"));
+    CHECK(rec.target == VTermEngine::ClipboardTarget::Primary);
+    t.feed(osc52Set("q", "two"));
+    CHECK(rec.target == VTermEngine::ClipboardTarget::Primary);
+    // Any combination of target bits serves the clipboard only.
+    t.feed(osc52Set("c;p", "three"));
+    CHECK(rec.target == VTermEngine::ClipboardTarget::Clipboard);
+    t.feed(osc52Set("pq", "four"));
+    CHECK(rec.target == VTermEngine::ClipboardTarget::Clipboard);
+}
+
+void testOsc52Modes() {
+    Engine t;
+    CHECK(t.init(20, 4));
+    ClipboardRecorder rec;
+    rec.readText = "clip";
+    attachClipboard(t, &rec);
+
+    // Default write: writes are delivered, queries answer with an empty
+    // payload and never touch the read hook.
+    t.feed(osc52Set("c", "first"));
+    CHECK(rec.writes == 1);
+    t.output.clear();
+    t.feed(osc52Query("c"));
+    CHECK_EQ_STR(t.output, "\x1b]52;c;\x1b\\");
+    CHECK(rec.reads == 0);
+
+    // off: writes are rejected, queries still answer empty.
+    t.engine.setOsc52Mode(Osc52Mode::Off);
+    t.feed(osc52Set("c", "second"));
+    CHECK(rec.writes == 1);
+    t.output.clear();
+    t.feed(osc52Query("c"));
+    CHECK_EQ_STR(t.output, "\x1b]52;c;\x1b\\");
+    CHECK(rec.reads == 0);
+
+    // read-write: queries return the current clipboard text, encoded by
+    // libvterm with the requested target letter.
+    t.engine.setOsc52Mode(Osc52Mode::ReadWrite);
+    t.feed(osc52Set("c", "third"));
+    CHECK(rec.writes == 2);
+    t.output.clear();
+    t.feed(osc52Query("c"));
+    CHECK_EQ_STR(t.output, "\x1b]52;c;" + base64Encode("clip") + "\x1b\\");
+    CHECK(rec.reads == 1);
+    CHECK(rec.readTarget == VTermEngine::ClipboardTarget::Clipboard);
+
+    t.output.clear();
+    t.feed(osc52Query("p"));
+    CHECK_EQ_STR(t.output, "\x1b]52;p;" + base64Encode("clip") + "\x1b\\");
+    CHECK(rec.readTarget == VTermEngine::ClipboardTarget::Primary);
+
+    // An empty read result still gets a well-formed reply.
+    rec.readText.clear();
+    t.output.clear();
+    t.feed(osc52Query("c"));
+    CHECK_EQ_STR(t.output, "\x1b]52;c;\x1b\\");
+
+    // A query without hooks must not wait for a timeout either.
+    Engine bare;
+    CHECK(bare.init(20, 4));
+    bare.engine.setOsc52Mode(Osc52Mode::ReadWrite);
+    bare.feed(osc52Query("c"));
+    CHECK_EQ_STR(bare.output, "\x1b]52;c;\x1b\\");
+}
+
+void testOsc52SizeLimit() {
+    Engine t;
+    CHECK(t.init(20, 4));
+    ClipboardRecorder rec;
+    attachClipboard(t, &rec);
+
+    // Exactly 1 MiB is allowed.
+    const std::string atLimit(kOsc52Limit, 'a');
+    t.feed(osc52Set("c", atLimit));
+    CHECK(rec.writes == 1);
+    CHECK(rec.text.size() == kOsc52Limit);
+
+    // One byte over is dropped whole.
+    rec.writes = 0;
+    rec.text.clear();
+    const std::string overLimit(kOsc52Limit + 1, 'b');
+    t.feed(osc52Set("c", overLimit));
+    CHECK(rec.writes == 0);
+    CHECK(rec.text.empty());
+
+    // A fragmented transfer that crosses the cap at the end is still dropped:
+    // no partial clipboard write reaches the hook.
+    rec.writes = 0;
+    const std::string half = base64Encode(std::string_view(overLimit).substr(
+        0, kOsc52Limit / 2));
+    const std::string rest = base64Encode(std::string_view(overLimit).substr(
+        kOsc52Limit / 2));
+    t.feed("\x1b]52;c;");
+    t.feed(half);
+    t.feed(rest);
+    t.feed("\x1b\\");
+    CHECK(rec.writes == 0);
+
+    // A read result over the cap is answered with an empty payload.
+    t.engine.setOsc52Mode(Osc52Mode::ReadWrite);
+    rec.readText = overLimit;
+    t.output.clear();
+    t.feed(osc52Query("c"));
+    CHECK_EQ_STR(t.output, "\x1b]52;c;\x1b\\");
+}
+
+// The hooks belong to the application object, so shutdown() must drop them;
+// a fresh init() parses OSC 52 again but never calls the old recorder.
+void testOsc52HooksClearedByShutdown() {
+    Engine t;
+    CHECK(t.init(20, 4));
+    ClipboardRecorder rec;
+    rec.readText = "kept";
+    attachClipboard(t, &rec);
+
+    t.engine.shutdown();
+    CHECK(t.init(20, 4));
+    t.output.clear();
+    t.feed(osc52Set("c", "hello"));
+    CHECK(rec.writes == 0);
+    t.feed(osc52Query("c"));
+    CHECK_EQ_STR(t.output, "\x1b]52;c;\x1b\\");
+    CHECK(rec.reads == 0);
+}
+
 }  // namespace
 
 int main() {
@@ -2097,6 +2357,12 @@ int main() {
     testCommandOutputTextStopsAtNextPrompt();
     testCommandOutputTextDoubleEmitter();
     testCommandOutputTextDegenerate();
+    testOsc52WritesDecodedText();
+    testOsc52FragmentedWrite();
+    testOsc52Targets();
+    testOsc52Modes();
+    testOsc52SizeLimit();
+    testOsc52HooksClearedByShutdown();
 
     if (gFailures) {
         std::fprintf(stderr, "%d test(s) failed\n", gFailures);

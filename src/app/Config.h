@@ -87,6 +87,10 @@ struct Config {
     bool cursorBlink = true;
     BellMode bell = BellMode::Visual;
 
+    // OSC 52 clipboard access. Write is the default: remote programs can put
+    // text on the clipboard, but reading it stays opt-in.
+    Osc52Mode osc52 = Osc52Mode::Write;
+
     // [input] keyboard semantics. On macOS, true makes Option a Meta key (ESC
     // prefixes) instead of a character-composing key. Parsed, validated and
     // diffed on every platform so one config file stays portable; the

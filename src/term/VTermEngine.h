@@ -46,6 +46,29 @@ public:
     // initial state; calling it later applies immediately (config reload).
     void setCursorDefaults(int shape, bool blink);
 
+    // OSC 52 clipboard access. The engine never touches SDL: the application
+    // injects these hooks and they run synchronously on the feed path. Primary
+    // maps to the X11/Wayland primary selection; the application decides how
+    // to fall back when the platform has none (macOS uses the clipboard).
+    enum class ClipboardTarget {
+        Clipboard,
+        Primary,
+    };
+    using ClipboardWriteFn =
+        std::function<void(ClipboardTarget, std::string_view)>;
+    using ClipboardReadFn = std::function<std::string(ClipboardTarget)>;
+
+    // Both hooks may be empty: writes are then dropped with a debug log and
+    // reads return an empty string. shutdown() clears them, so call this after
+    // init(); the policy below survives re-initialisation.
+    void setClipboardHooks(ClipboardWriteFn write, ClipboardReadFn read);
+
+    // [term] osc52. Defaults to Write. A query is always answered so the
+    // application never waits for a timeout; Off/Write answer with an empty
+    // payload and ReadWrite answers with the current clipboard text (empty
+    // when the hook is missing or the text exceeds the 1 MiB cap).
+    void setOsc52Mode(Osc52Mode mode);
+
     // How Option/Alt combinations are encoded. The platform layer selects the
     // policy, so this module never has to know which OS it runs on.
     enum class OptionKeyMode {
