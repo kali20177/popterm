@@ -78,6 +78,9 @@ constexpr uint32_t kSdlKeyUp = 0x40000052u;
 constexpr uint32_t kSdlKeyBackspace = 0x08u;
 constexpr uint32_t kSdlKeyDelete = 0x7fu;
 constexpr uint32_t kSdlKeyKpEnter = 0x40000058u;
+constexpr uint32_t kSdlKeyTab = 0x09u;
+constexpr uint32_t kSdlKeyReturn = 0x0du;
+constexpr uint32_t kSdlKeyEscape = 0x1bu;
 constexpr uint16_t kSdlModShift = 0x0003u;
 constexpr uint16_t kSdlModCtrl = 0x00c0u;
 constexpr uint16_t kSdlModAlt = 0x0300u;
@@ -562,6 +565,325 @@ void testCmdEditKeysNative() {
     checkKeyOutput(t, kSdlKeyBackspace, kSdlModGui, "\x7f");
     checkKeyOutput(t, kSdlKeyDelete, kSdlModGui, "\x1b[3~");
     checkKeyOutput(t, kSdlKeyLeft, kSdlModGui | kSdlModShift, "\x1b[1;2D");
+}
+
+// -- keyboard protocols: kitty flag 1 and modifyOtherKeys level 2 -------------
+
+// Feeds one control sequence and returns the bytes the engine replied with.
+std::string feedReply(Engine& t, std::string_view bytes) {
+    t.output.clear();
+    t.feed(bytes);
+    return t.output;
+}
+
+void enableKittyKeyboard(Engine& t) { t.feed("\x1b[>1u"); }
+
+void testKittyKeyboardStack() {
+    Engine t;
+    CHECK(t.init(10, 3));
+
+    // No push yet: the query reports zero and adds no other output.
+    CHECK_EQ_STR(feedReply(t, "\x1b[?u"), "\x1b[?0u");
+    CHECK_EQ_STR(feedReply(t, "\x1b[>1u"), "");
+    CHECK_EQ_STR(feedReply(t, "\x1b[?u"), "\x1b[?1u");
+
+    // Bits 2/4/8/16 are masked away, both in the stack and in the reply.
+    CHECK_EQ_STR(feedReply(t, "\x1b[>30u"), "");
+    CHECK_EQ_STR(feedReply(t, "\x1b[?u"), "\x1b[?0u");
+    CHECK_EQ_STR(feedReply(t, "\x1b[<u"), "");  // drops the masked entry
+    CHECK_EQ_STR(feedReply(t, "\x1b[?u"), "\x1b[?1u");
+
+    // Pop defaults to one entry and over-popping empties the stack.
+    CHECK_EQ_STR(feedReply(t, "\x1b[>0u"), "");
+    CHECK_EQ_STR(feedReply(t, "\x1b[?u"), "\x1b[?0u");
+    CHECK_EQ_STR(feedReply(t, "\x1b[<1u"), "");
+    CHECK_EQ_STR(feedReply(t, "\x1b[?u"), "\x1b[?1u");
+    CHECK_EQ_STR(feedReply(t, "\x1b[<9u"), "");
+    CHECK_EQ_STR(feedReply(t, "\x1b[?u"), "\x1b[?0u");
+    CHECK_EQ_STR(feedReply(t, "\x1b[<u"), "");  // popping an empty stack
+    CHECK_EQ_STR(feedReply(t, "\x1b[?u"), "\x1b[?0u");
+
+    // A set on an empty stack starts a level of its own.
+    CHECK_EQ_STR(feedReply(t, "\x1b[=1;1u"), "");
+    CHECK_EQ_STR(feedReply(t, "\x1b[?u"), "\x1b[?1u");
+
+    // Modes: 1 replaces, 2 ORs, 3 clears the requested bits.
+    CHECK_EQ_STR(feedReply(t, "\x1b[=0;1u"), "");
+    CHECK_EQ_STR(feedReply(t, "\x1b[?u"), "\x1b[?0u");
+    CHECK_EQ_STR(feedReply(t, "\x1b[=1;2u"), "");
+    CHECK_EQ_STR(feedReply(t, "\x1b[?u"), "\x1b[?1u");
+    CHECK_EQ_STR(feedReply(t, "\x1b[=2;2u"), "");
+    CHECK_EQ_STR(feedReply(t, "\x1b[?u"), "\x1b[?1u");
+    CHECK_EQ_STR(feedReply(t, "\x1b[=2;3u"), "");
+    CHECK_EQ_STR(feedReply(t, "\x1b[?u"), "\x1b[?1u");
+    CHECK_EQ_STR(feedReply(t, "\x1b[=1;3u"), "");
+    CHECK_EQ_STR(feedReply(t, "\x1b[?u"), "\x1b[?0u");
+
+    // An unknown mode leaves the entry unchanged; it must not alias mode 3.
+    CHECK_EQ_STR(feedReply(t, "\x1b[=1;1u"), "");
+    CHECK_EQ_STR(feedReply(t, "\x1b[=1;4u"), "");
+    CHECK_EQ_STR(feedReply(t, "\x1b[?u"), "\x1b[?1u");
+}
+
+void testKittyKeyboardStackDepth() {
+    Engine t;
+    CHECK(t.init(10, 3));
+
+    // One zero entry followed by fifteen ones fills the stack exactly.
+    t.feed("\x1b[>0u");
+    for (int i = 0; i < 15; ++i) t.feed("\x1b[>1u");
+    CHECK_EQ_STR(feedReply(t, "\x1b[?u"), "\x1b[?1u");
+
+    // The next push evicts the oldest entry (the zero), so the top is zero.
+    t.feed("\x1b[>0u");
+    CHECK_EQ_STR(feedReply(t, "\x1b[?u"), "\x1b[?0u");
+
+    // Fifteen pops land on the oldest surviving entry, one more empties.
+    t.feed("\x1b[<15u");
+    CHECK_EQ_STR(feedReply(t, "\x1b[?u"), "\x1b[?1u");
+    t.feed("\x1b[<1u");
+    CHECK_EQ_STR(feedReply(t, "\x1b[?u"), "\x1b[?0u");
+}
+
+void testKittyKeyboardEncoding() {
+    Engine t;
+    CHECK(t.init(20, 3));
+    enableKittyKeyboard(t);
+    t.output.clear();
+
+    // Esc becomes CSI 27 u, with the modifier when one is held.
+    checkKeyOutput(t, kSdlKeyEscape, 0, "\x1b[27u");
+    checkKeyOutput(t, kSdlKeyEscape, kSdlModShift, "\x1b[27;2u");
+    checkKeyOutput(t, kSdlKeyEscape, kSdlModAlt, "\x1b[27;3u");
+    checkKeyOutput(t, kSdlKeyEscape, kSdlModCtrl, "\x1b[27;5u");
+
+    // Ctrl/Alt printable keys report the unshifted codepoint.
+    checkKeyOutput(t, 'c', kSdlModCtrl, "\x1b[99;5u");
+    checkKeyOutput(t, 'c', kSdlModCtrl | kSdlModShift, "\x1b[99;6u");
+    checkKeyOutput(t, 'c', kSdlModCtrl | kSdlModAlt, "\x1b[99;7u");
+    // SDL's GUI bit is kitty's Super, which only counts alongside Ctrl/Alt.
+    checkKeyOutput(t, 'c', kSdlModCtrl | kSdlModGui, "\x1b[99;13u");
+    checkKeyOutput(t, 'c', kSdlModGui, "");
+    checkKeyOutput(t, 'B', kSdlModCtrl | kSdlModShift, "\x1b[98;6u");
+    checkKeyOutput(t, 'b', kSdlModAlt, "\x1b[98;3u");
+    checkKeyOutput(t, 'b', kSdlModAlt | kSdlModShift, "\x1b[98;4u");
+    checkKeyOutput(t, 'i', kSdlModCtrl, "\x1b[105;5u");
+    checkKeyOutput(t, '[', kSdlModCtrl, "\x1b[91;5u");
+    checkKeyOutput(t, ' ', kSdlModCtrl, "\x1b[32;5u");
+
+    // Enter/Tab/Backspace are kitty's legacy exceptions.
+    checkKeyOutput(t, kSdlKeyReturn, 0, "\r");
+    checkKeyOutput(t, kSdlKeyReturn, kSdlModShift, "\r");
+    checkKeyOutput(t, kSdlKeyReturn, kSdlModCtrl, "\r");
+    checkKeyOutput(t, kSdlKeyTab, 0, "\t");
+    checkKeyOutput(t, kSdlKeyTab, kSdlModShift, "\x1b[Z");
+    checkKeyOutput(t, kSdlKeyTab, kSdlModCtrl, "\t");
+    checkKeyOutput(t, kSdlKeyTab, kSdlModCtrl | kSdlModShift, "\x1b[9;6u");
+    checkKeyOutput(t, kSdlKeyTab, kSdlModCtrl | kSdlModShift | kSdlModAlt,
+                   "\x1b[9;8u");
+    checkKeyOutput(t, kSdlKeyBackspace, 0, "\x7f");
+    checkKeyOutput(t, kSdlKeyBackspace, kSdlModShift, "\x7f");
+    checkKeyOutput(t, kSdlKeyBackspace, kSdlModCtrl, "\x08");
+    checkKeyOutput(t, kSdlKeyBackspace, kSdlModAlt, "\x1b\x7f");
+
+    // Arrows keep libvterm's cursor forms, unmodified or modified.
+    checkKeyOutput(t, kSdlKeyLeft, 0, "\x1b[D");
+    checkKeyOutput(t, kSdlKeyLeft, kSdlModShift, "\x1b[1;2D");
+    checkKeyOutput(t, kSdlKeyLeft, kSdlModCtrl, "\x1b[1;5D");
+
+    // Plain and Shift-only text keys stay on the TEXT_INPUT path.
+    checkKeyOutput(t, 'b', 0, "");
+    checkKeyOutput(t, 'B', kSdlModShift, "");
+    t.output.clear();
+    t.engine.textInput("b");
+    CHECK_EQ_STR(t.output, "b");
+}
+
+void testKittyKeyboardOptionModes() {
+    Engine compose;
+    compose.engine.setOptionKeyMode(VTermEngine::OptionKeyMode::MacCompose);
+    CHECK(compose.init(20, 3));
+    enableKittyKeyboard(compose);
+    // The macOS policy runs first: word motion and Cmd edit keys win, and
+    // Option+printable still belongs to TEXT_INPUT.
+    checkKeyOutput(compose, kSdlKeyLeft, kSdlModAlt, "\x1b" "b");
+    checkKeyOutput(compose, 'b', kSdlModAlt, "");
+    checkKeyOutput(compose, 'b', kSdlModAlt | kSdlModShift, "");
+    checkKeyOutput(compose, 'b', kSdlModCtrl | kSdlModAlt, "\x1b[98;7u");
+    checkKeyOutput(compose, kSdlKeyLeft, kSdlModGui, "\x01");
+    checkKeyOutput(compose, kSdlKeyLeft, kSdlModGui | kSdlModCtrl,
+                   "\x1b[1;5D");
+
+    Engine native;
+    CHECK(native.init(20, 3));
+    enableKittyKeyboard(native);
+    checkKeyOutput(native, 'b', kSdlModAlt, "\x1b[98;3u");
+    checkKeyOutput(native, kSdlKeyLeft, kSdlModAlt, "\x1b[1;3D");
+
+    Engine meta;
+    meta.engine.setOptionKeyMode(VTermEngine::OptionKeyMode::MacMeta);
+    CHECK(meta.init(20, 3));
+    enableKittyKeyboard(meta);
+    checkKeyOutput(meta, kSdlKeyLeft, kSdlModAlt, "\x1b" "b");
+    checkKeyOutput(meta, 'b', kSdlModAlt, "\x1b[98;3u");
+}
+
+void testModifyOtherKeysLevel2() {
+    Engine t;
+    CHECK(t.init(20, 3));
+    t.feed("\x1b[>4;2m");
+    t.output.clear();
+
+    checkKeyOutput(t, kSdlKeyReturn, kSdlModShift, "\x1b[27;2;13~");
+    checkKeyOutput(t, kSdlKeyReturn, kSdlModCtrl, "\x1b[27;5;13~");
+    checkKeyOutput(t, 'c', kSdlModCtrl | kSdlModShift, "\x1b[27;6;99~");
+    checkKeyOutput(t, 'i', kSdlModCtrl, "\x1b[27;5;105~");
+    checkKeyOutput(t, '[', kSdlModCtrl, "\x1b[27;5;91~");
+    checkKeyOutput(t, kSdlKeyTab, kSdlModCtrl | kSdlModShift,
+                   "\x1b[27;6;9~");
+    checkKeyOutput(t, kSdlKeyTab, kSdlModShift, "\x1b[27;2;9~");
+    checkKeyOutput(t, kSdlKeyTab, kSdlModCtrl, "\x1b[27;5;9~");
+    checkKeyOutput(t, kSdlKeyBackspace, kSdlModCtrl, "\x1b[27;5;127~");
+
+    // Unmodified keys and plain text keep their old encoding.
+    checkKeyOutput(t, kSdlKeyReturn, 0, "\r");
+    checkKeyOutput(t, kSdlKeyTab, 0, "\t");
+    checkKeyOutput(t, kSdlKeyBackspace, 0, "\x7f");
+    checkKeyOutput(t, 'b', 0, "");
+    checkKeyOutput(t, 'B', kSdlModShift, "");
+
+    // Levels 0 and 1 leave the traditional layer in charge.
+    t.feed("\x1b[>4;1m");
+    checkKeyOutput(t, 'c', kSdlModCtrl, "\x03");
+    checkKeyOutput(t, kSdlKeyTab, kSdlModShift, "\x1b[Z");
+    t.feed("\x1b[>4;0m");
+    checkKeyOutput(t, 'c', kSdlModCtrl, "\x03");
+    checkKeyOutput(t, 'i', kSdlModCtrl, "\x09");
+    // Level 3 is unsupported too; only level 2 changes the encoding.
+    t.feed("\x1b[>4;3m");
+    checkKeyOutput(t, 'c', kSdlModCtrl, "\x03");
+}
+
+void testKeyboardProtocolPriority() {
+    Engine t;
+    CHECK(t.init(20, 3));
+    enableKittyKeyboard(t);
+    t.feed("\x1b[>4;2m");
+    t.output.clear();
+
+    // kitty flag 1 wins while it is pushed.
+    checkKeyOutput(t, 'c', kSdlModCtrl, "\x1b[99;5u");
+    checkKeyOutput(t, kSdlKeyReturn, kSdlModShift, "\r");
+    checkKeyOutput(t, kSdlKeyTab, kSdlModCtrl | kSdlModShift, "\x1b[9;6u");
+    checkKeyOutput(t, kSdlKeyBackspace, kSdlModCtrl, "\x08");
+
+    // Popping the kitty stack hands the same keys back to modifyOtherKeys.
+    t.feed("\x1b[<u");
+    checkKeyOutput(t, 'c', kSdlModCtrl, "\x1b[27;5;99~");
+    checkKeyOutput(t, kSdlKeyReturn, kSdlModShift, "\x1b[27;2;13~");
+
+    // Clearing the level restores the traditional bytes exactly.
+    t.feed("\x1b[>4;0m");
+    checkKeyOutput(t, 'c', kSdlModCtrl, "\x03");
+    checkKeyOutput(t, 'i', kSdlModCtrl, "\x09");
+    checkKeyOutput(t, 'j', kSdlModCtrl, "\x0a");
+    checkKeyOutput(t, 'm', kSdlModCtrl, "\x0d");
+    checkKeyOutput(t, kSdlKeyBackspace, kSdlModCtrl, "\x08");
+    checkKeyOutput(t, kSdlKeyReturn, kSdlModCtrl, "\x0d");
+    checkKeyOutput(t, '/', kSdlModCtrl, "\x1f");
+    checkKeyOutput(t, kSdlKeyTab, kSdlModShift, "\x1b[Z");
+}
+
+void testKeyboardProtocolAltScreen() {
+    Engine t;
+    CHECK(t.init(20, 3));
+    enableKittyKeyboard(t);
+    t.feed("\x1b[>4;2m");
+    t.output.clear();
+    checkKeyOutput(t, 'c', kSdlModCtrl, "\x1b[99;5u");
+
+    // Entering the alternate buffer shows its own, empty stack while the
+    // terminal-wide modifyOtherKeys level keeps applying.
+    t.feed("\x1b[?1049h");
+    CHECK(t.engine.modes().altScreen);
+    CHECK_EQ_STR(feedReply(t, "\x1b[?u"), "\x1b[?0u");
+    checkKeyOutput(t, 'c', kSdlModCtrl, "\x1b[27;5;99~");
+
+    // Pushing twice in the alternate buffer leaves the primary stack alone.
+    t.feed("\x1b[>1u");
+    t.feed("\x1b[>0u");
+    CHECK_EQ_STR(feedReply(t, "\x1b[?u"), "\x1b[?0u");
+
+    t.feed("\x1b[?1049l");
+    CHECK(!t.engine.modes().altScreen);
+    CHECK_EQ_STR(feedReply(t, "\x1b[?u"), "\x1b[?1u");
+    checkKeyOutput(t, 'c', kSdlModCtrl, "\x1b[99;5u");
+
+    // One pop empties the primary stack; the alternate stack did not leak in.
+    t.feed("\x1b[<u");
+    CHECK_EQ_STR(feedReply(t, "\x1b[?u"), "\x1b[?0u");
+    checkKeyOutput(t, 'c', kSdlModCtrl, "\x1b[27;5;99~");
+}
+
+void testKeyboardProtocolsReset() {
+    Engine t;
+    CHECK(t.init(20, 3));
+    enableKittyKeyboard(t);
+    t.feed("\x1b[>4;2m");
+    t.output.clear();
+    checkKeyOutput(t, 'c', kSdlModCtrl, "\x1b[99;5u");
+
+    // init() tears the engine down and starts from a clean protocol state.
+    CHECK(t.init(20, 3));
+    t.output.clear();
+    CHECK_EQ_STR(feedReply(t, "\x1b[?u"), "\x1b[?0u");
+    checkKeyOutput(t, 'c', kSdlModCtrl, "\x03");
+    checkKeyOutput(t, kSdlKeyReturn, kSdlModShift, "\x1b[13;2u");
+}
+
+void testKeyboardProtocolsSplitFeeds() {
+    Engine t;
+    CHECK(t.init(20, 3));
+
+    // Push, pop and set split across writes.
+    t.feed("\x1b[>");
+    t.feed("1u");
+    CHECK_EQ_STR(feedReply(t, "\x1b[?u"), "\x1b[?1u");
+    t.feed("\x1b[<");
+    t.feed("u");
+    CHECK_EQ_STR(feedReply(t, "\x1b[?u"), "\x1b[?0u");
+    t.feed("\x1b[=");
+    t.feed("1;1u");
+    CHECK_EQ_STR(feedReply(t, "\x1b[?u"), "\x1b[?1u");
+
+    // The query may be cut anywhere: after the ESC, after "ESC [" or after
+    // the leader.
+    t.output.clear();
+    t.feed("\x1b");
+    t.feed("[?u");
+    CHECK_EQ_STR(t.output, "\x1b[?1u");
+    t.output.clear();
+    t.feed("\x1b[");
+    t.feed("?");
+    t.feed("u");
+    CHECK_EQ_STR(t.output, "\x1b[?1u");
+    t.output.clear();
+
+    // A '?' form with parameters belongs to libvterm; holding the first half
+    // of it must not swallow the rest.
+    t.feed("\x1b[?1049");
+    t.feed("h");
+    CHECK(t.engine.modes().altScreen);
+    CHECK_EQ_STR(feedReply(t, "\x1b[?u"), "\x1b[?0u");
+
+    // modifyOtherKeys split before its command byte. The primary kitty stack
+    // is popped first so the level is what decides the encoding.
+    t.feed("\x1b[?1049l");
+    t.feed("\x1b[<u");
+    t.feed("\x1b[>4;2");
+    t.feed("m");
+    t.output.clear();
+    checkKeyOutput(t, kSdlKeyReturn, kSdlModShift, "\x1b[27;2;13~");
 }
 
 void testRowSpanLiveRows() {
@@ -2764,6 +3086,15 @@ int main() {
     testCtrlLegacyControlBytesAllModes();
     testCmdEditKeysMac();
     testCmdEditKeysNative();
+    testKittyKeyboardStack();
+    testKittyKeyboardStackDepth();
+    testKittyKeyboardEncoding();
+    testKittyKeyboardOptionModes();
+    testModifyOtherKeysLevel2();
+    testKeyboardProtocolPriority();
+    testKeyboardProtocolAltScreen();
+    testKeyboardProtocolsReset();
+    testKeyboardProtocolsSplitFeeds();
     testRowSpanLiveRows();
     testRowSpanHistoryAndWide();
     testRowSpanOutOfRangeAndRefresh();

@@ -1,6 +1,7 @@
 #include "term/VTermEngine.h"
 
 #include <SDL3/SDL.h>
+#include <fmt/format.h>
 #include <vterm.h>
 
 #include <algorithm>
@@ -96,6 +97,56 @@ struct OpenHyperlink {
     std::string uri;
 };
 
+// kitty keyboard protocol. Only flag 1 (disambiguate escape codes) is
+// implemented: every other bit is masked out of the state, so a query never
+// claims more than the engine delivers. The stack depth and eviction rule are
+// the protocol's own.
+constexpr uint8_t kKittyDisambiguateEscapeCodes = 0x01;
+constexpr size_t kKittyStackDepth = 16;
+// Longest private CSI the feed scanner keeps across writes. The protocol's
+// own forms are far shorter; the cap only stops a malformed stream from
+// growing the carry without bound.
+constexpr size_t kMaxKittyCsiLength = 32;
+
+// One screen buffer's kitty keyboard flag stack. The protocol keeps a separate
+// stack for the primary and alternate buffers, so a full-screen program that
+// pushes flags cannot change the shell's encoding after it exits. An empty
+// stack means "no flags"; a push onto a full stack evicts the oldest entry.
+struct KittyKeyStack {
+    std::array<uint8_t, kKittyStackDepth> flags{};
+    size_t depth = 0;
+
+    uint8_t current() const { return depth > 0 ? flags[depth - 1] : 0; }
+
+    void push(uint8_t requested) {
+        if (depth == flags.size()) {
+            std::copy(flags.begin() + 1, flags.end(), flags.begin());
+            --depth;
+        }
+        flags[depth++] = requested & kKittyDisambiguateEscapeCodes;
+    }
+
+    void pop(size_t count) {
+        if (count == 0) count = 1;
+        // Popping the last entry empties the stack, which resets the flags.
+        depth = count >= depth ? 0 : depth - count;
+    }
+
+    // CSI = flags ; mode u: 1 replaces, 2 ORs in the requested bits and 3
+    // clears them. Unknown modes leave the entry alone.
+    void set(uint8_t requested, int mode) {
+        if (depth == 0) push(0);
+        const uint8_t masked = requested & kKittyDisambiguateEscapeCodes;
+        uint8_t& top = flags[depth - 1];
+        switch (mode) {
+            case 1: top = masked; break;
+            case 2: top |= masked; break;
+            case 3: top &= static_cast<uint8_t>(~masked); break;
+            default: break;
+        }
+    }
+};
+
 struct Core {
     // Unique per engine construction within the process; see
     // ScreenView::graphicsEpoch(). Zero is reserved for backends that do not
@@ -154,6 +205,22 @@ struct Core {
     std::string osc8Pending;
     bool osc8Discarding = false;
 
+    // Feed-path carry for a possible kitty keyboard sequence cut off by the
+    // end of a feed. Only one of the two carries can be non-empty: both start
+    // at an ESC and the tail of a feed has a single sequence start.
+    std::string kittyPending;
+
+    // Keyboard protocol state. The stacks are per screen buffer and the
+    // modifyOtherKeys level is terminal-wide; see keyEvent(). Both are
+    // mirrored into modes so modes() reports the values in force. init() and
+    // shutdown() clear them; a runtime hard reset (RIS) deliberately does not
+    // in this batch, so a program that exits without popping leaves the flags
+    // in place until the buffer changes or the session ends. Popping the
+    // stack is the documented way back.
+    KittyKeyStack kittyPrimary;
+    KittyKeyStack kittyAlt;
+    int modifyOtherKeys = 0;
+
     // True while vterm_set_size() re-wraps the buffers. History evictions
     // during the reflow defer their mark shift until the grid remap has run,
     // because the remap's output lives in the pre-eviction row space.
@@ -206,6 +273,23 @@ struct Core {
 };
 
 constexpr size_t kHistoryLineOverhead = sizeof(HistoryLine) + 16;
+
+// The flag stack of the buffer that is currently displayed.
+KittyKeyStack& activeKittyStack(Core& c) {
+    return c.modes.altScreen ? c.kittyAlt : c.kittyPrimary;
+}
+
+// Keeps the observable copies in TermModes in step with the protocol state.
+void publishKeyProtocolModes(Core& c) {
+    c.modes.kittyFlags = activeKittyStack(c).current();
+    c.modes.modifyOtherKeys = c.modifyOtherKeys;
+}
+
+// Writes one complete sequence to the PTY. Going through the same hook as
+// libvterm's own output keeps key bytes and protocol replies in stream order.
+void emitSequence(const Core& c, std::string_view bytes) {
+    if (c.output && !bytes.empty()) c.output(bytes);
+}
 
 Cell blankCell() { return Cell{}; }
 
@@ -803,6 +887,9 @@ int onSetTermProp(VTermProp prop, VTermValue* val, void* user) {
             break;
         case VTERM_PROP_ALTSCREEN:
             c.modes.altScreen = val->boolean != 0;
+            // The kitty flag stack follows the buffer; modifyOtherKeys stays
+            // terminal-wide and is unaffected.
+            publishKeyProtocolModes(c);
             // No scrollback view of the alternate screen.
             c.scrollOffset = 0;
             // Placements belong to the buffer that created them.
@@ -1231,15 +1318,151 @@ void feedSegment(Core& c, std::string_view bytes) {
     vterm_input_write(c.vt, bytes.data(), bytes.size());
 }
 
-// Splits one feed around OSC 8 sequences; see the block comment above.
-// `osc8Pending` carries a partial prefix or an unterminated payload into the
-// next call, which is what makes a sequence split across writes work.
-void feedOsc8Aware(Core& c, std::string_view bytes) {
+// The kitty keyboard protocol and xterm's modifyOtherKeys share a family of
+// private CSI sequences:
+//   CSI > flags u         push a flags entry
+//   CSI < n u             pop n entries (default 1)
+//   CSI = flags ; mode u  replace / OR / AND-NOT the current entry
+//   CSI ? u               query the current flags
+//   CSI > 4 ; n m         set the modifyOtherKeys level
+//
+// libvterm's state layer routes only '>' and '?' leaders to its unrecognised
+// CSI fallback; '<' and '=' are rejected before the fallback is reached, so
+// the whole family has to be recognised on the feed path. The forms the
+// fallback can see are fed back into the stream in order so it stays the
+// parser for those, while pop and set are applied here. Everything that is
+// not one of these sequences is fed through untouched.
+enum class KittyCsiKind { NotKitty, Incomplete, Complete };
+
+struct KittyCsi {
+    KittyCsiKind kind = KittyCsiKind::NotKitty;
+    char leader = 0;
+    char command = 0;
+    std::array<long, 2> args{-1, -1};
+    int argCount = 0;
+    size_t next = 0;  // first byte after the sequence when Complete
+    // '<' and '=' never reach the fallback, so feedSequences() applies them.
+    bool handledHere = false;
+};
+
+// Parses one private CSI at `start`, where bytes[start] is ESC and
+// bytes[start + 1] is '['. A parameter list cut off by the end of the buffer
+// is Incomplete only when the leader still allows one of the sequences above;
+// a '?' form with parameters already belongs to libvterm (DECSET and friends).
+KittyCsi scanKittyCsi(std::string_view bytes, size_t start) {
+    KittyCsi out;
+    size_t i = start + 2;
+    if (i >= bytes.size()) {
+        // The leader has not arrived yet, so it may still be one of ours.
+        out.kind = KittyCsiKind::Incomplete;
+        return out;
+    }
+    const char leader = bytes[i];
+    if (leader != '<' && leader != '=' && leader != '>' && leader != '?') {
+        return out;
+    }
+    out.leader = leader;
+    ++i;
+
+    long value = -1;
+    bool haveValue = false;
+    while (i < bytes.size()) {
+        const char ch = bytes[i];
+        if (i - start > kMaxKittyCsiLength) {
+            // No protocol sequence is this long; stop carrying it and let
+            // libvterm see the bytes instead.
+            return out;
+        }
+        if (ch >= '0' && ch <= '9') {
+            if (!haveValue) {
+                value = 0;
+                haveValue = true;
+            }
+            // Saturating is enough: flags are bit masks and counts are
+            // clamped to the stack depth.
+            if (value < 100000000L) value = value * 10 + (ch - '0');
+            ++i;
+            continue;
+        }
+        if (ch == ';') {
+            if (out.argCount < static_cast<int>(out.args.size())) {
+                out.args[static_cast<size_t>(out.argCount)] = value;
+            }
+            ++out.argCount;
+            value = -1;
+            haveValue = false;
+            ++i;
+            continue;
+        }
+        break;
+    }
+    if (i >= bytes.size()) {
+        // '?' only has the parameterless query form, so a parameter already
+        // means libvterm owns the sequence and can continue it itself. The
+        // other leaders have no form libvterm can route, so their partial
+        // sequences have to stay here until the command byte arrives.
+        if (leader != '?' || (out.argCount == 0 && !haveValue)) {
+            out.kind = KittyCsiKind::Incomplete;
+        }
+        return out;
+    }
+    if (haveValue) {
+        if (out.argCount < static_cast<int>(out.args.size())) {
+            out.args[static_cast<size_t>(out.argCount)] = value;
+        }
+        ++out.argCount;
+    }
+
+    const char command = bytes[i];
+    if (command < 0x40 || command > 0x7e) return out;  // not a CSI final byte
+    out.command = command;
+    out.next = i + 1;
+
+    bool kitty = false;
+    if (command == 'u') {
+        kitty = leader == '?' ? out.argCount == 0 : true;
+    } else if (command == 'm' && leader == '>') {
+        kitty = out.argCount >= 1 && out.args[0] == 4;
+    }
+    if (!kitty) return out;
+
+    out.kind = KittyCsiKind::Complete;
+    out.handledHere = leader == '<' || leader == '=';
+    return out;
+}
+
+// CSI < n u and CSI = flags ; mode u, the two forms libvterm's state layer
+// never hands to the fallback.
+void applyLocalKittyCsi(Core& c, const KittyCsi& seq) {
+    KittyKeyStack& stack = activeKittyStack(c);
+    if (seq.leader == '<') {
+        const long requested = seq.args[0] < 0 ? 1 : seq.args[0];
+        const long count =
+            std::clamp<long>(requested, 1, static_cast<long>(kKittyStackDepth));
+        stack.pop(static_cast<size_t>(count));
+    } else {
+        const long flags = std::clamp<long>(seq.args[0], 0, 0xff);
+        // Invalid modes must leave the current entry alone; only 1/2/3 change
+        // it (see KittyKeyStack::set). Clamping a typo like 4 to 3 would
+        // silently clear bits instead.
+        const long mode = seq.args[1] < 0 ? 1 : seq.args[1];
+        stack.set(static_cast<uint8_t>(flags), static_cast<int>(mode));
+    }
+    publishKeyProtocolModes(c);
+}
+
+// Splits one feed around OSC 8 sequences and kitty keyboard sequences; see
+// the block comments above each scanner. `osc8Pending`/`kittyPending` carry a
+// partial sequence into the next call, which is what makes a sequence split
+// across writes work.
+void feedSequences(Core& c, std::string_view bytes) {
     std::string combined;
     std::string_view data = bytes;
-    if (!c.osc8Pending.empty()) {
+    if (!c.osc8Pending.empty() || !c.kittyPending.empty()) {
         combined = std::move(c.osc8Pending);
         c.osc8Pending.clear();
+        combined += c.kittyPending;
+        c.kittyPending.clear();
         combined.append(bytes);
         data = combined;
     }
@@ -1258,6 +1481,28 @@ void feedOsc8Aware(Core& c, std::string_view bytes) {
 
         const size_t esc = data.find('\x1b', pos);
         if (esc == std::string_view::npos) break;
+
+        if (esc + 1 < data.size() && data[esc + 1] == '[') {
+            const KittyCsi csi = scanKittyCsi(data, esc);
+            if (csi.kind == KittyCsiKind::Incomplete) {
+                feedSegment(c, data.substr(segmentStart, esc - segmentStart));
+                c.kittyPending.assign(data.substr(esc));
+                return;
+            }
+            if (csi.kind == KittyCsiKind::Complete) {
+                feedSegment(c, data.substr(segmentStart, esc - segmentStart));
+                if (csi.handledHere) {
+                    applyLocalKittyCsi(c, csi);
+                } else {
+                    // Push, query and modifyOtherKeys go through libvterm so
+                    // its CSI fallback sees them in stream order.
+                    feedSegment(c, data.substr(esc, csi.next - esc));
+                }
+                segmentStart = csi.next;
+                pos = csi.next;
+                continue;
+            }
+        }
 
         size_t matched = 0;
         while (matched < kOsc8Prefix.size() && esc + matched < data.size() &&
@@ -1333,10 +1578,48 @@ int onOscFallback(int command, VTermStringFragment frag, void* user) {
 
 // The screen-level unrecognised-fallbacks table; libvterm forwards it to the
 // state layer. OSC carries the shell-integration hook, DCS/APC the graphics
-// decoders; CSI/control/PM/SOS stay unhandled.
+// decoders, CSI the kitty keyboard push/query/modifyOtherKeys forms. The
+// '<'/'=' forms are handled on the feed path because the state layer rejects
+// those leaders before consulting this table.
+int onCsiFallback(const char* leader, const long args[], int argcount,
+                  const char* intermed, char command, void* user) {
+    if (!leader || leader[0] == '\0' || leader[1] != '\0') return 0;
+    if (intermed && intermed[0] != '\0') return 0;
+
+    auto& c = *static_cast<Core*>(user);
+    const auto arg = [argcount, args](int index) -> long {
+        if (index >= argcount) return -1;
+        return CSI_ARG_IS_MISSING(args[index])
+                   ? -1
+                   : static_cast<long>(CSI_ARG(args[index]));
+    };
+
+    if (leader[0] == '?' && command == 'u' && argcount <= 1 && arg(0) < 0) {
+        const uint8_t flags =
+            activeKittyStack(c).current() & kKittyDisambiguateEscapeCodes;
+        emitSequence(c, flags ? "\x1b[?1u" : "\x1b[?0u");
+        return 1;
+    }
+    if (leader[0] == '>' && command == 'u') {
+        activeKittyStack(c).push(
+            static_cast<uint8_t>(std::clamp<long>(arg(0), 0, 0xff)));
+        publishKeyProtocolModes(c);
+        return 1;
+    }
+    if (leader[0] == '>' && command == 'm' && arg(0) == 4) {
+        // Only level 2 changes the encoding; 0, 1 and the unsupported level 3
+        // leave the traditional layer in charge.
+        c.modifyOtherKeys =
+            static_cast<int>(std::clamp<long>(arg(1), 0, 3));
+        publishKeyProtocolModes(c);
+        return 1;
+    }
+    return 0;
+}
+
 const VTermStateFallbacks kUnrecognisedFallbacks = {
     .control = nullptr,
-    .csi = nullptr,
+    .csi = &onCsiFallback,
     .osc = &onOscFallback,
     .dcs = &onGraphicsDcs,
     .apc = &onGraphicsApc,
@@ -1561,6 +1844,120 @@ VTermKey mapSpecialKey(uint32_t keycode) {
     return VTERM_KEY_NONE;
 }
 
+// kitty's modifier parameter: 1 + Shift(1) + Alt(2) + Ctrl(4) + Super(8).
+// SDL's GUI bit is Super; Hyper/Meta and the lock bits do not participate.
+int kittyModifier(uint16_t sdlMod) {
+    int mods = 1;
+    if (sdlMod & SDL_KMOD_SHIFT) mods += 1;
+    if (sdlMod & SDL_KMOD_ALT) mods += 2;
+    if (sdlMod & SDL_KMOD_CTRL) mods += 4;
+    if (sdlMod & SDL_KMOD_GUI) mods += 8;
+    return mods;
+}
+
+// The unshifted codepoint a key reports under the protocols, or 0 when it has
+// no plain ASCII form. Letters fold to lower case and the printable range
+// matches the traditional layer; other keys keep their existing encoding.
+uint32_t protocolKeyCodepoint(uint32_t keycode) {
+    uint32_t cp = keycode;
+    if (cp >= 'A' && cp <= 'Z') cp += 0x20;
+    if (cp < 0x20 || cp > 0x7e) return 0;
+    return cp;
+}
+
+// kitty keyboard flag 1, "disambiguate escape codes". Returns true when the
+// key was consumed; false lets the traditional layers encode it, which is how
+// plain text keys and the Enter/Tab/Backspace exception keep their legacy
+// bytes. `mods` follows kitty's formula.
+bool encodeKittyKey(const Core& c, uint32_t keycode, uint16_t sdlMod) {
+    const bool shift = (sdlMod & SDL_KMOD_SHIFT) != 0;
+    const bool ctrl = (sdlMod & SDL_KMOD_CTRL) != 0;
+    const bool alt = (sdlMod & SDL_KMOD_ALT) != 0;
+    const int mods = kittyModifier(sdlMod);
+    const bool modified = mods != 1;
+
+    switch (keycode) {
+        case SDLK_ESCAPE:
+            emitSequence(c, modified ? fmt::format("\x1b[27;{}u", mods)
+                                     : std::string("\x1b[27u"));
+            return true;
+        case SDLK_RETURN:
+        case SDLK_RETURN2:
+            // Enter is one of kitty's legacy exceptions, so flag 1 alone
+            // cannot tell Shift+Enter from Enter. No modifier keeps
+            // libvterm's path so line-feed mode still applies.
+            if (!modified) return false;
+            emitSequence(c, alt ? "\x1b\r" : "\r");
+            return true;
+        case SDLK_TAB:
+            if (ctrl && shift) {
+                // fixterms: Ctrl+Shift+Tab is CSI 9;6u rather than the old
+                // CSI 1;5Z form.
+                emitSequence(c, fmt::format("\x1b[9;{}u", mods));
+                return true;
+            }
+            if (!modified) return false;
+            if (shift) {
+                emitSequence(c, alt ? "\x1b\x1b[Z" : "\x1b[Z");
+            } else {
+                emitSequence(c, alt ? "\x1b\t" : "\t");
+            }
+            return true;
+        case SDLK_BACKSPACE:
+            // Backspace is the third legacy exception. Ctrl+Backspace keeps
+            // this engine's xterm byte instead of DEL.
+            if (!modified) return false;
+            if (ctrl) {
+                emitSequence(c, alt ? "\x1b\x08" : "\x08");
+            } else {
+                emitSequence(c, alt ? "\x1b\x7f" : "\x7f");
+            }
+            return true;
+        default:
+            break;
+    }
+
+    // Ctrl/Alt combinations of printable keys report the unshifted codepoint.
+    // Plain and Shift-only keys stay on SDL's TEXT_INPUT path.
+    if (!ctrl && !alt) return false;
+    const uint32_t cp = protocolKeyCodepoint(keycode);
+    if (cp == 0) return false;
+    emitSequence(c, fmt::format("\x1b[{};{}u", cp, mods));
+    return true;
+}
+
+// xterm modifyOtherKeys level 2: modified text keys become
+// CSI 27 ; modifier ; codepoint ~. Enter/Tab/Backspace are included, which is
+// what separates Shift+Enter from Enter where kitty flag 1 cannot.
+bool encodeModifyOtherKeysKey(const Core& c, uint32_t keycode,
+                              uint16_t sdlMod) {
+    const bool ctrl = (sdlMod & SDL_KMOD_CTRL) != 0;
+    const bool alt = (sdlMod & SDL_KMOD_ALT) != 0;
+    const int mods = kittyModifier(sdlMod);
+    if (mods == 1) return false;  // unmodified keys keep their legacy bytes
+
+    switch (keycode) {
+        case SDLK_RETURN:
+        case SDLK_RETURN2:
+            emitSequence(c, fmt::format("\x1b[27;{};13~", mods));
+            return true;
+        case SDLK_TAB:
+            emitSequence(c, fmt::format("\x1b[27;{};9~", mods));
+            return true;
+        case SDLK_BACKSPACE:
+            emitSequence(c, fmt::format("\x1b[27;{};127~", mods));
+            return true;
+        default:
+            break;
+    }
+
+    if (!ctrl && !alt) return false;
+    const uint32_t cp = protocolKeyCodepoint(keycode);
+    if (cp == 0) return false;
+    emitSequence(c, fmt::format("\x1b[27;{};{}~", mods, cp));
+    return true;
+}
+
 // Resolves a displayed row to either a scrollback line or a live grid row.
 // `gridY` is -1 for history rows.
 struct RowRef {
@@ -1684,6 +2081,14 @@ bool VTermEngine::init(int cols, int rows, OutputFn output,
     // Reset clears the flag, so opt in to the continuation-aware callback last.
     vterm_screen_callbacks_has_pushline4(c.screen);
 
+    // The protocol state is engine-owned rather than libvterm's, so start
+    // from a clean slate even though shutdown() above already cleared it.
+    c.kittyPrimary = KittyKeyStack{};
+    c.kittyAlt = KittyKeyStack{};
+    c.modifyOtherKeys = 0;
+    c.kittyPending.clear();
+    publishKeyProtocolModes(c);
+
     // The hard reset emits the VT default cursor properties, so reapply the
     // configured defaults afterwards. A later DECSCUSR still overrides them.
     c.cursorBlink = c.defaultBlink;
@@ -1721,6 +2126,10 @@ void VTermEngine::shutdown() {
     clearAllHyperlinks(c);
     c.osc8Pending.clear();
     c.osc8Discarding = false;
+    c.kittyPending.clear();
+    c.kittyPrimary = KittyKeyStack{};
+    c.kittyAlt = KittyKeyStack{};
+    c.modifyOtherKeys = 0;
     // The hooks reference the application; clearing them here guarantees a
     // torn-down engine can never call back into it.
     c.clipboardWrite = nullptr;
@@ -1817,7 +2226,7 @@ void VTermEngine::feed(std::string_view bytes) {
         trimHyperlinksToHistory(c);
     }
     const uint64_t graphicsBefore = c.graphics.revision();
-    feedOsc8Aware(c, bytes);
+    feedSequences(c, bytes);
     vterm_screen_flush_damage(c.screen);
     // An APC/DCS can change graphics without touching a text cell, so row
     // damage alone would leave the frame unrepainted.
@@ -2098,6 +2507,15 @@ void VTermEngine::keyEvent(uint32_t sdlKeycode, uint16_t sdlMod,
             emitByte(byte);
             return;
         }
+    }
+
+    // The keyboard protocols sit between the platform's Option/Cmd policy and
+    // the traditional control bytes. kitty flag 1 wins when both are enabled;
+    // modifyOtherKeys 2 only sees the keys kitty leaves on the legacy path.
+    if ((activeKittyStack(c).current() & kKittyDisambiguateEscapeCodes) != 0) {
+        if (encodeKittyKey(c, sdlKeycode, sdlMod)) return;
+    } else if (c.modifyOtherKeys == 2) {
+        if (encodeModifyOtherKeysKey(c, sdlKeycode, sdlMod)) return;
     }
 
     // Traditional control bytes for Ctrl combinations (Ctrl+I/J/M, Ctrl+[,
