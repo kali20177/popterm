@@ -505,6 +505,51 @@ void testFontZoomConfig() {
     std::remove((path + ".bak").c_str());
 }
 
+// [keys] toggle_pane_zoom: one pane binding with the same default on both
+// hosts. The zoom itself is session state; only the chord round-trips.
+void testTogglePaneZoomConfig() {
+    const Config defaults;
+    CHECK(defaults.keyTogglePaneZoom == "alt+shift+z");
+
+    // A default that does not parse would leave loadBindings() warning once
+    // per launch and falling back, so pin the chord syntax.
+    HotkeySpec zoom;
+    CHECK(parseHotkey(defaults.keyTogglePaneZoom, &zoom, nullptr));
+    CHECK(zoom.key != 0);
+
+    const std::string path = "/tmp/popterm-config-pane-zoom.toml";
+    writeAll(path, "[keys]\ntoggle_pane_zoom = \"ctrl+alt+z\"\n");
+    std::string err;
+    const Config cfg = loadConfig(path, &err);
+    CHECK(err.empty());
+    CHECK(cfg.keyTogglePaneZoom == "ctrl+alt+z");
+
+    Config base;
+    base.theme = makeDefaultTheme();
+    const auto updates = cfg.diff(base);
+    CHECK(valueOf(updates, "keys.toggle_pane_zoom") == "\"ctrl+alt+z\"");
+
+    // patchFile rewrites the section in place; the reload reads it back.
+    writeAll(path, "[keys]\ntoggle_pane_zoom = \"alt+shift+z\"\n");
+    CHECK(Config::patchFile(path, updates));
+    std::string reloadErr;
+    const Config reloaded = loadConfig(path, &reloadErr);
+    CHECK(reloadErr.empty());
+    CHECK(reloaded.keyTogglePaneZoom == "ctrl+alt+z");
+
+    // "" disables the binding and round-trips as an empty value.
+    writeAll(path, "[keys]\ntoggle_pane_zoom = \"\"\n");
+    std::string emptyErr;
+    const Config disabled = loadConfig(path, &emptyErr);
+    CHECK(emptyErr.empty());
+    CHECK(disabled.keyTogglePaneZoom.empty());
+    const auto disabledUpdates = disabled.diff(base);
+    CHECK(valueOf(disabledUpdates, "keys.toggle_pane_zoom") == "\"\"");
+
+    std::remove(path.c_str());
+    std::remove((path + ".bak").c_str());
+}
+
 // The pure zoom step rule lives in render/FontSpec.h. It is pinned here
 // because popterm_config links no SDL and needs no font engine, so this runs
 // on every host; the GUI reload path is not covered here.
@@ -1504,6 +1549,7 @@ int main() {
     testPaneDefaultBindings();
     testClearScreenConfig();
     testFontZoomConfig();
+    testTogglePaneZoomConfig();
     testFontZoomClamp();
     testMacOptionAsMetaConfig();
     testThemeConfig();

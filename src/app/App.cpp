@@ -183,6 +183,10 @@ struct Tab {
     std::vector<int> focusHistory;
     // Layout at the current window content rect, refreshed by computeGrid().
     PaneLayout layout;
+    // Pane this tab currently shows over its whole content area, or 0 for the
+    // normal split layout. Session state: it is followed by relayoutPanes(),
+    // never written to the config, and dropped with the tab.
+    int zoomedPaneId = 0;
 
     TerminalSession* session(int paneId) {
         const auto it = sessions.find(paneId);
@@ -219,7 +223,7 @@ struct Tab {
 // panel width, the hit area and the painted rows cannot disagree.
 struct MenuState {
     std::array<std::string, kMenuItemCount> labels;
-    uint8_t enabledMask = 0;
+    uint16_t enabledMask = 0;
 };
 
 struct App::Impl {
@@ -504,6 +508,10 @@ struct App::Impl {
     void closePane(size_t tabIndex, int paneId);
     void splitFocusedPane(SplitAxis axis);
     void resizeFocusedPane(PaneDirection dir);
+    // Shows the focused pane over the tab's whole content area, or restores
+    // the split layout when that pane is already zoomed. Only the visible
+    // panes receive a PTY resize; window size and frame are left alone.
+    void togglePaneZoom();
     void focusPane(int paneId);
     void activateTab(size_t index);
     // Moves the tab at `source` to `target` (positions in tabs_). Only the
@@ -554,6 +562,10 @@ struct App::Impl {
     // Same, using the window's current size (or the content size while the
     // window is unavailable). Used after a split/close changes the tree.
     void refreshPaneLayouts();
+    // The tab's split layout at the current window size, ignoring any zoom.
+    // Focus navigation and split enablement read this while the pane is zoomed,
+    // because the zoomed layout has one slot and no neighbours.
+    PaneLayout unzoomedLayout(const Tab& tab) const;
 
     void showWindow();
     void toggleWindow();
@@ -1509,6 +1521,10 @@ void App::Impl::closePane(size_t tabIndex, int paneId) {
         return;
     }
 
+    // Losing the zoomed pane ends the zoom; the remaining panes go back to the
+    // split layout below (the final refresh/resize covers them).
+    if (tab.zoomedPaneId == paneId) tab.zoomedPaneId = 0;
+
     const bool wasActive = tabIndex == active_;
     const bool wasFocused = tab.focused == paneId;
     // A background tab's shell can exit without owning the window's focus.
@@ -1552,6 +1568,14 @@ void App::Impl::closePane(size_t tabIndex, int paneId) {
 void App::Impl::splitFocusedPane(SplitAxis axis) {
     Tab* tab = activeTabModel();
     if (!tab) return;
+    // Splitting the whole content area would measure the zoomed slot, and the
+    // restored layout would then disagree with the new PTY sizes. Leave zoom
+    // first, then split with the pane's real share of the tab.
+    if (tab->zoomedPaneId != 0) {
+        tab->zoomedPaneId = 0;
+        refreshPaneLayouts();
+        resizePanes();
+    }
     const PaneSlot* slot = focusedSlot();
     if (!slot) return;
     const PaneSplitPreview preview =
@@ -1596,6 +1620,9 @@ void App::Impl::splitFocusedPane(SplitAxis axis) {
 void App::Impl::resizeFocusedPane(PaneDirection dir) {
     Tab* tab = activeTabModel();
     if (!tab) return;
+    // A zoomed pane has no visible divider, so a resize would only rewrite
+    // split ratios the user cannot see. Leave the tree alone.
+    if (tab->zoomedPaneId != 0) return;
     int w = 0;
     int h = 0;
     if (!window_ || !SDL_GetWindowSize(window_, &w, &h)) {
@@ -1626,6 +1653,14 @@ void App::Impl::focusPane(int paneId) {
     TerminalSession* next = tab->session(paneId);
     if (!next) return;
 
+    // Keyboard focus must never land on a pane hidden behind the zoomed one:
+    // leave zoom first, then hand over the focus.
+    if (tab->zoomedPaneId != 0 && tab->zoomedPaneId != paneId) {
+        tab->zoomedPaneId = 0;
+        refreshPaneLayouts();
+        resizePanes();
+    }
+
     logDebug("pane focus: {} -> {} (tab {})", tab->focused, paneId, tab->id);
 
     TerminalSession* previous = tab->focusedSession();
@@ -1637,12 +1672,50 @@ void App::Impl::focusPane(int paneId) {
     dirty_ = true;
 }
 
+// Pane zoom is pure session state: one pane id per tab, no config write. The
+// window frame and the tab's split ratios stay untouched; only the cached
+// layout and the visible panes' PTY sizes follow. Repeating the chord restores
+// the split layout and resizes every pane to its current share.
+void App::Impl::togglePaneZoom() {
+    Tab* tab = activeTabModel();
+    if (!tab) return;
+    if (tab->zoomedPaneId != 0) {
+        tab->zoomedPaneId = 0;
+    } else {
+        // A single pane already fills the tab; flipping the label there would
+        // only be a state change with nothing to show for it.
+        if (tab->tree.paneCount() < 2 || !tab->focusedSession()) {
+            logDebug("pane zoom refused: tab {} has one pane", tab->id);
+            return;
+        }
+        tab->zoomedPaneId = tab->focused;
+    }
+    // Relayout picks the zoomed or the tree layout per tab, syncFocusedGrid()
+    // reads the new cols/rows, and resizePanes() touches only the panes the
+    // layout still shows. Hidden panes keep their PTY size, scrollback and
+    // screen contents until the zoom ends.
+    refreshPaneLayouts();
+    resizePanes();
+    resetPaneUiState();
+    dirty_ = true;
+    logInfo("pane zoom {} (tab {}, pane {})",
+            tab->zoomedPaneId != 0 ? "on" : "off", tab->id, tab->focused);
+}
+
 void App::Impl::activateTab(size_t index) {
     if (index >= tabs_.size() || index == active_) return;
 
     TerminalSession* previous = activeSession();
     if (focused_ && previous) {
         previous->engine().focusEvent(false);
+    }
+    // Zoom is a tab-local view of the split layout; leaving the tab restores
+    // that layout and resizes the panes that were hidden, matching the spec's
+    // "switching tabs exits the zoom".
+    if (Tab* leaving = activeTabModel(); leaving && leaving->zoomedPaneId != 0) {
+        leaving->zoomedPaneId = 0;
+        refreshPaneLayouts();
+        resizePanes();
     }
     active_ = index;
     logDebug("tab activated: {} (index {}, {} tab(s))", tabs_[index]->id,
@@ -1821,10 +1894,19 @@ PaneLayoutContext App::Impl::paneLayoutContext(int windowW,
 void App::Impl::relayoutPanes(int windowW, int windowH) {
     const PaneLayoutContext ctx = paneLayoutContext(windowW, windowH);
     for (const std::unique_ptr<Tab>& tab : tabs_) {
-        tab->layout = tab->tree.layout(ctx);
+        // A zoomed pane replaces the tree layout with a single full-content
+        // slot. The tab's split ratios stay in the tree untouched, so leaving
+        // zoom restores the layout the user had.
+        if (tab->zoomedPaneId != 0 && !tab->tree.contains(tab->zoomedPaneId)) {
+            tab->zoomedPaneId = 0;  // stale id (pane closed elsewhere)
+        }
+        tab->layout = tab->zoomedPaneId != 0
+                          ? zoomedPaneLayout(tab->zoomedPaneId, ctx)
+                          : tab->tree.layout(ctx);
         // Kitty/sixel default placement sizes are in cells; keep every engine
         // in step with the font metrics the renderer actually uses. Existing
-        // placements are cleared by the engine's own resize, not here.
+        // placements are cleared by the engine's own resize, not here. Hidden
+        // panes are absent from the zoomed layout and keep their old metrics.
         for (const PaneSlot& slot : tab->layout.panes) {
             if (TerminalSession* session = tab->session(slot.paneId)) {
                 session->engine().setCellPixelSize(ctx.cellW, ctx.cellH);
@@ -1842,6 +1924,16 @@ void App::Impl::refreshPaneLayouts() {
         h = grid_.contentHeight();
     }
     relayoutPanes(w, h);
+}
+
+PaneLayout App::Impl::unzoomedLayout(const Tab& tab) const {
+    int w = 0;
+    int h = 0;
+    if (!window_ || !SDL_GetWindowSize(window_, &w, &h)) {
+        w = grid_.contentWidth();
+        h = grid_.contentHeight();
+    }
+    return tab.tree.layout(paneLayoutContext(w, h));
 }
 
 // Width of the renderer's logical coordinate space. Drawing uses this, so
@@ -3631,10 +3723,13 @@ void App::Impl::startTextInput() {
 
 // Context-menu contents for this frame. Splits are enabled only when the
 // focused pane can actually be split at the current window size; copy needs a
-// real selection, close/clear need a live session.
+// real selection, close/clear/zoom need a live session. The zoom row's label
+// follows the active tab's state.
 MenuState App::Impl::menuState() const {
     MenuState state;
     const UiLanguage lang = uiLanguage_;
+    const Tab* tab = activeTabModel();
+    const bool zoomed = tab != nullptr && tab->zoomedPaneId != 0;
     state.labels = {
         tr(lang, "Copy", "复制"),
         tr(lang, "Paste", "粘贴"),
@@ -3643,24 +3738,33 @@ MenuState App::Impl::menuState() const {
         tr(lang, "Split Down", "向下分屏"),
         tr(lang, "Close Pane", "关闭窗格"),
         tr(lang, "Clear Screen", "清屏"),
+        zoomed ? tr(lang, "Restore Pane", "恢复窗格")
+               : tr(lang, "Zoom Pane", "放大窗格"),
         tr(lang, "Settings", "设置"),
     };
 
-    uint8_t mask = 0;
+    uint16_t mask = 0;
     const auto enable = [&mask](MenuItem item) {
-        mask |= static_cast<uint8_t>(1u << static_cast<int>(item));
+        mask |= static_cast<uint16_t>(1u << static_cast<int>(item));
     };
-    const Tab* tab = activeTabModel();
     if (hasSelection()) enable(MenuItem::Copy);
     enable(MenuItem::Paste);
     enable(MenuItem::NewTab);
     if (tab != nullptr) {
-        if (splitPreview(tab->layout, tab->focused, SplitAxis::Columns,
+        // A split leaves zoom first, so its preview must measure the pane's
+        // real share of the tab, not the zoomed slot.
+        PaneLayout hiddenLayout;
+        const PaneLayout* layout = &tab->layout;
+        if (tab->zoomedPaneId != 0) {
+            hiddenLayout = unzoomedLayout(*tab);
+            layout = &hiddenLayout;
+        }
+        if (splitPreview(*layout, tab->focused, SplitAxis::Columns,
                          kPaneMinCols, kPaneMinRows)
                 .ok) {
             enable(MenuItem::SplitRight);
         }
-        if (splitPreview(tab->layout, tab->focused, SplitAxis::Rows,
+        if (splitPreview(*layout, tab->focused, SplitAxis::Rows,
                          kPaneMinCols, kPaneMinRows)
                 .ok) {
             enable(MenuItem::SplitDown);
@@ -3668,6 +3772,7 @@ MenuState App::Impl::menuState() const {
         if (tab->focusedSession() != nullptr) {
             enable(MenuItem::ClosePane);
             enable(MenuItem::ClearScreen);
+            enable(MenuItem::TogglePaneZoom);
         }
     }
     enable(MenuItem::Settings);
@@ -3943,7 +4048,18 @@ void App::Impl::runActions(const InputActions& actions) {
                     default:
                         break;
                 }
-                const int next = focusNeighbor(tab->layout, tab->focused, dir);
+                // A zoomed layout has one slot and no neighbours, so the
+                // focus action navigates the split layout underneath. Finding
+                // a hidden pane there exits the zoom in focusPane() instead of
+                // moving focus to something invisible.
+                PaneLayout hiddenLayout;
+                const PaneLayout* navLayout = &tab->layout;
+                if (tab->zoomedPaneId != 0) {
+                    hiddenLayout = unzoomedLayout(*tab);
+                    navLayout = &hiddenLayout;
+                }
+                const int next =
+                    focusNeighbor(*navLayout, tab->focused, dir);
                 if (next != 0) focusPane(next);
                 break;
             }
@@ -3958,6 +4074,9 @@ void App::Impl::runActions(const InputActions& actions) {
                 break;
             case InputActionType::ResizePaneDown:
                 resizeFocusedPane(PaneDirection::Down);
+                break;
+            case InputActionType::TogglePaneZoom:
+                togglePaneZoom();
                 break;
             case InputActionType::FontZoomIn:
                 zoomFont(kFontZoomStepPx);
@@ -4022,6 +4141,9 @@ void App::Impl::runActions(const InputActions& actions) {
                 break;
             case InputActionType::MenuClearScreen:
                 clearScreen();
+                break;
+            case InputActionType::MenuTogglePaneZoom:
+                togglePaneZoom();
                 break;
             case InputActionType::MenuSettings:
                 openSettings();
@@ -4521,6 +4643,8 @@ void App::Impl::loadBindings() {
          &InputBindings::resizePaneUp},
         {&Config::keyResizePaneDown, "resize_pane_down",
          &InputBindings::resizePaneDown},
+        {&Config::keyTogglePaneZoom, "toggle_pane_zoom",
+         &InputBindings::togglePaneZoom},
         {&Config::keyClearScreen, "clear_screen",
          &InputBindings::clearScreen},
         {&Config::keyFontZoomIn, "font_zoom_in",

@@ -107,6 +107,8 @@ InputActionType menuActionType(int item) {
             return InputActionType::MenuClosePane;
         case MenuItem::ClearScreen:
             return InputActionType::MenuClearScreen;
+        case MenuItem::TogglePaneZoom:
+            return InputActionType::MenuTogglePaneZoom;
         case MenuItem::Settings:
             return InputActionType::MenuSettings;
     }
@@ -1190,6 +1192,13 @@ InputActions InputRouter::keyDown(const KeyInput& in,
     }
     if (tryBinding(bindings.resizePaneDown, InputActionType::ResizePaneDown,
                    true)) {
+        return actions;
+    }
+    // Pane zoom is edge-triggered: holding the chord must not flip the layout
+    // back and forth. Like the other pane actions it is matched before the
+    // tabCount check; App ignores it with no active tab.
+    if (tryBinding(bindings.togglePaneZoom,
+                   InputActionType::TogglePaneZoom)) {
         return actions;
     }
     // Font zoom is window chrome, not terminal input: it stays available with

@@ -188,6 +188,9 @@ struct Config {
     std::string keyResizePaneRight = "alt+shift+right";
     std::string keyResizePaneUp = "alt+shift+up";
     std::string keyResizePaneDown = "alt+shift+down";
+    // Zoom the focused pane over the whole content area, and back. The state
+    // is per tab and lives only for this process.
+    std::string keyTogglePaneZoom = "alt+shift+z";
 
     // Filled by load().
     std::string path;

@@ -1081,6 +1081,19 @@ constexpr ConfigKey kConfigKeys[] = {
      .widget = SettingsWidget::Hotkey,
      .labelEn = "Resize pane down",
      .labelZh = "向下调整窗格"},
+    {.section = "keys",
+     .key = "toggle_pane_zoom",
+     .kind = ConfigValueKind::String,
+     .stringField = &Config::keyTogglePaneZoom,
+     .tab = SettingsTab::Shortcuts,
+     .group = SettingsGroup::Panes,
+     .panelOrder = 25,
+     .widget = SettingsWidget::Hotkey,
+     .labelEn = "Zoom pane / restore",
+     .labelZh = "放大窗格 / 恢复",
+     .tooltipEn = "Fills the tab with the focused pane; press again to restore "
+                  "the split layout. Per tab and not saved.",
+     .tooltipZh = "让聚焦窗格占满标签页，再按一次恢复分屏；按标签页记忆，不保存。"},
 
     // ----- [keys] window ---------------------------------------------------
     {.section = "keys",
@@ -1089,7 +1102,7 @@ constexpr ConfigKey kConfigKeys[] = {
      .stringField = &Config::keyToggleZoom,
      .tab = SettingsTab::Shortcuts,
      .group = SettingsGroup::Window,
-     .panelOrder = 25,
+     .panelOrder = 26,
      .widget = SettingsWidget::Hotkey,
      .labelEn = "Zoom (maximize / restore)",
      .labelZh = "最大化 / 还原窗口",
@@ -1102,7 +1115,7 @@ constexpr ConfigKey kConfigKeys[] = {
      .stringField = &Config::keyMinimizeWindow,
      .tab = SettingsTab::Shortcuts,
      .group = SettingsGroup::Window,
-     .panelOrder = 26,
+     .panelOrder = 27,
      .widget = SettingsWidget::Hotkey,
      .labelEn = "Minimize window",
      .labelZh = "最小化窗口",
@@ -1115,7 +1128,7 @@ constexpr ConfigKey kConfigKeys[] = {
      .stringField = &Config::keyHideWindow,
      .tab = SettingsTab::Shortcuts,
      .group = SettingsGroup::Window,
-     .panelOrder = 27,
+     .panelOrder = 28,
      .widget = SettingsWidget::Hotkey,
      .labelEn = "Hide window",
      .labelZh = "隐藏窗口",
@@ -1128,7 +1141,7 @@ constexpr ConfigKey kConfigKeys[] = {
      .stringField = &Config::keyQuitApp,
      .tab = SettingsTab::Shortcuts,
      .group = SettingsGroup::Window,
-     .panelOrder = 28,
+     .panelOrder = 29,
      .widget = SettingsWidget::Hotkey,
      .labelEn = "Quit popterm",
      .labelZh = "退出 popterm",
@@ -1140,7 +1153,7 @@ constexpr ConfigKey kConfigKeys[] = {
      .stringField = &Config::keyClearScreen,
      .tab = SettingsTab::Shortcuts,
      .group = SettingsGroup::None,
-     .panelOrder = 29,
+     .panelOrder = 30,
      .widget = SettingsWidget::Hotkey,
      .labelEn = "Clear screen",
      .labelZh = "清屏",
@@ -1155,7 +1168,7 @@ constexpr ConfigKey kConfigKeys[] = {
      .stringField = &Config::keyFontZoomIn,
      .tab = SettingsTab::Shortcuts,
      .group = SettingsGroup::None,
-     .panelOrder = 30,
+     .panelOrder = 31,
      .widget = SettingsWidget::Hotkey,
      .labelEn = "Increase font size",
      .labelZh = "放大字号",
@@ -1168,7 +1181,7 @@ constexpr ConfigKey kConfigKeys[] = {
      .stringField = &Config::keyFontZoomOut,
      .tab = SettingsTab::Shortcuts,
      .group = SettingsGroup::None,
-     .panelOrder = 31,
+     .panelOrder = 32,
      .widget = SettingsWidget::Hotkey,
      .labelEn = "Decrease font size",
      .labelZh = "缩小字号",
@@ -1181,7 +1194,7 @@ constexpr ConfigKey kConfigKeys[] = {
      .stringField = &Config::keyFontZoomReset,
      .tab = SettingsTab::Shortcuts,
      .group = SettingsGroup::None,
-     .panelOrder = 32,
+     .panelOrder = 33,
      .widget = SettingsWidget::Hotkey,
      .labelEn = "Reset font size",
      .labelZh = "重置字号",
@@ -1475,7 +1488,7 @@ constexpr bool hasThemeColor(Color Theme::*member) {
     return false;
 }
 
-static_assert(std::size(kConfigKeys) == 95,
+static_assert(std::size(kConfigKeys) == 96,
               "update the config schema table-size check when adding a key");
 
 static_assert(hasRootMember(&Config::configVersion));
@@ -1514,6 +1527,7 @@ static_assert(hasRootMember(&Config::keyPrevTab));
 static_assert(hasRootMember(&Config::keyFontZoomIn));
 static_assert(hasRootMember(&Config::keyFontZoomOut));
 static_assert(hasRootMember(&Config::keyFontZoomReset));
+static_assert(hasRootMember(&Config::keyTogglePaneZoom));
 static_assert(hasRootMember(&Config::keyToggleZoom));
 static_assert(hasRootMember(&Config::keyMinimizeWindow));
 static_assert(hasRootMember(&Config::keyHideWindow));

@@ -205,6 +205,14 @@ private:
     int nextSplitId_ = 1;
 };
 
+// Layout for one zoomed pane: a single slot covering `ctx.content`, with the
+// usual right chrome lane reserved inside it and no dividers at all. The
+// hidden panes simply do not appear, so a resize loop that walks
+// `layout.panes` leaves their PTYs and scrollback untouched. A zero pane id
+// gives an empty layout; a content rect below one cell degrades to zero cells
+// without going negative.
+PaneLayout zoomedPaneLayout(int paneId, const PaneLayoutContext& ctx);
+
 // Spatial focus navigation over a laid-out tree: the nearest pane whose rect
 // lies entirely beyond the focused pane's edge in `dir` and overlaps it on
 // the perpendicular axis. Returns 0 when there is no such pane (no wrap).

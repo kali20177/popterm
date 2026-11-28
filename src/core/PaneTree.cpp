@@ -377,6 +377,34 @@ PaneSpan PaneTree::contentSpan(int gutterPx, int chromePx) const {
     return spanOf(*root_, std::max(0, gutterPx), std::max(0, chromePx));
 }
 
+PaneLayout zoomedPaneLayout(int paneId, const PaneLayoutContext& ctx) {
+    PaneLayout out;
+    if (paneId == 0) return out;
+    const int cellW = std::max(1, ctx.cellW);
+    const int cellH = std::max(1, ctx.cellH);
+    const int chrome = std::max(0, ctx.rightChromePx);
+    // No split gutter: the zoomed pane is the whole content area, so only its
+    // own right chrome lane sits outside the text cells.
+    const int width = std::max(0, ctx.content.w);
+    const int height = std::max(0, ctx.content.h);
+    out.cellW = cellW;
+    out.cellH = cellH;
+    out.gutterPx = std::max(0, ctx.gutterPx);
+    out.chromePx = chrome;
+    out.totalCols = std::max(0, width - chrome) / cellW;
+    out.totalRows = height / cellH;
+
+    PaneSlot slot;
+    slot.paneId = paneId;
+    slot.rect = Rect{ctx.content.x, ctx.content.y, width, height};
+    slot.cols = out.totalCols;
+    slot.rows = out.totalRows;
+    slot.grid = Rect{slot.rect.x, slot.rect.y, slot.cols * cellW,
+                     slot.rows * cellH};
+    out.panes.push_back(slot);
+    return out;
+}
+
 PaneMinSize PaneTree::minSizeOf(const Node& node, int minCols, int minRows) {
     if (node.leaf) {
         return {std::max(1, minCols), std::max(1, minRows)};

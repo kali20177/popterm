@@ -159,15 +159,19 @@ enum class MenuItem : uint8_t {
     SplitDown,
     ClosePane,
     ClearScreen,
+    // Zooms the focused pane to the tab's content area, or restores the split
+    // layout. The label follows the active tab's state.
+    TogglePaneZoom,
     Settings,
 };
 
-inline constexpr int kMenuItemCount = 8;
+inline constexpr int kMenuItemCount = 9;
 static_assert(static_cast<int>(MenuItem::Settings) == kMenuItemCount - 1);
 
 // Rows are indexed by their MenuItem value, so the app can hand the router one
-// enablement mask without also handing over the label list.
-inline bool menuItemEnabled(uint8_t enabledMask, int item) {
+// enablement mask without also handing over the label list. The mask needs one
+// bit per row, which is why it is 16 bits wide.
+inline bool menuItemEnabled(uint16_t enabledMask, int item) {
     return item >= 0 && item < kMenuItemCount &&
            ((enabledMask >> item) & 1u) != 0;
 }
@@ -180,10 +184,10 @@ struct MenuOverlay {
     int itemHeight = 0;
     int hovered = -1;  // -1 = none, otherwise a MenuItem index
     std::array<std::string, kMenuItemCount> labels{
-        "Copy", "Paste", "New Tab", "Split Right",
-        "Split Down", "Close Pane", "Clear Screen", "Settings"};
+        "Copy", "Paste", "New Tab", "Split Right", "Split Down",
+        "Close Pane", "Clear Screen", "Zoom Pane", "Settings"};
     std::array<bool, kMenuItemCount> enabled{
-        true, true, true, true, true, true, true, true};
+        true, true, true, true, true, true, true, true, true};
 };
 
 // ---------------------------------------------------------------------------

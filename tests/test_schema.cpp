@@ -159,7 +159,7 @@ Config changedFor(const Config& base, const ConfigKey& key,
 
 void testTableShape() {
     const auto keys = configKeys();
-    CHECK(std::size(keys) == 95);
+    CHECK(std::size(keys) == 96);
     for (std::size_t i = 0; i < keys.size(); ++i) {
         CHECK(keys[i].section != nullptr && *keys[i].section != '\0');
         CHECK(keys[i].key != nullptr && *keys[i].key != '\0');
@@ -398,7 +398,7 @@ void testCompleteness() {
     CHECK(settingsKeys(SettingsTab::Terminal).size() == 8);
 #endif
     CHECK(settingsKeys(SettingsTab::Behavior).size() == 3);
-    CHECK(settingsKeys(SettingsTab::Shortcuts).size() == 33);
+    CHECK(settingsKeys(SettingsTab::Shortcuts).size() == 34);
 }
 
 // The marker-rail switch rides the standard table: one Bool row, Terminal-tab
@@ -536,11 +536,11 @@ void testFontZoomRows() {
         const char* otherDefault;
     };
     const Row rows[] = {
-        {"keys.font_zoom_in", &Config::keyFontZoomIn, 30, "super+equal",
+        {"keys.font_zoom_in", &Config::keyFontZoomIn, 31, "super+equal",
          "ctrl+shift+equal"},
-        {"keys.font_zoom_out", &Config::keyFontZoomOut, 31, "super+minus",
+        {"keys.font_zoom_out", &Config::keyFontZoomOut, 32, "super+minus",
          "ctrl+shift+minus"},
-        {"keys.font_zoom_reset", &Config::keyFontZoomReset, 32, "super+0",
+        {"keys.font_zoom_reset", &Config::keyFontZoomReset, 33, "super+0",
          "ctrl+shift+0"},
     };
     for (const Row& row : rows) {
@@ -578,6 +578,44 @@ void testFontZoomRows() {
     CHECK(cfg.keyFontZoomIn == "f11");
     CHECK(cfg.keyFontZoomOut.empty());
     CHECK(cfg.keyFontZoomReset == defaultConfig().keyFontZoomReset);
+    std::remove(path.c_str());
+    std::remove((path + ".bak").c_str());
+}
+
+// toggle_pane_zoom is the last Panes-group Shortcut: default alt+shift+z on
+// both hosts, loadable and diffable like the other chords. The zoom state
+// itself is session state, so the key never appears in a config save unless
+// the user changed the chord.
+void testPaneZoomRow() {
+    const ConfigKey* key = findConfigKey("keys.toggle_pane_zoom");
+    CHECK(key != nullptr);
+    if (!key) return;
+    CHECK(key->kind == ConfigValueKind::String);
+    CHECK(key->stringField == &Config::keyTogglePaneZoom);
+    CHECK(key->defaultValueText() == "\"alt+shift+z\"");
+    CHECK(defaultConfig().keyTogglePaneZoom == "alt+shift+z");
+    CHECK(key->emitInDiff);
+    CHECK(key->deprecatedSince == 0);
+    CHECK(key->widget == SettingsWidget::Hotkey);
+    CHECK(key->tab == SettingsTab::Shortcuts);
+    CHECK(key->group == SettingsGroup::Panes);
+    CHECK(key->panelOrder == 25);
+    CHECK(key->labelEn != nullptr && key->labelZh != nullptr);
+    CHECK(key->tooltipEn != nullptr && key->tooltipZh != nullptr);
+
+    // Loading the spelling changes the member; a quote-less number is
+    // rejected and the default stays.
+    const std::string path = "/tmp/popterm-schema-pane-zoom.toml";
+    writeAll(path, "[keys]\ntoggle_pane_zoom = \"ctrl+alt+z\"\n");
+    std::string err;
+    const Config cfg = loadConfig(path, &err);
+    CHECK(err.empty());
+    CHECK(cfg.keyTogglePaneZoom == "ctrl+alt+z");
+    writeAll(path, "[keys]\ntoggle_pane_zoom = 123\n");
+    std::string badErr;
+    const Config bad = loadConfig(path, &badErr);
+    CHECK(!badErr.empty());
+    CHECK(bad.keyTogglePaneZoom == "alt+shift+z");
     std::remove(path.c_str());
     std::remove((path + ".bak").c_str());
 }
@@ -812,6 +850,7 @@ void testPanelMetadata() {
         "keys.focus_pane_up", "keys.focus_pane_down",
         "keys.resize_pane_left", "keys.resize_pane_right",
         "keys.resize_pane_up", "keys.resize_pane_down",
+        "keys.toggle_pane_zoom",
         "keys.toggle_zoom", "keys.minimize_window", "keys.hide_window",
         "keys.quit_app", "keys.clear_screen", "keys.font_zoom_in",
         "keys.font_zoom_out", "keys.font_zoom_reset"};
@@ -862,6 +901,7 @@ int main() {
     testCopyOnSelectRow();
     testNotificationsRow();
     testFontZoomRows();
+    testPaneZoomRow();
     testMacOptionAsMetaRow();
     testAnimationRow();
     testPanelMetadata();

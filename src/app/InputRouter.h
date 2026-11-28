@@ -72,6 +72,9 @@ struct InputBindings {
     HotkeySpec resizePaneRight;
     HotkeySpec resizePaneUp;
     HotkeySpec resizePaneDown;
+    // Zooms the focused pane to the tab's whole content area, or restores the
+    // split layout. Pane state only; nothing is written to the config.
+    HotkeySpec togglePaneZoom;
     // Session-local font zoom. Reset clears the override and returns to the
     // configured [font] size.
     HotkeySpec fontZoomIn;
@@ -91,7 +94,7 @@ struct MenuMetrics {
     // Bit i set = row i (MenuItem order) accepts a click. The app derives it
     // from the selection, tab and pane state; the router leaves clear rows
     // out of the hover and never fires their action.
-    uint8_t enabledMask = 0xFF;
+    uint16_t enabledMask = static_cast<uint16_t>((1u << kMenuItemCount) - 1u);
 };
 
 struct MenuGeometry {
@@ -210,6 +213,7 @@ enum class InputActionType {
     MenuSplitDown,    // split the focused pane along the rows axis
     MenuClosePane,
     MenuClearScreen,
+    MenuTogglePaneZoom,  // zoom the focused pane, or restore the split layout
     MenuSettings,
     MenuHoverChanged,    // item
     OpenUrl,             // url: Cmd/Ctrl+click on a hovered link
@@ -236,6 +240,7 @@ enum class InputActionType {
     ResizePaneRight,
     ResizePaneUp,
     ResizePaneDown,
+    TogglePaneZoom,  // zoom the focused pane, or restore the split layout
     FontZoomIn,     // one pixel larger, within the zoom range
     FontZoomOut,    // one pixel smaller, within the zoom range
     FontZoomReset,  // drop the session-local override

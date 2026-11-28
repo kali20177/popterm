@@ -427,6 +427,52 @@ void testFontZoomBindings() {
     CHECK(!has(actions, InputActionType::FontZoomIn));
 }
 
+// toggle_pane_zoom rides the pane binding table: the chord fires once per
+// press, auto-repeat is swallowed without flipping the layout again, and no
+// byte reaches the shell.
+void testPaneZoomBinding() {
+    InputBindings bindings;
+    bindings.togglePaneZoom =
+        HotkeySpec{"alt+shift+z", SDLK_Z, kModAlt | kModShift};
+    InputRouter router;
+
+    auto press = [&](SDL_Keycode key, uint16_t mods, bool repeat = false) {
+        KeyInput in;
+        in.key = key;
+        in.mods = mods;
+        in.repeat = repeat;
+        return router.keyDown(in, bindings, 3);
+    };
+
+    InputActions actions = press(SDLK_Z, SDL_KMOD_ALT | SDL_KMOD_SHIFT);
+    CHECK(has(actions, InputActionType::TogglePaneZoom));
+    CHECK(has(actions, InputActionType::Consume));
+    CHECK(!has(actions, InputActionType::ForwardKey));
+
+    // Edge-triggered: a held chord consumes the repeat but must not toggle.
+    actions = press(SDLK_Z, SDL_KMOD_ALT | SDL_KMOD_SHIFT, true);
+    CHECK(!has(actions, InputActionType::TogglePaneZoom));
+    CHECK(has(actions, InputActionType::Consume));
+    CHECK(!has(actions, InputActionType::ForwardKey));
+
+    // Both modifiers are part of the chord; Alt+Z alone stays shell input.
+    actions = press(SDLK_Z, SDL_KMOD_ALT);
+    CHECK(!has(actions, InputActionType::TogglePaneZoom));
+    CHECK(has(actions, InputActionType::ForwardKey));
+
+    // The zoom state is per tab, so the chord works with any tab count; with
+    // no tab at all App ignores it. An empty binding matches nothing.
+    KeyInput chord;
+    chord.key = SDLK_Z;
+    chord.mods = SDL_KMOD_ALT | SDL_KMOD_SHIFT;
+    actions = router.keyDown(chord, bindings, 0);
+    CHECK(has(actions, InputActionType::TogglePaneZoom));
+    bindings.togglePaneZoom = HotkeySpec{};
+    actions = router.keyDown(chord, bindings, 3);
+    CHECK(!has(actions, InputActionType::TogglePaneZoom));
+    CHECK(has(actions, InputActionType::ForwardKey));
+}
+
 // The fixed tab-number chords: only the platform default modifiers match,
 // every digit maps to its 0-based tab position, and an index past the open
 // tabs is swallowed without switching. A user binding on the same chord wins.
@@ -575,12 +621,21 @@ void testMenuOwnershipAndSwallow() {
     CHECK(!has(actions, InputActionType::SelectionFinish));
     CHECK(!has(actions, InputActionType::ForwardMouseButton));
 
-    // All eight rows map to their action.
+    // All nine rows map to their action, in enum order. The zoom row sits
+    // between Clear Screen and Settings.
+    CHECK(kMenuItemCount == 9);
+    CHECK(static_cast<int>(MenuItem::TogglePaneZoom) == 7);
+    CHECK(static_cast<int>(MenuItem::Settings) == 8);
     const InputActionType expected[] = {
-        InputActionType::MenuCopy,        InputActionType::MenuPaste,
-        InputActionType::MenuNewTab,      InputActionType::MenuSplitRight,
-        InputActionType::MenuSplitDown,   InputActionType::MenuClosePane,
-        InputActionType::MenuClearScreen, InputActionType::MenuSettings};
+        InputActionType::MenuCopy,
+        InputActionType::MenuPaste,
+        InputActionType::MenuNewTab,
+        InputActionType::MenuSplitRight,
+        InputActionType::MenuSplitDown,
+        InputActionType::MenuClosePane,
+        InputActionType::MenuClearScreen,
+        InputActionType::MenuTogglePaneZoom,
+        InputActionType::MenuSettings};
     for (int item = 0; item < kMenuItemCount; ++item) {
         router.pointerDown(pressAt(300.0f, 200.0f, kMouseRight), scene);
         PointerButtonInput row = pressAt(
@@ -596,11 +651,32 @@ void testMenuOwnershipAndSwallow() {
         CHECK(has(actions, InputActionType::Consume));
     }
 
+    // The zoom row obeys the same enablement mask: with its bit clear it is
+    // not a hover target and its click leaves the panel open and inert.
+    constexpr uint16_t kAllRows =
+        static_cast<uint16_t>((1u << kMenuItemCount) - 1u);
+    PointerScene noZoom = scene;
+    noZoom.menu.enabledMask = static_cast<uint16_t>(
+        kAllRows & ~(1u << static_cast<int>(MenuItem::TogglePaneZoom)));
+    InputRouter zoomRouter;
+    (void)zoomRouter.pointerDown(pressAt(300.0f, 200.0f, kMouseRight),
+                                 noZoom);
+    const float zoomX = static_cast<float>(geometry.x + 4);
+    const float zoomRowY = static_cast<float>(
+        geometry.y + kMenuPadding +
+        geometry.itemHeight * static_cast<int>(MenuItem::TogglePaneZoom) + 2);
+    (void)zoomRouter.pointerMove(moveTo(zoomX, zoomRowY), noZoom);
+    CHECK(zoomRouter.menuHover() == -1);
+    actions = zoomRouter.pointerDown(pressAt(zoomX, zoomRowY), noZoom);
+    CHECK(!has(actions, InputActionType::MenuTogglePaneZoom));
+    CHECK(has(actions, InputActionType::Consume));
+    CHECK(zoomRouter.menuOpen());
+
     // A disabled row is not a hover target, swallows its click, stays open and
     // fires nothing. An enabled row right below still works afterwards.
     PointerScene disabled = scene;
-    disabled.menu.enabledMask = static_cast<uint8_t>(
-        0xFFu & ~(1u << static_cast<int>(MenuItem::Copy)));
+    disabled.menu.enabledMask = static_cast<uint16_t>(
+        kAllRows & ~(1u << static_cast<int>(MenuItem::Copy)));
     InputRouter disabledRouter;
     (void)disabledRouter.pointerDown(pressAt(300.0f, 200.0f, kMouseRight),
                                      disabled);
@@ -2386,6 +2462,7 @@ int main() {
     testPaneBindings();
     testClearScreenBinding();
     testFontZoomBindings();
+    testPaneZoomBinding();
     testTabIndexBindings();
     testTextInputSuppression();
     testMenuOwnershipAndSwallow();

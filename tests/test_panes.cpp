@@ -474,6 +474,70 @@ void testDragDivider() {
     CHECK(layout.panes[1].rows == 16);
 }
 
+// A zoomed pane is the only slot in the layout: it fills the content rect,
+// reserves the usual right chrome lane, has no divider, and the cell counts
+// match a one-pane tree at the same content size.
+void testZoomedPaneLayout() {
+    const PaneLayout layout = zoomedPaneLayout(7, context(800, 400));
+    CHECK(layout.panes.size() == 1);
+    CHECK(layout.dividers.empty());
+    CHECK(layout.panes[0].paneId == 7);
+    CHECK((layout.panes[0].rect == Rect{0, 0, 800, 400}));
+    CHECK(layout.panes[0].cols == 96);  // (800 - 30) / 8
+    CHECK(layout.panes[0].rows == 22);  // 400 / 18
+    CHECK((layout.panes[0].grid == Rect{0, 0, 768, 396}));
+    CHECK(layout.totalCols == 96);
+    CHECK(layout.totalRows == 22);
+    CHECK(layout.gutterPx == kPaneGutterPx);
+    CHECK(layout.chromePx == kPaneRightChromePx);
+
+    // The same pane inside a split tree keeps its narrower slot; zoom ignores
+    // the tree and is not a tree operation.
+    PaneTree tree(7);
+    CHECK(tree.splitLeaf(7, SplitAxis::Columns, 8));
+    const PaneLayout normal = tree.layout(context(800, 400));
+    CHECK(normal.panes[0].cols < layout.panes[0].cols);
+    CHECK(normal.dividers.size() == 1);
+
+    // The content origin (padding plus tab bar already removed) is kept.
+    PaneLayoutContext offset = context(400, 200);
+    offset.content = Rect{12, 40, 400, 200};
+    const PaneLayout moved = zoomedPaneLayout(3, offset);
+    CHECK((moved.panes[0].rect == Rect{12, 40, 400, 200}));
+    CHECK((moved.panes[0].grid == Rect{12, 40, 368, 198}));
+
+    // Hit-testing agrees with the single slot and finds no divider.
+    CHECK(paneAt(layout, 100, 100) == 7);
+    CHECK(paneAt(layout, 799, 399) == 7);
+    CHECK(paneAt(layout, 800, 100) == 0);
+    CHECK(dividerAt(layout, 402, 100) == nullptr);
+
+    // A zero id asks for nothing.
+    CHECK(zoomedPaneLayout(0, context(800, 400)).panes.empty());
+
+    // Degenerate content: no negative cells, no negative rects, no crash.
+    const PaneLayout tiny = zoomedPaneLayout(5, context(10, 10));
+    CHECK(tiny.panes.size() == 1);
+    CHECK(tiny.panes[0].cols == 0);
+    CHECK(tiny.panes[0].rows == 0);
+    CHECK(tiny.panes[0].grid.w == 0 && tiny.panes[0].grid.h == 0);
+    CHECK(tiny.panes[0].rect.w == 10 && tiny.panes[0].rect.h == 10);
+    CHECK(tiny.totalCols == 0 && tiny.totalRows == 0);
+
+    PaneLayoutContext negative = context(0, 0);
+    negative.content = Rect{0, 0, -50, -10};
+    const PaneLayout bad = zoomedPaneLayout(5, negative);
+    CHECK(bad.panes.size() == 1);
+    CHECK(bad.panes[0].rect.w == 0 && bad.panes[0].rect.h == 0);
+    CHECK(bad.panes[0].cols == 0 && bad.panes[0].rows == 0);
+
+    // A zero cell size still lays out (metrics are clamped to one pixel).
+    PaneLayoutContext zeroCells = context(800, 400, 0, 0);
+    const PaneLayout coarse = zoomedPaneLayout(9, zeroCells);
+    CHECK(coarse.panes[0].cols == 770);
+    CHECK(coarse.panes[0].rows == 400);
+}
+
 void testDegenerateSizes() {
     PaneTree tree(1);
     CHECK(tree.splitLeaf(1, SplitAxis::Columns, 2));
@@ -530,6 +594,7 @@ int main() {
     testResizePane();
     testResizeNested();
     testDragDivider();
+    testZoomedPaneLayout();
     testDegenerateSizes();
 
     if (gFailures) {

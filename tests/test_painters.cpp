@@ -266,10 +266,11 @@ void testMenuRowsDegenerate() {
     CHECK(visibleMenuRows(100, 20, kMenuPadding, 0) == 0);
 }
 
-void testMenuRowsEightItems() {
+void testMenuRowsNineItems() {
     constexpr int itemH = 20;
-    // The context menu now has a fixed 8-row list; the full panel fits them
-    // all and extra height never invents rows.
+    // The context menu has a fixed 9-row list; the full panel fits them all
+    // and extra height never invents rows.
+    CHECK(kMenuItemCount == 9);
     const int full = itemH * kMenuItemCount + 2 * kMenuPadding;
     CHECK(visibleMenuRows(full, itemH, kMenuPadding, kMenuItemCount) ==
           kMenuItemCount);
@@ -279,15 +280,16 @@ void testMenuRowsEightItems() {
     CHECK(visibleMenuRows(kMenuPadding + itemH * kMenuItemCount - 1, itemH,
                           kMenuPadding, kMenuItemCount) ==
           kMenuItemCount - 1);
-    // The old 3-row panel height would clip most of an 8-row menu, which is
-    // why the router must size it from kMenuItemCount.
+    // The old 3-row panel height clips most of a 9-row menu, which is why the
+    // router must size it from kMenuItemCount.
     CHECK(visibleMenuRows(itemH * 3 + 2 * kMenuPadding, itemH, kMenuPadding,
                           kMenuItemCount) == 3);
 }
 
 void testMenuStateShape() {
     // The overlay carries one label and one enabled flag per row, and the
-    // router's mask uses MenuItem as the bit position.
+    // router's mask uses MenuItem as the bit position. Nine rows need nine
+    // bits, so the mask is 16 bits wide.
     MenuOverlay menu;
     CHECK(menu.hovered == -1);
     CHECK(static_cast<int>(menu.labels.size()) == kMenuItemCount);
@@ -295,14 +297,22 @@ void testMenuStateShape() {
     CHECK(menu.enabled[0]);
     CHECK(menu.enabled[kMenuItemCount - 1]);
 
-    CHECK(menuItemEnabled(0xFF, 0));
-    CHECK(menuItemEnabled(0xFF, kMenuItemCount - 1));
+    constexpr uint16_t kAllRows =
+        static_cast<uint16_t>((1u << kMenuItemCount) - 1u);
+    CHECK(menuItemEnabled(kAllRows, 0));
+    CHECK(menuItemEnabled(kAllRows, kMenuItemCount - 1));
     CHECK(!menuItemEnabled(0x00, 0));
-    CHECK(!menuItemEnabled(0xFF, -1));
-    CHECK(!menuItemEnabled(0xFF, kMenuItemCount));
+    CHECK(!menuItemEnabled(kAllRows, -1));
+    CHECK(!menuItemEnabled(kAllRows, kMenuItemCount));
     const int paste = static_cast<int>(MenuItem::Paste);
-    CHECK(menuItemEnabled(static_cast<uint8_t>(1u << paste), paste));
-    CHECK(!menuItemEnabled(static_cast<uint8_t>(1u << paste), paste + 1));
+    CHECK(menuItemEnabled(static_cast<uint16_t>(1u << paste), paste));
+    CHECK(!menuItemEnabled(static_cast<uint16_t>(1u << paste), paste + 1));
+
+    // The last row (Settings) and the zoom row above it are distinct bits.
+    const int zoom = static_cast<int>(MenuItem::TogglePaneZoom);
+    CHECK(zoom == kMenuItemCount - 2);
+    CHECK(menuItemEnabled(static_cast<uint16_t>(1u << zoom), zoom));
+    CHECK(!menuItemEnabled(static_cast<uint16_t>(1u << zoom), zoom + 1));
 }
 
 void testSearchBarGeometry() {
@@ -345,7 +355,7 @@ int main() {
     testMenuRowsClampedPanel();
     testMenuRowsPaddingBoundary();
     testMenuRowsDegenerate();
-    testMenuRowsEightItems();
+    testMenuRowsNineItems();
     testMenuStateShape();
     testSearchBarGeometry();
     if (gFailures != 0) {
