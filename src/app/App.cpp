@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstddef>
 #include <filesystem>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
@@ -33,6 +34,7 @@
 #include "core/PaneTree.h"
 #include "core/Rail.h"
 #include "core/Scrollbar.h"
+#include "core/Selection.h"
 #include "core/TabBarLayout.h"
 #include "core/UrlDetect.h"
 #include "platform/IPlatform.h"
@@ -264,13 +266,27 @@ struct App::Impl {
     int cols_ = 80;
     int rows_ = 24;
 
-    // Selection, in display coordinates (inclusive). The drag itself (and
-    // click counting) lives in the router so one pointer event has one owner.
-    bool selActive_ = false;
-    int selAnchorX_ = 0;
-    int selAnchorY_ = 0;
-    int selEndX_ = 0;
-    int selEndY_ = 0;
+    // Selection, in absolute-row coordinates (0 is the oldest scrollback
+    // line, historyLines() is the first live row). Display rows are derived
+    // when the frame is built, so scrolling never moves the selection. The
+    // drag itself (and click counting) lives in the router so one pointer
+    // event has one owner.
+    Selection sel_{};
+    // Eviction counter value when sel_ was created. ScreenView reports a
+    // monotonic count because historyLines() stops changing once the
+    // scrollback byte budget is full.
+    uint64_t selectionEvictedBase_ = 0;
+    // Alt-screen state when sel_ was created. A transition in either
+    // direction swaps the buffer the absolute rows describe, so the selection
+    // is dropped; a selection made inside the alternate screen stays usable.
+    bool selectionAltScreen_ = false;
+    // Auto-scroll during a drag outside the grid. The router reports the raw
+    // pointer and grid region; the app runs one 50 ms tick that scrolls a
+    // line and pins the endpoint to the near edge.
+    GridRegion selDragRegion_ = GridRegion::Inside;
+    int selDragCol_ = 0;
+    uint64_t selectionAutoscrollNextMs_ = 0;
+    static constexpr uint64_t kSelectionAutoscrollMs = 50;
 
     // URL under the pointer, in display coordinates. hoverLinkRow_ makes the
     // row explicit because UrlSpan only carries columns; scrolling or resizing
@@ -565,8 +581,22 @@ struct App::Impl {
     void reloadConfig();
     void selectAt(int x, int y, int clicks);
     void clearSelection();
-    SelRange selection() const;
     bool hasSelection() const;
+    // Absolute selection -> display range for the frame's focused pane.
+    std::optional<SelRange> displaySelection() const;
+    // Shared keyboard selection extension: seeds the anchor at the terminal
+    // cursor when there is none, then moves the endpoint by one key.
+    void extendSelection(uint32_t key);
+    // Applies a router drag point. `allowAutoscroll` starts/keeps the timer
+    // for an above/below pointer; the release passes false and stops it.
+    void updateSelectionEndpoint(float x, float y, GridRegion region,
+                                 bool allowAutoscroll);
+    void stopSelectionAutoscroll();
+    void tickSelectionAutoscroll(uint64_t nowMs);
+    // Re-anchors an absolute selection after scrollback eviction and drops it
+    // when the alternate screen or a replaced engine makes it meaningless.
+    void syncSelectionWithEngine();
+    TerminalSession* selectionSession();
     // URL hover: detection is pure core code; App owns the pointer hit-test,
     // the display row and the cached system cursor.
     std::optional<UrlSpan> linkAtPoint(int paneId, float x, float y,
@@ -584,7 +614,6 @@ struct App::Impl {
     void endDividerDrag();
     void cancelDividerDrag();
     int paneUnderPointer(float x, float y) const;
-    void shiftSelection(int dy);
     void scrollByLines(int lines);
     // Absolute viewport move (0 = live screen). Keeps the hover/selection
     // bookkeeping that a wheel/key/scrollbar scroll all share.
@@ -961,6 +990,11 @@ int App::Impl::run(std::string_view initialCommand) {
                 closePane(static_cast<size_t>(tabIndex), paneId);
             });
 
+        // New output can evict scrollback rows under a live selection. Apply
+        // the monotonic eviction delta before the next input event or frame
+        // reads the absolute rows.
+        syncSelectionWithEngine();
+
         // Retry input queued when a pty master was full. Empty queues cost
         // one comparison; a non-empty queue is retried on the next loop turn,
         // so the loop's 16 ms tick (50 ms while hidden) is the latency bound.
@@ -1003,6 +1037,10 @@ int App::Impl::run(std::string_view initialCommand) {
         if (platform_) platform_->pollEvents();
 
         const uint64_t nowMs = SDL_GetTicks();
+        // A drag held above/below the grid scrolls one line every 50 ms and
+        // pins the moving end to the edge. The 16 ms loop tick only decides
+        // when a scheduled autoscroll is due.
+        tickSelectionAutoscroll(nowMs);
         // Output can invalidate the search highlights faster than the
         // throttle allows. Refresh here (not only in renderFrame) so the
         // loop's own tick guarantees a deferred refresh happens even when
@@ -1491,6 +1529,9 @@ void App::Impl::resizeFocusedPane(PaneDirection dir) {
     logDebug("pane {} resized {}", tab->focused, direction);
     relayoutPanes(w, h);
     resizePanes();
+    // The pane was re-wrapped: absolute rows in the old grid no longer
+    // describe the same text, so the selection is dropped instead of mapped.
+    clearSelection();
     dirty_ = true;
 }
 
@@ -1560,11 +1601,13 @@ void App::Impl::clearWindowUiState() {
     tabBarMaxScroll_ = 0;
     // A bar/search/link/drag that belonged to the visible window must never
     // keep swallowing keys or own the next pointer event after a hide. The
-    // selection text itself is kept; only the live drag is cancelled.
+    // selection text itself is kept; only the live drag and its auto-scroll
+    // timer are cancelled.
     closeSearch();
     clearTabBarHover();
     clearHoverLink();
     input_.cancelSelectionDrag();
+    stopSelectionAutoscroll();
     cancelWindowMove();
     cancelDividerDrag();
     resetClickState();
@@ -2097,25 +2140,190 @@ int App::Impl::cellX(float windowX) const { return focusedGeometry().cellX(windo
 
 int App::Impl::cellY(float windowY) const { return focusedGeometry().cellY(windowY); }
 
-SelRange App::Impl::selection() const {
-    return normalizeSelection(selAnchorX_, selAnchorY_, selEndX_, selEndY_);
-}
+bool App::Impl::hasSelection() const { return selectionHasContent(sel_); }
 
-bool App::Impl::hasSelection() const {
-    if (!selActive_) return false;
-    const SelRange r = selection();
-    if (r.startX != r.endX || r.startY != r.endY) return true;
-    // A single-cell range is only meaningful when a double/triple click
-    // produced it (word or line hit on a one-cell word).
-    return input_.clickCount() >= 2;
+std::optional<SelRange> App::Impl::displaySelection() const {
+    if (!hasSelection()) return std::nullopt;
+    const TerminalSession* session = activeSession();
+    if (!session || sel_.paneId != session->id()) return std::nullopt;
+    const VTermEngine& term = session->engine();
+    const int firstAbsolute = term.historyLines() - term.scrollOffset();
+    return selectionToDisplay(sel_, firstAbsolute, term.rows(), term.cols());
 }
 
 void App::Impl::clearSelection() {
+    stopSelectionAutoscroll();
     selectionPane_ = 0;
-    if (!selActive_) return;
-    selActive_ = false;
+    if (!sel_.active) return;
+    sel_ = Selection{};
+    selectionEvictedBase_ = 0;
+    selectionAltScreen_ = false;
     input_.cancelSelectionDrag();
     dirty_ = true;
+}
+
+// The pane whose text the selection addresses. A pane can be closed between
+// frames; the caller treats nullptr as "drop the selection".
+TerminalSession* App::Impl::selectionSession() {
+    if (!sel_.active || sel_.paneId == 0) return nullptr;
+    Tab* tab = activeTabModel();
+    return tab ? tab->session(sel_.paneId) : nullptr;
+}
+
+void App::Impl::stopSelectionAutoscroll() {
+    selectionAutoscrollNextMs_ = 0;
+    selDragRegion_ = GridRegion::Inside;
+}
+
+void App::Impl::updateSelectionEndpoint(float x, float y, GridRegion region,
+                                        bool allowAutoscroll) {
+    TerminalSession* session = selectionSession();
+    if (!session || !sel_.active) {
+        stopSelectionAutoscroll();
+        return;
+    }
+    VTermEngine& term = session->engine();
+    const Tab* tab = activeTabModel();
+    const PaneSlot* slot = tab ? paneSlot(*tab, sel_.paneId) : nullptr;
+    if (!slot) {
+        stopSelectionAutoscroll();
+        return;
+    }
+
+    const GridGeometry geom = paneGeometry(*slot);
+    const int firstAbsolute = term.historyLines() - term.scrollOffset();
+    const int totalRows = term.historyLines() + term.rows();
+    if (totalRows <= 0 || term.cols() <= 0) {
+        stopSelectionAutoscroll();
+        return;
+    }
+
+    selDragRegion_ = region;
+    selDragCol_ = geom.cellX(x);
+    int displayRow = geom.cellY(y);
+    if (region == GridRegion::Above) {
+        displayRow = 0;
+    } else if (region == GridRegion::Below) {
+        displayRow = std::max(0, geom.rows - 1);
+    }
+    const int absoluteRow =
+        std::clamp(firstAbsolute + displayRow, 0, totalRows - 1);
+    moveSelectionEnd(sel_, absoluteRow, selDragCol_, 0, totalRows - 1,
+                     term.cols());
+    dirty_ = true;
+
+    if (allowAutoscroll && selectionAutoscrollActive(region,
+                                                     term.modes().altScreen)) {
+        if (selectionAutoscrollNextMs_ == 0) {
+            selectionAutoscrollNextMs_ =
+                SDL_GetTicks() + kSelectionAutoscrollMs;
+        }
+    } else {
+        selectionAutoscrollNextMs_ = 0;
+    }
+}
+
+void App::Impl::tickSelectionAutoscroll(uint64_t nowMs) {
+    if (selectionAutoscrollNextMs_ == 0 ||
+        nowMs < selectionAutoscrollNextMs_) {
+        return;
+    }
+    selectionAutoscrollNextMs_ = nowMs + kSelectionAutoscrollMs;
+
+    TerminalSession* session = selectionSession();
+    if (!session || !sel_.active ||
+        selDragRegion_ == GridRegion::Inside) {
+        stopSelectionAutoscroll();
+        return;
+    }
+    VTermEngine& term = session->engine();
+    if (term.modes().altScreen) {
+        // The alternate screen has no scrollback view.
+        stopSelectionAutoscroll();
+        return;
+    }
+
+    const int step = selectionScrollStep(selDragRegion_);
+    const int before = term.scrollOffset();
+    if (step > 0) {
+        term.scrollUp(step);
+    } else if (step < 0) {
+        term.scrollDown(-step);
+    }
+    if (term.scrollOffset() != before) {
+        clearHoverLink();
+        dirty_ = true;
+    }
+
+    // Pin the moving end to the near edge of the *current* viewport. This is
+    // what makes the selection grow (up) or shrink (down) while the text
+    // scrolls, instead of dragging a fixed absolute row along.
+    const int firstAbsolute = term.historyLines() - term.scrollOffset();
+    const int totalRows = term.historyLines() + term.rows();
+    if (totalRows <= 0 || term.cols() <= 0) {
+        stopSelectionAutoscroll();
+        return;
+    }
+    const int displayRow =
+        selDragRegion_ == GridRegion::Above ? 0 : term.rows() - 1;
+    const int absoluteRow =
+        std::clamp(firstAbsolute + displayRow, 0, totalRows - 1);
+    const SelectionPoint previousEnd = sel_.end;
+    if (moveSelectionEnd(sel_, absoluteRow, selDragCol_, 0, totalRows - 1,
+                         term.cols()) &&
+        (sel_.end.row != previousEnd.row ||
+         sel_.end.col != previousEnd.col)) {
+        dirty_ = true;
+    }
+}
+
+void App::Impl::syncSelectionWithEngine() {
+    if (!sel_.active) return;
+    TerminalSession* session = selectionSession();
+    if (!session) {
+        clearSelection();
+        return;
+    }
+    VTermEngine& term = session->engine();
+    const bool altScreen = term.modes().altScreen;
+    if (altScreen != selectionAltScreen_) {
+        // The alternate screen is a different buffer; coordinates from the
+        // other screen (or its scrollback) no longer describe the text.
+        clearSelection();
+        return;
+    }
+
+    const uint64_t evicted = term.evictedLines();
+    if (evicted < selectionEvictedBase_) {
+        // The engine restarted and absolute rows restarted with it.
+        clearSelection();
+        return;
+    }
+    if (evicted > selectionEvictedBase_) {
+        const uint64_t delta = evicted - selectionEvictedBase_;
+        selectionEvictedBase_ = evicted;
+        // More evictions than int rows can describe means the selection is
+        // long gone; clamp the count instead of overflowing.
+        const int evictedRows =
+            delta > static_cast<uint64_t>(std::numeric_limits<int>::max())
+                ? std::numeric_limits<int>::max()
+                : static_cast<int>(delta);
+        if (evictSelection(sel_, evictedRows) ==
+            SelectionEviction::Cleared) {
+            clearSelection();
+            return;
+        }
+        dirty_ = true;
+    }
+
+    const int totalRows = term.historyLines() + term.rows();
+    const SelectionEviction clamped =
+        clampSelection(sel_, 0, totalRows - 1, term.cols());
+    if (clamped == SelectionEviction::Cleared) {
+        clearSelection();
+    } else if (clamped != SelectionEviction::Unchanged) {
+        dirty_ = true;
+    }
 }
 
 // The URL under a window point in one pane, or nullopt when that point is not
@@ -2376,9 +2584,8 @@ void App::Impl::setScrollOffset(int offset) {
     // The viewport moved: the link hover was anchored to a display row, not
     // to the text that just scrolled under the pointer.
     clearHoverLink();
-    // The viewport moved down by `moved` rows, so the highlight anchored to
-    // the text must move with it.
-    shiftSelection(moved);
+    // The selection is stored in absolute rows, so it stays on its text
+    // without any viewport translation here.
     dirty_ = true;
 }
 
@@ -2566,51 +2773,125 @@ std::vector<SearchHighlight> App::Impl::buildSearchHighlights() const {
                                    searchMaxSpanRows_);
 }
 
-void App::Impl::shiftSelection(int dy) {
-    if (!selActive_ || dy == 0) return;
-    selAnchorY_ += dy;
-    selEndY_ += dy;
-
-    const int last = std::max(0, rows_ - 1);
-    if ((selAnchorY_ < 0 && selEndY_ < 0) ||
-        (selAnchorY_ > last && selEndY_ > last)) {
-        clearSelection();
-        return;
-    }
-    selAnchorY_ = std::clamp(selAnchorY_, 0, last);
-    selEndY_ = std::clamp(selEndY_, 0, last);
-}
-
 void App::Impl::selectAt(int x, int y, int clicks) {
-    selActive_ = true;
-    selAnchorX_ = x;
-    selAnchorY_ = y;
-    selEndX_ = x;
-    selEndY_ = y;
+    TerminalSession* session = activeSession();
+    if (!session) return;
+    VTermEngine& term = session->engine();
+    const int totalRows = term.historyLines() + term.rows();
+    if (totalRows <= 0 || term.cols() <= 0) return;
+
+    const int firstAbsolute = term.historyLines() - term.scrollOffset();
+    const int absoluteRow =
+        std::clamp(firstAbsolute + y, 0, totalRows - 1);
+    const int col = std::clamp(x, 0, term.cols() - 1);
+    sel_.active = true;
+    sel_.paneId = session->id();
+    sel_.anchor = SelectionPoint{absoluteRow, col};
+    sel_.end = sel_.anchor;
+    sel_.clicks = clicks;
+    selectionEvictedBase_ = term.evictedLines();
+    selectionAltScreen_ = term.modes().altScreen;
 
     if (clicks == 2) {
-        const int lastCol = std::max(0, cols_ - 1);
-        if (isWordCodepoint(engine().cell(x, y).cp)) {
+        // Word selection stays inside one displayed row, wrapped or not.
+        const int lastCol = term.cols() - 1;
+        if (isWordCodepoint(term.cell(x, y).cp)) {
             int sx = x;
             int ex = x;
-            while (sx > 0 && isWordCodepoint(engine().cell(sx - 1, y).cp)) --sx;
-            while (ex < lastCol && isWordCodepoint(engine().cell(ex + 1, y).cp)) {
+            while (sx > 0 && isWordCodepoint(term.cell(sx - 1, y).cp)) --sx;
+            while (ex < lastCol && isWordCodepoint(term.cell(ex + 1, y).cp)) {
                 ++ex;
             }
-            selAnchorX_ = sx;
-            selEndX_ = ex;
+            sel_.anchor.col = sx;
+            sel_.end.col = ex;
         }
     } else if (clicks >= 3) {
-        selAnchorX_ = 0;
-        selEndX_ = std::max(0, cols_ - 1);
+        // A triple click takes the whole logical line: the soft-wrap
+        // continuations above and below belong to it, hard breaks do not.
+        const auto [first, last] = term.logicalLineBounds(absoluteRow);
+        sel_.anchor = SelectionPoint{first, 0};
+        sel_.end = SelectionPoint{last, term.cols() - 1};
     }
+    dirty_ = true;
+}
+
+void App::Impl::extendSelection(uint32_t key) {
+    TerminalSession* session = activeSession();
+    if (!session) return;
+    VTermEngine& term = session->engine();
+    const int totalRows = term.historyLines() + term.rows();
+    const int cols = term.cols();
+    if (totalRows <= 0 || cols <= 0) return;
+
+    if (!sel_.active || sel_.paneId != session->id()) {
+        // No selection yet: the fixed end is the terminal cursor. It lives on
+        // the live grid, so its absolute row is historyLines() + cursor.y.
+        const CursorState cursor = term.cursor();
+        const int cursorRow =
+            term.historyLines() +
+            std::clamp(cursor.y, 0, std::max(0, term.rows() - 1));
+        const int cursorCol = std::clamp(cursor.x, 0, cols - 1);
+        sel_.active = true;
+        sel_.paneId = session->id();
+        sel_.anchor = SelectionPoint{
+            std::clamp(cursorRow, 0, totalRows - 1), cursorCol};
+        sel_.end = sel_.anchor;
+        sel_.clicks = 1;
+        selectionEvictedBase_ = term.evictedLines();
+        selectionAltScreen_ = term.modes().altScreen;
+    }
+
+    int row = std::clamp(sel_.end.row, 0, totalRows - 1);
+    int col = std::clamp(sel_.end.col, 0, cols - 1);
+    // The alternate screen has no scrollback view, so its selection must stay
+    // inside the live grid even when the primary screen keeps history rows
+    // below the same absolute coordinate space.
+    const int firstSelectableRow =
+        term.modes().altScreen ? term.historyLines() : 0;
+    row = std::clamp(row, firstSelectableRow, totalRows - 1);
+    switch (key) {
+        case SDLK_LEFT:
+            if (col > 0) {
+                --col;
+            } else if (row > firstSelectableRow) {
+                --row;
+                col = cols - 1;
+            }
+            break;
+        case SDLK_RIGHT:
+            if (col < cols - 1) {
+                ++col;
+            } else if (row + 1 < totalRows) {
+                ++row;
+                col = 0;
+            }
+            break;
+        case SDLK_UP:
+            if (row > firstSelectableRow) --row;
+            break;
+        case SDLK_DOWN:
+            if (row + 1 < totalRows) ++row;
+            break;
+        case SDLK_HOME:
+            col = 0;
+            break;
+        case SDLK_END:
+            col = cols - 1;
+            break;
+        default:
+            return;
+    }
+    sel_.end = SelectionPoint{row, col};
     dirty_ = true;
 }
 
 void App::Impl::copySelection() {
     if (!hasSelection()) return;
-    const SelRange r = selection();
-    const std::string text = engine().toUtf8(r.startX, r.startY, r.endX, r.endY);
+    TerminalSession* session = selectionSession();
+    if (!session) return;
+    const SelectionRange range = normalizedSelection(sel_);
+    const std::string text = session->engine().toUtf8Absolute(
+        range.startCol, range.startRow, range.endCol, range.endRow);
     if (text.empty()) return;
     logDebug("clipboard: copied {} byte(s)", text.size());
     if (!SDL_SetClipboardText(text.c_str())) {
@@ -3188,6 +3469,10 @@ PointerScene App::Impl::pointerScene(const TabBarOverlay& bar, int paneId,
     const Tab* tab = activeTabModel();
     if (session && slot) {
         const TermModes& modes = session->engine().modes();
+        // Raw drag points are classified against the pane's text rect; the
+        // router never clamps them into a cell.
+        scene.gridTop = slot->grid.y;
+        scene.gridBottom = slot->grid.y + slot->grid.h;
         scene.mouseReporting =
             modes.mouseMode != 0 && session->engine().scrollOffset() == 0;
         scene.alternateScreen = modes.altScreen;
@@ -3379,18 +3664,23 @@ void App::Impl::runActions(const InputActions& actions) {
                 selectAt(action.x, action.y, action.clicks);
                 break;
             case InputActionType::SelectionUpdate:
-                // A drag may end in the strip; cellY() clamped it to the top
-                // row already.
-                selEndX_ = action.x;
-                selEndY_ = action.y;
-                dirty_ = true;
+                // The router kept the raw pointer and its grid region; a
+                // point above/below the grid pins to the edge and starts the
+                // 50 ms auto-scroll instead of being clamped to a cell.
+                updateSelectionEndpoint(action.pointerX, action.pointerY,
+                                        action.region, true);
                 break;
             case InputActionType::SelectionFinish:
                 if (action.updateEnd) {
-                    selEndX_ = action.x;
-                    selEndY_ = action.y;
+                    updateSelectionEndpoint(action.pointerX, action.pointerY,
+                                            action.region, false);
+                } else {
+                    stopSelectionAutoscroll();
                 }
                 dirty_ = true;
+                break;
+            case InputActionType::ExtendSelection:
+                extendSelection(action.key);
                 break;
             case InputActionType::ClearSelection:
                 clearSelection();
@@ -4435,7 +4725,10 @@ void App::Impl::renderFrame() {
     VTermEngine* term = active ? &active->engine() : nullptr;
 
     if (term) {
-        const SelRange selRange = selection();
+        // Selection is stored in absolute rows; clip it to this frame's
+        // viewport once and hand the painter display coordinates. A selection
+        // that spans several screens paints only its visible part.
+        const std::optional<SelRange> selRange = displaySelection();
 
         PreeditOverlay preeditOverlay;
         const PreeditOverlay* preedit = nullptr;
@@ -4583,7 +4876,7 @@ void App::Impl::renderFrame() {
                 pane.focused = paneFocused;
                 pane.cursorVisible = cursorOn_;
                 if (paneFocused) {
-                    pane.selection = hasSelection() ? &selRange : nullptr;
+                    pane.selection = selRange ? &*selRange : nullptr;
                     pane.preedit = preedit;
                     pane.searchHighlights =
                         std::span<const SearchHighlight>(searchHighlights);

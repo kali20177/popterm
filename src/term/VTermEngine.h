@@ -134,7 +134,11 @@ public:
     void scrollToBottom() override;
     void setScrollOffset(int offset) override;
     bool rowWrapped(int y) const override;
+    bool rowWrappedAbsolute(int absoluteRow) const override;
+    std::pair<int, int> logicalLineBounds(int absoluteRow) const override;
     std::string toUtf8(int x0, int y0, int x1, int y1) const override;
+    std::string toUtf8Absolute(int x0, int row0, int x1, int row1) const override;
+    uint64_t evictedLines() const override;
     std::vector<SearchMatch> search(std::string_view query) const override;
     void revealRow(int absoluteRow) override;
     std::span<const CommandMark> commandMarks() const override;

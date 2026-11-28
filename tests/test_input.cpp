@@ -955,6 +955,115 @@ void testDoubleClickCounting() {
     CHECK(start != nullptr && start->clicks == 1);
 }
 
+// A selection drag hands the app the raw pointer and whether it is above,
+// below or inside the pane grid. The app pins the endpoint and owns the 50 ms
+// auto-scroll; the router must not clamp the point into a cell.
+void testSelectionDragRegion() {
+    const TabBarOverlay bar = makeBar(900);
+    PointerScene scene = makeScene(bar);
+    scene.gridTop = 100;
+    scene.gridBottom = 500;
+    InputRouter router;
+
+    PointerButtonInput down = pressAt(50.0f, 200.0f, kMouseLeft, 1000);
+    down.cellX = 3;
+    down.cellY = 4;
+    InputActions actions = router.pointerDown(down, scene);
+    CHECK(has(actions, InputActionType::SelectionStart));
+
+    PointerMove above = moveTo(60.0f, 80.0f, 4, 0);
+    actions = router.pointerMove(above, scene);
+    const InputAction* update =
+        find(actions, InputActionType::SelectionUpdate);
+    CHECK(update != nullptr);
+    CHECK(update != nullptr && update->region == GridRegion::Above);
+    CHECK(update != nullptr && update->pointerX == 60.0f);
+    CHECK(update != nullptr && update->pointerY == 80.0f);
+    CHECK(update != nullptr && update->x == 4 && update->y == 0);
+    CHECK(!has(actions, InputActionType::ForwardMouseMove));
+
+    PointerMove below = moveTo(70.0f, 600.0f, 5, 9);
+    actions = router.pointerMove(below, scene);
+    update = find(actions, InputActionType::SelectionUpdate);
+    CHECK(update != nullptr && update->region == GridRegion::Below);
+    CHECK(update != nullptr && update->pointerY == 600.0f);
+
+    PointerMove inside = moveTo(75.0f, 300.0f, 6, 5);
+    actions = router.pointerMove(inside, scene);
+    update = find(actions, InputActionType::SelectionUpdate);
+    CHECK(update != nullptr && update->region == GridRegion::Inside);
+    CHECK(update != nullptr && update->x == 6 && update->y == 5);
+
+    // The release reports its own raw point/region so App can pin the final
+    // endpoint before stopping the timer.
+    PointerButtonInput up = releaseAt(75.0f, 700.0f);
+    up.cellX = 6;
+    up.cellY = 9;
+    actions = router.pointerUp(up, scene);
+    const InputAction* finish =
+        find(actions, InputActionType::SelectionFinish);
+    CHECK(finish != nullptr);
+    CHECK(finish != nullptr && finish->updateEnd);
+    CHECK(finish != nullptr && finish->region == GridRegion::Below);
+    CHECK(finish != nullptr && finish->pointerY == 700.0f);
+    CHECK(finish != nullptr && finish->x == 6 && finish->y == 9);
+}
+
+// Shift+arrow/Home/End extends the selection, but every other modifier keeps
+// its existing owner and a user binding/ the search field still win.
+void testKeyboardSelection() {
+    InputBindings bindings;
+    InputRouter router;
+
+    auto press = [&](SDL_Keycode key, SDL_Keymod mods, bool searchOpen = false) {
+        KeyInput in;
+        in.key = key;
+        in.mods = mods;
+        return router.keyDown(in, bindings, true, searchOpen);
+    };
+
+    for (const SDL_Keycode key : {SDLK_LEFT, SDLK_RIGHT, SDLK_UP, SDLK_DOWN,
+                                  SDLK_HOME, SDLK_END}) {
+        const InputActions actions = press(key, SDL_KMOD_SHIFT);
+        const InputAction* action =
+            find(actions, InputActionType::ExtendSelection);
+        CHECK(action != nullptr);
+        CHECK(action != nullptr && action->key == static_cast<uint32_t>(key));
+        CHECK(!has(actions, InputActionType::ForwardKey));
+    }
+
+    // Cmd/Super and Alt keep their editing/pane ownership; Ctrl stays with
+    // the shell too instead of starting a selection.
+    for (const SDL_Keymod mods :
+         {SDL_KMOD_GUI | SDL_KMOD_SHIFT, SDL_KMOD_ALT | SDL_KMOD_SHIFT,
+          SDL_KMOD_CTRL | SDL_KMOD_SHIFT}) {
+        const InputActions actions = press(SDLK_LEFT, mods);
+        CHECK(!has(actions, InputActionType::ExtendSelection));
+        CHECK(has(actions, InputActionType::ForwardKey));
+    }
+    InputActions actions = press(SDLK_LEFT, SDL_KMOD_NONE);
+    CHECK(!has(actions, InputActionType::ExtendSelection));
+    CHECK(has(actions, InputActionType::ForwardKey));
+
+    // The search field consumes every key while it is open.
+    actions = press(SDLK_LEFT, SDL_KMOD_SHIFT, true);
+    CHECK(!has(actions, InputActionType::ExtendSelection));
+    CHECK(has(actions, InputActionType::Consume));
+
+    // An explicit binding on the same chord wins: Alt+Shift+Left stays the
+    // pane resize default on Linux, and a user-bound Shift+Left is honored.
+    bindings.resizePaneLeft =
+        HotkeySpec{"alt+shift+left", SDLK_LEFT, kModAlt | kModShift};
+    actions = press(SDLK_LEFT, SDL_KMOD_ALT | SDL_KMOD_SHIFT);
+    CHECK(has(actions, InputActionType::ResizePaneLeft));
+    CHECK(!has(actions, InputActionType::ExtendSelection));
+
+    bindings.scrollUp = HotkeySpec{"shift+left", SDLK_LEFT, kModShift};
+    actions = press(SDLK_LEFT, SDL_KMOD_SHIFT);
+    CHECK(has(actions, InputActionType::ScrollUp));
+    CHECK(!has(actions, InputActionType::ExtendSelection));
+}
+
 void testWheelOwnership() {
     const TabBarOverlay bar = makeBar(900);
     PointerScene scene = makeScene(bar);
@@ -1621,6 +1730,8 @@ int main() {
     testWindowMoveGate();
     testHoverTransitions();
     testDoubleClickCounting();
+    testSelectionDragRegion();
+    testKeyboardSelection();
     testWheelOwnership();
     testWheelScrollsTabs();
     testMenuKeyDismiss();

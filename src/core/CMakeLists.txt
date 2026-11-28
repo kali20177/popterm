@@ -17,6 +17,7 @@ add_library(popterm_core STATIC
     ProcessName.cpp
     Rail.cpp
     Scrollbar.cpp
+    Selection.cpp
     TabBarLayout.cpp
     Theme.cpp
     ThemeIO.cpp

@@ -3,6 +3,7 @@
 #include <cstdlib>
 
 #include "app/AppInput.h"
+#include "core/Selection.h"
 #include "core/Transition.h"
 
 using namespace pt;
@@ -299,6 +300,127 @@ void testSearchHighlightRows() {
     CHECK(visibleSearchHighlights(span, 0, 10, 0, 0, spanRows).empty());
 }
 
+// Absolute-row selection: normalisation, one-cell word/line hits, clamping
+// into the grid, scrollback eviction and display-row translation. These are
+// the pure decisions App only wires pointer/keyboard events into.
+void testSelectionModel() {
+    Selection none;
+    CHECK(!none.active);
+    CHECK(!selectionHasContent(none));
+
+    Selection drag;
+    drag.active = true;
+    drag.paneId = 7;
+    drag.anchor = SelectionPoint{5, 3};
+    drag.end = SelectionPoint{2, 8};
+    const SelectionRange range = normalizedSelection(drag);
+    CHECK(range.startRow == 2 && range.startCol == 8);
+    CHECK(range.endRow == 5 && range.endCol == 3);
+    CHECK(!range.empty());
+    CHECK(selectionHasContent(drag));
+
+    // A plain one-cell drag selects nothing; a word/line hit on one cell is
+    // still a real selection the copy menu can act on.
+    Selection oneCell;
+    oneCell.active = true;
+    oneCell.anchor = SelectionPoint{4, 4};
+    oneCell.end = SelectionPoint{4, 4};
+    oneCell.clicks = 1;
+    CHECK(normalizedSelection(oneCell).empty());
+    CHECK(!selectionHasContent(oneCell));
+    oneCell.clicks = 2;
+    CHECK(selectionHasContent(oneCell));
+
+    Selection moving;
+    moving.active = true;
+    moving.anchor = SelectionPoint{3, 1};
+    moving.end = SelectionPoint{3, 1};
+    CHECK(moveSelectionEnd(moving, 50, -2, 0, 9, 5));
+    CHECK(moving.end.row == 9 && moving.end.col == 0);
+    CHECK(moveSelectionEnd(moving, -4, 8, 0, 9, 5));
+    CHECK(moving.end.row == 0 && moving.end.col == 4);
+    CHECK(!moveSelectionEnd(moving, 0, 0, 2, 1, 5));
+    CHECK(!moveSelectionEnd(moving, 0, 0, 0, 9, 0));
+
+    // Display translation: clipped at both edges, an outside range paints
+    // nothing, and the fully visible case keeps its columns.
+    Selection display;
+    display.active = true;
+    display.anchor = SelectionPoint{10, 2};
+    display.end = SelectionPoint{14, 3};
+    auto visible = selectionToDisplay(display, 12, 3, 10);
+    CHECK(visible.has_value());
+    if (visible) {
+        CHECK(visible->startY == 0 && visible->startX == 0);
+        CHECK(visible->endY == 2 && visible->endX == 3);
+    }
+    visible = selectionToDisplay(display, 8, 4, 10);
+    CHECK(visible.has_value());
+    if (visible) {
+        CHECK(visible->startY == 2 && visible->endY == 3);
+        CHECK(visible->startX == 2 && visible->endX == 9);
+    }
+    CHECK(!selectionToDisplay(display, 20, 3, 10));
+    CHECK(!selectionToDisplay(display, 0, 5, 10));
+    CHECK(!selectionToDisplay(display, 0, 0, 10));
+
+    CHECK(selectionDisplayRow(95, 100, 10) == 5);
+    CHECK(selectionAbsoluteRow(5, 100, 10) == 95);
+    CHECK(selectionDisplayRow(123, 0, 0) == 123);
+
+    // Eviction: rows above the selection shift it up, a prefix eviction
+    // clamps it to the surviving text, a complete eviction clears it.
+    Selection shifted;
+    shifted.active = true;
+    shifted.anchor = SelectionPoint{10, 2};
+    shifted.end = SelectionPoint{14, 3};
+    CHECK(evictSelection(shifted, 3) == SelectionEviction::Shifted);
+    CHECK(shifted.active);
+    CHECK(shifted.anchor.row == 7 && shifted.end.row == 11);
+    CHECK(shifted.anchor.col == 2 && shifted.end.col == 3);
+
+    Selection clamped;
+    clamped.active = true;
+    clamped.anchor = SelectionPoint{1, 8};
+    clamped.end = SelectionPoint{4, 3};
+    CHECK(evictSelection(clamped, 3) == SelectionEviction::Clamped);
+    CHECK(clamped.active);
+    CHECK(normalizedSelection(clamped).startRow == 0);
+    CHECK(normalizedSelection(clamped).endRow == 1);
+    CHECK(evictSelection(clamped, 0) == SelectionEviction::Unchanged);
+
+    Selection gone;
+    gone.active = true;
+    gone.anchor = SelectionPoint{0, 0};
+    gone.end = SelectionPoint{2, 4};
+    CHECK(evictSelection(gone, 3) == SelectionEviction::Cleared);
+    CHECK(!gone.active);
+
+    Selection outside;
+    outside.active = true;
+    outside.anchor = SelectionPoint{-4, 2};
+    outside.end = SelectionPoint{30, 2};
+    CHECK(clampSelection(outside, 0, 9, 10) ==
+          SelectionEviction::Clamped);
+    CHECK(normalizedSelection(outside).startRow == 0);
+    CHECK(normalizedSelection(outside).endRow == 9);
+    CHECK(normalizedSelection(outside).endCol == 9);
+    Selection away;
+    away.active = true;
+    away.anchor = SelectionPoint{20, 0};
+    away.end = SelectionPoint{21, 0};
+    CHECK(clampSelection(away, 0, 9, 10) == SelectionEviction::Cleared);
+    CHECK(!away.active);
+
+    CHECK(selectionScrollStep(GridRegion::Above) == 1);
+    CHECK(selectionScrollStep(GridRegion::Below) == -1);
+    CHECK(selectionScrollStep(GridRegion::Inside) == 0);
+    CHECK(selectionAutoscrollActive(GridRegion::Above, false));
+    CHECK(selectionAutoscrollActive(GridRegion::Below, false));
+    CHECK(!selectionAutoscrollActive(GridRegion::Above, true));
+    CHECK(!selectionAutoscrollActive(GridRegion::Inside, false));
+}
+
 }  // namespace
 
 int main() {
@@ -313,6 +435,7 @@ int main() {
     testInputHelpers();
     testSearchHelpers();
     testSearchHighlightRows();
+    testSelectionModel();
 
     if (gFailures) {
         std::fprintf(stderr, "%d test(s) failed\n", gFailures);

@@ -44,6 +44,41 @@ bool isModifierKeycode(uint32_t key) {
     }
 }
 
+// Selection extension takes plain Shift plus a movement key. Every other
+// modifier keeps its existing owner: Cmd/Super editing chords, Alt pane
+// actions, and Ctrl combinations bound by the user or sent to the shell.
+bool selectionExtendKey(uint32_t key) {
+    switch (key) {
+        case SDLK_LEFT:
+        case SDLK_RIGHT:
+        case SDLK_UP:
+        case SDLK_DOWN:
+        case SDLK_HOME:
+        case SDLK_END:
+            return true;
+        default:
+            return false;
+    }
+}
+
+bool selectionExtendCombo(uint32_t key, uint16_t mods) {
+    if (!selectionExtendKey(key)) return false;
+    if ((mods & SDL_KMOD_SHIFT) == 0) return false;
+    constexpr uint16_t kOtherModifiers =
+        SDL_KMOD_CTRL | SDL_KMOD_ALT | SDL_KMOD_GUI;
+    return (mods & kOtherModifiers) == 0;
+}
+
+// Raw pointer y -> the part of the grid it is over. An absent grid (top ==
+// bottom) counts as inside so callers without pane geometry keep the old
+// clamped-cell behaviour.
+GridRegion pointerGridRegion(float y, const PointerScene& scene) {
+    if (scene.gridBottom <= scene.gridTop) return GridRegion::Inside;
+    if (y < static_cast<float>(scene.gridTop)) return GridRegion::Above;
+    if (y >= static_cast<float>(scene.gridBottom)) return GridRegion::Below;
+    return GridRegion::Inside;
+}
+
 }  // namespace
 
 uint16_t openLinkModifierMask() {
@@ -387,14 +422,21 @@ InputActions InputRouter::pointerMove(const PointerMove& in,
         return actions;
     }
     if (selDragging_) {
-        const int x = in.cellX;
-        const int y = in.cellY;
-        if (x != dragCellX_ || y != dragCellY_) {
-            dragCellX_ = x;
-            dragCellY_ = y;
-            InputAction& action = push(actions, InputActionType::SelectionUpdate);
-            action.x = x;
-            action.y = y;
+        // The drag keeps the raw window point: App decides the cell from the
+        // drag pane's geometry and pins the endpoint to the near edge while
+        // the pointer is above/below the grid and the autoscroll timer runs.
+        const GridRegion region = pointerGridRegion(in.y, scene);
+        if (in.x != dragX_ || in.y != dragY_ || region != dragRegion_) {
+            dragX_ = in.x;
+            dragY_ = in.y;
+            dragRegion_ = region;
+            InputAction& action =
+                push(actions, InputActionType::SelectionUpdate);
+            action.x = in.cellX;
+            action.y = in.cellY;
+            action.pointerX = in.x;
+            action.pointerY = in.y;
+            action.region = region;
             push(actions, InputActionType::MarkDirty);
         }
         return actions;
@@ -539,8 +581,9 @@ InputActions InputRouter::pointerDown(const PointerButtonInput& in,
         // Only a single click drags. A word/line selection stays fixed at the
         // press, so its release must not extend it.
         selDragging_ = clickCount_ == 1;
-        dragCellX_ = in.cellX;
-        dragCellY_ = in.cellY;
+        dragX_ = in.x;
+        dragY_ = in.y;
+        dragRegion_ = pointerGridRegion(in.y, scene);
         pressCellX_ = in.cellX;
         pressCellY_ = in.cellY;
         InputAction& action = push(actions, InputActionType::SelectionStart);
@@ -678,6 +721,9 @@ InputActions InputRouter::pointerUp(const PointerButtonInput& in,
         InputAction& action = push(actions, InputActionType::SelectionFinish);
         action.x = in.cellX;
         action.y = in.cellY;
+        action.pointerX = in.x;
+        action.pointerY = in.y;
+        action.region = pointerGridRegion(in.y, scene);
         action.clicks = clickCount_;
         action.updateEnd = wasDragging;
         if (wasDragging && clickCount_ == 1 && in.cellX == pressCellX_ &&
@@ -941,6 +987,18 @@ InputActions InputRouter::keyDown(const KeyInput& in,
         return actions;
     }
     if (tryBinding(bindings.clearScreen, InputActionType::ClearScreen)) {
+        return actions;
+    }
+
+    // Plain Shift+arrow/Home/End extends the selection. This sits after every
+    // binding so a user-defined chord keeps winning, and after search/menu
+    // ownership. Cmd/Super, Alt and Ctrl combinations fall through to their
+    // existing owners instead of selecting.
+    if (selectionExtendCombo(in.key, in.mods)) {
+        InputAction& expand =
+            push(actions, InputActionType::ExtendSelection);
+        expand.key = in.key;
+        expand.mods = in.mods;
         return actions;
     }
 

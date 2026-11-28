@@ -214,6 +214,153 @@ void testSelectionAcrossHistory() {
     CHECK_EQ_STR(t.engine.toUtf8(0, 0, 5, 1), "one\ntwo");
 }
 
+// Absolute-row text extraction: the selection can address history and the
+// live grid at once, independent of the viewport, and keeps toUtf8()'s
+// soft-wrap/hard-break/trailing-blank rules.
+void testAbsoluteSelectionText() {
+    Engine t;
+    CHECK(t.init(6, 2));
+    t.feed("one\r\ntwo\r\nthree");
+    CHECK(t.engine.historyLines() == 1);
+
+    CHECK_EQ_STR(t.engine.toUtf8Absolute(0, 0, 5, 2), "one\ntwo\nthree");
+    CHECK_EQ_STR(t.engine.toUtf8Absolute(0, 0, 5, 1), "one\ntwo");
+    CHECK_EQ_STR(t.engine.toUtf8Absolute(1, 0, 1, 1), "ne\ntw");
+    // A range that runs past either end clamps to the surviving rows; the
+    // absolute coordinates do not depend on how far the viewport is scrolled.
+    CHECK_EQ_STR(t.engine.toUtf8Absolute(0, -5, 5, 99),
+                 "one\ntwo\nthree");
+    CHECK_EQ_STR(t.engine.toUtf8Absolute(0, 99, 5, 100), "");
+
+    t.engine.scrollUp(1);
+    CHECK_EQ_STR(t.engine.toUtf8(0, 0, 5, 1), "one\ntwo");
+    CHECK_EQ_STR(t.engine.toUtf8Absolute(0, 0, 5, 2), "one\ntwo\nthree");
+    t.engine.scrollToBottom();
+    CHECK_EQ_STR(t.engine.toUtf8Absolute(0, 1, 5, 2), "two\nthree");
+
+    // Hard breaks bound every logical line; nothing wraps here.
+    CHECK(t.engine.logicalLineBounds(0).first == 0);
+    CHECK(t.engine.logicalLineBounds(0).second == 0);
+    CHECK(t.engine.logicalLineBounds(1).first == 1);
+    CHECK(t.engine.logicalLineBounds(1).second == 1);
+    CHECK(t.engine.logicalLineBounds(2).first == 2);
+    CHECK(t.engine.logicalLineBounds(2).second == 2);
+}
+
+// A soft wrap is one logical line for both the absolute copy and the triple
+// click bounds, including when the seam sits between history and the live
+// grid.
+void testAbsoluteSelectionSoftWrap() {
+    Engine t;
+    CHECK(t.init(4, 2));
+    t.feed("abcdefg");
+    CHECK(t.engine.rowWrapped(1));
+    CHECK(t.engine.rowWrappedAbsolute(1));
+    CHECK_EQ_STR(t.engine.toUtf8Absolute(0, 0, 3, 1), "abcdefg");
+    auto bounds = t.engine.logicalLineBounds(0);
+    CHECK(bounds.first == 0 && bounds.second == 1);
+    bounds = t.engine.logicalLineBounds(1);
+    CHECK(bounds.first == 0 && bounds.second == 1);
+
+    // Scrolling pushes the first row into history while the continuation flag
+    // stays on the live row, so the logical line crosses the buffer boundary.
+    t.feed("\r\nx");
+    CHECK(t.engine.historyLines() == 1);
+    CHECK(t.engine.rowWrappedAbsolute(1));
+    bounds = t.engine.logicalLineBounds(0);
+    CHECK(bounds.first == 0 && bounds.second == 1);
+    bounds = t.engine.logicalLineBounds(2);
+    CHECK(bounds.first == 2 && bounds.second == 2);
+    CHECK_EQ_STR(t.engine.toUtf8Absolute(0, 0, 3, 2), "abcdefg\nx");
+
+    // Both halves of the wrapped line can end up in history.
+    t.feed("\r\n\r\n\r\n");
+    CHECK(t.engine.historyLines() >= 2);
+    CHECK(t.engine.rowWrappedAbsolute(1));
+    bounds = t.engine.logicalLineBounds(1);
+    CHECK(bounds.first == 0 && bounds.second == 1);
+    CHECK_EQ_STR(t.engine.toUtf8Absolute(0, 0, 3, 1), "abcdefg");
+
+    // The alternate screen is a different buffer: its first wrapped row must
+    // not glue onto the primary history's last line.
+    Engine alt;
+    CHECK(alt.init(4, 2));
+    alt.feed("a\r\nb\r\nc");
+    CHECK(alt.engine.historyLines() >= 1);
+    alt.feed("\x1b[?1049h");
+    alt.feed("abcdefg");
+    const int firstLive = alt.engine.historyLines();
+    CHECK(alt.engine.rowWrappedAbsolute(firstLive + 1));
+    const auto altBounds = alt.engine.logicalLineBounds(firstLive + 1);
+    CHECK(altBounds.first == firstLive);
+    CHECK(altBounds.second == firstLive + 1);
+}
+
+// A stored history line drops its trailing blanks. The absolute copy pads
+// them back exactly like toUtf8() does, so a soft-wrap seam stays intact.
+void testAbsoluteSelectionWrapBlanks() {
+    Engine t;
+    CHECK(t.init(4, 2));
+    t.feed("ab  cd");
+    CHECK(t.engine.rowWrapped(1));
+    CHECK_EQ_STR(t.engine.toUtf8Absolute(0, 0, 3, 1), "ab  cd");
+
+    t.feed("\r\nx");
+    CHECK(t.engine.historyLines() == 1);
+    CHECK(t.engine.rowWrappedAbsolute(1));
+    CHECK_EQ_STR(t.engine.toUtf8Absolute(0, 0, 3, 2), "ab  cd\nx");
+}
+
+void testAbsoluteSelectionWideAndHistory() {
+    Engine t;
+    CHECK(t.init(10, 3));
+    t.feed("你好\r\n");
+    CHECK_EQ_STR(t.engine.toUtf8Absolute(0, 0, 3, 0), "你好");
+
+    t.feed("\r\n\r\n\r\n");
+    CHECK(t.engine.historyLines() >= 1);
+    CHECK_EQ_STR(t.engine.toUtf8Absolute(0, 0, 3, 0), "你好");
+    t.engine.scrollUp(99);
+    CHECK_EQ_STR(t.engine.toUtf8Absolute(0, 0, 3, 0), "你好");
+    CHECK_EQ_STR(t.engine.toUtf8(0, 0, 3, 0), "你好");
+}
+
+// evictedLines() is the monotonic signal App uses instead of historyLines(),
+// which stops changing once the scrollback byte budget is full.
+void testSelectionEvictionCounter() {
+    Engine t;
+    CHECK(t.init(4, 2));
+    CHECK(t.engine.evictedLines() == 0);
+    t.engine.setScrollbackLimit(0);
+    t.feed("a\r\nb\r\nc");
+    const uint64_t first = t.engine.evictedLines();
+    CHECK(first >= 1);
+    t.feed("\r\nd");
+    CHECK(t.engine.evictedLines() > first);
+
+    // A budget too small for a single line still has to count the row: the
+    // live grid scrolled, so absolute anchors moved even though history stayed
+    // empty.
+    Engine tiny;
+    CHECK(tiny.init(4, 2));
+    tiny.engine.setScrollbackLimit(4);
+    tiny.feed("a\r\nb\r\nc");
+    CHECK(tiny.engine.historyLines() == 0);
+    CHECK(tiny.engine.evictedLines() >= 1);
+
+    Engine capped;
+    CHECK(capped.init(4, 2, 1024));
+    for (int i = 0; i < 40; ++i) capped.feed("a\r\n");
+    const int kept = capped.engine.historyLines();
+    const uint64_t evicted = capped.engine.evictedLines();
+    CHECK(kept >= 1);
+    CHECK(evicted >= 1);
+    // At the byte cap the history size stays put while evictions continue.
+    for (int i = 0; i < 10; ++i) capped.feed("b\r\n");
+    CHECK(capped.engine.historyLines() == kept);
+    CHECK(capped.engine.evictedLines() > evicted);
+}
+
 void testWideCharacters() {
     Engine t;
     CHECK(t.init(10, 3));
@@ -3235,6 +3382,11 @@ int main() {
     testSoftWrap();
     testTrailingBlanksAndNewlines();
     testSelectionAcrossHistory();
+    testAbsoluteSelectionText();
+    testAbsoluteSelectionSoftWrap();
+    testAbsoluteSelectionWrapBlanks();
+    testAbsoluteSelectionWideAndHistory();
+    testSelectionEvictionCounter();
     testWideCharacters();
     testUtf8RoundTrip();
     testAltScreenHasNoScrollback();

@@ -11,6 +11,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "core/CommandMark.h"
@@ -130,10 +131,41 @@ public:
     // True when displayed row y is a soft-wrap continuation of row y - 1.
     virtual bool rowWrapped(int y) const = 0;
 
+    // Absolute-row variants. These use the SearchMatch row space (0 is the
+    // oldest scrollback line, historyLines().. are the live grid), so a
+    // caller can address text outside the current viewport. The default
+    // implementations keep backends without scrollback support valid.
+    virtual bool rowWrappedAbsolute(int /*absoluteRow*/) const { return false; }
+
+    // Inclusive bounds of the logical line containing `absoluteRow`. Rows
+    // joined by a soft wrap share one line; a hard line break (or the
+    // buffer boundary on the alternate screen) starts a new one. The default
+    // treats the row as its own line.
+    virtual std::pair<int, int> logicalLineBounds(int absoluteRow) const {
+        return {absoluteRow, absoluteRow};
+    }
+
     // Text in display coordinates, inclusive. Rows joined by a soft wrap are
     // concatenated without a newline; trailing blanks are trimmed per logical
     // line. Wide-cell right halves are skipped.
     virtual std::string toUtf8(int x0, int y0, int x1, int y1) const = 0;
+
+    // Text over an absolute-row interval, inclusive, with the same soft-wrap,
+    // hard-break and trailing-blank rules as toUtf8(). Rows outside
+    // [0, historyLines()+rows()-1] are clamped. Because the range is absolute
+    // it can span the scrollback and the live grid (or several screens), which
+    // is what copying a selection v2 needs.
+    virtual std::string toUtf8Absolute(int /*x0*/, int /*row0*/, int /*x1*/,
+                                       int /*row1*/) const {
+        return {};
+    }
+
+    // Monotonic count of scrollback rows dropped from the front of history
+    // since the engine was created or last initialised. Absolute rows shift
+    // down by the increase, so App can keep an absolute selection anchored
+    // without guessing from historyLines() (which stops changing once the
+    // byte budget is full). The default 0 means the backend never evicts.
+    virtual uint64_t evictedLines() const { return 0; }
 
     // Finds `query` in the scrollback and the live grid. Matching runs over
     // logical lines: rows joined by a soft wrap are concatenated without a

@@ -16,6 +16,7 @@
 #include "core/Hotkey.h"
 #include "core/Rail.h"
 #include "core/Scrollbar.h"
+#include "core/Selection.h"
 #include "core/TabBarLayout.h"
 #include "core/UrlDetect.h"
 
@@ -160,6 +161,12 @@ struct PointerScene {
     // frame consumes the pointer before the terminal underneath, and when it
     // is nullptr it has no effect at all.
     const MarkerRailOverlay* rail = nullptr;
+    // Vertical extent of the pane grid in window points, for selection drags.
+    // The router reports whether the raw pointer is above/below it so App can
+    // scroll one line per tick while keeping the endpoint on the near edge.
+    // Zero height means "no grid": every pointer position counts as inside.
+    int gridTop = 0;
+    int gridBottom = 0;
 };
 
 enum class InputActionType {
@@ -188,8 +195,9 @@ enum class InputActionType {
     MenuHoverChanged,    // item
     OpenUrl,             // url: Cmd/Ctrl+click on a hovered link
     SelectionStart,      // x, y (cells), clicks
-    SelectionUpdate,     // x, y (cells)
-    SelectionFinish,     // x, y (cells), clicks, updateEnd
+    SelectionUpdate,     // pointerX/pointerY (window points), region
+    SelectionFinish,     // pointerX/pointerY, region, clicks, updateEnd
+    ExtendSelection,     // key: Shift+arrow/Home/End
     ClearSelection,
     Copy,
     Paste,
@@ -229,6 +237,12 @@ struct InputAction {
     int item = -1;
     int x = 0;  // logical points for the menu, cells for selection/mouse
     int y = 0;
+    // Raw window-point pointer position and grid region for a selection drag.
+    // App converts them against the drag's pane geometry; the router never
+    // clamps them to a cell, so a pointer above/below the grid stays outside.
+    float pointerX = 0.0f;
+    float pointerY = 0.0f;
+    GridRegion region = GridRegion::Inside;
     int clicks = 0;
     int lines = 0;
     int offset = 0;  // ScrollbarDrag: target scroll offset
@@ -368,8 +382,9 @@ private:
     int lastClickY_ = -1;
     uint64_t lastClickMs_ = 0;
     bool selDragging_ = false;
-    int dragCellX_ = 0;
-    int dragCellY_ = 0;
+    float dragX_ = 0.0f;
+    float dragY_ = 0.0f;
+    GridRegion dragRegion_ = GridRegion::Inside;
     int pressCellX_ = 0;
     int pressCellY_ = 0;
 

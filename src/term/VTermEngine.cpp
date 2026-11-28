@@ -227,6 +227,13 @@ struct Core {
     bool reflowInProgress = false;
     int reflowEvictedLines = 0;
 
+    // Monotonic count of rows evicted from the front of history (including the
+    // historyLimit == 0 case, where the discarded line still shifts the live
+    // rows down). App keeps an absolute-row selection anchored across
+    // evictions with this; historyLines() cannot tell because it stops
+    // changing once the byte budget is full.
+    uint64_t evictedLines = 0;
+
     // Kitty/sixel state. Placements are created from the cursor position at
     // parse time and cleared on ED/RIS, alt-screen switches and resizes.
     GraphicsParser graphics;
@@ -658,20 +665,27 @@ bool absRowWrapped(const Core& c, int absRow) {
 // deque, live-grid rows (alt screen included) from vterm_screen_get_cell.
 // Wide-cell right halves and zero-width cells are skipped, and the extra
 // codepoints of a cell's grapheme cluster ride along after the base, exactly
-// like toUtf8() copies a selection.
+// like toUtf8() copies a selection. `padMissing` restores the blanks a
+// history line no longer stores at its tail; selection copies need them to
+// keep a soft-wrap seam intact.
 void appendAbsRowText(const Core& c, int absRow, int fromCol, int toCol,
-                      std::string* out) {
+                      std::string* out, bool padMissing = false) {
     if (absRow < 0 || fromCol >= toCol) return;
     const int historyCount = static_cast<int>(c.history.size());
     if (absRow < historyCount) {
         const HistoryLine& line = c.history[static_cast<size_t>(absRow)];
-        const int cols = static_cast<int>(line.cells.size());
+        const int stored = static_cast<int>(line.cells.size());
+        const int count = padMissing ? std::min(toCol, c.cols)
+                                     : std::min(toCol, stored);
         const size_t clusterCount = line.clusters.size();
         size_t ci = 0;
-        for (int x = std::max(0, fromCol); x < std::min(toCol, cols); ++x) {
-            const Cell& v = line.cells[static_cast<size_t>(x)];
+        for (int x = std::max(0, fromCol); x < count; ++x) {
+            const bool hasCell = x < stored;
+            const Cell v =
+                hasCell ? line.cells[static_cast<size_t>(x)] : blankCell();
             if (v.isWideRight() || v.width() == 0) continue;
             appendUtf8(*out, v.cp == 0 ? ' ' : v.cp);
+            if (!hasCell) continue;
             while (ci < clusterCount &&
                    line.clusters[ci].col < static_cast<uint32_t>(x)) {
                 ++ci;
@@ -775,6 +789,8 @@ void evictHyperlinks(Core& c, int evicted) {
 // One call site for both kinds of row anchors. Every path that shrinks the
 // history prefix must use this instead of evictCommandMarks() directly.
 void evictAnchoredRows(Core& c, int evicted) {
+    if (evicted <= 0) return;
+    c.evictedLines += static_cast<uint64_t>(evicted);
     evictCommandMarks(c, evicted);
     evictHyperlinks(c, evicted);
 }
@@ -822,7 +838,18 @@ void appendHistory(Core& c, HistoryLine&& line) {
         return;
     }
     const size_t bytes = historyLineBytes(line);
-    if (bytes > c.historyLimit) return;
+    if (bytes > c.historyLimit) {
+        // A single line larger than the whole budget is discarded, but the
+        // live grid still scrolled by one row: absolute anchors on the
+        // surviving content move up exactly like the historyLimit == 0 path
+        // above (and the row deserves an eviction count).
+        if (c.reflowInProgress) {
+            c.reflowEvictedLines += 1;
+        } else {
+            evictAnchoredRows(c, 1);
+        }
+        return;
+    }
 
     int evicted = 0;
     while (!c.history.empty() && c.historyBytes + bytes > c.historyLimit) {
@@ -2064,6 +2091,10 @@ bool VTermEngine::init(int cols, int rows, OutputFn output,
     c.clusterRows.assign(static_cast<size_t>(rows), 0);
     c.clusters.clear();
     c.generation = 0;
+    // A re-initialised engine restarts the absolute-row space at 0, so the
+    // eviction counter must restart with it (App treats a decrease as "the
+    // screen was replaced" and drops its selection).
+    c.evictedLines = 0;
     c.modes = TermModes{};
     c.cursorVisible = true;
     c.cursorBlink = c.defaultBlink;
@@ -2846,6 +2877,35 @@ bool VTermEngine::rowWrapped(int y) const {
     return info && info->continuation;
 }
 
+bool VTermEngine::rowWrappedAbsolute(int absoluteRow) const {
+    return absRowWrapped(*impl_, absoluteRow);
+}
+
+std::pair<int, int> VTermEngine::logicalLineBounds(int absoluteRow) const {
+    const Core& c = *impl_;
+    const int historyCount = static_cast<int>(c.history.size());
+    const int totalRows = historyCount + c.rows;
+    if (totalRows <= 0) return {absoluteRow, absoluteRow};
+
+    const int row = std::clamp(absoluteRow, 0, totalRows - 1);
+    int first = row;
+    // On the alternate screen the first live row is a different buffer, so a
+    // stored continuation flag must not glue it to the primary history's last
+    // line. The primary screen's scrollback can genuinely wrap into its grid.
+    while (first > 0 &&
+           !(c.modes.altScreen && first == historyCount) &&
+           absRowWrapped(c, first)) {
+        --first;
+    }
+    int last = row;
+    while (last + 1 < totalRows &&
+           !(c.modes.altScreen && last + 1 == historyCount) &&
+           absRowWrapped(c, last + 1)) {
+        ++last;
+    }
+    return {first, last};
+}
+
 std::string VTermEngine::toUtf8(int x0, int y0, int x1, int y1) const {
     const Core& c = *impl_;
     std::string out;
@@ -2886,6 +2946,52 @@ std::string VTermEngine::toUtf8(int x0, int y0, int x1, int y1) const {
     }
     return out;
 }
+
+std::string VTermEngine::toUtf8Absolute(int x0, int row0, int x1,
+                                        int row1) const {
+    const Core& c = *impl_;
+    std::string out;
+    if (c.cols <= 0 || c.rows <= 0) return out;
+
+    const int historyCount = static_cast<int>(c.history.size());
+    const int totalRows = historyCount + c.rows;
+    if (totalRows <= 0) return out;
+
+    const SelRange range = normalizeSelection(x0, row0, x1, row1);
+    if (range.startY < 0 && range.endY < 0) return out;
+    if (range.startY >= totalRows) return out;
+
+    const int startRow = std::clamp(range.startY, 0, totalRows - 1);
+    const int endRow = std::clamp(range.endY, 0, totalRows - 1);
+
+    std::string logical;
+    for (int row = startRow; row <= endRow; ++row) {
+        int firstX = (row == startRow) ? range.startX : 0;
+        int lastX = (row == endRow) ? range.endX : c.cols - 1;
+        firstX = std::clamp(firstX, 0, c.cols - 1);
+        lastX = std::clamp(lastX, 0, c.cols - 1);
+
+        // padMissing keeps the blank tail a stored history line dropped, so a
+        // soft-wrap seam inside the selection is byte-identical to toUtf8().
+        appendAbsRowText(c, row, firstX, lastX + 1, &logical, true);
+
+        // The alternate screen's first live row must not glue onto the primary
+        // history's last line: the two buffers never form one logical line.
+        const bool crossesBuffer =
+            c.modes.altScreen && row + 1 == historyCount;
+        const bool continues =
+            row < endRow && !crossesBuffer && absRowWrapped(c, row + 1);
+        if (!continues) {
+            trimTrailingSpaces(logical);
+            out += logical;
+            if (row < endRow) out.push_back('\n');
+            logical.clear();
+        }
+    }
+    return out;
+}
+
+uint64_t VTermEngine::evictedLines() const { return impl_->evictedLines; }
 
 // Appends the displayed cells of one absolute row to the search line. History
 // lines drop their trailing blanks; a row that continues on the next row is
