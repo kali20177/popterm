@@ -1274,6 +1274,199 @@ void testKeyboardSelection() {
     CHECK(!has(actions, InputActionType::ExtendSelection));
 }
 
+// Middle click is the fixed paste gesture on the grid. It never starts a
+// selection, stays behind mouse reporting (Shift forces the local paste), and
+// leaves the tab strip, the menu and the scrollbar to their existing owners.
+void testMiddleClickPaste() {
+    const TabBarOverlay bar = makeBar(900);
+    PointerScene scene = makeScene(bar);
+    InputRouter router;
+
+    PointerButtonInput down = pressAt(300.0f, 200.0f, kMouseMiddle);
+    down.cellX = 5;
+    down.cellY = 3;
+    InputActions actions = router.pointerDown(down, scene);
+    CHECK(has(actions, InputActionType::PastePrimary));
+    CHECK(has(actions, InputActionType::Consume));
+    CHECK(!has(actions, InputActionType::ForwardMouseButton));
+    CHECK(!has(actions, InputActionType::SelectionStart));
+    actions = router.pointerUp(
+        releaseAt(300.0f, 200.0f, kMouseMiddle), scene);
+    CHECK(has(actions, InputActionType::Consume));
+    CHECK(!has(actions, InputActionType::ForwardMouseButton));
+
+    // Mouse reporting: the application owns the middle button.
+    PointerScene reporting = makeScene(bar);
+    reporting.mouseReporting = true;
+    InputRouter reported;
+    actions = reported.pointerDown(down, reporting);
+    const InputAction* forward =
+        find(actions, InputActionType::ForwardMouseButton);
+    CHECK(forward != nullptr);
+    CHECK(forward != nullptr && forward->button == kMouseMiddle);
+    CHECK(forward != nullptr && forward->down);
+    CHECK(!has(actions, InputActionType::PastePrimary));
+    actions = reported.pointerUp(
+        releaseAt(300.0f, 200.0f, kMouseMiddle), reporting);
+    forward = find(actions, InputActionType::ForwardMouseButton);
+    CHECK(forward != nullptr && !forward->down);
+    CHECK(!has(actions, InputActionType::Consume));
+
+    // Shift forces the local paste even while the application reports mice,
+    // and the matching release is swallowed with it.
+    PointerButtonInput shiftDown = down;
+    shiftDown.shift = true;
+    shiftDown.mods = SDL_KMOD_SHIFT;
+    actions = reported.pointerDown(shiftDown, reporting);
+    CHECK(has(actions, InputActionType::PastePrimary));
+    CHECK(has(actions, InputActionType::Consume));
+    CHECK(!has(actions, InputActionType::ForwardMouseButton));
+    PointerButtonInput shiftUp =
+        releaseAt(300.0f, 200.0f, kMouseMiddle);
+    shiftUp.shift = true;
+    shiftUp.mods = SDL_KMOD_SHIFT;
+    actions = reported.pointerUp(shiftUp, reporting);
+    CHECK(has(actions, InputActionType::Consume));
+    CHECK(!has(actions, InputActionType::ForwardMouseButton));
+
+    // The release follows the press, not the modifiers held at release time.
+    // A forwarded press still gets its up when Shift goes down later...
+    InputRouter shiftAfterPress;
+    actions = shiftAfterPress.pointerDown(down, reporting);
+    CHECK(find(actions, InputActionType::ForwardMouseButton) != nullptr);
+    PointerButtonInput shiftedRelease =
+        releaseAt(300.0f, 200.0f, kMouseMiddle);
+    shiftedRelease.shift = true;
+    shiftedRelease.mods = SDL_KMOD_SHIFT;
+    actions = shiftAfterPress.pointerUp(shiftedRelease, reporting);
+    forward = find(actions, InputActionType::ForwardMouseButton);
+    CHECK(forward != nullptr && !forward->down);
+    CHECK(!has(actions, InputActionType::Consume));
+
+    // ...and a Shift-forced local paste swallows its release even if Shift is
+    // released first.
+    InputRouter shiftBeforePress;
+    actions = shiftBeforePress.pointerDown(shiftDown, reporting);
+    CHECK(has(actions, InputActionType::PastePrimary));
+    actions = shiftBeforePress.pointerUp(
+        releaseAt(300.0f, 200.0f, kMouseMiddle), reporting);
+    CHECK(has(actions, InputActionType::Consume));
+    CHECK(!has(actions, InputActionType::ForwardMouseButton));
+
+    // Without reporting, Shift changes nothing: still a paste.
+    InputRouter shifted;
+    actions = shifted.pointerDown(shiftDown, scene);
+    CHECK(has(actions, InputActionType::PastePrimary));
+    CHECK(has(actions, InputActionType::Consume));
+    CHECK(!has(actions, InputActionType::ForwardMouseButton));
+
+    // The menu owns the pointer: a middle press neither pastes nor forwards.
+    InputRouter menuRouter;
+    (void)menuRouter.pointerDown(
+        pressAt(300.0f, 200.0f, kMouseRight), scene);
+    CHECK(menuRouter.menuOpen());
+    actions = menuRouter.pointerDown(down, scene);
+    CHECK(has(actions, InputActionType::Consume));
+    CHECK(!has(actions, InputActionType::PastePrimary));
+    CHECK(!has(actions, InputActionType::ForwardMouseButton));
+    CHECK(menuRouter.menuOpen());
+
+    // The tab strip is tab management, not the grid (ticket 07 owns its
+    // middle-click close): swallow it, never paste.
+    InputRouter stripRouter;
+    actions = stripRouter.pointerDown(
+        pressAt(60.0f, 10.0f, kMouseMiddle), scene);
+    CHECK(has(actions, InputActionType::Consume));
+    CHECK(!has(actions, InputActionType::PastePrimary));
+    actions = stripRouter.pointerUp(
+        releaseAt(60.0f, 10.0f, kMouseMiddle), scene);
+    CHECK(has(actions, InputActionType::Consume));
+
+    // The scrollbar is chrome: a middle press on it must not paste either.
+    PointerScene chrome = makeScene(bar);
+    chrome.scrollbar = computeScrollbar(Rect{880, 40, 8, 400}, 20, 100, 0);
+    InputRouter chromeRouter;
+    actions = chromeRouter.pointerDown(
+        pressAt(884.0f, 100.0f, kMouseMiddle), chrome);
+    CHECK(has(actions, InputActionType::Consume));
+    CHECK(!has(actions, InputActionType::PastePrimary));
+    CHECK(!has(actions, InputActionType::ForwardMouseButton));
+    actions = chromeRouter.pointerUp(
+        releaseAt(884.0f, 100.0f, kMouseMiddle), chrome);
+    CHECK(has(actions, InputActionType::Consume));
+    CHECK(!has(actions, InputActionType::ForwardMouseButton));
+}
+
+// Shift+Insert is the fixed clipboard paste: it consumes the press (and its
+// auto-repeat) and never reaches the shell. Search keeps the key, the menu
+// closes first, and a user binding on the same chord wins.
+void testShiftInsertPaste() {
+    InputBindings bindings;
+    InputRouter router;
+
+    auto press = [&](SDL_Keycode key, SDL_Keymod mods, bool searchOpen = false,
+                     bool repeat = false) {
+        KeyInput in;
+        in.key = key;
+        in.mods = mods;
+        in.repeat = repeat;
+        return router.keyDown(in, bindings, 3, searchOpen);
+    };
+
+    InputActions actions = press(SDLK_INSERT, SDL_KMOD_SHIFT);
+    CHECK(has(actions, InputActionType::Paste));
+    CHECK(has(actions, InputActionType::Consume));
+    CHECK(!has(actions, InputActionType::ForwardKey));
+
+    // Auto-repeat is swallowed but pastes once.
+    actions = press(SDLK_INSERT, SDL_KMOD_SHIFT, false, true);
+    CHECK(has(actions, InputActionType::Consume));
+    CHECK(!has(actions, InputActionType::Paste));
+
+    // Plain Insert and the other modifier combinations keep their owners.
+    actions = press(SDLK_INSERT, 0);
+    CHECK(!has(actions, InputActionType::Paste));
+    CHECK(has(actions, InputActionType::ForwardKey));
+    actions = press(SDLK_INSERT, SDL_KMOD_CTRL | SDL_KMOD_SHIFT);
+    CHECK(!has(actions, InputActionType::Paste));
+    CHECK(has(actions, InputActionType::ForwardKey));
+    actions = press(SDLK_INSERT, SDL_KMOD_SHIFT | SDL_KMOD_ALT);
+    CHECK(!has(actions, InputActionType::Paste));
+    CHECK(has(actions, InputActionType::ForwardKey));
+    actions = press(SDLK_INSERT, SDL_KMOD_SHIFT | SDL_KMOD_GUI);
+    CHECK(!has(actions, InputActionType::Paste));
+    CHECK(has(actions, InputActionType::ForwardKey));
+
+    // The search field owns the keyboard: the key is swallowed, not pasted.
+    actions = press(SDLK_INSERT, SDL_KMOD_SHIFT, true);
+    CHECK(has(actions, InputActionType::Consume));
+    CHECK(!has(actions, InputActionType::Paste));
+    CHECK(!has(actions, InputActionType::ForwardKey));
+
+    // An open menu closes by the existing rule before the paste runs.
+    const TabBarOverlay bar = makeBar(900);
+    const PointerScene scene = makeScene(bar);
+    InputRouter menuRouter;
+    (void)menuRouter.pointerDown(
+        pressAt(300.0f, 200.0f, kMouseRight), scene);
+    CHECK(menuRouter.menuOpen());
+    KeyInput insert;
+    insert.key = SDLK_INSERT;
+    insert.mods = SDL_KMOD_SHIFT;
+    actions = menuRouter.keyDown(insert, bindings, 3);
+    CHECK(has(actions, InputActionType::CloseContextMenu));
+    CHECK(has(actions, InputActionType::Paste));
+    CHECK(!menuRouter.menuOpen());
+
+    // A user binding on the same chord is matched first.
+    InputBindings custom;
+    custom.newTab = HotkeySpec{"shift+insert", SDLK_INSERT, kModShift};
+    InputRouter bound;
+    actions = bound.keyDown(insert, custom, 3);
+    CHECK(has(actions, InputActionType::NewTab));
+    CHECK(!has(actions, InputActionType::Paste));
+}
+
 void testWheelOwnership() {
     const TabBarOverlay bar = makeBar(900);
     PointerScene scene = makeScene(bar);
@@ -1944,6 +2137,8 @@ int main() {
     testDoubleClickCounting();
     testSelectionDragRegion();
     testKeyboardSelection();
+    testMiddleClickPaste();
+    testShiftInsertPaste();
     testWheelOwnership();
     testWheelScrollsTabs();
     testMenuKeyDismiss();

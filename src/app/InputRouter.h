@@ -217,6 +217,9 @@ enum class InputActionType {
     ClearSelection,
     Copy,
     Paste,
+    // Middle click on the grid: paste the primary selection, or the clipboard
+    // when the platform has no primary. App owns the read.
+    PastePrimary,
     ClearScreen,
     NextTab,
     PrevTab,
@@ -412,6 +415,9 @@ private:
     GridRegion dragRegion_ = GridRegion::Inside;
     int pressCellX_ = 0;
     int pressCellY_ = 0;
+    // The middle press was forwarded to a mouse-reporting application, so its
+    // release must be forwarded too even if Shift changes in between.
+    bool middleForwarded_ = false;
 
     // Scrollbar. The grab point is the press y minus the thumb top (or half
     // the thumb for a track click), so dragging keeps the handle under the

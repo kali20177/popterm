@@ -91,6 +91,10 @@ struct Config {
     // text on the clipboard, but reading it stays opt-in.
     Osc52Mode osc52 = Osc52Mode::Write;
 
+    // Copy a mouse selection as soon as the button is released. The explicit
+    // copy binding and the selection highlight are unaffected.
+    bool copyOnSelect = false;
+
     // [input] keyboard semantics. On macOS, true makes Option a Meta key (ESC
     // prefixes) instead of a character-composing key. Parsed, validated and
     // diffed on every platform so one config file stays portable; the

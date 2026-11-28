@@ -714,6 +714,19 @@ constexpr ConfigKey kConfigKeys[] = {
      .tooltipEn = "Let programs write the clipboard; read-write also lets "
                   "them read it.",
      .tooltipZh = "允许程序写入剪贴板；read-write 还允许读取。"},
+    {.section = "term",
+     .key = "copy_on_select",
+     .kind = ConfigValueKind::Bool,
+     .boolField = &Config::copyOnSelect,
+     .valueError = "expected true/false for {name}",
+     .tab = SettingsTab::Terminal,
+     .panelOrder = 7,
+     .widget = SettingsWidget::Checkbox,
+     .labelEn = "Copy on select",
+     .labelZh = "选中即复制",
+     .tooltipEn = "Write a mouse selection to the clipboard as soon as the "
+                  "button is released. Keyboard copy is unchanged.",
+     .tooltipZh = "鼠标松开后立即把选区写入剪贴板；键盘复制行为不变。"},
 
     // ----- [input] ---------------------------------------------------------
     // Keyboard input semantics. The row is macOS-only in the panel, but the
@@ -1447,7 +1460,7 @@ constexpr bool hasThemeColor(Color Theme::*member) {
     return false;
 }
 
-static_assert(std::size(kConfigKeys) == 93,
+static_assert(std::size(kConfigKeys) == 94,
               "update the config schema table-size check when adding a key");
 
 static_assert(hasRootMember(&Config::configVersion));
@@ -1459,6 +1472,7 @@ static_assert(hasRootMember(&Config::prewarm));
 static_assert(hasRootMember(&Config::hideOnFocusLoss));
 static_assert(hasRootMember(&Config::quitOnShellExit));
 static_assert(hasRootMember(&Config::cursorBlink));
+static_assert(hasRootMember(&Config::copyOnSelect));
 static_assert(hasRootMember(&Config::macOptionAsMeta));
 static_assert(hasRootMember(&Config::showTabBar));
 static_assert(hasRootMember(&Config::railShow));

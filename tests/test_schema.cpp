@@ -159,7 +159,7 @@ Config changedFor(const Config& base, const ConfigKey& key,
 
 void testTableShape() {
     const auto keys = configKeys();
-    CHECK(std::size(keys) == 93);
+    CHECK(std::size(keys) == 94);
     for (std::size_t i = 0; i < keys.size(); ++i) {
         CHECK(keys[i].section != nullptr && *keys[i].section != '\0');
         CHECK(keys[i].key != nullptr && *keys[i].key != '\0');
@@ -392,10 +392,10 @@ void testCompleteness() {
     CHECK(settingsKeys(SettingsTab::Appearance).size() == 6);
     CHECK(settingsKeys(SettingsTab::Window).size() == 12);
 #if defined(__APPLE__)
-    CHECK(settingsKeys(SettingsTab::Terminal).size() == 7);
+    CHECK(settingsKeys(SettingsTab::Terminal).size() == 8);
 #else
     // input.mac_option_as_meta is macOS-only in the panel.
-    CHECK(settingsKeys(SettingsTab::Terminal).size() == 6);
+    CHECK(settingsKeys(SettingsTab::Terminal).size() == 7);
 #endif
     CHECK(settingsKeys(SettingsTab::Behavior).size() == 3);
     CHECK(settingsKeys(SettingsTab::Shortcuts).size() == 33);
@@ -432,8 +432,8 @@ void testRailShowRow() {
     std::remove((path + ".bak").c_str());
 }
 
-// [term] osc52 is one enum row: default write, Terminal-tab combo at the end
-// of the tab. All three spellings load; an unknown value keeps the default.
+// [term] osc52 is one enum row: default write, Terminal-tab combo late in the
+// tab. All three spellings load; an unknown value keeps the default.
 void testOsc52Row() {
     const ConfigKey* key = findConfigKey("term", "osc52");
     CHECK(key != nullptr);
@@ -459,6 +459,36 @@ void testOsc52Row() {
     const Config bad = loadConfig(path, &err);
     CHECK(!err.empty());
     CHECK(bad.osc52 == Osc52Mode::Write);
+    std::remove(path.c_str());
+    std::remove((path + ".bak").c_str());
+}
+
+// [term] copy_on_select is one Bool row: default off, Terminal-tab checkbox
+// after the OSC 52 row. The loader and the panel share this descriptor.
+void testCopyOnSelectRow() {
+    const ConfigKey* key = findConfigKey("term", "copy_on_select");
+    CHECK(key != nullptr);
+    if (!key) return;
+    CHECK(key->kind == ConfigValueKind::Bool);
+    CHECK(key->boolField == &Config::copyOnSelect);
+    CHECK(key->defaultValueText() == "false");
+    CHECK(key->emitInDiff);
+    CHECK(key->deprecatedSince == 0);
+    CHECK(key->widget == SettingsWidget::Checkbox);
+    CHECK(key->tab == SettingsTab::Terminal);
+    CHECK(key->panelOrder == 7);
+    CHECK(key->labelEn != nullptr && key->labelZh != nullptr);
+    CHECK(key->tooltipEn != nullptr && key->tooltipZh != nullptr);
+
+    // Loading the spelling flips the member; a bad value leaves it alone.
+    const std::string path = "/tmp/popterm-schema-copy-on-select.toml";
+    writeAll(path, "[term]\ncopy_on_select = true\n");
+    CHECK(loadConfig(path, nullptr).copyOnSelect == true);
+    writeAll(path, "[term]\ncopy_on_select = \"sometimes\"\n");
+    std::string err;
+    const Config bad = loadConfig(path, &err);
+    CHECK(!err.empty());
+    CHECK(bad.copyOnSelect == false);
     std::remove(path.c_str());
     std::remove((path + ".bak").c_str());
 }
@@ -731,7 +761,7 @@ void testPanelMetadata() {
 
     std::vector<std::string> terminal{
         "term.scrollback_bytes", "term.cursor_style", "term.cursor_blink",
-        "term.bell", "rail.show", "term.osc52"};
+        "term.bell", "rail.show", "term.osc52", "term.copy_on_select"};
 #if defined(__APPLE__)
     // The macOS Option switch sits right after the bell row; other hosts
     // drop it and keep the remaining rows in the same order.
@@ -797,6 +827,7 @@ int main() {
     testCompleteness();
     testRailShowRow();
     testOsc52Row();
+    testCopyOnSelectRow();
     testFontZoomRows();
     testMacOptionAsMetaRow();
     testAnimationRow();

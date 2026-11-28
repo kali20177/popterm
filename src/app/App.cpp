@@ -93,7 +93,9 @@ std::string readSystemClipboard(VTermEngine::ClipboardTarget target) {
     // Also the fallback when the platform has no primary selection.
     if (!text) text = SDL_GetClipboardText();
     if (!text) {
-        logWarn("clipboard read failed: {}", SDL_GetError());
+        // A read can fail when no selection owner exists (middle-click paste
+        // is a normal way to discover that); callers treat it as empty.
+        logDebug("clipboard read failed: {}", SDL_GetError());
         return {};
     }
     std::string value(text);
@@ -659,7 +661,15 @@ struct App::Impl {
     void searchAppend(std::string_view text);
     std::vector<SearchHighlight> buildSearchHighlights() const;
     void copySelection();
+    // copy_on_select: write the clipboard (and the Linux primary) after a
+    // mouse selection is released. No-op when the key is off.
+    void copySelectionOnSelect();
+    // Text of the current selection, empty when nothing is selected.
+    std::string selectionText();
     void pasteClipboard();
+    // Shared paste path: bracketed paste through the engine. Primary reads the
+    // primary selection on Linux and the clipboard elsewhere/without one.
+    void pasteFrom(VTermEngine::ClipboardTarget target);
     // Drops the local scrollback and asks the shell for Ctrl+L, so the live
     // screen comes back. Shared by the binding and the context menu.
     void clearScreen();
@@ -3018,38 +3028,52 @@ void App::Impl::extendSelection(uint32_t key) {
     dirty_ = true;
 }
 
-void App::Impl::copySelection() {
-    if (!hasSelection()) return;
+std::string App::Impl::selectionText() {
+    if (!hasSelection()) return {};
     TerminalSession* session = selectionSession();
-    if (!session) return;
+    if (!session) return {};
     const SelectionRange range = normalizedSelection(sel_);
-    const std::string text = session->engine().toUtf8Absolute(
+    return session->engine().toUtf8Absolute(
         range.startCol, range.startRow, range.endCol, range.endRow);
+}
+
+void App::Impl::copySelection() {
+    const std::string text = selectionText();
     if (text.empty()) return;
     logDebug("clipboard: copied {} byte(s)", text.size());
-    if (!SDL_SetClipboardText(text.c_str())) {
-        logWarn("clipboard write failed: {}", SDL_GetError());
+    writeSystemClipboard(VTermEngine::ClipboardTarget::Clipboard, text);
+    dirty_ = true;
+}
+
+void App::Impl::copySelectionOnSelect() {
+    if (!cfg_.copyOnSelect) return;
+    const std::string text = selectionText();
+    if (text.empty()) return;
+    logDebug("clipboard: copied {} byte(s) on select", text.size());
+    writeSystemClipboard(VTermEngine::ClipboardTarget::Clipboard, text);
+    // X11/Wayland also publish the selection as the primary, so middle-click
+    // paste works immediately. On macOS Primary maps to the clipboard, which
+    // the line above already wrote.
+    if (!kIsMacOS) {
+        writeSystemClipboard(VTermEngine::ClipboardTarget::Primary, text);
     }
     dirty_ = true;
 }
 
 void App::Impl::pasteClipboard() {
-    char* text = SDL_GetClipboardText();
-    if (!text) {
-        logWarn("clipboard read failed: {}", SDL_GetError());
-        return;
-    }
-    if (*text) {
-        logDebug("clipboard: pasting {} byte(s)",
-                 std::string_view(text).size());
-        engine().scrollToBottom();
-        engine().sendPaste(text);
-        clearSelection();
-        clearHoverLink();
-        resetCursorBlink();
-        dirty_ = true;
-    }
-    SDL_free(text);
+    pasteFrom(VTermEngine::ClipboardTarget::Clipboard);
+}
+
+void App::Impl::pasteFrom(VTermEngine::ClipboardTarget target) {
+    const std::string text = readSystemClipboard(target);
+    if (text.empty()) return;
+    logDebug("clipboard: pasting {} byte(s)", text.size());
+    engine().scrollToBottom();
+    engine().sendPaste(text);
+    clearSelection();
+    clearHoverLink();
+    resetCursorBlink();
+    dirty_ = true;
 }
 
 void App::Impl::clearScreen() {
@@ -3915,6 +3939,10 @@ void App::Impl::runActions(const InputActions& actions) {
                 } else {
                     stopSelectionAutoscroll();
                 }
+                // Copy-on-select runs after the final endpoint is in place. A
+                // plain single-cell drag has no content, and empty text is
+                // never written.
+                copySelectionOnSelect();
                 dirty_ = true;
                 break;
             case InputActionType::ExtendSelection:
@@ -3928,6 +3956,9 @@ void App::Impl::runActions(const InputActions& actions) {
                 break;
             case InputActionType::Paste:
                 pasteClipboard();
+                break;
+            case InputActionType::PastePrimary:
+                pasteFrom(VTermEngine::ClipboardTarget::Primary);
                 break;
             case InputActionType::ClearScreen:
                 clearScreen();

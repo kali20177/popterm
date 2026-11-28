@@ -273,6 +273,41 @@ void testOsc52Config() {
     std::remove((path + ".bak").c_str());
 }
 
+// [term] copy_on_select defaults to false and round-trips through
+// diff/patch/load; an unknown spelling warns and keeps the default.
+void testCopyOnSelectConfig() {
+    Config defaults;
+    defaults.theme = makeDefaultTheme();
+    CHECK(!defaults.copyOnSelect);
+
+    const std::string path = "/tmp/popterm-config-copy-on-select-test.toml";
+    std::remove(path.c_str());
+    writeAll(path, "[term]\ncopy_on_select = true\n");
+
+    std::string err;
+    const Config cfg = loadConfig(path, &err);
+    CHECK(err.empty());
+    CHECK(cfg.copyOnSelect);
+
+    const auto diff = cfg.diff(defaults);
+    CHECK(valueOf(diff, "term.copy_on_select") == "true");
+    CHECK(diff.size() == 1);
+    CHECK(Config::patchFile(path, diff));
+
+    const Config reloaded = loadConfig(path);
+    CHECK(reloaded.copyOnSelect);
+
+    writeAll(path, "[term]\ncopy_on_select = \"sometimes\"\n");
+    std::string warnings;
+    const Config bad = loadConfig(path, &warnings);
+    CHECK(!warnings.empty());
+    CHECK(!bad.copyOnSelect);
+    CHECK(bad.diff(defaults).empty());
+
+    std::remove(path.c_str());
+    std::remove((path + ".bak").c_str());
+}
+
 void testPaneConfig() {
     const std::string path = "/tmp/popterm-config-panes-test.toml";
     std::remove(path.c_str());
@@ -1427,6 +1462,7 @@ int main() {
     testPatchFile();
     testTabsConfig();
     testOsc52Config();
+    testCopyOnSelectConfig();
     testPaneConfig();
     testPaneDefaultBindings();
     testClearScreenConfig();

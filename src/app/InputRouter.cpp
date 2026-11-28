@@ -643,17 +643,54 @@ InputActions InputRouter::pointerDown(const PointerButtonInput& in,
         return actions;
     }
 
+    // Middle click on the grid is the fixed paste gesture. The rail/scrollbar
+    // stay chrome, so neither may reach the clipboard. A mouse-reporting
+    // application keeps the button unless Shift forces the local paste. An
+    // open menu keeps its existing ownership: it suppresses the paste and
+    // otherwise routes the button as before.
+    if (in.button == kMouseMiddle) {
+        if (scene.rail &&
+            railHotZone(*scene.rail).contains(static_cast<int>(in.x),
+                                              static_cast<int>(in.y))) {
+            railPressButton_ = kMouseMiddle;
+            middleForwarded_ = false;
+            push(actions, InputActionType::Consume);
+            return actions;
+        }
+        if (scene.scrollbar && scrollbarHit(*scene.scrollbar, in.x, in.y)) {
+            scrollbarPressButton_ = kMouseMiddle;
+            middleForwarded_ = false;
+            push(actions, InputActionType::Consume);
+            return actions;
+        }
+        if (reportMouse && !in.shift) {
+            middleForwarded_ = true;
+            InputAction& action =
+                push(actions, InputActionType::ForwardMouseButton);
+            action.button = kMouseMiddle;
+            action.down = true;
+            action.mods = in.mods;
+            return actions;
+        }
+        middleForwarded_ = false;
+        if (!menuOpen_) {
+            push(actions, InputActionType::PastePrimary);
+        }
+        push(actions, InputActionType::Consume);
+        return actions;
+    }
+
     if (reportMouse) {
         if (scene.rail &&
             railHotZone(*scene.rail)
                 .contains(static_cast<int>(in.x), static_cast<int>(in.y))) {
-            // Middle/extra press on the rail: chrome, never terminal input.
+            // Extra press on the rail: chrome, never terminal input.
             railPressButton_ = in.button;
             push(actions, InputActionType::Consume);
             return actions;
         }
         if (scene.scrollbar && scrollbarHit(*scene.scrollbar, in.x, in.y)) {
-            // Middle/extra press on the bar: chrome, never terminal input.
+            // Extra press on the bar: chrome, never terminal input.
             scrollbarPressButton_ = in.button;
             push(actions, InputActionType::Consume);
             return actions;
@@ -781,6 +818,23 @@ InputActions InputRouter::pointerUp(const PointerButtonInput& in,
             push(actions, InputActionType::ClearSelection);
         }
         push(actions, InputActionType::MarkDirty);
+        return actions;
+    }
+
+    // The middle release follows its press, not the modifiers held now: Shift
+    // may have been released first. A forwarded press always gets its up; a
+    // local paste consumes both halves.
+    if (in.button == kMouseMiddle) {
+        if (middleForwarded_) {
+            InputAction& action =
+                push(actions, InputActionType::ForwardMouseButton);
+            action.button = kMouseMiddle;
+            action.down = false;
+            action.mods = in.mods;
+        } else {
+            push(actions, InputActionType::Consume);
+        }
+        middleForwarded_ = false;
         return actions;
     }
 
@@ -1051,6 +1105,21 @@ InputActions InputRouter::keyDown(const KeyInput& in,
         return actions;
     }
 
+    // Shift+Insert is the fixed clipboard-paste convention. It sits after
+    // every configurable binding so a user chord on the same keys wins, and
+    // requires Shift with no Ctrl/Alt/GUI so the other combinations keep
+    // their existing owners. Auto-repeat is consumed but pastes once.
+    constexpr uint16_t kPasteInsertOtherModifiers =
+        SDL_KMOD_CTRL | SDL_KMOD_ALT | SDL_KMOD_GUI;
+    if (in.key == SDLK_INSERT && (in.mods & SDL_KMOD_SHIFT) != 0 &&
+        (in.mods & kPasteInsertOtherModifiers) == 0) {
+        push(actions, InputActionType::Consume);
+        if (bindingAllowed(in.repeat)) {
+            push(actions, InputActionType::Paste);
+        }
+        return actions;
+    }
+
     // Fixed tab-number chords. They come after every configurable binding so
     // a user chord on the same keys wins, and after the search/menu owners.
     // The chord is always swallowed; an index past the last tab does nothing.
@@ -1167,6 +1236,7 @@ void InputRouter::resetClickState() {
     scrollbarDragOffset_ = 0;
     railHoveredCommand_ = -1;
     railPressButton_ = 0;
+    middleForwarded_ = false;
 }
 
 }  // namespace pt
