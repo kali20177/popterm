@@ -17,6 +17,7 @@
 #include <utility>
 #include <vector>
 
+#include "core/Hyperlink.h"
 #include "core/Log.h"
 
 namespace pt {
@@ -61,6 +62,40 @@ struct HistoryLine {
     bool continuation = false;
 };
 
+// One recorded OSC 8 link. Rows are absolute (0 = oldest history line) and
+// columns are grid columns. `endRow`/`endCol` are the cursor position when the
+// link closed, exclusive, with wrap corrections applied: a link that ends at
+// the right edge stores endCol == cols, and one that ends just after a soft
+// wrap stores the last cell of the wrapped row. A cell belongs to the link
+// when it falls inside [start, end) on every covered row.
+struct Hyperlink {
+    int startRow = 0;
+    int startCol = 0;
+    int endRow = 0;
+    int endCol = 0;
+    std::string uri;
+
+    bool contains(int row, int col) const {
+        if (row < startRow || row > endRow) return false;
+        if (startRow == endRow) {
+            return col >= startCol && col < endCol;
+        }
+        if (row == startRow) return col >= startCol;
+        if (row == endRow) return col < endCol;
+        return true;
+    }
+};
+
+// The link currently open on the stream. Its start is recorded in the
+// pre-close absolute row space and follows history eviction like a stored
+// interval.
+struct OpenHyperlink {
+    bool active = false;
+    int startRow = 0;
+    int startCol = 0;
+    std::string uri;
+};
+
 struct Core {
     // Unique per engine construction within the process; see
     // ScreenView::graphicsEpoch(). Zero is reserved for backends that do not
@@ -103,6 +138,21 @@ struct Core {
     // past the cap is discarded at the final fragment instead of matched.
     std::string osc133;
     bool osc133Overflow = false;
+
+    // OSC 8 hyperlinks, newest last. Bounds and the URI policy live in
+    // core/Hyperlink.h. The open link is not in the vector until it closes;
+    // it is kept in sync by the eviction and reflow paths before that.
+    std::vector<Hyperlink> hyperlinks;
+    OpenHyperlink openHyperlink;
+    bool hyperlinkLimitWarned = false;
+
+    // Feed-path carry for OSC 8. `osc8Pending` starts at an ESC that may be
+    // the beginning of "ESC ] 8 ;" and extends through an unterminated
+    // payload; the next feed prepends it. `osc8Discarding` is set when an
+    // unterminated payload outgrew kMaxOsc8PayloadBytes: its bytes are dropped
+    // until the terminator so a hostile stream cannot grow the buffer.
+    std::string osc8Pending;
+    bool osc8Discarding = false;
 
     // True while vterm_set_size() re-wraps the buffers. History evictions
     // during the reflow defer their mark shift until the grid remap has run,
@@ -188,29 +238,60 @@ void clearClusters(Core& c) {
 // a narrow heuristic overall: the only false positives are those byte
 // sequences appearing inside a string payload, which real terminal
 // applications do not send.
-bool scanEraseSequences(std::string* carry, std::string_view bytes) {
-    static constexpr std::string_view kPatterns[] = {
-        // Full-screen clears.
-        "\x1b[2J", "\x1b[?2J", "\x1b" "c",
+//
+// The full-screen and reset kinds also drive OSC 8 interval invalidation:
+// ED 2 only erases the live grid, while RIS resets the whole terminal. ED 3
+// is not listed because libvterm reports it through sb_clear (the scrollback
+// eviction path), not as a screen erase.
+enum class EraseKind { Partial, FullScreen, Reset };
+
+struct ErasePattern {
+    std::string_view bytes;
+    EraseKind kind;
+};
+
+struct EraseScanResult {
+    bool any = false;
+    bool fullScreen = false;
+    bool reset = false;
+};
+
+EraseScanResult scanEraseSequences(std::string* carry, std::string_view bytes) {
+    static constexpr ErasePattern kPatterns[] = {
+        // Full-screen clears and the hard reset.
+        {"\x1b[2J", EraseKind::FullScreen},
+        {"\x1b[?2J", EraseKind::FullScreen},
+        {"\x1b" "c", EraseKind::Reset},
         // Partial display / line erases.
-        "\x1b[J", "\x1b[0J", "\x1b[1J", "\x1b[K", "\x1b[0K", "\x1b[1K",
-        "\x1b[2K"};
-    if (bytes.empty()) return false;
+        {"\x1b[J", EraseKind::Partial},
+        {"\x1b[0J", EraseKind::Partial},
+        {"\x1b[1J", EraseKind::Partial},
+        {"\x1b[K", EraseKind::Partial},
+        {"\x1b[0K", EraseKind::Partial},
+        {"\x1b[1K", EraseKind::Partial},
+        {"\x1b[2K", EraseKind::Partial},
+    };
+    EraseScanResult result;
+    const auto note = [&result](EraseKind kind) {
+        result.any = true;
+        if (kind == EraseKind::FullScreen) result.fullScreen = true;
+        if (kind == EraseKind::Reset) result.reset = true;
+    };
+    if (bytes.empty()) return result;
 
     bool found = false;
-    for (const std::string_view pattern : kPatterns) {
-        if (bytes.find(pattern) != std::string_view::npos) {
+    for (const ErasePattern& pattern : kPatterns) {
+        if (bytes.find(pattern.bytes) != std::string_view::npos) {
             found = true;
-            break;
+            note(pattern.kind);
         }
     }
     if (!found && !carry->empty()) {
         std::string probe = *carry;
         probe.append(bytes.data(), std::min<size_t>(bytes.size(), 4));
-        for (const std::string_view pattern : kPatterns) {
-            if (probe.find(pattern) != std::string::npos) {
-                found = true;
-                break;
+        for (const ErasePattern& pattern : kPatterns) {
+            if (probe.find(pattern.bytes) != std::string::npos) {
+                note(pattern.kind);
             }
         }
     }
@@ -226,10 +307,11 @@ bool scanEraseSequences(std::string* carry, std::string_view bytes) {
         if (tail.size() > 8) tail.erase(0, tail.size() - 8);
     }
     std::string next;
-    for (const std::string_view pattern : kPatterns) {
-        const size_t maxSuffix = std::min(pattern.size() - 1, tail.size());
+    for (const ErasePattern& pattern : kPatterns) {
+        const std::string_view text = pattern.bytes;
+        const size_t maxSuffix = std::min(text.size() - 1, tail.size());
         for (size_t len = maxSuffix; len > 0; --len) {
-            if (tail.compare(tail.size() - len, len, pattern.substr(0, len)) ==
+            if (tail.compare(tail.size() - len, len, text.substr(0, len)) ==
                 0) {
                 if (len > next.size()) next = tail.substr(tail.size() - len);
                 break;
@@ -237,7 +319,7 @@ bool scanEraseSequences(std::string* carry, std::string_view bytes) {
         }
     }
     *carry = std::move(next);
-    return found;
+    return result;
 }
 
 // A cell that a clear-to-end-of-line would leave behind. Only these are
@@ -539,8 +621,96 @@ void evictCommandMarks(Core& c, int evicted) {
     }
 }
 
+// Returns true when the interval still covers at least one cell.
+bool hyperlinkValid(const Hyperlink& link) {
+    return link.endRow > link.startRow ||
+           (link.endRow == link.startRow && link.endCol > link.startCol);
+}
+
+// Hyperlink intervals follow the same text anchoring as command marks: the
+// content they described moves down by the number of evicted history lines.
+// An interval whose start was evicted keeps the surviving suffix (clamped to
+// the first surviving row); an interval that lies entirely in the evicted
+// prefix is dropped with its content. The open link's start follows too, so a
+// link that spans the eviction boundary still closes correctly.
+void evictHyperlinks(Core& c, int evicted) {
+    if (evicted <= 0) return;
+    if (c.openHyperlink.active) {
+        if (c.openHyperlink.startRow < evicted) {
+            c.openHyperlink.startRow = 0;
+            c.openHyperlink.startCol = 0;
+        } else {
+            c.openHyperlink.startRow -= evicted;
+        }
+    }
+    if (c.hyperlinks.empty()) return;
+
+    std::vector<Hyperlink> kept;
+    kept.reserve(c.hyperlinks.size());
+    for (Hyperlink& link : c.hyperlinks) {
+        if (link.endRow < evicted) continue;  // content evicted with the line
+        if (link.startRow < evicted) {
+            link.startRow = 0;
+            link.startCol = 0;
+        } else {
+            link.startRow -= evicted;
+        }
+        link.endRow -= evicted;
+        if (!hyperlinkValid(link)) continue;
+        kept.push_back(std::move(link));
+    }
+    c.hyperlinks = std::move(kept);
+}
+
+// One call site for both kinds of row anchors. Every path that shrinks the
+// history prefix must use this instead of evictCommandMarks() directly.
+void evictAnchoredRows(Core& c, int evicted) {
+    evictCommandMarks(c, evicted);
+    evictHyperlinks(c, evicted);
+}
+
+// Drops the live grid's link intervals while keeping the ones in saved
+// history. Used by full-screen erase/damage and alternate-screen switches,
+// where the live cells are replaced but the scrollback still describes real
+// content. An interval that straddles the boundary keeps its history part. An
+// open link dies with the live extent it was measuring.
+void trimHyperlinksToHistory(Core& c) {
+    c.openHyperlink = OpenHyperlink{};
+    const int history = static_cast<int>(c.history.size());
+    std::vector<Hyperlink> kept;
+    kept.reserve(c.hyperlinks.size());
+    for (Hyperlink& link : c.hyperlinks) {
+        if (link.startRow >= history) continue;  // entirely in the live grid
+        if (link.endRow >= history) {
+            if (history == 0) continue;
+            link.endRow = history - 1;
+            link.endCol = c.cols;
+        }
+        if (!hyperlinkValid(link)) continue;
+        kept.push_back(std::move(link));
+    }
+    c.hyperlinks = std::move(kept);
+}
+
+void clearAllHyperlinks(Core& c) {
+    c.hyperlinks.clear();
+    c.openHyperlink = OpenHyperlink{};
+    c.hyperlinkLimitWarned = false;
+}
+
 void appendHistory(Core& c, HistoryLine&& line) {
-    if (c.historyLimit == 0) return;
+    if (c.historyLimit == 0) {
+        // Scrollback is disabled: the line is discarded, but the live grid
+        // still scrolled it out, so anchors on the surviving content move up
+        // one absolute row. History is empty here (setScrollbackLimit(0)
+        // clears it), so this is exactly the eviction of the first row.
+        if (c.reflowInProgress) {
+            c.reflowEvictedLines += 1;
+        } else {
+            evictAnchoredRows(c, 1);
+        }
+        return;
+    }
     const size_t bytes = historyLineBytes(line);
     if (bytes > c.historyLimit) return;
 
@@ -562,15 +732,15 @@ void appendHistory(Core& c, HistoryLine&& line) {
     if (c.scrollOffset > 0) ++c.scrollOffset;
     clampScroll(c);
 
-    // Marks follow the same text-anchoring rule as scrollOffset (see
-    // evictCommandMarks). During a reflow the shift must wait until the grid
-    // remap has run, since the remap's output is in the pre-eviction row
+    // Marks and links follow the same text-anchoring rule as scrollOffset
+    // (see evictAnchoredRows). During a reflow the shift must wait until the
+    // grid remap has run, since the remap's output is in the pre-eviction row
     // space.
     if (evicted > 0) {
         if (c.reflowInProgress) {
             c.reflowEvictedLines += evicted;
         } else {
-            evictCommandMarks(c, evicted);
+            evictAnchoredRows(c, evicted);
         }
     }
 }
@@ -583,6 +753,16 @@ void onOutput(const char* s, size_t len, void* user) {
 
 int onDamage(VTermRect rect, void* user) {
     auto& c = *static_cast<Core*>(user);
+    // A damage rect covering the whole grid means the live cells were
+    // rewritten wholesale (ED 2, an alternate-screen switch, or libvterm's
+    // full repaint after a mode change); the recorded live intervals no
+    // longer describe the cells. A resize is excluded because resize()
+    // remaps the intervals through the reflow map after this callback.
+    if (!c.reflowInProgress && c.rows > 0 && c.cols > 0 &&
+        rect.start_row <= 0 && rect.end_row >= c.rows &&
+        rect.start_col <= 0 && rect.end_col >= c.cols) {
+        trimHyperlinksToHistory(c);
+    }
     markRows(c, rect.start_row, rect.end_row);
     ++c.generation;
     return 1;
@@ -627,7 +807,10 @@ int onSetTermProp(VTermProp prop, VTermValue* val, void* user) {
             c.scrollOffset = 0;
             // Placements belong to the buffer that created them.
             c.graphics.clearPlacements();
-            // The other buffer's rows are not this buffer's rows.
+            // The other buffer's rows are not this buffer's rows. Links in
+            // the saved primary history survive; the live grid's intervals
+            // (including an open one) are discarded.
+            trimHyperlinksToHistory(c);
             clearClusters(c);
             // libvterm does not emit per-row damage when the alt buffer is
             // entered, so force a full repaint.
@@ -757,7 +940,7 @@ int onSbClear(void* user) {
     c.historyBytes = 0;
     c.scrollOffset = 0;
     clearClusters(c);
-    evictCommandMarks(c, evicted);
+    evictAnchoredRows(c, evicted);
     return 1;
 }
 
@@ -880,6 +1063,245 @@ void recordMark(Core& c, MarkEvent event, int exitCode) {
     mark.exitCode = exitCode;
     c.marks.push_back(mark);
     ++c.generation;
+}
+
+// OSC 8 hyperlink recording ------------------------------------------------
+//
+// libvterm would hand OSC 8 to the unrecognised-OSC fallback, but a link needs
+// the cursor position on both sides of the sequence (the opening position and
+// the closing position), not just at one fragment. The feed path therefore
+// splits the byte stream around OSC 8: it feeds the text before the sequence,
+// reads the cursor, parses the sequence itself, then feeds the text after it.
+// The sequence never reaches libvterm. Only a genuine "ESC ] 8 ;" prefix takes
+// this path; every other byte is still fed in bulk.
+
+VTermPos currentCursor(const Core& c) {
+    VTermPos pos{};
+    if (c.state) vterm_state_get_cursorpos(c.state, &pos);
+    return pos;
+}
+
+bool cursorCellHasContent(const Core& c, VTermPos pos) {
+    if (!c.screen) return false;
+    VTermScreenCell cell{};
+    return vterm_screen_get_cell(c.screen, pos, &cell) && cell.chars[0] != 0;
+}
+
+// Opening position of a link. A cursor parked on the last column after
+// writing a cell is waiting for the next glyph to wrap, so that glyph goes to
+// the next row; recording the pending column would make the link claim the
+// previous text's cell.
+void linkStartPosition(const Core& c, int* row, int* col) {
+    const VTermPos pos = currentCursor(c);
+    *row = static_cast<int>(c.history.size()) + pos.row;
+    *col = pos.col;
+    if (c.cols > 0 && pos.col == c.cols - 1 && cursorCellHasContent(c, pos)) {
+        *row += 1;
+        *col = 0;
+    }
+}
+
+// Closing position, exclusive. A cursor on the last column after writing the
+// final cell still reports that column (libvterm's wrap-pending state), so
+// include it. A cursor at column 0 of a soft-wrapped row means the link ended
+// at the right edge of the previous row.
+void linkEndPosition(const Core& c, int* row, int* col) {
+    const VTermPos pos = currentCursor(c);
+    *row = static_cast<int>(c.history.size()) + pos.row;
+    *col = pos.col;
+    if (pos.col == 0 && *row > c.openHyperlink.startRow) {
+        const VTermLineInfo* info =
+            c.state ? vterm_state_get_lineinfo(c.state, pos.row) : nullptr;
+        if (info && info->continuation) {
+            *row -= 1;
+            *col = c.cols;
+            return;
+        }
+    }
+    if (c.cols > 0 && pos.col == c.cols - 1 &&
+        cursorCellHasContent(c, pos)) {
+        *col = c.cols;
+    }
+}
+
+void closeOpenHyperlink(Core& c, int endRow, int endCol) {
+    if (!c.openHyperlink.active) return;
+    OpenHyperlink open = std::move(c.openHyperlink);
+    c.openHyperlink = OpenHyperlink{};
+
+    if (endRow < open.startRow ||
+        (endRow == open.startRow && endCol <= open.startCol)) {
+        return;  // no text landed inside the link
+    }
+    if (c.hyperlinks.size() >= kMaxHyperlinks) {
+        if (!c.hyperlinkLimitWarned) {
+            c.hyperlinkLimitWarned = true;
+            logDebug("osc8: hyperlink dropped, at most {} links are tracked",
+                     kMaxHyperlinks);
+        }
+        return;
+    }
+    c.hyperlinkLimitWarned = false;
+    c.hyperlinks.push_back(Hyperlink{
+        .startRow = open.startRow,
+        .startCol = open.startCol,
+        .endRow = endRow,
+        .endCol = endCol,
+        .uri = std::move(open.uri),
+    });
+}
+
+void closeOpenHyperlinkAtCursor(Core& c) {
+    if (!c.openHyperlink.active) return;
+    int row = 0;
+    int col = 0;
+    linkEndPosition(c, &row, &col);
+    closeOpenHyperlink(c, row, col);
+}
+
+// Applies one complete, terminated OSC 8 payload. A malformed payload leaves
+// the current link untouched; a new open always ends the previous link at the
+// cursor, even when the new URI is rejected or too long, so a hostile link
+// cannot extend an earlier one.
+void applyOsc8Payload(Core& c, std::string_view payload) {
+    const std::optional<Osc8Payload> parsed = parseOsc8Payload(payload);
+    if (!parsed) return;
+
+    int row = 0;
+    int col = 0;
+    linkStartPosition(c, &row, &col);
+    closeOpenHyperlinkAtCursor(c);
+
+    if (parsed->uri.empty()) return;  // OSC 8 ;; is the close form
+    if (parsed->uri.size() > kMaxHyperlinkUriBytes) {
+        if (!c.hyperlinkLimitWarned) {
+            c.hyperlinkLimitWarned = true;
+            logDebug("osc8: hyperlink dropped, URI exceeds {} bytes",
+                     kMaxHyperlinkUriBytes);
+        }
+        return;
+    }
+    if (!isOpenableHyperlinkUri(parsed->uri)) return;  // plain text
+    c.openHyperlink.active = true;
+    c.openHyperlink.startRow = row;
+    c.openHyperlink.startCol = col;
+    c.openHyperlink.uri = parsed->uri;
+}
+
+constexpr std::string_view kOsc8Prefix = "\x1b]8;";
+
+enum class Osc8ScanKind {
+    Terminated,  // BEL or ST found
+    Aborted,     // CAN/SUB or a non-ST ESC ended the string without BEL/ST
+    Incomplete,  // the buffer ends inside the payload (or after ESC)
+};
+
+struct Osc8Scan {
+    Osc8ScanKind kind = Osc8ScanKind::Incomplete;
+    size_t payloadEnd = 0;
+    size_t next = 0;  // first byte after the sequence (or the aborting ESC)
+};
+
+// Finds the terminator of an OSC 8 payload starting at `from`. The C1 ST byte
+// is not recognized because libvterm runs in UTF-8 mode, where 0x9c is a
+// continuation byte rather than a control.
+Osc8Scan scanOsc8Payload(std::string_view bytes, size_t from) {
+    for (size_t i = from; i < bytes.size(); ++i) {
+        const unsigned char ch = static_cast<unsigned char>(bytes[i]);
+        if (ch == 0x07) {  // BEL
+            return Osc8Scan{Osc8ScanKind::Terminated, i, i + 1};
+        }
+        if (ch == 0x18 || ch == 0x1a) {  // CAN / SUB
+            return Osc8Scan{Osc8ScanKind::Aborted, i, i + 1};
+        }
+        if (ch == 0x1b) {
+            if (i + 1 >= bytes.size()) return Osc8Scan{};
+            if (bytes[i + 1] == '\\') {  // ST
+                return Osc8Scan{Osc8ScanKind::Terminated, i, i + 2};
+            }
+            // A non-ST ESC aborts the string and starts the next sequence.
+            return Osc8Scan{Osc8ScanKind::Aborted, i, i};
+        }
+    }
+    return Osc8Scan{};
+}
+
+void feedSegment(Core& c, std::string_view bytes) {
+    if (!c.vt || bytes.empty()) return;
+    vterm_input_write(c.vt, bytes.data(), bytes.size());
+}
+
+// Splits one feed around OSC 8 sequences; see the block comment above.
+// `osc8Pending` carries a partial prefix or an unterminated payload into the
+// next call, which is what makes a sequence split across writes work.
+void feedOsc8Aware(Core& c, std::string_view bytes) {
+    std::string combined;
+    std::string_view data = bytes;
+    if (!c.osc8Pending.empty()) {
+        combined = std::move(c.osc8Pending);
+        c.osc8Pending.clear();
+        combined.append(bytes);
+        data = combined;
+    }
+
+    size_t segmentStart = 0;
+    size_t pos = 0;
+    while (pos < data.size()) {
+        if (c.osc8Discarding) {
+            const Osc8Scan scan = scanOsc8Payload(data, pos);
+            if (scan.kind == Osc8ScanKind::Incomplete) return;  // drop the rest
+            c.osc8Discarding = false;
+            segmentStart = scan.next;
+            pos = scan.next;
+            continue;
+        }
+
+        const size_t esc = data.find('\x1b', pos);
+        if (esc == std::string_view::npos) break;
+
+        size_t matched = 0;
+        while (matched < kOsc8Prefix.size() && esc + matched < data.size() &&
+               data[esc + matched] == kOsc8Prefix[matched]) {
+            ++matched;
+        }
+        if (matched == kOsc8Prefix.size()) {
+            feedSegment(c, data.substr(segmentStart, esc - segmentStart));
+            const size_t payloadStart = esc + kOsc8Prefix.size();
+            const Osc8Scan scan = scanOsc8Payload(data, payloadStart);
+            if (scan.kind == Osc8ScanKind::Incomplete) {
+                if (data.size() - payloadStart > kMaxOsc8PayloadBytes) {
+                    c.osc8Discarding = true;
+                    // Keep a trailing ESC: it may be the first half of an ST
+                    // split across the feed boundary. The discard scan below
+                    // handles it without storing the rest of the payload.
+                    if (data.back() == '\x1b') c.osc8Pending.push_back('\x1b');
+                    logDebug(
+                        "osc8: hyperlink dropped, payload exceeds {} bytes",
+                        kMaxOsc8PayloadBytes);
+                    return;
+                }
+                c.osc8Pending.assign(data.substr(esc));
+                return;
+            }
+            if (scan.kind == Osc8ScanKind::Terminated) {
+                applyOsc8Payload(
+                    c, data.substr(payloadStart, scan.payloadEnd - payloadStart));
+            }
+            // An aborted payload changes no link state; the ESC that aborted
+            // it is rescanned as the start of the next sequence.
+            segmentStart = scan.next;
+            pos = scan.next;
+            continue;
+        }
+        if (matched == data.size() - esc) {
+            // A possible prefix cut off by the end of this feed.
+            feedSegment(c, data.substr(segmentStart, esc - segmentStart));
+            c.osc8Pending.assign(data.substr(esc));
+            return;
+        }
+        pos = esc + 1;
+    }
+    feedSegment(c, data.substr(segmentStart));
 }
 
 int onOscFallback(int command, VTermStringFragment frag, void* user) {
@@ -1296,6 +1718,9 @@ void VTermEngine::shutdown() {
     c.marks.clear();
     c.osc133.clear();
     c.osc133Overflow = false;
+    clearAllHyperlinks(c);
+    c.osc8Pending.clear();
+    c.osc8Discarding = false;
     // The hooks reference the application; clearing them here guarantees a
     // torn-down engine can never call back into it.
     c.clipboardWrite = nullptr;
@@ -1323,7 +1748,7 @@ void VTermEngine::setScrollbackLimit(size_t bytes) {
         c.historyBytes = 0;
     }
     // Same anchoring rule as the eviction inside appendHistory().
-    evictCommandMarks(c, evicted);
+    evictAnchoredRows(c, evicted);
     clearClusters(c);
     clampScroll(c);
 }
@@ -1338,7 +1763,7 @@ void VTermEngine::clearScrollback() {
     c.historyBytes = 0;
     c.scrollOffset = 0;
     clearClusters(c);
-    evictCommandMarks(c, evicted);
+    evictAnchoredRows(c, evicted);
     // The rendered rows may have come from the saved lines and the rail's
     // anchors moved: repaint the whole grid and announce the generation.
     markAllDirty();
@@ -1380,11 +1805,19 @@ void VTermEngine::feed(std::string_view bytes) {
     clearClusters(c);
     // A full ED/RIS or any partial erase drops placements before the same
     // write can add new ones.
-    if (scanEraseSequences(&c.clearCarry, bytes)) {
+    const EraseScanResult erase = scanEraseSequences(&c.clearCarry, bytes);
+    if (erase.any) {
         c.graphics.clearPlacements();
     }
+    // RIS resets the terminal; ED 2 replaces every live cell but leaves the
+    // saved lines alone. ED 3 reaches us through sb_clear instead.
+    if (erase.reset) {
+        clearAllHyperlinks(c);
+    } else if (erase.fullScreen) {
+        trimHyperlinksToHistory(c);
+    }
     const uint64_t graphicsBefore = c.graphics.revision();
-    vterm_input_write(c.vt, bytes.data(), bytes.size());
+    feedOsc8Aware(c, bytes);
     vterm_screen_flush_damage(c.screen);
     // An APC/DCS can change graphics without touching a text cell, so row
     // damage alone would leave the frame unrepainted.
@@ -1448,27 +1881,41 @@ void VTermEngine::resize(int cols, int rows) {
     if (cols <= 0 || rows <= 0) return;
     if (cols == c.cols && rows == c.rows) return;
 
-    // Grid marks need the old grid's logical-line map to survive the re-wrap.
-    // The alt screen's buffer is not tracked (its lineinfo/cells belong to a
-    // different buffer), so marks are left alone while it is active.
+    // Grid marks and live hyperlinks need the old grid's logical-line map to
+    // survive the re-wrap. The alt screen's buffer is not tracked (its
+    // lineinfo/cells belong to a different buffer), so anchors there are left
+    // to the conservative discard path below.
     std::vector<ReflowLine> reflowLines;
     const int oldHistory = static_cast<int>(c.history.size());
+    const int oldCols = c.cols;
+    bool hasLiveLinks = c.openHyperlink.active;
+    for (const Hyperlink& link : c.hyperlinks) {
+        if (link.endRow >= oldHistory) {
+            hasLiveLinks = true;
+            break;
+        }
+    }
     int oldGridRows = -1;
     int cursorRow = -1;
-    if (!c.marks.empty() && !c.modes.altScreen) {
+    if ((!c.marks.empty() || hasLiveLinks) && !c.modes.altScreen) {
         reflowLines = captureReflowLines(c, cols);
         oldGridRows = c.rows;
         VTermPos pos{};
         if (c.state) vterm_state_get_cursorpos(c.state, &pos);
         cursorRow = pos.row;
     }
-    c.reflowInProgress = !c.marks.empty();
+    c.reflowInProgress = !c.marks.empty() || hasLiveLinks;
     vterm_set_size(c.vt, rows, cols);
     c.reflowInProgress = false;
     c.cols = cols;
     c.rows = rows;
     // Cell coordinates from the old grid are meaningless on the new one.
     c.graphics.clearPlacements();
+    if (c.modes.altScreen) {
+        // libvterm reflows only the primary grid; the alternate buffer's live
+        // links have no safe mapping and are discarded.
+        trimHyperlinksToHistory(c);
+    }
     c.rowDirty.assign(static_cast<size_t>(rows), 1);
     c.clusterRows.assign(static_cast<size_t>(rows), 0);
     c.clusters.clear();
@@ -1477,10 +1924,11 @@ void VTermEngine::resize(int cols, int rows) {
     vterm_screen_flush_damage(c.screen);
     ++c.generation;
 
-    // Remap grid marks into the re-wrapped buffer, then apply the eviction
-    // shift the reflow deferred. The clamp bound is the pre-eviction row
-    // space's last row (current history + the deferred evictions): the
-    // blank-line overflow corner can land one row past the live grid.
+    // Remap grid marks and live hyperlink intervals into the re-wrapped
+    // buffer, then apply the eviction shift the reflow deferred. The clamp
+    // bound is the pre-eviction row space's last row (current history + the
+    // deferred evictions): the blank-line overflow corner can land one row
+    // past the live grid.
     if (oldGridRows >= 0) {
         const int preEvictionLast =
             static_cast<int>(c.history.size()) + c.reflowEvictedLines + rows -
@@ -1490,10 +1938,103 @@ void VTermEngine::resize(int cols, int rows) {
                                             oldHistory, mark.row, cursorRow);
             mark.row = std::clamp(mark.row, 0, std::max(0, preEvictionLast));
         }
+        struct LinkCell {
+            int row = 0;
+            int col = 0;
+            bool mapped = true;
+        };
+        // A hyperlink endpoint is a cell, not just a row: when a logical line
+        // re-wraps, a column offset moves to a different row and column. The
+        // line's new start comes from the same command-mark reflow map; the
+        // offset inside the line is then laid out at the new width. Verbatim
+        // rows keep their columns, and rows the reflow discards make the whole
+        // link unmappable.
+        const auto remapLinkCell = [&](int row, int col) -> LinkCell {
+            const int lastRow = std::max(0, preEvictionLast);
+            if (row < oldHistory) {
+                return LinkCell{row, std::clamp(col, 0, cols), true};
+            }
+            if (reflowLines.empty() || oldGridRows <= 0 || oldCols <= 0 ||
+                cols <= 0) {
+                const int mapped =
+                    remapMarkAfterReflow(reflowLines, oldGridRows, rows,
+                                         oldHistory, row, cursorRow);
+                return LinkCell{std::clamp(mapped, 0, lastRow),
+                                std::clamp(col, 0, cols), true};
+            }
+            const int gridRow =
+                std::clamp(row - oldHistory, 0, oldGridRows - 1);
+            size_t index = reflowLines.size() - 1;
+            for (size_t i = 0; i < reflowLines.size(); ++i) {
+                const int lineRows =
+                    std::max(1, reflowLines[i].oldHeight);
+                if (gridRow < reflowLines[i].startRow + lineRows) {
+                    index = i;
+                    break;
+                }
+            }
+            const ReflowLine& line = reflowLines[index];
+            const ReflowPlacement placement = reflowPlacementAfterReflow(
+                reflowLines, oldGridRows, rows, oldHistory, row, cursorRow);
+            if (placement == ReflowPlacement::Dropped) {
+                return LinkCell{0, 0, false};
+            }
+            if (placement == ReflowPlacement::Placed && !line.blank) {
+                const int firstAbs = oldHistory + line.startRow;
+                const int firstNew = remapMarkAfterReflow(
+                    reflowLines, oldGridRows, rows, oldHistory, firstAbs,
+                    cursorRow);
+                const long long offset =
+                    static_cast<long long>(gridRow - line.startRow) * oldCols +
+                    std::clamp(col, 0, oldCols);
+                const int mappedRow =
+                    firstNew + static_cast<int>(offset / cols);
+                const int mappedCol = static_cast<int>(offset % cols);
+                return LinkCell{std::clamp(mappedRow, 0, lastRow),
+                                std::clamp(mappedCol, 0, cols), true};
+            }
+            const int mapped = remapMarkAfterReflow(
+                reflowLines, oldGridRows, rows, oldHistory, row, cursorRow);
+            return LinkCell{std::clamp(mapped, 0, lastRow),
+                            std::clamp(col, 0, cols), true};
+        };
+        std::vector<Hyperlink> kept;
+        kept.reserve(c.hyperlinks.size());
+        for (Hyperlink& link : c.hyperlinks) {
+            if (link.endRow < oldHistory) {
+                kept.push_back(std::move(link));
+                continue;
+            }
+            const LinkCell start = remapLinkCell(link.startRow, link.startCol);
+            const LinkCell end = remapLinkCell(link.endRow, link.endCol);
+            if (!start.mapped || !end.mapped) continue;
+            link.startRow = start.row;
+            link.startCol = start.col;
+            link.endRow = end.row;
+            link.endCol = end.col;
+            // A mapping that collapses or reverses the interval cannot be
+            // trusted to describe the same cells; drop the link rather than
+            // point it at unrelated text.
+            if (!hyperlinkValid(link)) continue;
+            kept.push_back(std::move(link));
+        }
+        c.hyperlinks = std::move(kept);
+        if (c.openHyperlink.active) {
+            const LinkCell start = remapLinkCell(c.openHyperlink.startRow,
+                                                 c.openHyperlink.startCol);
+            if (start.mapped) {
+                c.openHyperlink.startRow = start.row;
+                c.openHyperlink.startCol = start.col;
+            } else {
+                c.openHyperlink = OpenHyperlink{};
+            }
+        }
         ++c.generation;
     }
-    if (c.reflowEvictedLines > 0 && !c.marks.empty()) {
-        c.marks = marksAfterEviction(c.marks, c.reflowEvictedLines);
+    if (c.reflowEvictedLines > 0 &&
+        (!c.marks.empty() || !c.hyperlinks.empty() ||
+         c.openHyperlink.active)) {
+        evictAnchoredRows(c, c.reflowEvictedLines);
         ++c.generation;
     }
     c.reflowEvictedLines = 0;
@@ -2154,6 +2695,30 @@ std::string VTermEngine::commandOutputText(int anchorRow) const {
     }
     while (!out.empty() && out.back() == '\n') out.pop_back();
     return out;
+}
+
+std::optional<HyperlinkSpan> VTermEngine::hyperlinkAt(int x, int y) const {
+    const Core& c = *impl_;
+    if (!c.vt || x < 0 || y < 0 || x >= c.cols || y >= c.rows) {
+        return std::nullopt;
+    }
+    // Display rows are viewport-relative; links are anchored in the absolute
+    // row space shared with search matches and command marks.
+    const int absRow = static_cast<int>(c.history.size()) - c.scrollOffset + y;
+    // Newest first: opening a link inside an earlier one ends the earlier one
+    // at the cursor, but a stale overlap may still exist after a cursor move.
+    for (size_t i = c.hyperlinks.size(); i-- > 0;) {
+        const Hyperlink& link = c.hyperlinks[i];
+        if (!link.contains(absRow, x)) continue;
+
+        const int startCol =
+            std::clamp(link.startRow == absRow ? link.startCol : 0, 0, c.cols);
+        const int endCol = std::clamp(
+            link.endRow == absRow ? link.endCol : c.cols, 0, c.cols);
+        if (endCol <= startCol) continue;
+        return HyperlinkSpan{startCol, endCol - 1, link.uri};
+    }
+    return std::nullopt;
 }
 
 bool VTermEngine::rowDirty(int y) const {

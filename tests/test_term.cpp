@@ -2291,6 +2291,456 @@ void testOsc52HooksClearedByShutdown() {
     CHECK(rec.reads == 0);
 }
 
+// OSC 8 helpers ------------------------------------------------------------
+
+std::string osc8(std::string_view params, std::string_view uri) {
+    std::string out = "\x1b]8;";
+    out.append(params);
+    out += ';';
+    out.append(uri);
+    out.append("\x1b\\");
+    return out;
+}
+
+std::string osc8CloseBel() { return "\x1b]8;;\x07"; }
+
+std::optional<HyperlinkSpan> findLink(const Engine& t, int* x = nullptr,
+                                      int* y = nullptr) {
+    for (int row = 0; row < t.engine.rows(); ++row) {
+        for (int col = 0; col < t.engine.cols(); ++col) {
+            std::optional<HyperlinkSpan> link = t.engine.hyperlinkAt(col, row);
+            if (!link) continue;
+            if (x) *x = col;
+            if (y) *y = row;
+            return link;
+        }
+    }
+    return std::nullopt;
+}
+
+bool hasUri(const Engine& t, std::string_view uri) {
+    for (int row = 0; row < t.engine.rows(); ++row) {
+        for (int col = 0; col < t.engine.cols(); ++col) {
+            const std::optional<HyperlinkSpan> link =
+                t.engine.hyperlinkAt(col, row);
+            if (link && link->uri == uri) return true;
+        }
+    }
+    return false;
+}
+
+bool uriAnywhere(Engine& t, std::string_view uri) {
+    for (int offset = 0; offset <= t.engine.historyLines(); ++offset) {
+        t.engine.setScrollOffset(offset);
+        if (hasUri(t, uri)) {
+            t.engine.scrollToBottom();
+            return true;
+        }
+    }
+    t.engine.scrollToBottom();
+    return false;
+}
+
+void testOsc8OpenClose() {
+    Engine t;
+    CHECK(t.init(20, 4));
+    const std::string uri = "http://example.com";
+    t.feed(osc8("", uri));
+    t.feed("hello");
+    t.feed(osc8CloseBel());
+
+    const std::optional<HyperlinkSpan> link = t.engine.hyperlinkAt(0, 0);
+    CHECK(link.has_value());
+    CHECK(link && link->startCol == 0);
+    CHECK(link && link->endCol == 4);
+    CHECK(link && link->uri == uri);
+    CHECK(t.engine.hyperlinkAt(4, 0).has_value());
+
+    // The cell after the link and every cell after the close are plain.
+    CHECK(!t.engine.hyperlinkAt(5, 0).has_value());
+    t.feed("plain");
+    CHECK(!t.engine.hyperlinkAt(5, 0).has_value());
+
+    // Out-of-range coordinates never throw or invent a link.
+    CHECK(!t.engine.hyperlinkAt(-1, 0).has_value());
+    CHECK(!t.engine.hyperlinkAt(0, -1).has_value());
+    CHECK(!t.engine.hyperlinkAt(20, 0).has_value());
+    CHECK(!t.engine.hyperlinkAt(0, 4).has_value());
+
+    // A close without an open link is harmless.
+    t.feed(osc8CloseBel());
+    CHECK(t.engine.hyperlinkAt(0, 0).has_value());
+}
+
+void testOsc8ParamsAndEmptyUri() {
+    Engine t;
+    CHECK(t.init(20, 4));
+    const std::string uri = "https://example.com/a";
+    // `id=` is parsed but does not change link identity; unknown parameters
+    // are ignored.
+    t.feed(osc8("id=42:foo=bar", uri));
+    t.feed("ab");
+    t.feed(osc8CloseBel());
+    const std::optional<HyperlinkSpan> first = t.engine.hyperlinkAt(0, 0);
+    CHECK(first.has_value());
+    CHECK(first && first->startCol == 0 && first->endCol == 1);
+    CHECK(first && first->uri == uri);
+
+    // A later semicolon belongs to the URI, not to the parameter list.
+    const std::string withSemicolon = "http://x/a;b";
+    t.feed(osc8("id=7", withSemicolon));
+    t.feed("cd");
+    t.feed(osc8("", ""));  // empty URI closes
+    const std::optional<HyperlinkSpan> second = t.engine.hyperlinkAt(2, 0);
+    CHECK(second.has_value());
+    CHECK(second && second->startCol == 2 && second->endCol == 3);
+    CHECK(second && second->uri == withSemicolon);
+
+    t.feed("ef");
+    CHECK(!t.engine.hyperlinkAt(4, 0).has_value());
+    CHECK(!t.engine.hyperlinkAt(5, 0).has_value());
+}
+
+void testOsc8MultiplePerRow() {
+    Engine t;
+    CHECK(t.init(30, 4));
+    t.feed(osc8("", "http://a") + "aa" + osc8CloseBel());
+    t.feed(osc8("", "http://b") + "bb" + osc8CloseBel());
+    t.feed(osc8("", "http://c") + "cc" + osc8CloseBel());
+
+    const std::optional<HyperlinkSpan> a = t.engine.hyperlinkAt(0, 0);
+    const std::optional<HyperlinkSpan> b = t.engine.hyperlinkAt(2, 0);
+    const std::optional<HyperlinkSpan> c = t.engine.hyperlinkAt(4, 0);
+    CHECK(a && a->uri == "http://a" && a->startCol == 0 && a->endCol == 1);
+    CHECK(b && b->uri == "http://b" && b->startCol == 2 && b->endCol == 3);
+    CHECK(c && c->uri == "http://c" && c->startCol == 4 && c->endCol == 5);
+    CHECK(!t.engine.hyperlinkAt(6, 0).has_value());
+
+    // Opening a new link without closing the previous one ends the previous
+    // link at the cursor.
+    Engine nested;
+    CHECK(nested.init(30, 4));
+    nested.feed(osc8("", "http://a") + "aa" + osc8("", "http://b") + "bb" +
+                osc8CloseBel());
+    const std::optional<HyperlinkSpan> first = nested.engine.hyperlinkAt(0, 0);
+    const std::optional<HyperlinkSpan> second = nested.engine.hyperlinkAt(2, 0);
+    CHECK(first && first->uri == "http://a" && first->endCol == 1);
+    CHECK(second && second->uri == "http://b" && second->startCol == 2);
+}
+
+void testOsc8SoftWrap() {
+    Engine t;
+    CHECK(t.init(10, 4));
+    const std::string uri = "https://example.com/wrap";
+    t.feed(osc8("", uri));
+    t.feed("0123456789abcde");  // 15 cells: 10 + 5
+    t.feed(osc8CloseBel());
+
+    const std::optional<HyperlinkSpan> row0 = t.engine.hyperlinkAt(0, 0);
+    const std::optional<HyperlinkSpan> row1 = t.engine.hyperlinkAt(0, 1);
+    CHECK(row0 && row0->startCol == 0 && row0->endCol == 9);
+    CHECK(row1 && row1->startCol == 0 && row1->endCol == 4);
+    CHECK(!t.engine.hyperlinkAt(5, 1).has_value());
+    CHECK(t.engine.hyperlinkAt(9, 0).has_value());
+
+    // Ending exactly on the last column still includes that cell: the cursor
+    // is held there by libvterm's wrap-pending state.
+    Engine edge;
+    CHECK(edge.init(10, 4));
+    edge.feed(osc8("", uri));
+    edge.feed("0123456789");
+    edge.feed(osc8CloseBel());
+    const std::optional<HyperlinkSpan> full = edge.engine.hyperlinkAt(9, 0);
+    CHECK(full.has_value());
+    CHECK(full && full->startCol == 0 && full->endCol == 9);
+    CHECK(!edge.engine.hyperlinkAt(0, 1).has_value());
+    // The next plain cell wraps and is not part of the link.
+    edge.feed("x");
+    CHECK(!edge.engine.hyperlinkAt(0, 1).has_value());
+}
+
+void testOsc8SplitAcrossFeeds() {
+    const std::string sequence =
+        osc8("id=7", "https://example.com/x") + "hi" + osc8CloseBel();
+    for (size_t split = 1; split < sequence.size(); ++split) {
+        Engine t;
+        CHECK(t.init(20, 4));
+        t.feed(sequence.substr(0, split));
+        t.feed(sequence.substr(split));
+        const std::optional<HyperlinkSpan> first = t.engine.hyperlinkAt(0, 0);
+        CHECK(first.has_value());
+        CHECK(first && first->startCol == 0 && first->endCol == 1);
+        CHECK(first && first->uri == "https://example.com/x");
+        CHECK(!t.engine.hyperlinkAt(2, 0).has_value());
+    }
+}
+
+void testOsc8History() {
+    Engine t;
+    CHECK(t.init(10, 4));
+    const std::string uri = "http://history";
+    t.feed(osc8("", uri) + "hist" + osc8CloseBel());
+    CHECK(hasUri(t, uri));
+
+    // Push the link line into scrollback; the live viewport no longer shows
+    // it, but scrolling up must find it with the same URI.
+    t.feed("\r\n");
+    for (int i = 0; i < 10; ++i) t.feed("line\r\n");
+    CHECK(t.engine.historyLines() > 0);
+    CHECK(!hasUri(t, uri));
+    t.engine.scrollUp(9999);
+    int x = -1;
+    int y = -1;
+    const std::optional<HyperlinkSpan> found = findLink(t, &x, &y);
+    CHECK(found.has_value());
+    CHECK(found && found->uri == uri);
+    CHECK(y >= 0);
+    CHECK_EQ_STR(t.row(y), "hist");
+    t.engine.scrollToBottom();
+}
+
+void testOsc8Eviction() {
+    Engine t;
+    // The budget is small enough that "more" forces "first" out while the
+    // link line survives and has to shift down by one row.
+    CHECK(t.init(10, 4, 350));
+    const std::string uri = "http://kept";
+    t.feed("first\r\n");
+    t.feed(osc8("", uri) + "hist" + osc8CloseBel() + "\r\n");
+    t.feed("keep\r\n");
+    t.feed("tail\r\n");
+    t.feed("more\r\n");
+    CHECK(t.engine.historyLines() >= 1);
+    CHECK(t.engine.historyLines() < 4);
+    t.engine.scrollUp(9999);
+    int y = -1;
+    const std::optional<HyperlinkSpan> kept = findLink(t, nullptr, &y);
+    CHECK(kept.has_value());
+    CHECK(kept && kept->uri == uri);
+    CHECK(y >= 0);
+    if (y >= 0) CHECK_EQ_STR(t.row(y), "hist");
+    t.engine.scrollToBottom();
+
+    // Once the link's own line is evicted, the interval dies with it.
+    for (int i = 0; i < 40; ++i) t.feed("more\r\n");
+    CHECK(!uriAnywhere(t, uri));
+
+    // A newer link still works after the old one was evicted.
+    const std::string fresh = "http://fresh";
+    t.feed(osc8("", fresh) + "new" + osc8CloseBel());
+    CHECK(hasUri(t, fresh));
+
+    // With scrollback disabled, a line that scrolls out is discarded rather
+    // than saved; the anchors on the surviving rows still follow the text.
+    Engine none;
+    CHECK(none.init(10, 4, 0));
+    none.feed("\r\n");
+    none.feed(osc8("", uri) + "hist" + osc8CloseBel());
+    none.feed("\r\n");
+    none.feed("a\r\n");
+    none.feed("b\r\n");
+    CHECK(none.engine.historyLines() == 0);
+    CHECK_EQ_STR(none.row(0), "hist");
+    const std::optional<HyperlinkSpan> shifted = none.engine.hyperlinkAt(0, 0);
+    CHECK(shifted.has_value());
+    CHECK(shifted && shifted->uri == uri);
+}
+
+void testOsc8FullScreenErase() {
+    const std::string uri = "http://erase";
+
+    Engine live;
+    CHECK(live.init(10, 4));
+    live.feed(osc8("", uri) + "live" + osc8CloseBel());
+    CHECK(hasUri(live, uri));
+    live.feed("\x1b[2J");
+    CHECK(!hasUri(live, uri));
+
+    // The erase detector keeps a carry, so a split ED 2 also clears the live
+    // intervals.
+    Engine split;
+    CHECK(split.init(10, 4));
+    split.feed(osc8("", uri) + "live" + osc8CloseBel());
+    split.feed("\x1b[2");
+    split.feed("J");
+    CHECK(!hasUri(split, uri));
+
+    // ED 2 clears the live grid only: an interval in saved history survives.
+    Engine kept;
+    CHECK(kept.init(10, 4));
+    kept.feed(osc8("", uri) + "hist" + osc8CloseBel());
+    for (int i = 0; i < 10; ++i) kept.feed("line\r\n");
+    CHECK(!hasUri(kept, uri));
+    kept.feed("\x1b[2J");
+    CHECK(uriAnywhere(kept, uri));
+
+    // ED 3 erases the saved lines; live cells and their links survive and
+    // re-anchor onto the now-empty history space.
+    Engine erased;
+    CHECK(erased.init(10, 4));
+    const std::string saved = "http://saved";
+    const std::string liveUri = "http://live";
+    erased.feed(osc8("", saved) + "hist" + osc8CloseBel());
+    for (int i = 0; i < 10; ++i) erased.feed("line\r\n");
+    erased.feed(osc8("", liveUri) + "now" + osc8CloseBel());
+    CHECK(hasUri(erased, liveUri));
+    erased.feed("\x1b[3J");
+    CHECK(erased.engine.historyLines() == 0);
+    CHECK(hasUri(erased, liveUri));
+    CHECK(!uriAnywhere(erased, saved));
+
+    // RIS resets the terminal: every interval goes.
+    Engine reset;
+    CHECK(reset.init(10, 4));
+    reset.feed(osc8("", uri) + "gone" + osc8CloseBel());
+    CHECK(hasUri(reset, uri));
+    reset.feed("\x1b" "c");
+    CHECK(!hasUri(reset, uri));
+}
+
+void testOsc8AltScreen() {
+    const std::string uri = "http://alt";
+    Engine t;
+    CHECK(t.init(10, 4));
+    t.feed(osc8("", uri) + "live" + osc8CloseBel());
+    CHECK(hasUri(t, uri));
+
+    // The alternate screen replaces every live cell; its intervals die with
+    // the primary live grid and do not come back when the primary is restored.
+    t.feed("\x1b[?1049h");
+    CHECK(t.engine.modes().altScreen);
+    CHECK(!hasUri(t, uri));
+    t.feed("\x1b[?1049l");
+    CHECK(!t.engine.modes().altScreen);
+    CHECK(!hasUri(t, uri));
+
+    // Saved history keeps its links across the switch.
+    Engine kept;
+    CHECK(kept.init(10, 4));
+    kept.feed(osc8("", uri) + "hist" + osc8CloseBel());
+    for (int i = 0; i < 10; ++i) kept.feed("line\r\n");
+    kept.feed("\x1b[?1049h");
+    kept.feed("\x1b[?1049l");
+    CHECK(uriAnywhere(kept, uri));
+}
+
+void testOsc8Reflow() {
+    Engine t;
+    CHECK(t.init(20, 6));
+    const std::string uri = "https://example.com/long";
+    t.feed(osc8("", uri));
+    t.feed("012345678901234567890123456789");  // 30 cells: 20 + 10
+    t.feed(osc8CloseBel());
+    CHECK(t.engine.hyperlinkAt(0, 0).has_value());
+    CHECK(t.engine.hyperlinkAt(0, 1).has_value());
+    CHECK(!t.engine.hyperlinkAt(0, 2).has_value());
+
+    // Narrowing re-wraps the same logical line into three rows; the link
+    // follows the text instead of staying on the old row break.
+    t.engine.resize(10, 6);
+    CHECK(t.engine.hyperlinkAt(0, 0).has_value());
+    CHECK(t.engine.hyperlinkAt(0, 1).has_value());
+    CHECK(t.engine.hyperlinkAt(0, 2).has_value());
+    CHECK(!t.engine.hyperlinkAt(0, 3).has_value());
+    CHECK(t.engine.hyperlinkAt(0, 2) &&
+          t.engine.hyperlinkAt(0, 2)->uri == uri);
+
+    // Widening back restores the two-row shape.
+    t.engine.resize(20, 6);
+    CHECK(t.engine.hyperlinkAt(0, 0).has_value());
+    CHECK(t.engine.hyperlinkAt(0, 1).has_value());
+    CHECK(!t.engine.hyperlinkAt(0, 2).has_value());
+}
+
+void testOsc8Limits() {
+    // 4096 links are tracked; the next one is dropped without disturbing the
+    // previous ones. Each link sits on its own line so the last few are still
+    // visible at the bottom.
+    Engine count;
+    CHECK(count.init(8, 4));
+    const std::string uri = "http://n";
+    for (int i = 0; i < 4097; ++i) {
+        count.feed(osc8("", uri));
+        count.feed("x");
+        count.feed(osc8CloseBel());
+        count.feed("\r\n");
+    }
+    // The last written line is the dropped 4097th link; the one above it
+    // survived.
+    int seen = 0;
+    bool lastLinked = true;
+    bool previousLinked = false;
+    for (int y = 0; y < count.engine.rows(); ++y) {
+        const Cell cell = count.engine.cell(0, y);
+        if (cell.cp != 'x') continue;
+        ++seen;
+        previousLinked = lastLinked;
+        lastLinked = count.engine.hyperlinkAt(0, y).has_value();
+    }
+    CHECK(seen >= 2);
+    CHECK(!lastLinked);
+    CHECK(previousLinked);
+
+    // Exactly the cap is accepted; one byte more is dropped.
+    const std::string atLimit =
+        "https://" + std::string(kMaxHyperlinkUriBytes - 8, 'a');
+    CHECK(atLimit.size() == kMaxHyperlinkUriBytes);
+    Engine limit;
+    CHECK(limit.init(8, 4));
+    limit.feed(osc8("", atLimit) + "x" + osc8CloseBel());
+    CHECK(limit.engine.hyperlinkAt(0, 0).has_value());
+
+    const std::string overLimit = atLimit + "b";
+    CHECK(overLimit.size() == kMaxHyperlinkUriBytes + 1);
+    Engine over;
+    CHECK(over.init(8, 4));
+    over.feed(osc8("", overLimit) + "x" + osc8CloseBel());
+    CHECK(!over.engine.hyperlinkAt(0, 0).has_value());
+}
+
+void testOsc8InvalidInput() {
+    Engine t;
+    CHECK(t.init(20, 4));
+
+    // Non-http(s)/ftp/file schemes stay plain text.
+    const std::string schemes[] = {"javascript:alert(1)", "mailto:a@b",
+                                   "data:text/plain,hi", "example.com"};
+    for (const std::string& scheme : schemes) {
+        t.feed(osc8("", scheme) + "x" + osc8CloseBel());
+        CHECK(!hasUri(t, scheme));
+    }
+
+    // A payload without the parameter/URI separator is ignored.
+    t.feed("\x1b]8;id=1\x07");
+    t.feed("\x1b]8;id=2;http://still-open\x07ok\x1b]8;;\x07");
+    CHECK(hasUri(t, "http://still-open"));
+
+    // Unterminated and oversized sequences neither crash nor stall the
+    // stream: the bytes are discarded until the terminator, then normal
+    // output continues.
+    Engine huge;
+    CHECK(huge.init(20, 4));
+    huge.feed("\x1b]8;;");
+    const std::string bytes(10000, 'a');
+    for (size_t i = 0; i < bytes.size(); i += 1000) {
+        huge.feed(std::string_view(bytes).substr(i, 1000));
+    }
+    huge.feed("\x07");
+    huge.feed("ok");
+    CHECK_EQ_STR(huge.row(0), "ok");
+    CHECK(!findLink(huge).has_value());
+
+    // A truncated sequence followed by ordinary output is buffered until its
+    // terminator; no link is fabricated.
+    Engine partial;
+    CHECK(partial.init(20, 4));
+    partial.feed("\x1b]8;;http://never-terminated");
+    partial.feed("\x07");
+    CHECK(!findLink(partial).has_value());
+    partial.feed("tail");
+    CHECK_EQ_STR(partial.row(0), "tail");
+}
+
 }  // namespace
 
 int main() {
@@ -2363,6 +2813,18 @@ int main() {
     testOsc52Modes();
     testOsc52SizeLimit();
     testOsc52HooksClearedByShutdown();
+    testOsc8OpenClose();
+    testOsc8ParamsAndEmptyUri();
+    testOsc8MultiplePerRow();
+    testOsc8SoftWrap();
+    testOsc8SplitAcrossFeeds();
+    testOsc8History();
+    testOsc8Eviction();
+    testOsc8FullScreenErase();
+    testOsc8AltScreen();
+    testOsc8Reflow();
+    testOsc8Limits();
+    testOsc8InvalidInput();
 
     if (gFailures) {
         std::fprintf(stderr, "%d test(s) failed\n", gFailures);

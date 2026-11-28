@@ -124,23 +124,19 @@ void GridPainter::paint(QuadBatch& batch, const PaneScene& pane,
                                rowTop + static_cast<float>(ch), tint);
         }
 
-        // Hovered URL: a subtle tint plus an underline. It sits above the
-        // selection/search layers so the link target is obvious, and below the
-        // glyphs so the text stays readable and both other layers remain
-        // visible around it.
+        // Hovered link: an underline only. It sits below the glyphs, so the
+        // text keeps its own colour and the row around it stays untouched;
+        // only the hovered row is repainted. App sets the span for both an
+        // OSC 8 link and a visible-text URL.
         if (pane.link && pane.link->row == y) {
             const int x0 = std::clamp(pane.link->startCol, 0, cols - 1);
             const int x1 = std::clamp(pane.link->endCol, 0, cols - 1);
             if (x0 <= x1) {
                 const SDL_FColor linkColor =
                     toFColor(theme_.resolve(theme_.defaultFg));
-                SDL_FColor tint = linkColor;
-                tint.a = 0.12f;
                 const float linkLeft = static_cast<float>(left + x0 * cw);
                 const float linkRight =
                     static_cast<float>(left + (x1 + 1) * cw);
-                batch.addSolidQuad(linkLeft, rowTop, linkRight,
-                                   rowTop + static_cast<float>(ch), tint);
                 const int thickness = ch >= 20 ? 2 : 1;
                 const float underlineY = rowTop + ascent + 2.0f;
                 batch.addSolidQuad(linkLeft, underlineY, linkRight,

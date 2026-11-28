@@ -6,6 +6,7 @@
 #include <string_view>
 #include <vector>
 
+#include "core/Hyperlink.h"
 #include "core/Types.h"
 #include "core/UrlDetect.h"
 
@@ -391,6 +392,72 @@ void testRejections() {
     CHECK(spacedUrls.size() == 1u && spacedUrls[0].endCol == 16);
 }
 
+void testOsc8PayloadParsing() {
+    // Parameters and URI are split at the first ';'; a missing separator is
+    // malformed rather than an empty parameter list with no URI.
+    CHECK(!parseOsc8Payload("").has_value());
+    CHECK(!parseOsc8Payload("http://example.com").has_value());
+    CHECK(!parseOsc8Payload("id=x").has_value());
+
+    const std::optional<Osc8Payload> plain =
+        parseOsc8Payload(";http://example.com");
+    CHECK(plain.has_value());
+    CHECK(plain && plain->id.empty());
+    CHECK(plain && plain->uri == "http://example.com");
+
+    // An empty URI closes the current link.
+    const std::optional<Osc8Payload> close = parseOsc8Payload(";");
+    CHECK(close.has_value());
+    CHECK(close && close->uri.empty());
+
+    // Only id= is retained; unknown keys are ignored. Duplicates keep the
+    // first occurrence, including an explicitly empty id.
+    const std::optional<Osc8Payload> withId =
+        parseOsc8Payload("foo=bar:id=42:id=99;https://example.com/a");
+    CHECK(withId.has_value());
+    CHECK(withId && withId->id == "42");
+    CHECK(withId && withId->uri == "https://example.com/a");
+
+    const std::optional<Osc8Payload> emptyId =
+        parseOsc8Payload("id=:id=later;http://x");
+    CHECK(emptyId.has_value());
+    CHECK(emptyId && emptyId->id.empty());
+
+    // Semicolons after the first one belong to the URI.
+    const std::optional<Osc8Payload> semicolons =
+        parseOsc8Payload("id=1;http://x/a;b;c");
+    CHECK(semicolons.has_value());
+    CHECK(semicolons && semicolons->uri == "http://x/a;b;c");
+}
+
+void testOsc8UriAdmission() {
+    // Same whitelist as visible URL detection.
+    CHECK(isOpenableHyperlinkUri("http://example.com"));
+    CHECK(isOpenableHyperlinkUri("HTTPS://example.com"));
+    CHECK(isOpenableHyperlinkUri("ftp://example.com/file"));
+    CHECK(isOpenableHyperlinkUri("file:///tmp/x"));
+    CHECK(isOpenableHyperlinkUri("www.example.com"));
+
+    // Other schemes, bare hosts and empty values never become links.
+    CHECK(!isOpenableHyperlinkUri(""));
+    CHECK(!isOpenableHyperlinkUri("javascript:alert(1)"));
+    CHECK(!isOpenableHyperlinkUri("mailto:user@example.com"));
+    CHECK(!isOpenableHyperlinkUri("data:text/plain,hi"));
+    CHECK(!isOpenableHyperlinkUri("example.com"));
+
+    // Control characters and an oversized URI are rejected outright.
+    CHECK(!isOpenableHyperlinkUri("http://x/\x01y"));
+    CHECK(!isOpenableHyperlinkUri("http://x/ y"));
+    std::string huge = "https://";
+    huge.append(kMaxHyperlinkUriBytes, 'a');
+    CHECK(!isOpenableHyperlinkUri(huge));
+
+    std::string atLimit = "https://";
+    atLimit.append(kMaxHyperlinkUriBytes - atLimit.size(), 'a');
+    CHECK(atLimit.size() == kMaxHyperlinkUriBytes);
+    CHECK(isOpenableHyperlinkUri(atLimit));
+}
+
 }  // namespace
 
 int main() {
@@ -402,6 +469,8 @@ int main() {
     testWideColumns();
     testRowEdges();
     testRejections();
+    testOsc8PayloadParsing();
+    testOsc8UriAdmission();
     if (gFailures != 0) {
         std::fprintf(stderr, "%d url check(s) failed\n", gFailures);
         return 1;

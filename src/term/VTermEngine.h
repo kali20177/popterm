@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -139,6 +140,7 @@ public:
     std::span<const CommandMark> commandMarks() const override;
     std::string commandInputText(int anchorRow) const override;
     std::string commandOutputText(int anchorRow) const override;
+    std::optional<HyperlinkSpan> hyperlinkAt(int x, int y) const override;
     bool rowDirty(int y) const override;
     bool anyDirty() const override;
     void clearDamage() override;

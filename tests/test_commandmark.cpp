@@ -70,6 +70,9 @@ void testReflowHistoryRowsNeverMove() {
         ReflowLine{0, 2, 1}, ReflowLine{2, 1, 1}, ReflowLine{3, 1, 2}};
     CHECK(remapMarkAfterReflow(lines, 4, 4, 10, 5, -1) == 5);
     CHECK(remapMarkAfterReflow(lines, 4, 4, 10, 0, -1) == 0);
+    // History rows are not re-wrapped, so their columns keep their offsets.
+    CHECK(reflowPlacementAfterReflow(lines, 4, 4, 10, 0, -1) ==
+          ReflowPlacement::Verbatim);
 }
 
 void testReflowFitsWithoutBreak() {
@@ -84,6 +87,11 @@ void testReflowFitsWithoutBreak() {
     CHECK(remapMarkAfterReflow(lines, 4, 4, 10, 11, -1) == 10);
     CHECK(remapMarkAfterReflow(lines, 4, 4, 10, 12, -1) == 11);
     CHECK(remapMarkAfterReflow(lines, 4, 4, 10, 13, -1) == 12);
+    // Nothing is pushed to scrollback, so every row is re-wrapped.
+    CHECK(reflowPlacementAfterReflow(lines, 4, 4, 10, 10, -1) ==
+          ReflowPlacement::Placed);
+    CHECK(reflowPlacementAfterReflow(lines, 4, 4, 10, 13, -1) ==
+          ReflowPlacement::Placed);
 }
 
 void testReflowBackfillKeepsRows() {
@@ -106,11 +114,17 @@ void testReflowBreakPreservesVerbatimZone() {
 
     // Row 0 is the breaking line's head: pushed verbatim, row preserved.
     CHECK(remapMarkAfterReflow(lines, 4, 3, 7, 7, -1) == 7);
+    CHECK(reflowPlacementAfterReflow(lines, 4, 3, 7, 7, -1) ==
+          ReflowPlacement::Verbatim);
     // Row 1 is the breaking line's continuation row: libvterm drops that row,
     // the mark clamps to the line head.
     CHECK(remapMarkAfterReflow(lines, 4, 3, 7, 8, -1) == 7);
+    CHECK(reflowPlacementAfterReflow(lines, 4, 3, 7, 8, -1) ==
+          ReflowPlacement::Dropped);
     // Rows below the break map into the placed stream after the verbatim row.
     CHECK(remapMarkAfterReflow(lines, 4, 3, 7, 9, -1) == 8);
+    CHECK(reflowPlacementAfterReflow(lines, 4, 3, 7, 9, -1) ==
+          ReflowPlacement::Placed);
     CHECK(remapMarkAfterReflow(lines, 4, 3, 7, 10, -1) == 9);
     // History rows are untouched by the whole affair.
     CHECK(remapMarkAfterReflow(lines, 4, 3, 7, 2, -1) == 2);

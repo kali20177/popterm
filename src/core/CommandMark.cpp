@@ -137,4 +137,25 @@ int remapMarkAfterReflow(std::span<const ReflowLine> lines, int oldGridRows,
     return oldHistoryLines + verbatim + streamRow;
 }
 
+ReflowPlacement reflowPlacementAfterReflow(
+    std::span<const ReflowLine> lines, int oldGridRows, int newGridRows,
+    int oldHistoryLines, int oldAbsoluteRow, int cursorRow) {
+    if (oldAbsoluteRow < oldHistoryLines) return ReflowPlacement::Verbatim;
+    if (lines.empty() || oldGridRows <= 0 || newGridRows <= 0) {
+        return ReflowPlacement::Verbatim;
+    }
+
+    const int row = std::clamp(oldAbsoluteRow - oldHistoryLines, 0,
+                               oldGridRows - 1);
+    const int breakLine = findBreakLine(lines, newGridRows, cursorRow);
+    if (breakLine >= 0) {
+        const ReflowLine& line = lines[static_cast<size_t>(breakLine)];
+        const int lineEnd =
+            line.startRow + std::max(1, line.oldHeight) - 1;
+        if (row <= line.startRow) return ReflowPlacement::Verbatim;
+        if (row <= lineEnd) return ReflowPlacement::Dropped;
+    }
+    return ReflowPlacement::Placed;
+}
+
 }  // namespace pt

@@ -2183,6 +2183,16 @@ std::optional<UrlSpan> App::Impl::linkAtPoint(int paneId, float x, float y,
 
     const int col = geom.cellX(x);
     const int displayRow = geom.cellY(y);
+    // OSC 8 wins over visible-text detection: a program that emitted a link
+    // means that cell, even if the displayed spelling also looks like a URL.
+    // A URI the opener would reject stays ordinary text, so it must not get a
+    // hover underline or pointer cursor either.
+    if (const std::optional<HyperlinkSpan> hyperlink =
+            session->engine().hyperlinkAt(col, displayRow);
+        hyperlink && isOpenableHyperlinkUri(hyperlink->uri)) {
+        if (row) *row = displayRow;
+        return UrlSpan{hyperlink->startCol, hyperlink->endCol, hyperlink->uri};
+    }
     const std::optional<UrlSpan> url =
         urlAt(session->engine().row(displayRow), col);
     if (url && row) *row = displayRow;

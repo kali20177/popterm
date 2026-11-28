@@ -10,6 +10,7 @@ add_library(popterm_core STATIC
     CommandMark.cpp
     GridGeometry.cpp
     Hotkey.cpp
+    Hyperlink.cpp
     Locale.cpp
     Log.cpp
     PaneTree.cpp

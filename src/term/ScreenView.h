@@ -7,12 +7,14 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
 #include <vector>
 
 #include "core/CommandMark.h"
+#include "core/Hyperlink.h"
 #include "core/Types.h"
 #include "term/Graphics.h"
 
@@ -174,6 +176,18 @@ public:
     // missing, or an empty input. Unlike the span accessors the result is an
     // owned string, so it stays valid across engine mutations.
     virtual std::string commandInputText(int anchorRow) const { return {}; }
+
+    // OSC 8 hyperlink covering the displayed cell at (x, y), or nullopt.
+    // Coordinates are display coordinates like cell(): y == 0 is the top row
+    // of the viewport and the scroll offset is already applied. The returned
+    // span covers this display row only, so a link that soft-wraps over
+    // several rows underlines just the hovered row. The default returns
+    // nullopt, so a backend without hyperlink storage stays valid; only App
+    // asks for this, never the renderer.
+    virtual std::optional<HyperlinkSpan> hyperlinkAt(int /*x*/,
+                                                     int /*y*/) const {
+        return std::nullopt;
+    }
 
     // Tail text of one shell-integration command's output, addressed by its
     // PromptStart anchor row: the rows between the command's CommandStart (C)

@@ -206,9 +206,10 @@ struct SearchHighlight {
     bool current = false;
 };
 
-// Hovered URL decoration in display coordinates. Columns are inclusive; a wide
+// Hovered link decoration in display coordinates. Columns are inclusive; a wide
 // cell covers both of its halves. App sets it only while the pointer is over a
-// detected link, so the painter never re-runs URL detection.
+// detected link (OSC 8 or visible-text URL), so the painter never re-runs link
+// detection.
 struct LinkHighlight {
     int row = 0;
     int startCol = 0;

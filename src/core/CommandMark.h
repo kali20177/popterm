@@ -87,4 +87,18 @@ int remapMarkAfterReflow(std::span<const ReflowLine> lines, int oldGridRows,
                          int newGridRows, int oldHistoryLines,
                          int oldAbsoluteRow, int cursorRow);
 
+// How the reflow treated one absolute row. Used by range anchors (OSC 8
+// hyperlinks) that need to know whether columns moved.
+//   Placed:   the row sits below the break and was re-wrapped at the new
+//             width; columns follow the new line layout.
+//   Verbatim: the row is history, or it was pushed to scrollback unchanged;
+//             its column offsets stay valid.
+//   Dropped:  the row is a continuation row of the breaking line, which
+//             libvterm discards; nothing on it can be mapped safely.
+enum class ReflowPlacement : uint8_t { Placed, Verbatim, Dropped };
+
+ReflowPlacement reflowPlacementAfterReflow(
+    std::span<const ReflowLine> lines, int oldGridRows, int newGridRows,
+    int oldHistoryLines, int oldAbsoluteRow, int cursorRow);
+
 }  // namespace pt
