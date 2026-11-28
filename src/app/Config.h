@@ -142,6 +142,20 @@ struct Config {
     std::string keyNextTab = "ctrl+tab";
     std::string keyPrevTab = "ctrl+shift+tab";
 
+    // Font zoom. The bindings are ordinary [keys] rows, but the size they
+    // change lives only for this process: it is never written back to the
+    // config. macOS follows the terminal convention (Cmd+=/Cmd+-/Cmd+0);
+    // Linux keeps Ctrl+Shift so the plain Ctrl chords stay with the shell.
+#if defined(__APPLE__)
+    std::string keyFontZoomIn = "super+equal";
+    std::string keyFontZoomOut = "super+minus";
+    std::string keyFontZoomReset = "super+0";
+#else
+    std::string keyFontZoomIn = "ctrl+shift+equal";
+    std::string keyFontZoomOut = "ctrl+shift+minus";
+    std::string keyFontZoomReset = "ctrl+shift+0";
+#endif
+
     // Pane split/focus/resize bindings. Split and resize defaults follow
     // Windows Terminal; SDL3 key events report the unshifted keycode, so WT's
     // Alt+Shift++ is spelled `alt+shift+equal` here. Focus differs by

@@ -159,7 +159,7 @@ Config changedFor(const Config& base, const ConfigKey& key,
 
 void testTableShape() {
     const auto keys = configKeys();
-    CHECK(std::size(keys) == 90);
+    CHECK(std::size(keys) == 93);
     for (std::size_t i = 0; i < keys.size(); ++i) {
         CHECK(keys[i].section != nullptr && *keys[i].section != '\0');
         CHECK(keys[i].key != nullptr && *keys[i].key != '\0');
@@ -398,7 +398,7 @@ void testCompleteness() {
     CHECK(settingsKeys(SettingsTab::Terminal).size() == 6);
 #endif
     CHECK(settingsKeys(SettingsTab::Behavior).size() == 3);
-    CHECK(settingsKeys(SettingsTab::Shortcuts).size() == 30);
+    CHECK(settingsKeys(SettingsTab::Shortcuts).size() == 33);
 }
 
 // The marker-rail switch rides the standard table: one Bool row, Terminal-tab
@@ -459,6 +459,64 @@ void testOsc52Row() {
     const Config bad = loadConfig(path, &err);
     CHECK(!err.empty());
     CHECK(bad.osc52 == Osc52Mode::Write);
+    std::remove(path.c_str());
+    std::remove((path + ".bak").c_str());
+}
+
+// The three font-zoom bindings are ordinary Shortcuts rows at the end of the
+// tab. Their defaults are platform-specific; load/diff still accept them on
+// both hosts so one config file stays portable.
+void testFontZoomRows() {
+    struct Row {
+        const char* name;
+        std::string Config::*member;
+        int panelOrder;
+        const char* appleDefault;
+        const char* otherDefault;
+    };
+    const Row rows[] = {
+        {"keys.font_zoom_in", &Config::keyFontZoomIn, 30, "super+equal",
+         "ctrl+shift+equal"},
+        {"keys.font_zoom_out", &Config::keyFontZoomOut, 31, "super+minus",
+         "ctrl+shift+minus"},
+        {"keys.font_zoom_reset", &Config::keyFontZoomReset, 32, "super+0",
+         "ctrl+shift+0"},
+    };
+    for (const Row& row : rows) {
+        const ConfigKey* key = findConfigKey(row.name);
+        CHECK(key != nullptr);
+        if (!key) continue;
+        CHECK(key->kind == ConfigValueKind::String);
+        CHECK(key->stringField == row.member);
+        CHECK(key->widget == SettingsWidget::Hotkey);
+        CHECK(key->tab == SettingsTab::Shortcuts);
+        CHECK(key->group == SettingsGroup::None);
+        CHECK(key->panelOrder == row.panelOrder);
+        CHECK(key->emitInDiff);
+        CHECK(key->deprecatedSince == 0);
+        CHECK(key->labelEn != nullptr && key->labelZh != nullptr);
+        CHECK(key->tooltipEn != nullptr && key->tooltipZh != nullptr);
+        CHECK(key->defaultValueText() ==
+              quote(defaultConfig().*(row.member)));
+        CHECK(defaultConfig().*(row.member) ==
+#if defined(__APPLE__)
+              row.appleDefault
+#else
+              row.otherDefault
+#endif
+        );
+    }
+
+    // The row loads and diffs on both hosts, and an empty value disables it.
+    const std::string path = "/tmp/popterm-schema-font-zoom.toml";
+    writeAll(path,
+             "[keys]\nfont_zoom_in = \"f11\"\nfont_zoom_out = \"\"\n");
+    std::string err;
+    const Config cfg = loadConfig(path, &err);
+    CHECK(err.empty());
+    CHECK(cfg.keyFontZoomIn == "f11");
+    CHECK(cfg.keyFontZoomOut.empty());
+    CHECK(cfg.keyFontZoomReset == defaultConfig().keyFontZoomReset);
     std::remove(path.c_str());
     std::remove((path + ".bak").c_str());
 }
@@ -693,7 +751,8 @@ void testPanelMetadata() {
         "keys.resize_pane_left", "keys.resize_pane_right",
         "keys.resize_pane_up", "keys.resize_pane_down",
         "keys.toggle_zoom", "keys.minimize_window", "keys.hide_window",
-        "keys.quit_app", "keys.clear_screen"};
+        "keys.quit_app", "keys.clear_screen", "keys.font_zoom_in",
+        "keys.font_zoom_out", "keys.font_zoom_reset"};
     CHECK(names(SettingsTab::Shortcuts) == shortcuts);
 
     struct Range {
@@ -738,6 +797,7 @@ int main() {
     testCompleteness();
     testRailShowRow();
     testOsc52Row();
+    testFontZoomRows();
     testMacOptionAsMetaRow();
     testAnimationRow();
     testPanelMetadata();

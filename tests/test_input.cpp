@@ -359,6 +359,74 @@ void testClearScreenBinding() {
     CHECK(has(actions, InputActionType::ForwardKey));
 }
 
+// font_zoom_in/out/reset ride the ordinary binding table: each chord fires
+// once per press, a repeat is swallowed without zooming again, and both
+// platform default shapes are matched.
+void testFontZoomBindings() {
+    InputBindings bindings;
+    bindings.fontZoomIn = HotkeySpec{"super+equal", SDLK_EQUALS, kModSuper};
+    bindings.fontZoomOut = HotkeySpec{"super+minus", SDLK_MINUS, kModSuper};
+    bindings.fontZoomReset = HotkeySpec{"super+0", SDLK_0, kModSuper};
+    InputRouter router;
+
+    auto press = [&](SDL_Keycode key, SDL_Keymod mods, bool repeat = false) {
+        KeyInput in;
+        in.key = key;
+        in.mods = mods;
+        in.repeat = repeat;
+        return router.keyDown(in, bindings, true);
+    };
+
+    InputActions actions = press(SDLK_EQUALS, SDL_KMOD_GUI);
+    CHECK(has(actions, InputActionType::FontZoomIn));
+    CHECK(has(actions, InputActionType::Consume));
+    CHECK(!has(actions, InputActionType::ForwardKey));
+
+    actions = press(SDLK_MINUS, SDL_KMOD_GUI);
+    CHECK(has(actions, InputActionType::FontZoomOut));
+    CHECK(has(actions, InputActionType::Consume));
+
+    actions = press(SDLK_0, SDL_KMOD_GUI);
+    CHECK(has(actions, InputActionType::FontZoomReset));
+    CHECK(has(actions, InputActionType::Consume));
+
+    // Edge-triggered: holding the chord consumes the repeat but must not run
+    // the size through the range.
+    actions = press(SDLK_EQUALS, SDL_KMOD_GUI, true);
+    CHECK(!has(actions, InputActionType::FontZoomIn));
+    CHECK(has(actions, InputActionType::Consume));
+    CHECK(!has(actions, InputActionType::ForwardKey));
+
+    // The Linux defaults are Ctrl+Shift chords; they must not leak a control
+    // byte to the shell.
+    bindings.fontZoomIn =
+        HotkeySpec{"ctrl+shift+equal", SDLK_EQUALS, kModCtrl | kModShift};
+    bindings.fontZoomOut =
+        HotkeySpec{"ctrl+shift+minus", SDLK_MINUS, kModCtrl | kModShift};
+    bindings.fontZoomReset =
+        HotkeySpec{"ctrl+shift+0", SDLK_0, kModCtrl | kModShift};
+    actions = press(SDLK_EQUALS, SDL_KMOD_CTRL | SDL_KMOD_SHIFT);
+    CHECK(has(actions, InputActionType::FontZoomIn));
+    CHECK(has(actions, InputActionType::Consume));
+    CHECK(!has(actions, InputActionType::ForwardKey));
+    actions = press(SDLK_MINUS, SDL_KMOD_CTRL | SDL_KMOD_SHIFT);
+    CHECK(has(actions, InputActionType::FontZoomOut));
+    actions = press(SDLK_0, SDL_KMOD_CTRL | SDL_KMOD_SHIFT);
+    CHECK(has(actions, InputActionType::FontZoomReset));
+
+    // Zoom is window chrome, not terminal input: it still fires with no live
+    // session. An empty binding matches nothing.
+    KeyInput noTab;
+    noTab.key = SDLK_EQUALS;
+    noTab.mods = SDL_KMOD_CTRL | SDL_KMOD_SHIFT;
+    actions = router.keyDown(noTab, bindings, false);
+    CHECK(has(actions, InputActionType::FontZoomIn));
+    CHECK(has(actions, InputActionType::Consume));
+    bindings.fontZoomIn = HotkeySpec{};
+    actions = router.keyDown(noTab, bindings, false);
+    CHECK(!has(actions, InputActionType::FontZoomIn));
+}
+
 void testTextInputSuppression() {
     // A bound chord's composed character (Option+Shift+= -> ±) is swallowed
     // while a consumed press is pending. Search text and IME commits are real
@@ -1718,6 +1786,7 @@ int main() {
     testWindowBindings();
     testPaneBindings();
     testClearScreenBinding();
+    testFontZoomBindings();
     testTextInputSuppression();
     testMenuOwnershipAndSwallow();
     testTabBarPressRelease();

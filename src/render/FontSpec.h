@@ -4,6 +4,7 @@
 // the whole Renderer just to name a font.
 #pragma once
 
+#include <algorithm>
 #include <string>
 #include <vector>
 
@@ -22,5 +23,22 @@ struct FontSpec {
     // emoji). Empty -> platform defaults.
     std::vector<std::string> fallbackPaths;
 };
+
+// Font zoom is a session-local override of FontSpec::px: it is never written
+// back to the config. The bounds keep a step from producing an unreadable or
+// unusably huge grid, and a step is one logical pixel.
+inline constexpr int kFontZoomMinPx = 6;
+inline constexpr int kFontZoomMaxPx = 72;
+inline constexpr int kFontZoomStepPx = 1;
+
+// One zoom step from the size currently in effect. A configured size outside
+// [min, max] snaps to the nearest bound on the first step, whichever direction
+// that step takes, instead of jumping past the range. At a bound a step
+// outward returns the same size; the caller treats that as "key ignored".
+constexpr int nextFontZoomPx(int currentPx, int deltaPx) {
+    if (currentPx < kFontZoomMinPx) return kFontZoomMinPx;
+    if (currentPx > kFontZoomMaxPx) return kFontZoomMaxPx;
+    return std::clamp(currentPx + deltaPx, kFontZoomMinPx, kFontZoomMaxPx);
+}
 
 }  // namespace pt

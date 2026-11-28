@@ -212,6 +212,10 @@ struct App::Impl {
     // Device pixels per window point; glyphs are rasterised at this density so
     // a HiDPI output samples the atlas 1:1 instead of upscaling 1x bitmaps.
     float pixelDensity_ = 1.0f;
+    // Session-local font zoom in logical pixels; 0 follows cfg_.font.px. It is
+    // never written back to the config and is cleared when the config's font
+    // size itself changes.
+    int fontZoomPx_ = 0;
     Renderer renderer_;
     IoThread io_;
     WindowController wc_;
@@ -445,6 +449,14 @@ struct App::Impl {
     FontSpec displayFont() const;
     bool updatePixelDensity();
     void refreshPixelDensity();
+    // One zoom step (or a reset) from the font size currently in effect.
+    void zoomFont(int deltaPx);
+    void resetFontZoom();
+    // Applies a new zoom override (0 = follow the config): reloads the atlas,
+    // re-fits the grid to the current window size and keeps the window rect.
+    // A layout that cannot fit 2x2 cells or a failed font load leaves the
+    // previous override in place.
+    void applyFontZoom(int nextZoomPx);
 
     // Tabs -------------------------------------------------------------------
     Tab* activeTabModel();
@@ -1934,9 +1946,11 @@ void App::Impl::contentSize(int* outW, int* outH) const {
 }
 
 // The configured font size is in logical pixels; the raster scale follows the
-// window's backing store so HiDPI output gets native-resolution glyphs.
+// window's backing store so HiDPI output gets native-resolution glyphs. A
+// session-local zoom override wins over [font] size until it is reset.
 FontSpec App::Impl::displayFont() const {
     FontSpec spec = cfg_.font;
+    if (fontZoomPx_ > 0) spec.px = fontZoomPx_;
     spec.rasterScale = pixelDensity_;
     return spec;
 }
@@ -2007,6 +2021,110 @@ void App::Impl::refreshPixelDensity() {
         }
     }
     dirty_ = true;
+}
+
+// One zoom step from the size in effect. applyFontZoom() owns the font reload
+// and the range rejection, so this only decides whether the key does anything.
+void App::Impl::zoomFont(int deltaPx) {
+    if (!window_ || !sdlRenderer_) return;
+    const int currentPx = displayFont().px;
+    const int nextPx = nextFontZoomPx(currentPx, deltaPx);
+    if (nextPx == currentPx) return;  // at a bound: the key is ignored
+    applyFontZoom(nextPx);
+}
+
+// Reset drops the override instead of asking for one particular size: the
+// config's [font] size (which may itself be outside the zoom range) is what
+// the process started with.
+void App::Impl::resetFontZoom() {
+    if (fontZoomPx_ == 0) return;
+    applyFontZoom(0);
+}
+
+void App::Impl::applyFontZoom(int nextZoomPx) {
+    if (!window_ || !sdlRenderer_) return;
+
+    int windowW = 0;
+    int windowH = 0;
+    if (!SDL_GetWindowSize(window_, &windowW, &windowH) || windowW <= 0 ||
+        windowH <= 0) {
+        return;
+    }
+
+    const int previousZoomPx = fontZoomPx_;
+    const int previousPx = displayFont().px;
+    fontZoomPx_ = nextZoomPx;
+    const int nextPx = displayFont().px;
+    if (nextPx == previousPx) {
+        // A reset whose configured size equals the live override: the
+        // override is gone but the atlas already holds the right glyphs.
+        dirty_ = true;
+        return;
+    }
+
+    // Both rejection paths must leave the font, every pane's grid and the
+    // engine's cell metrics exactly as they were, so undo the override and
+    // re-rasterise the old size before returning.
+    auto restore = [&]() {
+        fontZoomPx_ = previousZoomPx;
+        if (auto font = renderer_.setFont(displayFont()); !font) {
+            logWarn("font restore after a rejected zoom failed: {}",
+                    font.error().message.c_str());
+        }
+        dirty_ = true;
+    };
+
+    if (auto font = renderer_.setFont(displayFont()); !font) {
+        logWarn("font zoom to {}px failed: {}", nextPx,
+                font.error().message.c_str());
+        restore();
+        return;
+    }
+
+    // The window rect is deliberately left alone: zoom changes how many cells
+    // fit in it, not its size. A step that drops the current rect below the
+    // app's pane minimum (at least 20x3 cells) is rejected; the zoom range
+    // alone only guarantees an unusable 2x2 grid.
+    const WindowSize minimum = minimumWindowSize();
+    const bool fits = windowW >= minimum.w && windowH >= minimum.h;
+    const int cellW = std::max(1, renderer_.cellWidth());
+    const int cellH = std::max(1, renderer_.cellHeight());
+    if (!fits) {
+        logInfo("font zoom to {}px rejected: the window {}x{} is smaller "
+                "than the {}x{} minimum",
+                nextPx, windowW, windowH, minimum.w, minimum.h);
+        restore();
+        return;
+    }
+
+    computeGrid(windowW, windowH);
+    resizePanes();
+    // The minimum cell size changed with the font. The current window already
+    // satisfies it, so this only updates SDL's limit and cannot resize it.
+    updateWindowMinimum();
+    // Cell coordinates from before the zoom no longer address the same text.
+    clearSelection();
+    closeContextMenu();
+    clearHoverLink();
+    clearTabBarHover();
+    resetClickState();
+    input_.clearTabBarPress();
+    inputAreaX_ = inputAreaY_ = inputAreaW_ = inputAreaH_ = -1;
+    tabBarScroll_ = 0;
+    tabBarMaxScroll_ = 0;
+    if (!tabs_.empty()) revealTabInBar(tabs_[active_]->id);
+
+    // A hidden window has no on-screen rect to preserve; keep its resting
+    // content size in step with the zoomed grid so the next show lands on it.
+    if (wc_.visibility() == Visibility::Hidden) {
+        int contentW = 0;
+        int contentH = 0;
+        contentSize(&contentW, &contentH);
+        wc_.setContentSize(contentW, contentH);
+        updateLogicalPresentation(contentW, contentH);
+    }
+    dirty_ = true;
+    logInfo("font zoom: {}px ({}x{} px cells)", nextPx, cellW, cellH);
 }
 
 // SDL renders in window points while fonts are measured in pixels. With
@@ -3607,6 +3725,15 @@ void App::Impl::runActions(const InputActions& actions) {
             case InputActionType::ResizePaneDown:
                 resizeFocusedPane(PaneDirection::Down);
                 break;
+            case InputActionType::FontZoomIn:
+                zoomFont(kFontZoomStepPx);
+                break;
+            case InputActionType::FontZoomOut:
+                zoomFont(-kFontZoomStepPx);
+                break;
+            case InputActionType::FontZoomReset:
+                resetFontZoom();
+                break;
             case InputActionType::OpenSettings:
                 openSettings();
                 break;
@@ -4147,6 +4274,12 @@ void App::Impl::loadBindings() {
          &InputBindings::resizePaneDown},
         {&Config::keyClearScreen, "clear_screen",
          &InputBindings::clearScreen},
+        {&Config::keyFontZoomIn, "font_zoom_in",
+         &InputBindings::fontZoomIn},
+        {&Config::keyFontZoomOut, "font_zoom_out",
+         &InputBindings::fontZoomOut},
+        {&Config::keyFontZoomReset, "font_zoom_reset",
+         &InputBindings::fontZoomReset},
     };
     const Config& defaults = defaultConfig();
     for (const Binding& binding : kBindings) {
@@ -4269,7 +4402,11 @@ bool App::Impl::applySettings() {
 
 void App::Impl::applyConfig(Config next) {
     const UiLanguage oldLanguage = uiLanguage_;
+    // A changed [font] size is an explicit choice: drop the session-local zoom
+    // so the new configured size takes effect. Any other key keeps the zoom.
+    const bool fontPxChanged = next.font.px != cfg_.font.px;
     cfg_ = std::move(next);
+    if (fontPxChanged) fontZoomPx_ = 0;
     const UiLanguage newLanguage = resolveUiLanguage(cfg_.language);
     uiLanguage_ = newLanguage;
 

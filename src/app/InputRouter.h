@@ -71,6 +71,11 @@ struct InputBindings {
     HotkeySpec resizePaneRight;
     HotkeySpec resizePaneUp;
     HotkeySpec resizePaneDown;
+    // Session-local font zoom. Reset clears the override and returns to the
+    // configured [font] size.
+    HotkeySpec fontZoomIn;
+    HotkeySpec fontZoomOut;
+    HotkeySpec fontZoomReset;
 };
 
 // Everything App knows about the context-menu panel. Width and height depend
@@ -214,6 +219,9 @@ enum class InputActionType {
     ResizePaneRight,
     ResizePaneUp,
     ResizePaneDown,
+    FontZoomIn,     // one pixel larger, within the zoom range
+    FontZoomOut,    // one pixel smaller, within the zoom range
+    FontZoomReset,  // drop the session-local override
     ForwardMouseMove,    // x, y (cells), mods
     ForwardMouseButton,  // button, down, mods
     ForwardMouseWheel,   // steps, mods

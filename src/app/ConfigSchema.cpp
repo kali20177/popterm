@@ -1120,6 +1120,47 @@ constexpr ConfigKey kConfigKeys[] = {
                   "redraws the screen.",
      .tooltipZh = "清空回滚历史，并向 shell 发送 Ctrl+L 重画屏幕。"},
 
+    // ----- [keys] font zoom ------------------------------------------------
+    {.section = "keys",
+     .key = "font_zoom_in",
+     .kind = ConfigValueKind::String,
+     .stringField = &Config::keyFontZoomIn,
+     .tab = SettingsTab::Shortcuts,
+     .group = SettingsGroup::None,
+     .panelOrder = 30,
+     .widget = SettingsWidget::Hotkey,
+     .labelEn = "Increase font size",
+     .labelZh = "放大字号",
+     .tooltipEn = "One pixel larger for this session only, between 6 and 72 "
+                  "px.",
+     .tooltipZh = "本次运行内放大 1 像素，范围 6 到 72 像素。"},
+    {.section = "keys",
+     .key = "font_zoom_out",
+     .kind = ConfigValueKind::String,
+     .stringField = &Config::keyFontZoomOut,
+     .tab = SettingsTab::Shortcuts,
+     .group = SettingsGroup::None,
+     .panelOrder = 31,
+     .widget = SettingsWidget::Hotkey,
+     .labelEn = "Decrease font size",
+     .labelZh = "缩小字号",
+     .tooltipEn = "One pixel smaller for this session only, between 6 and 72 "
+                  "px.",
+     .tooltipZh = "本次运行内缩小 1 像素，范围 6 到 72 像素。"},
+    {.section = "keys",
+     .key = "font_zoom_reset",
+     .kind = ConfigValueKind::String,
+     .stringField = &Config::keyFontZoomReset,
+     .tab = SettingsTab::Shortcuts,
+     .group = SettingsGroup::None,
+     .panelOrder = 32,
+     .widget = SettingsWidget::Hotkey,
+     .labelEn = "Reset font size",
+     .labelZh = "重置字号",
+     .tooltipEn = "Back to the configured [font] size; nothing is written to "
+                  "the config.",
+     .tooltipZh = "回到配置里的 [font] 字号，不写回配置文件。"},
+
     // ----- [theme] ---------------------------------------------------------
     {.section = "theme",
      .key = "name",
@@ -1406,7 +1447,7 @@ constexpr bool hasThemeColor(Color Theme::*member) {
     return false;
 }
 
-static_assert(std::size(kConfigKeys) == 90,
+static_assert(std::size(kConfigKeys) == 93,
               "update the config schema table-size check when adding a key");
 
 static_assert(hasRootMember(&Config::configVersion));
@@ -1440,6 +1481,9 @@ static_assert(hasRootMember(&Config::keyCloseTab));
 static_assert(hasRootMember(&Config::keySearch));
 static_assert(hasRootMember(&Config::keyNextTab));
 static_assert(hasRootMember(&Config::keyPrevTab));
+static_assert(hasRootMember(&Config::keyFontZoomIn));
+static_assert(hasRootMember(&Config::keyFontZoomOut));
+static_assert(hasRootMember(&Config::keyFontZoomReset));
 static_assert(hasRootMember(&Config::keyToggleZoom));
 static_assert(hasRootMember(&Config::keyMinimizeWindow));
 static_assert(hasRootMember(&Config::keyHideWindow));

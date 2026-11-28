@@ -962,6 +962,18 @@ InputActions InputRouter::keyDown(const KeyInput& in,
                    true)) {
         return actions;
     }
+    // Font zoom is window chrome, not terminal input: it stays available with
+    // no live session. It is edge-triggered, so holding the chord cannot run
+    // the size through the whole range.
+    if (tryBinding(bindings.fontZoomIn, InputActionType::FontZoomIn)) {
+        return actions;
+    }
+    if (tryBinding(bindings.fontZoomOut, InputActionType::FontZoomOut)) {
+        return actions;
+    }
+    if (tryBinding(bindings.fontZoomReset, InputActionType::FontZoomReset)) {
+        return actions;
+    }
     if (!hasTabs) return actions;
     if (tryBinding(bindings.search, InputActionType::OpenSearch)) {
         return actions;

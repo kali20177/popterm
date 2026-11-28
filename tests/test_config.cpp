@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "app/Config.h"
+#include "core/Hotkey.h"
 
 using namespace pt;
 
@@ -373,6 +374,93 @@ void testClearScreenConfig() {
     CHECK(valueOf(disableUpdates, "keys.clear_screen") == "\"\"");
 
     std::remove(path.c_str());
+}
+
+// [keys] font_zoom_*: platform defaults plus the usual load / diff / patch
+// round-trip. The keys load on every platform; only the defaults differ.
+void testFontZoomConfig() {
+    const Config defaults;
+#if defined(__APPLE__)
+    CHECK(defaults.keyFontZoomIn == "super+equal");
+    CHECK(defaults.keyFontZoomOut == "super+minus");
+    CHECK(defaults.keyFontZoomReset == "super+0");
+#else
+    CHECK(defaults.keyFontZoomIn == "ctrl+shift+equal");
+    CHECK(defaults.keyFontZoomOut == "ctrl+shift+minus");
+    CHECK(defaults.keyFontZoomReset == "ctrl+shift+0");
+#endif
+
+    // A default that does not parse would leave loadBindings() falling back
+    // with only a warning, so pin the chord syntax too.
+    HotkeySpec zoomIn;
+    HotkeySpec zoomOut;
+    HotkeySpec zoomReset;
+    CHECK(parseHotkey(defaults.keyFontZoomIn, &zoomIn, nullptr));
+    CHECK(parseHotkey(defaults.keyFontZoomOut, &zoomOut, nullptr));
+    CHECK(parseHotkey(defaults.keyFontZoomReset, &zoomReset, nullptr));
+    CHECK(zoomIn.key != 0 && zoomOut.key != 0 && zoomReset.key != 0);
+
+    const std::string path = "/tmp/popterm-config-font-zoom.toml";
+    writeAll(path,
+             "[keys]\n"
+             "font_zoom_in = \"ctrl+alt+plus\"\n"
+             "font_zoom_out = \"\"\n"
+             "font_zoom_reset = \"f12\"\n");
+    std::string err;
+    const Config cfg = loadConfig(path, &err);
+    CHECK(err.empty());
+    CHECK(cfg.keyFontZoomIn == "ctrl+alt+plus");
+    CHECK(cfg.keyFontZoomOut.empty());
+    CHECK(cfg.keyFontZoomReset == "f12");
+
+    Config base;
+    base.theme = makeDefaultTheme();
+    const auto updates = cfg.diff(base);
+    CHECK(valueOf(updates, "keys.font_zoom_in") == "\"ctrl+alt+plus\"");
+    CHECK(valueOf(updates, "keys.font_zoom_out") == "\"\"");
+    CHECK(valueOf(updates, "keys.font_zoom_reset") == "\"f12\"");
+
+    // patchFile rewrites the run-together section in place.
+    writeAll(path, "[keys]\nfont_zoom_in = \"super+equal\"\n");
+    CHECK(Config::patchFile(path, updates));
+    std::string reloadErr;
+    const Config reloaded = loadConfig(path, &reloadErr);
+    CHECK(reloadErr.empty());
+    CHECK(reloaded.keyFontZoomIn == "ctrl+alt+plus");
+    CHECK(reloaded.keyFontZoomOut.empty());
+    CHECK(reloaded.keyFontZoomReset == "f12");
+
+    std::remove(path.c_str());
+    std::remove((path + ".bak").c_str());
+}
+
+// The pure zoom step rule lives in render/FontSpec.h. It is pinned here
+// because popterm_config links no SDL and needs no font engine, so this runs
+// on every host; the GUI reload path is not covered here.
+void testFontZoomClamp() {
+    CHECK(kFontZoomMinPx == 6);
+    CHECK(kFontZoomMaxPx == 72);
+    CHECK(kFontZoomStepPx == 1);
+
+    // In range: one pixel per step in either direction.
+    CHECK(nextFontZoomPx(14, kFontZoomStepPx) == 15);
+    CHECK(nextFontZoomPx(14, -kFontZoomStepPx) == 13);
+
+    // The bounds are inclusive, and a step outward leaves the size alone.
+    CHECK(nextFontZoomPx(71, kFontZoomStepPx) == 72);
+    CHECK(nextFontZoomPx(72, kFontZoomStepPx) == 72);
+    CHECK(nextFontZoomPx(7, -kFontZoomStepPx) == 6);
+    CHECK(nextFontZoomPx(6, -kFontZoomStepPx) == 6);
+
+    // A configured size outside the range snaps to the nearest bound on the
+    // first step, whichever direction that step takes.
+    CHECK(nextFontZoomPx(3, kFontZoomStepPx) == 6);
+    CHECK(nextFontZoomPx(3, -kFontZoomStepPx) == 6);
+    CHECK(nextFontZoomPx(100, kFontZoomStepPx) == 72);
+    CHECK(nextFontZoomPx(100, -kFontZoomStepPx) == 72);
+    // A large first step only snaps; it never jumps past the bound.
+    CHECK(nextFontZoomPx(3, 10) == 6);
+    CHECK(nextFontZoomPx(100, -10) == 72);
 }
 
 // [input] mac_option_as_meta is parsed and diffed on every platform (only
@@ -1342,6 +1430,8 @@ int main() {
     testPaneConfig();
     testPaneDefaultBindings();
     testClearScreenConfig();
+    testFontZoomConfig();
+    testFontZoomClamp();
     testMacOptionAsMetaConfig();
     testThemeConfig();
     testThemeFileConfig();
