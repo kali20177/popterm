@@ -135,6 +135,18 @@ uint16_t tabIndexModifierMask() {
 #endif
 }
 
+uint16_t tabReorderModifierMask() {
+#if defined(__APPLE__)
+    return SDL_KMOD_GUI;  // Cmd+drag
+#else
+    return SDL_KMOD_CTRL;  // Ctrl+drag
+#endif
+}
+
+bool tabReorderModifier(uint16_t mods) {
+    return (mods & tabReorderModifierMask()) != 0;
+}
+
 bool InputRouter::clearTabBarHover() {
     const bool changed = hoveredTabId_ != 0 || hoveredCloseId_ != 0 ||
                          hoverPlus_ || hoverGear_;
@@ -221,9 +233,20 @@ bool InputRouter::tabBarDown(const PointerButtonInput& in,
     if (updateTabBarHover(bar, in.x, in.y, true)) {
         push(actions, InputActionType::MarkDirty);
     }
+    const TabBarHitResult hit = hitTestTabBar(bar, in.x, in.y);
+
+    // Middle click on a tab body is the fixed close gesture. The close cross,
+    // the plus/gear controls and the empty strip keep their existing meaning:
+    // a middle press there is only swallowed, never closes a tab, and never
+    // reaches the grid as a paste.
+    if (in.button == kMouseMiddle) {
+        if (hit.kind == TabBarHit::Tab && hit.tabId != 0) {
+            push(actions, InputActionType::CloseTab).tabId = hit.tabId;
+        }
+        return true;
+    }
     if (in.button != kMouseLeft) return true;
 
-    const TabBarHitResult hit = hitTestTabBar(bar, in.x, in.y);
     // Double-click on the strip's title-bar area (the empty row or a tab
     // body, not its close cross and not the plus/gear controls) is the
     // standard window-zoom gesture. The first click still selects the tab;
@@ -256,12 +279,50 @@ bool InputRouter::tabBarDown(const PointerButtonInput& in,
             return true;
         }
         case TabBarHit::Tab:
+            // Cmd/Ctrl marks this press as a reorder candidate. The tab
+            // action is held by pointerDown() until the release, so crossing
+            // the threshold can turn it into a drag without activating first.
+            if (tabReorderModifier(in.mods)) {
+                reorderArmed_ = true;
+                reorderSourceId_ = hit.tabId;
+            }
             push(actions, InputActionType::ActivateTab).tabId = hit.tabId;
             return true;
         case TabBarHit::None:
             return true;  // empty strip: swallow, never type into the shell
     }
     std::unreachable();
+}
+
+// The destination slot of a drop is the tab under the pointer. A drop in the
+// small gap between two tabs (or in the empty space past the last tab) snaps
+// to the nearest tab, so releasing just off a label still reorders. Anything
+// outside the scroll viewport -- the fixed icons, the side padding, or a
+// pointer that left the strip -- is not a drop target.
+int InputRouter::reorderTargetIndex(const TabBarOverlay& bar, float x,
+                                    float y) const {
+    if (bar.height <= 0 || y < 0.0f ||
+        y >= static_cast<float>(bar.height)) {
+        return -1;
+    }
+    const int px = static_cast<int>(x);
+    if (px < bar.viewLeft || px >= bar.viewRight) return -1;
+
+    int nearest = -1;
+    int nearestDistance = 0;
+    for (std::size_t i = 0; i < bar.items.size(); ++i) {
+        const TabBarItem& item = bar.items[i];
+        if (item.rect.w <= 0 || item.rect.h <= 0) continue;
+        const int left = item.rect.x;
+        const int right = item.rect.x + item.rect.w;
+        if (px >= left && px < right) return static_cast<int>(i);
+        const int distance = px < left ? left - px : px - right;
+        if (nearest < 0 || distance < nearestDistance) {
+            nearest = static_cast<int>(i);
+            nearestDistance = distance;
+        }
+    }
+    return nearest;
 }
 
 bool InputRouter::tabBarUp(const PointerButtonInput& in,
@@ -422,16 +483,37 @@ InputActions InputRouter::pointerMove(const PointerMove& in,
         push(actions, InputActionType::Consume);
         return actions;
     }
+    if (reorderDragging_) {
+        // A tab drag owns the pointer until the release. From here App only
+        // reads the drop slot, so motion must not start a window move, a
+        // selection or terminal input. Hover still follows so the tab under
+        // the pointer is visible.
+        if (scene.tabBar != nullptr &&
+            updateTabBarHover(*scene.tabBar, in.x, in.y,
+                              scene.windowVisible)) {
+            push(actions, InputActionType::MarkDirty);
+        }
+        push(actions, InputActionType::Consume);
+        return actions;
+    }
     if (tabBarPressArmed_) {
         const float dx = in.x - tabBarPressX_;
         const float dy = in.y - tabBarPressY_;
         if (dx * dx + dy * dy >
             kWindowMoveThresholdPx * kWindowMoveThresholdPx) {
             tabBarPressArmed_ = false;
-            windowMoveStarted_ = true;
             pendingTabBarActions_.clear();
-            push(actions, InputActionType::BeginWindowMove);
-            push(actions, InputActionType::MarkDirty);
+            if (reorderArmed_) {
+                // The modifier means the drag reorders tabs, never moves the
+                // window.
+                reorderArmed_ = false;
+                reorderDragging_ = true;
+                push(actions, InputActionType::Consume);
+            } else {
+                windowMoveStarted_ = true;
+                push(actions, InputActionType::BeginWindowMove);
+                push(actions, InputActionType::MarkDirty);
+            }
             return actions;
         }
         // Still a click candidate: hover follows the pointer, but the motion
@@ -502,12 +584,24 @@ InputActions InputRouter::pointerMove(const PointerMove& in,
 InputActions InputRouter::pointerDown(const PointerButtonInput& in,
                                       const PointerScene& scene) {
     InputActions actions;
+    // A press while a reorder drag is live means the matching release was
+    // lost (the window moved under the pointer, a grab was dropped). Abandon
+    // the stale drag so the new interaction starts clean.
+    if (in.down && (reorderArmed_ || reorderDragging_)) {
+        reorderArmed_ = false;
+        reorderDragging_ = false;
+        reorderSourceId_ = 0;
+        tabBarPressArmed_ = false;
+        tabBarPressConsumed_ = false;
+        pendingTabBarActions_.clear();
+    }
     if (scene.tabBar != nullptr && !menuOpen_ && !selDragging_ &&
         tabBarDown(in, scene, actions)) {
-        if (scene.windowVisible && scene.windowMovable &&
-            in.button == kMouseLeft) {
+        if (scene.windowVisible && in.button == kMouseLeft &&
+            (scene.windowMovable || reorderArmed_)) {
             // Hold the tab action until the release: moving past the
-            // threshold means the whole strip acts as the title bar.
+            // threshold means the whole strip acts as the title bar, and a
+            // modified press on a tab becomes a reorder drag instead.
             tabBarPressArmed_ = true;
             tabBarPressX_ = in.x;
             tabBarPressY_ = in.y;
@@ -718,11 +812,44 @@ InputActions InputRouter::pointerUp(const PointerButtonInput& in,
         push(actions, InputActionType::Consume);
         return actions;
     }
+    // The release of a tab drag turns the pointer position into a destination
+    // slot. Dropping on the source position (or outside the strip) is a
+    // no-op; the drag never also activates the tab.
+    if (reorderDragging_ && in.button == kMouseLeft) {
+        reorderDragging_ = false;
+        tabBarPressArmed_ = false;
+        tabBarPressConsumed_ = false;
+        pendingTabBarActions_.clear();
+        const int sourceId = reorderSourceId_;
+        reorderSourceId_ = 0;
+        int source = -1;
+        int target = -1;
+        if (sourceId != 0 && scene.windowVisible &&
+            scene.tabBar != nullptr) {
+            const TabBarOverlay& bar = *scene.tabBar;
+            for (std::size_t i = 0; i < bar.items.size(); ++i) {
+                if (bar.items[i].id == sourceId) {
+                    source = static_cast<int>(i);
+                    break;
+                }
+            }
+            target = reorderTargetIndex(bar, in.x, in.y);
+        }
+        if (source >= 0 && target >= 0 && target != source) {
+            InputAction& action = push(actions, InputActionType::ReorderTab);
+            action.tabId = sourceId;
+            action.index = target;
+        }
+        push(actions, InputActionType::Consume);
+        return actions;
+    }
     // A short press on the strip fires the action that was held back on the
     // press. A drag never reaches this branch.
     if (tabBarPressArmed_ && in.button == kMouseLeft) {
         tabBarPressArmed_ = false;
         tabBarPressConsumed_ = false;
+        reorderArmed_ = false;
+        reorderSourceId_ = 0;
         actions = std::move(pendingTabBarActions_);
         pendingTabBarActions_.clear();
         push(actions, InputActionType::Consume);
@@ -1228,7 +1355,10 @@ void InputRouter::resetClickState() {
     lastClickMs_ = 0;
     linkPressConsumed_ = false;
     // The bar geometry/visibility may have changed under the pointer; never
-    // leave a drag or hover bound to the old layout.
+    // leave a drag, a reorder candidate or a hover bound to the old layout.
+    reorderArmed_ = false;
+    reorderDragging_ = false;
+    reorderSourceId_ = 0;
     scrollbarDragging_ = false;
     scrollbarHovered_ = false;
     scrollbarPressButton_ = 0;

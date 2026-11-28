@@ -52,6 +52,41 @@ void testHeight() {
     CHECK(tabBarHeightFor(18, 34) == 34);
 }
 
+// Drag-reorder is a pure array move: the source lands exactly on the target
+// slot, everything else keeps its relative order, and equal/out-of-range
+// requests change nothing.
+void testMoveItem() {
+    std::vector<int> items{1, 2, 3, 4};
+
+    // Forward move: the elements in between shift left.
+    CHECK(moveItem(items, 0, 2));
+    CHECK(items == (std::vector<int>{2, 3, 1, 4}));
+
+    // Backward move: the elements in between shift right.
+    CHECK(moveItem(items, 3, 0));
+    CHECK(items == (std::vector<int>{4, 2, 3, 1}));
+
+    // Neighbouring positions.
+    CHECK(moveItem(items, 1, 2));
+    CHECK(items == (std::vector<int>{4, 3, 2, 1}));
+
+    // Dropping on the own position is not a change.
+    CHECK(!moveItem(items, 2, 2));
+    CHECK(items == (std::vector<int>{4, 3, 2, 1}));
+
+    // Out-of-range indices leave the row untouched.
+    CHECK(!moveItem(items, 4, 0));
+    CHECK(!moveItem(items, 0, 4));
+    CHECK(items == (std::vector<int>{4, 3, 2, 1}));
+    std::vector<int> empty;
+    CHECK(!moveItem(empty, 0, 0));
+
+    // The real element type (move-only values) rotates without copying.
+    std::vector<std::string> names{"a", "b", "c"};
+    CHECK(moveItem(names, 2, 0));
+    CHECK(names == (std::vector<std::string>{"c", "a", "b"}));
+}
+
 void testSingleTab() {
     const std::vector<TabInfo> tabs = makeTabs(1);
     const TabBarOverlay bar =
@@ -419,6 +454,7 @@ void testEllipsisRoomGeometry() {
 int main() {
     testTextWidth();
     testHeight();
+    testMoveItem();
     testSingleTab();
     testHoveredClose();
     testOverflowScrolls();

@@ -1043,6 +1043,185 @@ void testWindowMoveGate() {
     }
 }
 
+// Cmd (macOS) / Ctrl (elsewhere) on a tab body is a reorder drag: it uses the
+// same 4 pt threshold as a window move but never moves the window, and the
+// release reports the source id plus the drop slot. A plain drag keeps moving
+// the window, and the fixed controls never reorder.
+void testTabReorderDrag() {
+    const TabBarOverlay bar = makeBar(900, 0, 0, 3);
+    const PointerScene scene = makeScene(bar);
+    const TabBarItem& first = bar.items[0];
+    const TabBarItem& third = bar.items[2];
+    const float px = static_cast<float>(first.rect.x + first.rect.w / 2);
+    const float py = static_cast<float>(first.rect.y + first.rect.h / 2);
+    const float tx = static_cast<float>(third.rect.x + third.rect.w / 2);
+
+    // The reorder modifier follows the platform (Cmd on macOS, Ctrl on
+    // Linux); the router reports the same bits the test feeds back in.
+    const uint16_t reorderMods = tabReorderModifierMask();
+    CHECK(reorderMods != 0);
+    CHECK(tabReorderModifier(reorderMods));
+    CHECK(!tabReorderModifier(SDL_KMOD_SHIFT));
+
+    // A modified press holds the tab action: it must not activate before the
+    // release decides between click and drag.
+    InputRouter router;
+    PointerButtonInput down = pressAt(px, py);
+    down.mods = reorderMods;
+    InputActions actions = router.pointerDown(down, scene);
+    CHECK(has(actions, InputActionType::Consume));
+    CHECK(!has(actions, InputActionType::ActivateTab));
+    CHECK(!has(actions, InputActionType::BeginWindowMove));
+
+    // Up to and including the threshold is still a click.
+    actions = router.pointerMove(moveTo(px + 4.0f, py), scene);
+    CHECK(has(actions, InputActionType::Consume));
+    CHECK(!has(actions, InputActionType::BeginWindowMove));
+
+    // Crossing it starts the reorder drag, never a window move.
+    actions = router.pointerMove(moveTo(tx, py), scene);
+    CHECK(has(actions, InputActionType::Consume));
+    CHECK(!has(actions, InputActionType::BeginWindowMove));
+    CHECK(!has(actions, InputActionType::ActivateTab));
+
+    actions = router.pointerUp(releaseAt(tx, py), scene);
+    const InputAction* reorder =
+        find(actions, InputActionType::ReorderTab);
+    CHECK(reorder != nullptr);
+    CHECK(reorder != nullptr && reorder->tabId == first.id);
+    CHECK(reorder != nullptr && reorder->index == 2);
+    CHECK(has(actions, InputActionType::Consume));
+    CHECK(!has(actions, InputActionType::ActivateTab));
+
+    // A move that never crosses the threshold is a plain tab click.
+    InputRouter clickRouter;
+    down = pressAt(px, py);
+    down.mods = reorderMods;
+    actions = clickRouter.pointerDown(down, scene);
+    actions = clickRouter.pointerMove(moveTo(px + 3.0f, py), scene);
+    actions = clickRouter.pointerUp(releaseAt(px + 3.0f, py), scene);
+    const InputAction* activate =
+        find(actions, InputActionType::ActivateTab);
+    CHECK(activate != nullptr && activate->tabId == first.id);
+    CHECK(!has(actions, InputActionType::ReorderTab));
+
+    // Dropping back on the dragged tab's own rect is a no-op.
+    InputRouter selfRouter;
+    down = pressAt(px, py);
+    down.mods = reorderMods;
+    actions = selfRouter.pointerDown(down, scene);
+    actions = selfRouter.pointerMove(moveTo(px + 5.0f, py), scene);
+    actions = selfRouter.pointerUp(releaseAt(px + 5.0f, py), scene);
+    CHECK(!has(actions, InputActionType::ReorderTab));
+    CHECK(has(actions, InputActionType::Consume));
+
+    // Releasing outside the strip (below it, or over the fixed icons) never
+    // reorders.
+    InputRouter belowRouter;
+    down = pressAt(px, py);
+    down.mods = reorderMods;
+    actions = belowRouter.pointerDown(down, scene);
+    actions = belowRouter.pointerMove(moveTo(px + 20.0f, py), scene);
+    actions = belowRouter.pointerUp(
+        releaseAt(px + 20.0f, static_cast<float>(bar.height) + 10.0f), scene);
+    CHECK(!has(actions, InputActionType::ReorderTab));
+
+    InputRouter gearRouter;
+    down = pressAt(px, py);
+    down.mods = reorderMods;
+    actions = gearRouter.pointerDown(down, scene);
+    actions = gearRouter.pointerMove(moveTo(px + 20.0f, py), scene);
+    actions = gearRouter.pointerUp(
+        releaseAt(static_cast<float>(bar.gearRect.x + 2),
+                  static_cast<float>(bar.gearRect.y + 2)),
+        scene);
+    CHECK(!has(actions, InputActionType::ReorderTab));
+
+    // With a movable window the modifier still wins: the same press/drag does
+    // not start a window move.
+    {
+        PointerScene movable = makeScene(bar);
+        movable.windowMovable = true;
+        InputRouter modRouter;
+        down = pressAt(px, py);
+        down.mods = reorderMods;
+        actions = modRouter.pointerDown(down, movable);
+        actions = modRouter.pointerMove(moveTo(tx, py), movable);
+        CHECK(!has(actions, InputActionType::BeginWindowMove));
+        actions = modRouter.pointerUp(releaseAt(tx, py), movable);
+        reorder = find(actions, InputActionType::ReorderTab);
+        CHECK(reorder != nullptr && reorder->tabId == first.id);
+        CHECK(reorder != nullptr && reorder->index == 2);
+    }
+
+    // Without the modifier a drag still moves the window, and the release
+    // never reorders.
+    {
+        PointerScene movable = makeScene(bar);
+        movable.windowMovable = true;
+        InputRouter moveRouter;
+        actions = moveRouter.pointerDown(pressAt(px, py), movable);
+        actions = moveRouter.pointerMove(moveTo(px + 5.0f, py), movable);
+        CHECK(has(actions, InputActionType::BeginWindowMove));
+        actions = moveRouter.pointerUp(releaseAt(px + 5.0f, py), movable);
+        CHECK(!has(actions, InputActionType::ReorderTab));
+    }
+
+    // The close cross, plus and gear never reorder, even with the modifier
+    // held. Their own action still fires (here as an immediate click because
+    // the window is not movable).
+    {
+        CHECK(first.closeRect.w > 0);
+        InputRouter closeRouter;
+        down = pressAt(static_cast<float>(first.closeRect.x + 2),
+                       static_cast<float>(first.closeRect.y + 2));
+        down.mods = reorderMods;
+        actions = closeRouter.pointerDown(down, scene);
+        CHECK(has(actions, InputActionType::CloseTab));
+        actions = closeRouter.pointerMove(
+            moveTo(static_cast<float>(first.closeRect.x + 40),
+                   static_cast<float>(first.closeRect.y + 2)),
+            scene);
+        actions = closeRouter.pointerUp(
+            releaseAt(static_cast<float>(first.closeRect.x + 40),
+                      static_cast<float>(first.closeRect.y + 2)),
+            scene);
+        CHECK(!has(actions, InputActionType::ReorderTab));
+
+        InputRouter plusRouter;
+        down = pressAt(static_cast<float>(bar.plusRect.x + 2),
+                       static_cast<float>(bar.plusRect.y + 2));
+        down.mods = reorderMods;
+        actions = plusRouter.pointerDown(down, scene);
+        CHECK(has(actions, InputActionType::NewTab));
+        actions = plusRouter.pointerMove(
+            moveTo(static_cast<float>(bar.plusRect.x + 40),
+                   static_cast<float>(bar.plusRect.y + 2)),
+            scene);
+        actions = plusRouter.pointerUp(
+            releaseAt(static_cast<float>(bar.plusRect.x + 40),
+                      static_cast<float>(bar.plusRect.y + 2)),
+            scene);
+        CHECK(!has(actions, InputActionType::ReorderTab));
+
+        InputRouter settingsRouter;
+        down = pressAt(static_cast<float>(bar.gearRect.x + 2),
+                       static_cast<float>(bar.gearRect.y + 2));
+        down.mods = reorderMods;
+        actions = settingsRouter.pointerDown(down, scene);
+        CHECK(has(actions, InputActionType::OpenSettings));
+        actions = settingsRouter.pointerMove(
+            moveTo(static_cast<float>(bar.gearRect.x - 40),
+                   static_cast<float>(bar.gearRect.y + 2)),
+            scene);
+        actions = settingsRouter.pointerUp(
+            releaseAt(static_cast<float>(bar.gearRect.x - 40),
+                      static_cast<float>(bar.gearRect.y + 2)),
+            scene);
+        CHECK(!has(actions, InputActionType::ReorderTab));
+    }
+}
+
 void testHoverTransitions() {
     const TabBarOverlay bar = makeBar(900);
     const PointerScene scene = makeScene(bar);
@@ -1371,11 +1550,14 @@ void testMiddleClickPaste() {
     CHECK(!has(actions, InputActionType::ForwardMouseButton));
     CHECK(menuRouter.menuOpen());
 
-    // The tab strip is tab management, not the grid (ticket 07 owns its
-    // middle-click close): swallow it, never paste.
+    // The tab strip is tab management, not the grid: a middle press on a tab
+    // body closes that tab and never pastes.
     InputRouter stripRouter;
     actions = stripRouter.pointerDown(
         pressAt(60.0f, 10.0f, kMouseMiddle), scene);
+    const InputAction* stripClose =
+        find(actions, InputActionType::CloseTab);
+    CHECK(stripClose != nullptr && stripClose->tabId == bar.items[0].id);
     CHECK(has(actions, InputActionType::Consume));
     CHECK(!has(actions, InputActionType::PastePrimary));
     actions = stripRouter.pointerUp(
@@ -1395,6 +1577,88 @@ void testMiddleClickPaste() {
         releaseAt(884.0f, 100.0f, kMouseMiddle), chrome);
     CHECK(has(actions, InputActionType::Consume));
     CHECK(!has(actions, InputActionType::ForwardMouseButton));
+}
+
+// Middle click on a tab body closes it. The close cross, the plus/gear
+// controls and the empty strip are not tab bodies: a middle press there is
+// only swallowed (and never becomes a grid paste).
+void testTabBarMiddleClickCloses() {
+    const TabBarOverlay bar = makeBar(900, 0, 0, 3);
+    const PointerScene scene = makeScene(bar);
+
+    const TabBarItem& second = bar.items[1];
+    CHECK(!second.active && !second.showClose);
+    const float bx = static_cast<float>(second.rect.x + 2);
+    const float by = static_cast<float>(second.rect.y + 2);
+    InputRouter router;
+    InputActions actions =
+        router.pointerDown(pressAt(bx, by, kMouseMiddle), scene);
+    const InputAction* close = find(actions, InputActionType::CloseTab);
+    CHECK(close != nullptr && close->tabId == second.id);
+    CHECK(has(actions, InputActionType::Consume));
+    CHECK(!has(actions, InputActionType::PastePrimary));
+    CHECK(!has(actions, InputActionType::ForwardMouseButton));
+    actions = router.pointerUp(releaseAt(bx, by, kMouseMiddle), scene);
+    CHECK(has(actions, InputActionType::Consume));
+    CHECK(!has(actions, InputActionType::PastePrimary));
+    CHECK(!has(actions, InputActionType::ForwardMouseButton));
+
+    // A mouse-reporting application does not own the strip: the tab still
+    // closes, and the press is never forwarded.
+    PointerScene reporting = makeScene(bar);
+    reporting.mouseReporting = true;
+    InputRouter reportingRouter;
+    actions = reportingRouter.pointerDown(
+        pressAt(bx, by, kMouseMiddle), reporting);
+    close = find(actions, InputActionType::CloseTab);
+    CHECK(close != nullptr && close->tabId == second.id);
+    CHECK(!has(actions, InputActionType::ForwardMouseButton));
+    actions = reportingRouter.pointerUp(
+        releaseAt(bx, by, kMouseMiddle), reporting);
+    CHECK(!has(actions, InputActionType::ForwardMouseButton));
+
+    // The visible close cross keeps its existing meaning: a middle press
+    // there is swallowed, never a second way to close.
+    const TabBarItem& active = bar.items[0];
+    CHECK(active.showClose && active.closeRect.w > 0);
+    InputRouter crossRouter;
+    actions = crossRouter.pointerDown(
+        pressAt(static_cast<float>(active.closeRect.x + 2),
+                static_cast<float>(active.closeRect.y + 2), kMouseMiddle),
+        scene);
+    CHECK(!has(actions, InputActionType::CloseTab));
+    CHECK(has(actions, InputActionType::Consume));
+    CHECK(!has(actions, InputActionType::PastePrimary));
+
+    // Plus and gear are controls, not tabs.
+    if (bar.plusRect.w > 0) {
+        InputRouter plusRouter;
+        actions = plusRouter.pointerDown(
+            pressAt(static_cast<float>(bar.plusRect.x + 2),
+                    static_cast<float>(bar.plusRect.y + 2), kMouseMiddle),
+            scene);
+        CHECK(!has(actions, InputActionType::CloseTab));
+        CHECK(!has(actions, InputActionType::NewTab));
+        CHECK(has(actions, InputActionType::Consume));
+    }
+    if (bar.gearRect.w > 0) {
+        InputRouter gearRouter;
+        actions = gearRouter.pointerDown(
+            pressAt(static_cast<float>(bar.gearRect.x + 2),
+                    static_cast<float>(bar.gearRect.y + 2), kMouseMiddle),
+            scene);
+        CHECK(!has(actions, InputActionType::CloseTab));
+        CHECK(!has(actions, InputActionType::OpenSettings));
+        CHECK(has(actions, InputActionType::Consume));
+    }
+
+    // The empty part of the strip is not a tab either.
+    InputRouter emptyRouter;
+    actions = emptyRouter.pointerDown(
+        pressAt(600.0f, 10.0f, kMouseMiddle), scene);
+    CHECK(!has(actions, InputActionType::CloseTab));
+    CHECK(!has(actions, InputActionType::PastePrimary));
+    CHECK(has(actions, InputActionType::Consume));
 }
 
 // Shift+Insert is the fixed clipboard paste: it consumes the press (and its
@@ -2133,11 +2397,13 @@ int main() {
     testDeferredTabClickFiresOnRelease();
     testTabBarDoubleClickZooms();
     testWindowMoveGate();
+    testTabReorderDrag();
     testHoverTransitions();
     testDoubleClickCounting();
     testSelectionDragRegion();
     testKeyboardSelection();
     testMiddleClickPaste();
+    testTabBarMiddleClickCloses();
     testShiftInsertPaste();
     testWheelOwnership();
     testWheelScrollsTabs();

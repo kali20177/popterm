@@ -6,6 +6,7 @@
 // separate makes it testable without SDL or a window.
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <string>
 #include <vector>
@@ -98,6 +99,28 @@ TabBarOverlay layoutTabBar(int windowW, int barHeight, int cellWidth,
 // unknown or the tab is already visible. Callers keep the offset; this helper
 // only computes it.
 int tabBarScrollToTab(const TabBarOverlay& bar, int tabId, int currentScroll);
+
+// Moves the element at `source` so it ends up at index `target`, keeping the
+// relative order of everything else. Equivalent to "take the tab out of the
+// row and insert it at the drop slot". Returns false and leaves the vector
+// untouched when either index is out of range or both are the same, so a drop
+// on the tab's own position is not a change.
+template <typename T>
+bool moveItem(std::vector<T>& items, std::size_t source, std::size_t target) {
+    if (source >= items.size() || target >= items.size() || source == target) {
+        return false;
+    }
+    if (source < target) {
+        std::rotate(items.begin() + static_cast<std::ptrdiff_t>(source),
+                    items.begin() + static_cast<std::ptrdiff_t>(source + 1),
+                    items.begin() + static_cast<std::ptrdiff_t>(target + 1));
+    } else {
+        std::rotate(items.begin() + static_cast<std::ptrdiff_t>(target),
+                    items.begin() + static_cast<std::ptrdiff_t>(source),
+                    items.begin() + static_cast<std::ptrdiff_t>(source + 1));
+    }
+    return true;
+}
 
 TabBarHitResult hitTestTabBar(const TabBarOverlay& bar, float x, float y);
 

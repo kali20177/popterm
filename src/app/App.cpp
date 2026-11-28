@@ -506,6 +506,11 @@ struct App::Impl {
     void resizeFocusedPane(PaneDirection dir);
     void focusPane(int paneId);
     void activateTab(size_t index);
+    // Moves the tab at `source` to `target` (positions in tabs_). Only the
+    // strip order changes: the active tab and every pane keep their identity,
+    // and the active index is recomputed from its id. The order is session
+    // state and is not written to the config.
+    void reorderTab(size_t source, size_t target);
     bool ensureTab();
     // Drops UI state that belonged to a visible window (search, hover link,
     // live selection drag, tab press, click counting). Shared by every hide
@@ -1653,6 +1658,31 @@ void App::Impl::activateTab(size_t index) {
     }
     revealTabInBar(tabs_[active_]->id);
     dirty_ = true;
+}
+
+// Drag-reorder is a pure array move. Ids stay with their tabs, so the active
+// tab and every pane keep their identity; only the index that names the
+// active tab changes. Nothing here touches PTYs, focus or the config.
+void App::Impl::reorderTab(size_t source, size_t target) {
+    if (source >= tabs_.size() || target >= tabs_.size() ||
+        source == target) {
+        return;
+    }
+    const int activeId = active_ < tabs_.size() ? tabs_[active_]->id : 0;
+    const int movedId = tabs_[source]->id;
+    if (!moveItem(tabs_, source, target)) return;
+    if (activeId != 0) {
+        const int index = tabIndexById(activeId);
+        if (index >= 0) active_ = static_cast<size_t>(index);
+    }
+    // Hover and press state still describe the old rectangles.
+    clearTabBarHover();
+    // Keep the tab the user just dropped inside the viewport; the row may
+    // have been scrolled when the drag started.
+    revealTabInBar(movedId);
+    dirty_ = true;
+    logInfo("tab {} moved to index {} ({} tab(s))", movedId, target,
+            tabs_.size());
 }
 
 // The popup may outlive its last shell: create a fresh tab on the next summon.
@@ -3850,6 +3880,15 @@ void App::Impl::runActions(const InputActions& actions) {
                 // produced, but guard the cast anyway.
                 if (action.index >= 0) {
                     activateTab(static_cast<size_t>(action.index));
+                }
+                break;
+            case InputActionType::ReorderTab:
+                if (action.tabId != 0 && action.index >= 0) {
+                    const int source = tabIndexById(action.tabId);
+                    if (source >= 0) {
+                        reorderTab(static_cast<size_t>(source),
+                                   static_cast<size_t>(action.index));
+                    }
                 }
                 break;
             case InputActionType::CloseTab:

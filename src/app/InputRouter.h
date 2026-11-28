@@ -188,6 +188,9 @@ enum class InputActionType {
     ActivateTab,         // tabId
     ActivateTabIndex,    // index: 0-based position in the tab strip
     CloseTab,            // tabId (0 = active tab)
+    // A Cmd/Ctrl+drag dropped a tab body on another position. tabId is the
+    // dragged tab, index the 0-based destination slot in the current order.
+    ReorderTab,
     NewTab,
     OpenSettings,
     ToggleWindowZoom,  // double-click on the tab strip: fill/restore the screen
@@ -257,7 +260,7 @@ struct InputAction {
     InputActionType type = InputActionType::None;
     int tabId = 0;
     int item = -1;
-    int index = 0;  // ActivateTabIndex: 0-based position in the tab strip
+    int index = 0;  // ActivateTabIndex/ReorderTab: 0-based tab position
     int x = 0;  // logical points for the menu, cells for selection/mouse
     int y = 0;
     // Raw window-point pointer position and grid region for a selection drag.
@@ -290,6 +293,11 @@ bool openLinkModifier(uint16_t mods);
 // The fixed tab-number chord: Cmd+1..9 on macOS, Ctrl+Shift+1..9 elsewhere.
 // Not configurable; a user binding on the same keys is matched first.
 uint16_t tabIndexModifierMask();
+
+// The tab-drag modifier: Cmd on macOS, Ctrl elsewhere. Holding it while
+// dragging a tab body reorders the strip; a plain drag still moves the window.
+uint16_t tabReorderModifierMask();
+bool tabReorderModifier(uint16_t mods);
 
 class InputRouter {
 public:
@@ -347,6 +355,9 @@ public:
         tabBarPressConsumed_ = false;
         tabBarPressArmed_ = false;
         windowMoveStarted_ = false;
+        reorderArmed_ = false;
+        reorderDragging_ = false;
+        reorderSourceId_ = 0;
         pendingTabBarActions_.clear();
     }
     void resetClickState();
@@ -358,6 +369,10 @@ private:
     bool tabBarDown(const PointerButtonInput& in, const PointerScene& scene,
                     InputActions& actions);
     bool tabBarUp(const PointerButtonInput& in, const PointerScene& scene);
+    // Destination slot for a tab dropped at (x, y): the tab under the point,
+    // the nearest tab in a gap, or -1 when the point is outside the strip's
+    // scroll viewport (over the fixed icons, the padding, or off the bar).
+    int reorderTargetIndex(const TabBarOverlay& bar, float x, float y) const;
     // Scrollbar press/drag helpers. A press on the track/thumb owns the
     // pointer until release, like a selection drag.
     bool scrollbarDown(const PointerButtonInput& in,
@@ -386,6 +401,12 @@ private:
     // activates a tab.
     bool tabBarPressArmed_ = false;
     bool windowMoveStarted_ = false;
+    // A Cmd/Ctrl press on a tab body is a reorder candidate: it arms the same
+    // 4 pt threshold, but crossing it starts a tab drag instead of a window
+    // move. The deferred click (activation) is dropped when the drag starts.
+    bool reorderArmed_ = false;
+    bool reorderDragging_ = false;
+    int reorderSourceId_ = 0;
     float tabBarPressX_ = 0.0f;
     float tabBarPressY_ = 0.0f;
     InputActions pendingTabBarActions_;
