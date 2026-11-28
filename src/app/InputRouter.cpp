@@ -81,11 +81,19 @@ GridRegion pointerGridRegion(float y, const PointerScene& scene) {
 
 // The fixed tab-number chord. Only the digit row counts, and no modifier
 // beyond the platform's two may be held: Cmd+Shift+1 / Ctrl+Alt+1 are not
-// tab switches.
+// tab switches. SDL reports the left/right modifier bits (LGUI/RGUI,
+// LCTRL/RSHIFT, ...), so test membership in the combined masks rather than
+// comparing the raw bit pattern.
 int tabIndexForKey(uint32_t key, uint16_t mods) {
-    constexpr uint16_t kModifierMask =
-        SDL_KMOD_CTRL | SDL_KMOD_SHIFT | SDL_KMOD_ALT | SDL_KMOD_GUI;
-    if ((mods & kModifierMask) != tabIndexModifierMask()) return -1;
+    const bool ctrl = (mods & SDL_KMOD_CTRL) != 0;
+    const bool shift = (mods & SDL_KMOD_SHIFT) != 0;
+    const bool alt = (mods & SDL_KMOD_ALT) != 0;
+    const bool gui = (mods & SDL_KMOD_GUI) != 0;
+#if defined(__APPLE__)
+    if (!gui || ctrl || shift || alt) return -1;
+#else
+    if (!ctrl || !shift || gui || alt) return -1;
+#endif
     if (key < SDLK_1 || key > SDLK_9) return -1;
     return static_cast<int>(key - SDLK_1);
 }

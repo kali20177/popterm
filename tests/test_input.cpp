@@ -506,6 +506,33 @@ void testTabIndexBindings() {
         CHECK(!has(actions, InputActionType::ForwardKey));
     }
 
+    // Real SDL events carry the left/right modifier bits, not only the
+    // combined mask; both sides must match.
+#if defined(__APPLE__)
+    const uint16_t leftChord = SDL_KMOD_LGUI;
+    const uint16_t rightChord = SDL_KMOD_RGUI;
+#else
+    const uint16_t leftChord =
+        static_cast<uint16_t>(SDL_KMOD_LCTRL | SDL_KMOD_LSHIFT);
+    const uint16_t rightChord =
+        static_cast<uint16_t>(SDL_KMOD_RCTRL | SDL_KMOD_RSHIFT);
+#endif
+    for (const uint16_t chord : {leftChord, rightChord}) {
+        const InputActions actions = press(SDLK_1, chord, 9);
+        const InputAction* action =
+            find(actions, InputActionType::ActivateTabIndex);
+        CHECK(action != nullptr);
+        CHECK(action != nullptr && action->index == 0);
+    }
+
+#if defined(__APPLE__)
+    // Cmd+Shift+1 is not the tab-number chord even though Cmd is held.
+    const InputActions cmdShift = press(
+        SDLK_1, static_cast<uint16_t>(SDL_KMOD_LGUI | SDL_KMOD_LSHIFT), 9);
+    CHECK(!has(cmdShift, InputActionType::ActivateTabIndex));
+    CHECK(has(cmdShift, InputActionType::ForwardKey));
+#endif
+
     // Past the last tab: consumed, but no switch.
     InputActions actions = press(SDLK_3, mods, 2);
     CHECK(!has(actions, InputActionType::ActivateTabIndex));

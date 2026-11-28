@@ -383,11 +383,20 @@ void testSelectionModel() {
     clamped.active = true;
     clamped.anchor = SelectionPoint{1, 8};
     clamped.end = SelectionPoint{4, 3};
-    CHECK(evictSelection(clamped, 3) == SelectionEviction::Clamped);
-    CHECK(clamped.active);
-    CHECK(normalizedSelection(clamped).startRow == 0);
-    CHECK(normalizedSelection(clamped).endRow == 1);
-    CHECK(evictSelection(clamped, 0) == SelectionEviction::Unchanged);
+    // A selected row was evicted: the spec clears the whole selection rather
+    // than copying a clamped suffix the user did not select.
+    CHECK(evictSelection(clamped, 3) == SelectionEviction::Cleared);
+    CHECK(!clamped.active);
+
+    // A selection starting on the first surviving row is untouched text and
+    // shifts up by the evicted count.
+    Selection boundary;
+    boundary.active = true;
+    boundary.anchor = SelectionPoint{3, 2};
+    boundary.end = SelectionPoint{4, 3};
+    CHECK(evictSelection(boundary, 3) == SelectionEviction::Shifted);
+    CHECK(boundary.anchor.row == 0 && boundary.end.row == 1);
+    CHECK(evictSelection(boundary, 0) == SelectionEviction::Unchanged);
 
     Selection gone;
     gone.active = true;

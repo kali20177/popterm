@@ -74,12 +74,14 @@ bool moveSelectionEnd(Selection& selection, int row, int col, int firstRow,
 enum class SelectionEviction {
     Unchanged,  // no active selection, or nothing was evicted
     Shifted,    // every selected row survived; absolute rows moved up
-    Clamped,    // the selected prefix was evicted; the surviving tail is kept
-    Cleared,    // the whole selection was evicted
+    Clamped,    // clampSelection cut the selection to the surviving grid
+    Cleared,    // any selected row was evicted, or the selection is gone
 };
 
-// Applies `evictedRows` front evictions. Rows shift up by that amount; a point
-// that lands before the surviving prefix clamps to the first surviving cell.
+// Applies `evictedRows` front evictions. If any selected row was evicted the
+// selection is cleared; otherwise every row shifts up by that amount. A
+// partially evicted selection is never clamped to a tail the user did not
+// select.
 SelectionEviction evictSelection(Selection& selection, int evictedRows);
 
 // Clamps an existing selection into [firstRow, lastRow] x [0, cols-1]. Used

@@ -35,25 +35,18 @@ SelectionEviction evictSelection(Selection& selection, int evictedRows) {
     }
 
     // The row space is 0-based, so evicting rows [0, evictedRows) removes
-    // everything at or before that index. A range whose last row is gone has
-    // no surviving text; clamping it to row 0 would resurrect an empty range.
+    // everything at or before that index. The spec says a selection touched by
+    // the evicted prefix is cleared: keeping a clamped suffix would copy text
+    // the user never selected, and the old columns no longer describe it.
     const SelectionRange before = normalizedSelection(selection);
-    if (before.endRow < evictedRows) {
+    if (before.startRow < evictedRows) {
         selection = Selection{};
         return SelectionEviction::Cleared;
     }
 
-    bool clamped = false;
-    const auto shift = [&](SelectionPoint& point) {
-        point.row -= evictedRows;
-        if (point.row < 0) {
-            point = SelectionPoint{};
-            clamped = true;
-        }
-    };
-    shift(selection.anchor);
-    shift(selection.end);
-    return clamped ? SelectionEviction::Clamped : SelectionEviction::Shifted;
+    selection.anchor.row -= evictedRows;
+    selection.end.row -= evictedRows;
+    return SelectionEviction::Shifted;
 }
 
 SelectionEviction clampSelection(Selection& selection, int firstRow,
