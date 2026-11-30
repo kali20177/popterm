@@ -23,6 +23,7 @@
 #include "app/Config.h"
 #include "app/ConfigSchema.h"
 #include "app/InputRouter.h"
+#include "app/MenuSpec.h"
 #include "app/SingleInstance.h"
 #include "app/TerminalSession.h"
 #include "app/ThemeSelection.h"
@@ -219,8 +220,8 @@ struct Tab {
 };
 
 // One frame's context-menu contents: localized labels plus the enablement
-// mask the router and the painter both read. Built from one place so the
-// panel width, the hit area and the painted rows cannot disagree.
+// mask the router and the painter both read. Both derive from kMenuEntries,
+// so the panel width, the hit area and the painted rows cannot disagree.
 struct MenuState {
     std::array<std::string, kMenuItemCount> labels;
     uint16_t enabledMask = 0;
@@ -3721,8 +3722,10 @@ void App::Impl::startTextInput() {
     }
 }
 
-// Context-menu contents for this frame. Splits are enabled only when the
-// focused pane can actually be split at the current window size; copy needs a
+// Context-menu contents for this frame. Every row's label, action and
+// enablement rule comes from kMenuEntries; this only evaluates the rules
+// against the active tab, the selection and the current window size. Splits
+// are enabled only when the focused pane can actually be split, copy needs a
 // real selection, close/clear/zoom need a live session. The zoom row's label
 // follows the active tab's state.
 MenuState App::Impl::menuState() const {
@@ -3730,52 +3733,61 @@ MenuState App::Impl::menuState() const {
     const UiLanguage lang = uiLanguage_;
     const Tab* tab = activeTabModel();
     const bool zoomed = tab != nullptr && tab->zoomedPaneId != 0;
-    state.labels = {
-        tr(lang, "Copy", "复制"),
-        tr(lang, "Paste", "粘贴"),
-        tr(lang, "New Tab", "新建标签页"),
-        tr(lang, "Split Right", "向右分屏"),
-        tr(lang, "Split Down", "向下分屏"),
-        tr(lang, "Close Pane", "关闭窗格"),
-        tr(lang, "Clear Screen", "清屏"),
-        zoomed ? tr(lang, "Restore Pane", "恢复窗格")
-               : tr(lang, "Zoom Pane", "放大窗格"),
-        tr(lang, "Settings", "设置"),
-    };
 
-    uint16_t mask = 0;
-    const auto enable = [&mask](MenuItem item) {
-        mask |= static_cast<uint16_t>(1u << static_cast<int>(item));
-    };
-    if (hasSelection()) enable(MenuItem::Copy);
-    enable(MenuItem::Paste);
-    enable(MenuItem::NewTab);
+    // A split leaves zoom first, so its preview must measure the pane's real
+    // share of the tab, not the zoomed slot.
+    PaneLayout hiddenLayout;
+    const PaneLayout* layout = nullptr;
     if (tab != nullptr) {
-        // A split leaves zoom first, so its preview must measure the pane's
-        // real share of the tab, not the zoomed slot.
-        PaneLayout hiddenLayout;
-        const PaneLayout* layout = &tab->layout;
-        if (tab->zoomedPaneId != 0) {
+        layout = &tab->layout;
+        if (zoomed) {
             hiddenLayout = unzoomedLayout(*tab);
             layout = &hiddenLayout;
         }
-        if (splitPreview(*layout, tab->focused, SplitAxis::Columns,
-                         kPaneMinCols, kPaneMinRows)
-                .ok) {
-            enable(MenuItem::SplitRight);
+    }
+
+    uint16_t mask = 0;
+    for (const MenuEntry& entry : kMenuEntries) {
+        const size_t index = static_cast<size_t>(entry.item);
+        if (entry.item == MenuItem::TogglePaneZoom && zoomed) {
+            state.labels[index] = tr(lang, "Restore Pane", "恢复窗格");
+        } else {
+            state.labels[index] = tr(lang, entry.labelEn, entry.labelZh);
         }
-        if (splitPreview(*layout, tab->focused, SplitAxis::Rows,
-                         kPaneMinCols, kPaneMinRows)
-                .ok) {
-            enable(MenuItem::SplitDown);
+
+        bool enabled = false;
+        switch (entry.enable) {
+            case MenuEnableRule::Always:
+                enabled = true;
+                break;
+            case MenuEnableRule::Selection:
+                enabled = hasSelection();
+                break;
+            case MenuEnableRule::SplitRight:
+                if (layout != nullptr) {
+                    enabled = splitPreview(*layout, tab->focused,
+                                           SplitAxis::Columns, kPaneMinCols,
+                                           kPaneMinRows)
+                                  .ok;
+                }
+                break;
+            case MenuEnableRule::SplitDown:
+                if (layout != nullptr) {
+                    enabled = splitPreview(*layout, tab->focused,
+                                           SplitAxis::Rows, kPaneMinCols,
+                                           kPaneMinRows)
+                                  .ok;
+                }
+                break;
+            case MenuEnableRule::Session:
+                enabled = tab != nullptr &&
+                          tab->focusedSession() != nullptr;
+                break;
         }
-        if (tab->focusedSession() != nullptr) {
-            enable(MenuItem::ClosePane);
-            enable(MenuItem::ClearScreen);
-            enable(MenuItem::TogglePaneZoom);
+        if (enabled) {
+            mask |= static_cast<uint16_t>(1u << static_cast<int>(entry.item));
         }
     }
-    enable(MenuItem::Settings);
     state.enabledMask = mask;
     return state;
 }

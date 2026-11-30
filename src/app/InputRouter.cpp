@@ -7,6 +7,7 @@
 #include <utility>
 
 #include "app/AppInput.h"
+#include "app/MenuSpec.h"
 #include "core/Types.h"
 
 namespace pt {
@@ -98,27 +99,11 @@ int tabIndexForKey(uint32_t key, uint16_t mods) {
     return static_cast<int>(key - SDLK_1);
 }
 
-// Menu rows are fixed, so one row index maps to exactly one action.
+// Menu rows are fixed, so one row index maps to exactly one action; the
+// table is the only mapping.
 InputActionType menuActionType(int item) {
-    switch (static_cast<MenuItem>(item)) {
-        case MenuItem::Copy:
-            return InputActionType::MenuCopy;
-        case MenuItem::Paste:
-            return InputActionType::MenuPaste;
-        case MenuItem::NewTab:
-            return InputActionType::MenuNewTab;
-        case MenuItem::SplitRight:
-            return InputActionType::MenuSplitRight;
-        case MenuItem::SplitDown:
-            return InputActionType::MenuSplitDown;
-        case MenuItem::ClosePane:
-            return InputActionType::MenuClosePane;
-        case MenuItem::ClearScreen:
-            return InputActionType::MenuClearScreen;
-        case MenuItem::TogglePaneZoom:
-            return InputActionType::MenuTogglePaneZoom;
-        case MenuItem::Settings:
-            return InputActionType::MenuSettings;
+    for (const MenuEntry& entry : kMenuEntries) {
+        if (static_cast<int>(entry.item) == item) return entry.action;
     }
     return InputActionType::None;
 }

@@ -3,12 +3,14 @@
 // window is created; SDL is used only for its keycode/modifier constants.
 #include <SDL3/SDL_keycode.h>
 
+#include <cstddef>
 #include <cstdio>
 #include <string>
 #include <vector>
 
 #include "app/AppInput.h"
 #include "app/InputRouter.h"
+#include "app/MenuSpec.h"
 
 #include "core/Rail.h"
 
@@ -651,6 +653,11 @@ void testMenuOwnershipAndSwallow() {
     // All nine rows map to their action, in enum order. The zoom row sits
     // between Clear Screen and Settings.
     CHECK(kMenuItemCount == 9);
+    // kMenuEntries is the single source of row order: row i is item i.
+    for (int item = 0; item < kMenuItemCount; ++item) {
+        CHECK(kMenuEntries[static_cast<std::size_t>(item)].item ==
+              static_cast<MenuItem>(item));
+    }
     CHECK(static_cast<int>(MenuItem::TogglePaneZoom) == 7);
     CHECK(static_cast<int>(MenuItem::Settings) == 8);
     const InputActionType expected[] = {

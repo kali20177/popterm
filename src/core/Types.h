@@ -183,9 +183,9 @@ struct MenuOverlay {
     int h = 0;
     int itemHeight = 0;
     int hovered = -1;  // -1 = none, otherwise a MenuItem index
-    std::array<std::string, kMenuItemCount> labels{
-        "Copy", "Paste", "New Tab", "Split Right", "Split Down",
-        "Close Pane", "Clear Screen", "Zoom Pane", "Settings"};
+    // App fills both arrays every frame from app/MenuSpec.h's kMenuEntries;
+    // core only carries the shape, so it does not include the app layer.
+    std::array<std::string, kMenuItemCount> labels{};
     std::array<bool, kMenuItemCount> enabled{
         true, true, true, true, true, true, true, true, true};
 };

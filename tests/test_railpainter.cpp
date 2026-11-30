@@ -420,6 +420,9 @@ void testTooltipPaintsTopmost(SDL_Renderer* renderer) {
     menu.w = 100;
     menu.h = 80;
     menu.itemHeight = 20;
+    menu.labels[0] = "Copy";
+    menu.labels[1] = "Paste";
+    menu.labels[2] = "New Tab";
     MenuPainter menuPainter{text, theme};
     RailTooltipPainter tooltipPainter{text, theme};
 
@@ -482,6 +485,9 @@ void testTooltipThroughFramePipeline(SDL_Renderer* renderer) {
     menu.w = 100;
     menu.h = 80;
     menu.itemHeight = 20;
+    menu.labels[0] = "Copy";
+    menu.labels[1] = "Paste";
+    menu.labels[2] = "New Tab";
 
     SDL_Texture* target = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_RGBA32,
                                             SDL_TEXTUREACCESS_TARGET, 320,
