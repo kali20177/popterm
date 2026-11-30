@@ -796,6 +796,17 @@ bool absRowWrapped(const Core& c, int absRow) {
     return info && info->continuation;
 }
 
+// True when absolute row `absRow` continues the logical line above it: the
+// row carries a soft-wrap continuation flag and belongs to the same buffer.
+// The alternate screen's first live row is a different buffer from the
+// primary history, so its stored flag must not glue the two screens together.
+bool absRowContinuesPrevious(const Core& c, int absRow) {
+    const int historyCount = static_cast<int>(c.history.size());
+    if (absRow <= 0) return false;
+    if (c.modes.altScreen && absRow == historyCount) return false;
+    return absRowWrapped(c, absRow);
+}
+
 // Appends the visible text of one absolute row slice [fromCol, toCol) to
 // `out`, reading the row the same way search() does: history lines from the
 // deque, live-grid rows (alt screen included) from vterm_screen_get_cell.
@@ -3194,20 +3205,13 @@ std::pair<int, int> VTermEngine::logicalLineBounds(int absoluteRow) const {
 
     const int row = std::clamp(absoluteRow, 0, totalRows - 1);
     int first = row;
-    // On the alternate screen the first live row is a different buffer, so a
-    // stored continuation flag must not glue it to the primary history's last
-    // line. The primary screen's scrollback can genuinely wrap into its grid.
-    while (first > 0 &&
-           !(c.modes.altScreen && first == historyCount) &&
-           absRowWrapped(c, first)) {
-        --first;
-    }
+    // absRowContinuesPrevious() refuses the alternate screen's first live row:
+    // it is a different buffer from the primary history, so a stored
+    // continuation flag must not glue the two screens' logical lines together.
+    // The primary screen's scrollback can genuinely wrap into its grid.
+    while (absRowContinuesPrevious(c, first)) --first;
     int last = row;
-    while (last + 1 < totalRows &&
-           !(c.modes.altScreen && last + 1 == historyCount) &&
-           absRowWrapped(c, last + 1)) {
-        ++last;
-    }
+    while (last + 1 < totalRows && absRowContinuesPrevious(c, last + 1)) ++last;
     return {first, last};
 }
 
@@ -3280,12 +3284,11 @@ std::string VTermEngine::toUtf8Absolute(int x0, int row0, int x1,
         // soft-wrap seam inside the selection is byte-identical to toUtf8().
         appendAbsRowText(c, row, firstX, lastX + 1, &logical, true);
 
-        // The alternate screen's first live row must not glue onto the primary
-        // history's last line: the two buffers never form one logical line.
-        const bool crossesBuffer =
-            c.modes.altScreen && row + 1 == historyCount;
+        // absRowContinuesPrevious() also keeps the alternate screen's first
+        // live row from gluing onto the primary history's last line: the two
+        // buffers never form one logical line.
         const bool continues =
-            row < endRow && !crossesBuffer && absRowWrapped(c, row + 1);
+            row < endRow && absRowContinuesPrevious(c, row + 1);
         if (!continues) {
             trimTrailingSpaces(logical);
             out += logical;
@@ -3368,20 +3371,17 @@ std::vector<SearchMatch> VTermEngine::search(std::string_view query) const {
     const std::vector<uint32_t> needle = decodeQuery(query);
     if (needle.empty()) return matches;
 
-    const int historyCount = static_cast<int>(c.history.size());
-    const int totalRows = historyCount + c.rows;
+    const int totalRows = static_cast<int>(c.history.size()) + c.rows;
     SearchLine line;
 
     // Rows joined by a soft wrap form one logical line: the continuation flag
     // lives on the row that was wrapped to, so a row is continued while the
     // next row is marked. A hard line break (or the last row) ends the line.
-    // The alternate screen's grid is a different buffer, so its first row
-    // never continues the primary screen's last history line.
+    // absRowContinuesPrevious() also keeps the alternate screen's grid, a
+    // different buffer, from continuing the primary screen's last history line.
     for (int absRow = 0; absRow < totalRows; ++absRow) {
-        const bool crossesBuffer =
-            c.modes.altScreen && absRow + 1 == historyCount;
-        const bool continues = absRow + 1 < totalRows && !crossesBuffer &&
-                               absRowWrapped(c, absRow + 1);
+        const bool continues = absRow + 1 < totalRows &&
+                               absRowContinuesPrevious(c, absRow + 1);
         appendSearchRow(c, absRow, continues, &line);
         if (continues) continue;
         searchLogicalLine(line, needle, &matches);
