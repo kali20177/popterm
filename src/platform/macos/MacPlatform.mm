@@ -554,8 +554,12 @@ void requestNotificationAuthorization() {
 }
 
 bool postNotification(std::string_view title, std::string_view body) {
-    // UNUserNotificationCenter requires an application bundle identity; a
-    // bare executable has no bundle identifier and the center raises.
+    // UNUserNotificationCenter requires an app bundle with a bundle identifier
+    // and a signature macOS accepts. A bare executable has no identity, and a
+    // linker/ad-hoc signed development build is refused with UNErrorDomain
+    // error 1 (notificationsNotAllowed) even though the bundle is valid; only
+    // a properly signed bundle can request authorization (see
+    // docs/limitations.md). The caller falls back to the window flash.
     if ([NSBundle mainBundle].bundleIdentifier == nil) return false;
     if (title.empty() && body.empty()) return false;
 

@@ -479,8 +479,8 @@ struct App::Impl {
     void resetFontZoom();
     // Applies a new zoom override (0 = follow the config): reloads the atlas,
     // re-fits the grid to the current window size and keeps the window rect.
-    // A layout that cannot fit 2x2 cells or a failed font load leaves the
-    // previous override in place.
+    // A layout that cannot fit the pane minimum (20x3 cells) or a failed font
+    // load leaves the previous override in place.
     void applyFontZoom(int nextZoomPx);
 
     // Tabs -------------------------------------------------------------------

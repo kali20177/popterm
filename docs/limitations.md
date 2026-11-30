@@ -139,9 +139,12 @@
   https、ftp、file 和裸 `www.` 会交给系统打开，其他协议按普通文本处理。
 - 桌面通知只在窗口未聚焦、`[term] notifications = true` 且平台有能力时发送；
   平台没有能力、没有授权或发送失败时退回闪窗。macOS 走
-  `UNUserNotificationCenter`，需要 bundle 标识和用户授权：授权结果未知时，
-  第一条通知只闪窗，同时触发授权查询或请求；拒绝后本次运行只闪窗。这段授权
-  流程没有在真机 GUI 会话里验证。Linux 走 D-Bus 的
+  `UNUserNotificationCenter`，需要 bundle 标识和一个系统接受的签名身份。本仓库
+  的开发构建是链接器/ad-hoc 签名，系统直接以 `UNErrorDomain error 1`
+  （notificationsNotAllowed）拒绝授权，不会出现授权弹窗，通知只闪窗；通常需要
+  Developer ID 或 Apple Development 证书签名才能请求授权，本机没有签名凭据，
+  所以授权弹窗、系统横幅和点击行为仍未验证。授权结果未知时第一条
+  通知本来就只闪窗，同时触发授权查询或请求。Linux 走 D-Bus 的
   `org.freedesktop.Notifications`，只在编译了 dbus 后端时可用，且没有在本机
   真机/守护进程环境验证。通知全局限流 500ms 一条，每个窗格队列最多 16 条，
   标题和正文各截断 4096 字节。OSC 9 的 ConEmu 进度约定（`9;4;...`）会被当成

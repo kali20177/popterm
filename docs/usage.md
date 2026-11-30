@@ -315,9 +315,11 @@ bash 5.1 起 `PROMPT_COMMAND` 也可以是数组；用数组时把 `popterm_repo
 
 macOS 走 `UNUserNotificationCenter`，需要 bundle 标识和用户授权。授权结果未知
 时，第一条通知只闪窗，同时触发授权查询或请求；授权通过前不会显示系统通知。
-拒绝后本次运行不再弹系统通知，只闪窗。Linux 走 D-Bus 的
-`org.freedesktop.Notifications`，只在编译了 dbus 后端时可用；没有通知守护进程
-时同样退回闪窗。平台没有能力、发送失败或没有授权时都不报错，只闪窗。
+开发构建的签名不被 macOS 接受时不会出现授权提示，直接闪窗，见
+[limitations.md](limitations.md)。拒绝后本次运行不再弹系统通知，只闪窗。Linux
+走 D-Bus 的 `org.freedesktop.Notifications`，只在编译了 dbus 后端时可用；没有
+通知守护进程时同样退回闪窗。平台没有能力、发送失败或没有授权时都不报错，只
+闪窗。
 
 通知有全局限流：500ms 内最多一条，多余的在应用层丢弃并记调试日志。每个窗格的
 待发队列最多 16 条，满了丢最旧；标题和正文各截断到 4096 字节。通知内容不写
