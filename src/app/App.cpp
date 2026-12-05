@@ -4892,8 +4892,8 @@ void App::Impl::applyConfig(Config next) {
     }
 
     wc_.setSpec(cfg_.window);
-    // A settings apply re-anchors the window (placement/margin) or re-snaps
-    // the grid; a snap queued by an earlier drag must not pin it again.
+    // A settings apply may re-anchor the window (placement/margin); a snap
+    // queued by an earlier drag must not pin it again.
     resizeSnapDeadlineMs_.reset();
     applyWindowChrome();
     // The settings window mirrors the popup's stacking so the always-on-top
@@ -4913,15 +4913,18 @@ void App::Impl::applyConfig(Config next) {
     if (SDL_GetWindowSize(window_, &w, &h)) {
         computeGrid(w, h);
         resizePanes();
-        int contentW = 0;
-        int contentH = 0;
-        contentSize(&contentW, &contentH);
-        wc_.setContentSize(contentW, contentH);
-        // A hidden window keeps its old size until the next show; make the
-        // renderer's logical size match the size it will settle at so the
-        // animation is not drawn in a stale coordinate space.
+        // A visible window keeps its rect. The gap between its size and whole
+        // cell content is normal; snapping to the grid on every change would
+        // floor that gap away, and the next edit would measure the smaller
+        // window and floor again, walking it down to the minimum while the
+        // user drags a font-size or line-height slider. The grid reflows
+        // instead, exactly like font zoom.
         if (wc_.visibility() == Visibility::Hidden) {
-            updateLogicalPresentation(contentW, contentH);
+            // Nothing is on screen: the resting rect is the size the window
+            // already has after the minimum check, so the next show lands
+            // where the window is instead of shrinking it to the grid.
+            wc_.setContentSize(w, h);
+            updateLogicalPresentation(w, h);
         }
     }
 
