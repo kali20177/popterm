@@ -146,28 +146,6 @@ const char* tabTitle(SettingsTab tab, bool chinese) {
     return "";
 }
 
-const char* tabSubtitle(SettingsTab tab, bool chinese) {
-    switch (tab) {
-        case SettingsTab::Appearance:
-            return chinese ? "字体、主题与布局" : "Fonts, theme and layout";
-        case SettingsTab::Window:
-            return chinese ? "位置、动画与标签栏"
-                           : "Placement, animation and tab bar";
-        case SettingsTab::Terminal:
-            return chinese ? "光标、剪贴板与通知"
-                           : "Cursor, clipboard and notifications";
-        case SettingsTab::Behavior:
-            return chinese ? "语言与隐藏行为" : "Language and hide behavior";
-        case SettingsTab::Shortcuts:
-            return chinese ? "点击键位后按下组合键"
-                           : "Click a field, then press a chord";
-        case SettingsTab::None:
-        case SettingsTab::Count:
-            break;
-    }
-    return "";
-}
-
 UiIcon tabIcon(SettingsTab tab) {
     switch (tab) {
         case SettingsTab::Appearance: return UiIcon::Appearance;
@@ -193,7 +171,7 @@ constexpr float kDefaultWidth = 900.0f;
 constexpr float kDefaultHeight = 620.0f;
 constexpr float kMinWidth = 660.0f;
 constexpr float kMinHeight = 400.0f;
-constexpr float kHeaderHeight = 80.0f;
+constexpr float kHeaderHeight = 64.0f;
 constexpr float kFooterHeight = 56.0f;
 constexpr float kNavItemHeight = 34.0f;
 constexpr float kNavGap = 4.0f;
@@ -484,9 +462,7 @@ struct SettingsWindow::Impl {
         if (needle.empty()) return hits;
         for (int t = 1; t < std::to_underlying(SettingsTab::Count); ++t) {
             const auto tab = static_cast<SettingsTab>(t);
-            const bool tabMatch =
-                containsNoCase(tabTitle(tab, chinese), needle) ||
-                containsNoCase(tabSubtitle(tab, chinese), needle);
+            const bool tabMatch = containsNoCase(tabTitle(tab, chinese), needle);
             for (const ConfigKey* key : settingsKeys(tab)) {
                 if (key->widget == SettingsWidget::ThemeFileInfo &&
                     cfg.themeFile.empty()) {
@@ -835,17 +811,10 @@ struct SettingsWindow::Impl {
         const float labelW = std::max(120.0f, avail - controlW - kRowGap);
 
         const char* label = chinese ? key.labelZh : key.labelEn;
-        const char* hint = chinese ? key.hintZh : key.hintEn;
         float labelH = 0.0f;
         ImGui::PushFont(style.fonts.body, style.fonts.bodySize);
         labelH = ImGui::CalcTextSize(label, nullptr, false, labelW).y;
         ImGui::PopFont();
-        if (hint && *hint) {
-            ImGui::PushFont(style.fonts.small, style.fonts.smallSize);
-            labelH +=
-                3.0f + ImGui::CalcTextSize(hint, nullptr, false, labelW).y;
-            ImGui::PopFont();
-        }
 
         float controlH = 25.0f;
         switch (widget) {
@@ -872,7 +841,6 @@ struct SettingsWindow::Impl {
         }
 
         const char* label = chinese ? key.labelZh : key.labelEn;
-        const char* hint = chinese ? key.hintZh : key.hintEn;
         const char* tooltip = chinese ? key.tooltipZh : key.tooltipEn;
         const std::string id = "##" + configKeyName(key);
         const SettingsWidget widget = key.widget;
@@ -925,17 +893,6 @@ struct SettingsWindow::Impl {
         ImGui::PopTextWrapPos();
         ImGui::PopStyleColor();
         ImGui::PopFont();
-        if (hint && *hint) {
-            ImGui::PushFont(style.fonts.small, style.fonts.smallSize);
-            ImGui::PushStyleColor(ImGuiCol_Text, style.palette.textDim);
-            ImGui::SetCursorScreenPos(
-                ImVec2(rowPos.x, ImGui::GetCursorScreenPos().y + 3.0f));
-            ImGui::PushTextWrapPos(rowPos.x + labelW);
-            ImGui::TextUnformatted(hint);
-            ImGui::PopTextWrapPos();
-            ImGui::PopStyleColor();
-            ImGui::PopFont();
-        }
 
         bool controlHovered = false;
         if (!toggleRow) {
@@ -1489,20 +1446,6 @@ struct SettingsWindow::Impl {
                     ImVec2(left + maxW, footerTop + kFooterHeight - 8.0f))) {
                 uiTooltip(status.c_str());
             }
-        } else {
-            const std::vector<std::string> esc{"Esc"};
-            const float escW = uiDrawKeycaps(
-                draw, ImVec2(left, centerY - 11.0f), esc, style, false);
-            ImGui::PushFont(style.fonts.small, style.fonts.smallSize);
-            const char* hint = chinese ? "关闭 · 更改即时保存"
-                                       : "close · changes save instantly";
-            const std::string text =
-                uiEllipsize(hint, maxW - escW - 10.0f);
-            draw->AddText(style.fonts.small, style.fonts.smallSize,
-                          ImVec2(left + escW + 9.0f,
-                                 centerY - style.fonts.smallSize * 0.5f - 1.0f),
-                          uiU32(style.palette.textDim), text.c_str());
-            ImGui::PopFont();
         }
     }
 
@@ -1523,26 +1466,9 @@ struct SettingsWindow::Impl {
         const char* title =
             searching ? (chinese ? "搜索结果" : "Search results")
                       : tabTitle(activeTab, chinese);
-        std::string subtitle;
-        if (searching) {
-            subtitle = chinese ? "找到 " + std::to_string(hits.size()) +
-                                     " 项设置"
-                               : std::to_string(hits.size()) + " results for \"" +
-                                     search.data() + "\"";
-        } else {
-            subtitle = tabSubtitle(activeTab, chinese);
-        }
         draw->AddText(style.fonts.title, style.fonts.titleSize,
                       ImVec2(contentX + padX, pos.y + 20.0f),
                       uiU32(style.palette.text), title);
-        ImGui::PushFont(style.fonts.small, style.fonts.smallSize);
-        const std::string shortSubtitle =
-            uiEllipsize(subtitle.c_str(), contentW - padX * 2.0f - 50.0f);
-        ImGui::PopFont();
-        draw->AddText(style.fonts.small, style.fonts.smallSize,
-                      ImVec2(contentX + padX,
-                             pos.y + 20.0f + style.fonts.titleSize + 8.0f),
-                      uiU32(style.palette.textDim), shortSubtitle.c_str());
 
         const float closeBox = 28.0f;
         const ImVec2 closePos(pos.x + win.x - padX - closeBox + 4.0f,

@@ -186,8 +186,6 @@ struct ConfigKey {
     SettingsWidget widget = SettingsWidget::None;
     const char* labelEn = nullptr;
     const char* labelZh = nullptr;
-    const char* hintEn = nullptr;
-    const char* hintZh = nullptr;
     const char* tooltipEn = nullptr;
     const char* tooltipZh = nullptr;
     double uiMin = 0.0;

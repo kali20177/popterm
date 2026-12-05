@@ -619,8 +619,6 @@ constexpr ConfigKey kConfigKeys[] = {
      .widget = SettingsWidget::FontPicker,
      .labelEn = "Font file",
      .labelZh = "字体文件",
-     .hintEn = "system default / installed font file",
-     .hintZh = "系统默认 / 已安装的字体文件",
      .tooltipEn = "Empty = system monospace. The list holds font files found "
                   "in the system and user font folders; a Nerd Font Mono file "
                   "shows icons.",
