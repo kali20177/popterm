@@ -16,6 +16,7 @@
 #include <cstring>
 #include <filesystem>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -25,6 +26,7 @@
 #include "core/Hotkey.h"
 #include "core/Locale.h"
 #include "core/Log.h"
+#include "ui/SettingsUi.h"
 
 namespace pt {
 namespace {
@@ -77,93 +79,43 @@ std::string lowerAscii(std::string text) {
     return text;
 }
 
-ImVec4 toImVec4(uint32_t v) {
-    return ImVec4(static_cast<float>((v >> 16) & 0xFF) / 255.0f,
-                  static_cast<float>((v >> 8) & 0xFF) / 255.0f,
-                  static_cast<float>(v & 0xFF) / 255.0f, 1.0f);
-}
-
-ImVec4 mix(const ImVec4& a, const ImVec4& b, float t) {
-    return ImVec4(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t,
-                  a.z + (b.z - a.z) * t, 1.0f);
-}
-
-ImVec4 withAlpha(ImVec4 c, float alpha) {
-    c.w = alpha;
-    return c;
-}
-
-void applyStyle(const Theme& theme) {
-    const ImVec4 bg = toImVec4(theme.resolve(theme.defaultBg));
-    const ImVec4 fg = toImVec4(theme.resolve(theme.defaultFg));
-    const ImVec4 accent = toImVec4(theme.resolve(theme.cursor));
-    const ImVec4 selection = toImVec4(theme.resolve(theme.selection));
-    const ImVec4 frame = mix(bg, fg, 0.08f);
-    const ImVec4 frameHover = mix(bg, fg, 0.16f);
-    const ImVec4 panel = mix(bg, fg, 0.03f);
-
-    ImGuiStyle& style = ImGui::GetStyle();
-    style.WindowRounding = 10.0f;
-    style.ChildRounding = 6.0f;
-    style.FrameRounding = 5.0f;
-    style.PopupRounding = 6.0f;
-    style.GrabRounding = 4.0f;
-    style.TabRounding = 5.0f;
-    style.WindowPadding = ImVec2(16.0f, 14.0f);
-    style.FramePadding = ImVec2(9.0f, 5.0f);
-    style.ItemSpacing = ImVec2(10.0f, 8.0f);
-    style.ScrollbarRounding = 6.0f;
-
-    ImVec4* c = style.Colors;
-    c[ImGuiCol_Text] = fg;
-    c[ImGuiCol_TextDisabled] = mix(fg, bg, 0.45f);
-    c[ImGuiCol_WindowBg] = withAlpha(panel, 0.985f);
-    c[ImGuiCol_ChildBg] = ImVec4(0, 0, 0, 0);
-    c[ImGuiCol_PopupBg] = mix(bg, fg, 0.06f);
-    c[ImGuiCol_Border] = withAlpha(mix(bg, fg, 0.25f), 0.8f);
-    c[ImGuiCol_FrameBg] = frame;
-    c[ImGuiCol_FrameBgHovered] = frameHover;
-    c[ImGuiCol_FrameBgActive] = mix(bg, fg, 0.22f);
-    c[ImGuiCol_TitleBg] = bg;
-    c[ImGuiCol_TitleBgActive] = bg;
-    c[ImGuiCol_MenuBarBg] = bg;
-    c[ImGuiCol_ScrollbarBg] = ImVec4(0, 0, 0, 0);
-    c[ImGuiCol_ScrollbarGrab] = mix(bg, fg, 0.25f);
-    c[ImGuiCol_ScrollbarGrabHovered] = mix(bg, fg, 0.35f);
-    c[ImGuiCol_CheckMark] = accent;
-    c[ImGuiCol_SliderGrab] = accent;
-    c[ImGuiCol_SliderGrabActive] = mix(accent, fg, 0.3f);
-    c[ImGuiCol_Button] = frame;
-    c[ImGuiCol_ButtonHovered] = frameHover;
-    c[ImGuiCol_ButtonActive] = mix(bg, fg, 0.24f);
-    c[ImGuiCol_Header] = withAlpha(selection, 0.8f);
-    c[ImGuiCol_HeaderHovered] = withAlpha(selection, 0.55f);
-    c[ImGuiCol_HeaderActive] = withAlpha(selection, 0.95f);
-    c[ImGuiCol_Separator] = withAlpha(mix(bg, fg, 0.22f), 0.8f);
-    c[ImGuiCol_Tab] = mix(bg, fg, 0.05f);
-    c[ImGuiCol_TabHovered] = mix(bg, fg, 0.14f);
-    c[ImGuiCol_TabSelected] = mix(bg, fg, 0.11f);
-    c[ImGuiCol_TabDimmed] = mix(bg, fg, 0.03f);
-    c[ImGuiCol_TabDimmedSelected] = mix(bg, fg, 0.08f);
-    c[ImGuiCol_TextSelectedBg] = withAlpha(selection, 0.7f);
-}
-
-// Form layout: label in a fixed left column, control fills the rest.
-void rowLabel(const char* text) {
-    ImGui::AlignTextToFramePadding();
-    ImGui::TextUnformatted(text);
-    ImGui::SameLine(150.0f);
-    ImGui::SetNextItemWidth(-1.0f);
+bool containsNoCase(const std::string& haystack, const std::string& needle) {
+    if (needle.empty()) return true;
+    return lowerAscii(haystack).find(needle) != std::string::npos;
 }
 
 const char* groupLabel(SettingsGroup group, bool chinese) {
     switch (group) {
         case SettingsGroup::None:
             return nullptr;
-        case SettingsGroup::Scrolling:
-            return chinese ? "滚动" : "Scrolling";
+        case SettingsGroup::General:
+            return chinese ? "通用" : "General";
+        case SettingsGroup::Font:
+            return chinese ? "字体" : "Font";
+        case SettingsGroup::Theme:
+            return chinese ? "主题" : "Theme";
+        case SettingsGroup::Layout:
+            return chinese ? "布局" : "Layout";
+        case SettingsGroup::Placement:
+            return chinese ? "位置与尺寸" : "Placement";
+        case SettingsGroup::Animation:
+            return chinese ? "动画" : "Animation";
+        case SettingsGroup::Appearance:
+            return chinese ? "外观" : "Appearance";
+        case SettingsGroup::TabBar:
+            return chinese ? "标签栏" : "Tab bar";
+        case SettingsGroup::Display:
+            return chinese ? "显示" : "Display";
+        case SettingsGroup::Input:
+            return chinese ? "输入" : "Input";
+        case SettingsGroup::CommandMarks:
+            return chinese ? "命令标记" : "Command marks";
         case SettingsGroup::Clipboard:
             return chinese ? "剪贴板" : "Clipboard";
+        case SettingsGroup::Notifications:
+            return chinese ? "通知" : "Notifications";
+        case SettingsGroup::Scrolling:
+            return chinese ? "滚动" : "Scrolling";
         case SettingsGroup::Tabs:
             return chinese ? "标签页" : "Tabs";
         case SettingsGroup::Panes:
@@ -171,8 +123,83 @@ const char* groupLabel(SettingsGroup group, bool chinese) {
         case SettingsGroup::Window:
             return chinese ? "窗口" : "Window";
     }
-    std::unreachable();
+    return nullptr;
 }
+
+const char* tabTitle(SettingsTab tab, bool chinese) {
+    switch (tab) {
+        case SettingsTab::Appearance:
+            return chinese ? "外观" : "Appearance";
+        case SettingsTab::Window:
+            return chinese ? "窗口" : "Window";
+        case SettingsTab::Terminal:
+            return chinese ? "终端" : "Terminal";
+        case SettingsTab::Behavior:
+            return chinese ? "行为" : "Behavior";
+        case SettingsTab::Shortcuts:
+            return chinese ? "快捷键" : "Shortcuts";
+        case SettingsTab::None:
+        case SettingsTab::Count:
+            break;
+    }
+    return "";
+}
+
+const char* tabSubtitle(SettingsTab tab, bool chinese) {
+    switch (tab) {
+        case SettingsTab::Appearance:
+            return chinese ? "字体、主题与布局" : "Fonts, theme and layout";
+        case SettingsTab::Window:
+            return chinese ? "位置、动画与标签栏"
+                           : "Placement, animation and tab bar";
+        case SettingsTab::Terminal:
+            return chinese ? "光标、剪贴板与通知"
+                           : "Cursor, clipboard and notifications";
+        case SettingsTab::Behavior:
+            return chinese ? "语言与隐藏行为" : "Language and hide behavior";
+        case SettingsTab::Shortcuts:
+            return chinese ? "点击键位后按下组合键"
+                           : "Click a field, then press a chord";
+        case SettingsTab::None:
+        case SettingsTab::Count:
+            break;
+    }
+    return "";
+}
+
+UiIcon tabIcon(SettingsTab tab) {
+    switch (tab) {
+        case SettingsTab::Appearance: return UiIcon::Appearance;
+        case SettingsTab::Window: return UiIcon::Window;
+        case SettingsTab::Terminal: return UiIcon::Terminal;
+        case SettingsTab::Behavior: return UiIcon::Behavior;
+        case SettingsTab::Shortcuts: return UiIcon::Keyboard;
+        case SettingsTab::None:
+        case SettingsTab::Count:
+            break;
+    }
+    return UiIcon::Appearance;
+}
+
+struct SearchHit {
+    SettingsTab tab = SettingsTab::None;
+    const ConfigKey* key = nullptr;
+};
+
+constexpr float kSidebarWidth = 220.0f;
+constexpr float kRailWidth = 68.0f;
+constexpr float kDefaultWidth = 900.0f;
+constexpr float kDefaultHeight = 620.0f;
+constexpr float kMinWidth = 660.0f;
+constexpr float kMinHeight = 440.0f;
+constexpr float kHeaderHeight = 80.0f;
+constexpr float kFooterHeight = 56.0f;
+constexpr float kNavItemHeight = 34.0f;
+constexpr float kNavGap = 4.0f;
+constexpr float kRowPadY = 10.0f;
+constexpr float kRowGap = 24.0f;
+constexpr float kControlWidth = 280.0f;
+constexpr ImVec4 kTransparentField(0.0f, 0.0f, 0.0f, 0.0f);
 
 }  // namespace
 
@@ -205,6 +232,11 @@ struct SettingsWindow::Impl {
     // (including one too long for the buffer) alone.
     std::vector<std::array<char, 512>> text;
     std::vector<std::string> seeded;
+
+    UiStyle style;
+    SettingsTab activeTab = SettingsTab::Appearance;
+    std::array<char, 128> search{};
+    bool pendingScrollReset = true;
 
     void ensureBuffers() {
         if (text.size() != configKeys().size()) {
@@ -244,6 +276,9 @@ struct SettingsWindow::Impl {
         capturedIndex = -1;
         capturedText.clear();
         fontFilter[0] = '\0';
+        search[0] = '\0';
+        activeTab = SettingsTab::Appearance;
+        pendingScrollReset = true;
     }
 
     void writeBack(Config* cfg) {
@@ -265,236 +300,40 @@ struct SettingsWindow::Impl {
         }
     }
 
-    // Returns true when a user edit should be applied. Sliders and text
-    // fields write into the draft every frame but only commit when editing
-    // ends; checkboxes and dropdowns commit on the frame they change.
-    bool drawRow(Config& cfg, const ConfigKey& key, bool chinese) {
-        // The active theme-file row only exists while a file is in use.
-        if (key.widget == SettingsWidget::ThemeFileInfo &&
-            cfg.themeFile.empty()) {
-            return false;
-        }
-        const char* label = chinese ? key.labelZh : key.labelEn;
-        if (label) rowLabel(label);
-        const std::string id = "##" + configKeyName(key);
-
-        bool changed = false;
-        switch (key.widget) {
-            case SettingsWidget::Checkbox: {
-                if (bool* value = configBoolField(cfg, key)) {
-                    changed = ImGui::Checkbox(id.c_str(), value);
+    std::vector<SearchHit> collectSearchHits(const Config& cfg,
+                                             bool chinese) const {
+        std::vector<SearchHit> hits;
+        const std::string needle = lowerAscii(search.data());
+        if (needle.empty()) return hits;
+        for (int t = 1; t < std::to_underlying(SettingsTab::Count); ++t) {
+            const auto tab = static_cast<SettingsTab>(t);
+            const bool tabMatch =
+                containsNoCase(tabTitle(tab, chinese), needle) ||
+                containsNoCase(tabSubtitle(tab, chinese), needle);
+            for (const ConfigKey* key : settingsKeys(tab)) {
+                if (key->widget == SettingsWidget::ThemeFileInfo &&
+                    cfg.themeFile.empty()) {
+                    continue;
                 }
-                break;
-            }
-            case SettingsWidget::SliderInt: {
-                if (int* value = configIntField(cfg, key)) {
-                    ImGui::SliderInt(id.c_str(), value,
-                                     static_cast<int>(key.uiMin),
-                                     static_cast<int>(key.uiMax));
-                    changed = ImGui::IsItemDeactivatedAfterEdit();
+                bool match = tabMatch;
+                if (!match && key->labelEn) {
+                    match = containsNoCase(key->labelEn, needle);
                 }
-                break;
-            }
-            case SettingsWidget::SliderFloat: {
-                if (float* value = configFloatField(cfg, key)) {
-                    ImGui::SliderFloat(id.c_str(), value,
-                                       static_cast<float>(key.uiMin),
-                                       static_cast<float>(key.uiMax), "%.2f");
-                    changed = ImGui::IsItemDeactivatedAfterEdit();
+                if (!match && key->labelZh) {
+                    match = containsNoCase(key->labelZh, needle);
                 }
-                break;
-            }
-            case SettingsWidget::ScrollbackMb: {
-                // The config stores bytes; the panel works in whole MB.
-                if (int* value = configIntField(cfg, key)) {
-                    int mb = *value / (1024 * 1024);
-                    if (ImGui::SliderInt(id.c_str(), &mb,
-                                         static_cast<int>(key.uiMin),
-                                         static_cast<int>(key.uiMax))) {
-                        *value = mb * 1024 * 1024;
-                    }
-                    changed = ImGui::IsItemDeactivatedAfterEdit();
+                if (!match) {
+                    match = containsNoCase(configKeyName(*key), needle);
                 }
-                break;
-            }
-            case SettingsWidget::Combo: {
-                if (!key.enumGet || !key.enumValues) break;
-                std::array<const char*, 8> items{};
-                const int count =
-                    std::min<int>(key.enumCount,
-                                  static_cast<int>(items.size()));
-                const int current = key.enumGet(cfg);
-                int selected = 0;
-                for (int i = 0; i < count; ++i) {
-                    items[static_cast<std::size_t>(i)] =
-                        chinese ? key.enumValues[i].labelZh
-                                : key.enumValues[i].labelEn;
-                    if (key.enumValues[i].value == current) selected = i;
-                }
-                if (ImGui::Combo(id.c_str(), &selected, items.data(), count)) {
-                    key.enumSet(cfg, key.enumValues[selected].value);
-                    changed = true;
-                }
-                break;
-            }
-            case SettingsWidget::Input: {
-                std::array<char, 512>& value = buffer(key);
-                ImGui::InputText(id.c_str(), value.data(), value.size());
-                changed = ImGui::IsItemDeactivatedAfterEdit();
-                break;
-            }
-            case SettingsWidget::Hotkey: {
-                const int index = static_cast<int>(configKeyIndex(key));
-                std::array<char, 512>& value = buffer(key);
-                if (capturedIndex == index) {
-                    copyTo(value.data(), value.size(), capturedText);
-                    capturedIndex = -1;
-                    capturedText.clear();
-                    changed = true;
-                }
-
-                const bool capturing = captureIndex == index;
-                std::string label;
-                if (capturing) {
-                    label = chinese ? "请按下组合键…（Esc 取消）"
-                                    : "Press keys... (Esc cancels)";
-                } else if (value[0] == '\0') {
-                    label = chinese ? "未设置（点击设置）"
-                                    : "Not set (click to set)";
-                } else {
-                    label = value.data();
-                    HotkeySpec spec;
-                    if (parseHotkey(value.data(), &spec, nullptr)) {
-                        label = hotkeyToString(spec);
+                if (!match && key->group != SettingsGroup::None) {
+                    if (const char* label = groupLabel(key->group, chinese)) {
+                        match = containsNoCase(label, needle);
                     }
                 }
-
-                const ImGuiStyle& style = ImGui::GetStyle();
-                const std::string clearLabel = chinese ? "清除" : "Clear";
-                const float clearWidth =
-                    ImGui::CalcTextSize(clearLabel.c_str()).x +
-                    style.FramePadding.x * 2.0f;
-                const float bindWidth =
-                    std::max(80.0f, ImGui::GetContentRegionAvail().x -
-                                        clearWidth - style.ItemSpacing.x);
-                if (ImGui::Button(label.c_str(), ImVec2(bindWidth, 0)) &&
-                    !capturing) {
-                    captureIndex = index;
-                }
-                ImGui::SameLine();
-                if (ImGui::Button(clearLabel.c_str())) {
-                    value[0] = '\0';
-                    captureIndex = -1;
-                    changed = true;
-                }
-                break;
-            }
-            case SettingsWidget::FontPicker:
-                changed = fontCombo(cfg, chinese);
-                break;
-            case SettingsWidget::ThemePicker:
-                changed = themeCombo(&cfg, chinese ? "自定义" : "Custom");
-                break;
-            case SettingsWidget::ThemeFileInfo: {
-                const std::string name =
-                    std::filesystem::path(cfg.themeFile).filename().string();
-                ImGui::TextDisabled("%s", name.c_str());
-                break;
-            }
-            case SettingsWidget::None:
-                break;
-        }
-
-        const char* tooltip = chinese ? key.tooltipZh : key.tooltipEn;
-        if (tooltip && ImGui::IsItemHovered()) {
-            ImGui::SetTooltip("%s", tooltip);
-        }
-        return changed;
-    }
-
-    bool drawTab(Config& cfg, SettingsTab tab, bool chinese) {
-        bool changed = false;
-        SettingsGroup group = SettingsGroup::None;
-        for (const ConfigKey* key : settingsKeys(tab)) {
-            if (key->group != group) {
-                group = key->group;
-                if (const char* label = groupLabel(group, chinese)) {
-                    ImGui::SeparatorText(label);
-                }
-            }
-            changed = drawRow(cfg, *key, chinese) || changed;
-        }
-        return changed;
-    }
-
-    bool loadFont(const Config& cfg) {
-        ImGuiIO& io = ImGui::GetIO();
-        std::vector<std::string> candidates;
-        if (!cfg.font.path.empty()) candidates.push_back(cfg.font.path);
-#if defined(__APPLE__)
-        candidates.push_back("/System/Library/Fonts/SFNSMono.ttf");
-        candidates.push_back("/System/Library/Fonts/Menlo.ttc");
-#else
-        candidates.push_back(
-            "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf");
-        candidates.push_back(
-            "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf");
-#endif
-        bool loaded = false;
-        for (const std::string& path : candidates) {
-            if (!std::filesystem::exists(path)) continue;
-            if (io.Fonts->AddFontFromFileTTF(path.c_str(), 16.0f) != nullptr) {
-                loaded = true;
-                break;
+                if (match) hits.push_back(SearchHit{tab, key});
             }
         }
-        if (!loaded) io.Fonts->AddFontDefault();
-
-        // Merge a CJK face for the Chinese UI. The simplified-common range
-        // covers every label and every setting text a user is likely to type;
-        // loading it up front makes switching languages instant.
-        static const ImWchar* const kCjkRanges =
-            io.Fonts->GetGlyphRangesChineseSimplifiedCommon();
-        std::vector<std::string> cjkCandidates;
-#if defined(__APPLE__)
-        cjkCandidates.push_back("/System/Library/Fonts/Hiragino Sans GB.ttc");
-        cjkCandidates.push_back(
-            "/System/Library/Fonts/Supplemental/Arial Unicode.ttf");
-        cjkCandidates.push_back("/Library/Fonts/Arial Unicode.ttf");
-#else
-        // Single-file SC OTFs are common in distro packages, alongside the
-        // region-suffixed TTC collections.
-        cjkCandidates.push_back(
-            "/usr/share/fonts/opentype/noto/NotoSansCJKsc-Regular.otf");
-        cjkCandidates.push_back(
-            "/usr/share/fonts/noto-cjk/NotoSansCJKsc-Regular.otf");
-        cjkCandidates.push_back(
-            "/usr/share/fonts/google-noto-cjk/NotoSansCJKsc-Regular.otf");
-        cjkCandidates.push_back(
-            "/usr/local/share/fonts/NotoSansCJKsc-Regular.otf");
-        cjkCandidates.push_back(
-            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc");
-        cjkCandidates.push_back(
-            "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc");
-        cjkCandidates.push_back(
-            "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc");
-        cjkCandidates.push_back(
-            "/usr/share/fonts/truetype/arphic/uming.ttc");
-#endif
-        for (const std::string& path : cjkCandidates) {
-            if (!std::filesystem::exists(path)) continue;
-            ImFontConfig merge;
-            merge.MergeMode = true;
-            merge.PixelSnapH = true;
-            merge.FontNo = 0;
-            if (io.Fonts->AddFontFromFileTTF(path.c_str(), 16.0f, &merge,
-                                             kCjkRanges) != nullptr) {
-                logInfo("settings: merged CJK font {}", path.c_str());
-                break;
-            }
-            logWarn("settings: could not load CJK font {}", path.c_str());
-        }
-        return loaded;
+        return hits;
     }
 
     void scanFonts() {
@@ -509,9 +348,7 @@ struct SettingsWindow::Impl {
         logInfo("settings: {} font families discovered", fontFiles.size());
     }
 
-    // Pinned rows stay visible while filtering; only the scanned families are
-    // narrowed down.
-    bool fontCombo(Config& cfg, bool chinese) {
+    bool fontCombo(Config& cfg, bool chinese, float width, bool* hovered) {
         const char* defaultLabel =
             chinese ? "系统默认（自动检测）" : "System default (auto)";
         std::string preview = defaultLabel;
@@ -523,206 +360,1108 @@ struct SettingsWindow::Impl {
         const std::string lowerCurrent = lowerAscii(currentFamily);
 
         bool changed = false;
-        if (!ImGui::BeginCombo("##font.path", preview.c_str())) return false;
-
-        if (ImGui::IsWindowAppearing()) {
-            fontFilter[0] = '\0';
-            // Put the caret in the filter so opening the list is enough to
-            // narrow it down; the selected row stays reachable with the mouse.
-            ImGui::SetKeyboardFocusHere();
-        }
-        ImGui::SetNextItemWidth(-1.0f);
-        ImGui::InputTextWithHint("##font.filter",
-                                 chinese ? "输入以筛选" : "Filter",
-                                 fontFilter.data(), fontFilter.size());
-        ImGui::Separator();
-
-        auto row = [&](const std::string& label, const std::string& path,
-                       bool selected) {
-            ImGui::PushID(path.c_str());
-            if (ImGui::Selectable(label.c_str(), selected) &&
-                cfg.font.path != path) {
-                cfg.font.path = path;
-                changed = true;
+        const bool open = uiBeginSelect("##font.path", preview.c_str(), width,
+                                        style);
+        if (hovered) *hovered = ImGui::IsItemHovered();
+        if (open) {
+            const std::string filterId = "##font.filter";
+            if (ImGui::IsWindowAppearing()) {
+                fontFilter[0] = '\0';
+                // Put the caret in the filter so opening the list is enough to
+                // narrow it down; the selected row stays reachable with the
+                // mouse.
+                ImGui::SetKeyboardFocusHere();
             }
-            if (!path.empty() && ImGui::IsItemHovered()) {
-                ImGui::SetTooltip("%s", path.c_str());
-            }
-            ImGui::PopID();
-        };
+            ImGui::SetNextItemWidth(-1.0f);
+            ImGui::InputTextWithHint(filterId.c_str(),
+                                     chinese ? "输入以筛选" : "Filter",
+                                     fontFilter.data(), fontFilter.size());
+            ImGui::Spacing();
 
-        row(defaultLabel, "", cfg.font.path.empty());
+            auto row = [&](const std::string& label, const std::string& path,
+                           bool selected) {
+                ImGui::PushID(path.c_str());
+                if (ImGui::Selectable(label.c_str(), selected, ImGuiSelectableFlags_None,
+                                      ImVec2(0.0f, 26.0f))) {
+                    if (cfg.font.path != path) {
+                        cfg.font.path = path;
+                        changed = true;
+                    }
+                    ImGui::CloseCurrentPopup();
+                }
+                if (!path.empty() && ImGui::IsItemHovered()) {
+                    uiTooltip(path.c_str());
+                }
+                ImGui::PopID();
+            };
 
-        // A family from outside the scanned folders (custom install, older
-        // config) stays visible and selected instead of vanishing from the
-        // list.
-        bool currentScanned = false;
-        if (!cfg.font.path.empty()) {
-            for (const FontRow& entry : fontFiles) {
-                if (entry.lowerFamily == lowerCurrent) {
-                    currentScanned = true;
-                    break;
+            row(defaultLabel, "", cfg.font.path.empty());
+
+            // A family from outside the scanned folders (custom install,
+            // older config) stays visible and selected instead of vanishing
+            // from the list.
+            bool currentScanned = false;
+            if (!cfg.font.path.empty()) {
+                for (const FontRow& entry : fontFiles) {
+                    if (entry.lowerFamily == lowerCurrent) {
+                        currentScanned = true;
+                        break;
+                    }
                 }
             }
-        }
-        if (!cfg.font.path.empty() && !currentScanned) {
-            row(currentFamily + (chinese ? "（自定义）" : " (custom)"),
-                cfg.font.path, true);
-        }
-
-        const std::string needle = lowerAscii(fontFilter.data());
-        bool matched = false;
-        for (const FontRow& entry : fontFiles) {
-            if (!needle.empty() &&
-                entry.lowerFamily.find(needle) == std::string::npos &&
-                entry.lowerPath.find(needle) == std::string::npos) {
-                continue;
+            if (!cfg.font.path.empty() && !currentScanned) {
+                row(currentFamily + (chinese ? "（自定义）" : " (custom)"),
+                    cfg.font.path, true);
             }
-            matched = true;
-            row(entry.family, entry.path,
-                lowerCurrent == entry.lowerFamily);
+
+            const std::string needle = lowerAscii(fontFilter.data());
+            bool matched = false;
+            for (const FontRow& entry : fontFiles) {
+                if (!needle.empty() &&
+                    entry.lowerFamily.find(needle) == std::string::npos &&
+                    entry.lowerPath.find(needle) == std::string::npos) {
+                    continue;
+                }
+                matched = true;
+                row(entry.family, entry.path, lowerCurrent == entry.lowerFamily);
+            }
+            if (!needle.empty() && !matched) {
+                ImGui::TextDisabled("%s",
+                                    chinese ? "没有匹配的字体"
+                                            : "No matching fonts");
+            }
         }
-        if (!needle.empty() && !matched) {
-            ImGui::TextDisabled("%s",
-                                chinese ? "没有匹配的字体"
-                                        : "No matching fonts");
-        }
-        ImGui::EndCombo();
+        uiEndSelect(open);
         return changed;
     }
 
-    bool themeCombo(Config* cfg, const char* customLabel) {
-        // The selection/apply rules live in app/ThemeSelection so the panel
-        // and the tests share exactly one implementation.
+    void drawPresetDots(const Theme& theme, ImVec2 min, ImVec2 max) {
+        const uint32_t colors[6] = {
+            theme.resolve(theme.defaultBg, 0x000000),
+            theme.resolve(theme.defaultFg, 0xFFFFFF),
+            theme.resolve(theme.cursor, 0xFFFFFF),
+            theme.resolve(theme.palette[1], 0xE06C75),
+            theme.resolve(theme.palette[2], 0x98C379),
+            theme.resolve(theme.palette[4], 0x61AFEF),
+        };
+        ImDrawList* draw = ImGui::GetWindowDrawList();
+        float x = max.x - 12.0f - 5.0f * 13.0f;
+        const float y = (min.y + max.y) * 0.5f;
+        for (uint32_t rgb : colors) {
+            draw->AddCircleFilled(ImVec2(x, y), 4.0f, uiU32(uiToVec(rgb)), 16);
+            x += 13.0f;
+        }
+    }
+
+    bool themeCombo(Config& cfg, bool chinese, float width, bool* hovered) {
+        const char* customLabel = chinese ? "自定义" : "Custom";
         const std::vector<ThemeChoice> choices = themeChoices(customLabel);
-        std::vector<const char*> items;
-        items.reserve(choices.size());
-        for (const ThemeChoice& choice : choices) {
-            items.push_back(choice.label.c_str());
+        const int selected = themeSelection(cfg);
+        const char* preview =
+            selected >= 0 && selected < static_cast<int>(choices.size())
+                ? choices[static_cast<std::size_t>(selected)].label.c_str()
+                : customLabel;
+
+        bool changed = false;
+        const bool open = uiBeginSelect("##theme", preview, width, style);
+        if (hovered) *hovered = ImGui::IsItemHovered();
+        if (open) {
+            for (int i = 0; i < static_cast<int>(choices.size()); ++i) {
+                ImGui::PushID(i);
+                const bool isSelected = i == selected;
+                if (isSelected) {
+                    ImGui::PushStyleColor(ImGuiCol_Text, style.palette.accent);
+                }
+                if (ImGui::Selectable(choices[static_cast<std::size_t>(i)]
+                                          .label.c_str(),
+                                      isSelected, ImGuiSelectableFlags_None,
+                                      ImVec2(0.0f, 30.0f))) {
+                    selectThemeChoice(
+                        &cfg,
+                        choices[static_cast<std::size_t>(i)].preset);
+                    changed = true;
+                    ImGui::CloseCurrentPopup();
+                }
+                if (isSelected) ImGui::PopStyleColor();
+                Theme previewTheme = cfg.theme;
+                const int preset = choices[static_cast<std::size_t>(i)].preset;
+                if (preset >= 0) applyThemePreset(preset, &previewTheme);
+                drawPresetDots(previewTheme, ImGui::GetItemRectMin(),
+                               ImGui::GetItemRectMax());
+                ImGui::PopID();
+            }
         }
-        int selected = themeSelection(*cfg);
-        if (!ImGui::Combo("##theme", &selected, items.data(),
-                          static_cast<int>(items.size()))) {
+        uiEndSelect(open);
+        return changed;
+    }
+
+    void drawThemeSwatches(const Theme& theme) {
+        const ImVec2 start = ImGui::GetCursorScreenPos();
+        const float avail = ImGui::GetContentRegionAvail().x;
+        ImGui::Dummy(ImVec2(avail, 34.0f));
+
+        std::array<uint32_t, 4 + kThemePaletteSize> colors{};
+        colors[0] = theme.resolve(theme.defaultBg, 0x000000);
+        colors[1] = theme.resolve(theme.defaultFg, 0xFFFFFF);
+        colors[2] = theme.resolve(theme.cursor, 0xFFFFFF);
+        colors[3] = theme.resolve(theme.selection, 0x585B70);
+        for (int i = 0; i < kThemePaletteSize; ++i) {
+            colors[static_cast<std::size_t>(4 + i)] =
+                theme.resolve(theme.palette[i], 0x808080);
+        }
+
+        constexpr int kCount = 4 + kThemePaletteSize;
+        constexpr float kGap = 3.0f;
+        const float chipW = (avail - kGap * (kCount - 1)) / kCount;
+        ImDrawList* draw = ImGui::GetWindowDrawList();
+        for (int i = 0; i < kCount; ++i) {
+            const ImVec2 min(start.x + static_cast<float>(i) * (chipW + kGap),
+                             start.y + 8.0f);
+            const ImVec2 max(min.x + chipW, min.y + 18.0f);
+            draw->AddRectFilled(min, max, uiU32(uiToVec(colors[i])), 4.0f);
+            if (ImGui::IsMouseHoveringRect(min, max)) {
+                const uint32_t rgb = colors[i];
+                char hex[16];
+                std::snprintf(hex, sizeof(hex), "#%02X%02X%02X",
+                              (rgb >> 16) & 0xFFu, (rgb >> 8) & 0xFFu,
+                              rgb & 0xFFu);
+                uiTooltip(hex);
+            }
+        }
+    }
+
+    bool hotkeyRow(const ConfigKey& key, std::array<char, 512>& value,
+                   bool chinese, float controlWidth, bool* fieldHovered) {
+        const int index = static_cast<int>(configKeyIndex(key));
+        bool changed = false;
+        if (capturedIndex == index) {
+            copyTo(value.data(), value.size(), capturedText);
+            capturedIndex = -1;
+            capturedText.clear();
+            changed = true;
+        }
+
+        const bool capturing = captureIndex == index;
+        const float fieldW = controlWidth - 30.0f;
+        const ImVec2 fieldPos = ImGui::GetCursorScreenPos();
+        const ImVec2 fieldMax(fieldPos.x + fieldW, fieldPos.y + 26.0f);
+        ImDrawList* draw = ImGui::GetWindowDrawList();
+
+        ImGui::SetCursorScreenPos(fieldPos);
+        const bool pressed = ImGui::InvisibleButton(
+            ("##bind" + configKeyName(key)).c_str(), ImVec2(fieldW, 26.0f));
+        const bool hovered = ImGui::IsItemHovered();
+        const bool focused = ImGui::IsItemFocused();
+        if (fieldHovered) *fieldHovered = hovered;
+
+        draw->AddRectFilled(fieldPos, fieldMax,
+                            uiU32(capturing ? style.palette.accentSoft
+                                            : style.palette.fieldBg),
+                            7.0f);
+        ImVec4 border = style.palette.fieldBorder;
+        if (capturing) {
+            const float pulse =
+                0.6f + 0.4f * std::sin(ImGui::GetTime() * 5.0f);
+            border = uiWithAlpha(style.palette.accent, pulse);
+        } else if (hovered) {
+            border = uiWithAlpha(style.palette.accent, 0.55f);
+        }
+        draw->AddRect(fieldPos, fieldMax, uiU32(border), 7.0f, 0,
+                      capturing ? 1.6f : 1.0f);
+        if (focused && !hovered) {
+            draw->AddRect(fieldPos, fieldMax,
+                          uiU32(uiWithAlpha(style.palette.accent, 0.5f)), 7.0f,
+                          0, 1.5f);
+        }
+
+        draw->PushClipRect(fieldPos, fieldMax, true);
+        if (capturing) {
+            const char* text =
+                chinese ? "请按下组合键…（Esc 取消）" : "Press keys… (Esc cancels)";
+            draw->AddText(style.fonts.small, style.fonts.smallSize,
+                          ImVec2(fieldPos.x + 10.0f,
+                                 fieldPos.y + (26.0f - style.fonts.smallSize) *
+                                                  0.5f - 1.0f),
+                          uiU32(style.palette.accent), text);
+        } else if (value[0] == '\0') {
+            const char* text =
+                chinese ? "未设置（点击设置）" : "Not set (click to set)";
+            draw->AddText(style.fonts.small, style.fonts.smallSize,
+                          ImVec2(fieldPos.x + 10.0f,
+                                 fieldPos.y + (26.0f - style.fonts.smallSize) *
+                                                  0.5f - 1.0f),
+                          uiU32(style.palette.textFaint), text);
+        } else {
+            bool valid = false;
+            const std::vector<std::string> tokens =
+                uiHotkeyTokens(value.data(), &valid);
+            if (valid) {
+                uiDrawKeycaps(draw,
+                              ImVec2(fieldPos.x + 8.0f, fieldPos.y + 2.0f),
+                              tokens, style, hovered);
+            } else {
+                draw->AddText(style.fonts.small, style.fonts.smallSize,
+                              ImVec2(fieldPos.x + 10.0f,
+                                     fieldPos.y +
+                                         (26.0f - style.fonts.smallSize) * 0.5f -
+                                         1.0f),
+                              uiU32(style.palette.warning), value.data());
+            }
+        }
+        draw->PopClipRect();
+
+        if (pressed && !capturing) captureIndex = index;
+
+        if (value[0] != '\0' && !capturing) {
+            if (uiIconButton(("##clear" + configKeyName(key)).c_str(),
+                             UiIcon::Close,
+                             ImVec2(fieldPos.x + fieldW + 6.0f,
+                                    fieldPos.y + 1.0f),
+                             24.0f, style, true)) {
+                value[0] = '\0';
+                captureIndex = -1;
+                changed = true;
+            }
+            if (ImGui::IsItemHovered()) {
+                uiTooltip(chinese ? "清除绑定" : "Clear binding");
+            }
+        }
+        return changed;
+    }
+
+    struct RowMetrics {
+        float controlW = 0.0f;
+        float labelW = 0.0f;
+        float labelH = 0.0f;
+        float controlH = 0.0f;
+        float rowH = 0.0f;
+    };
+
+    // One place computes the row geometry, so a card can be sized before it
+    // is drawn (auto-resizing children otherwise lag one frame and shift the
+    // whole page on open).
+    RowMetrics measureRow(const ConfigKey& key, bool chinese,
+                          float avail) const {
+        const SettingsWidget widget = key.widget;
+        const bool toggleRow = widget == SettingsWidget::Checkbox;
+        float controlW = kControlWidth;
+        if (toggleRow) {
+            controlW = 38.0f;
+        } else if (widget == SettingsWidget::FontPicker ||
+                   widget == SettingsWidget::Hotkey ||
+                   widget == SettingsWidget::Input) {
+            controlW = 300.0f;
+        }
+        if (!toggleRow) {
+            controlW = std::min(controlW, std::max(180.0f, avail * 0.55f));
+        }
+        const float labelW = std::max(120.0f, avail - controlW - kRowGap);
+
+        const char* label = chinese ? key.labelZh : key.labelEn;
+        const char* hint = chinese ? key.hintZh : key.hintEn;
+        float labelH = 0.0f;
+        ImGui::PushFont(style.fonts.body, style.fonts.bodySize);
+        labelH = ImGui::CalcTextSize(label, nullptr, false, labelW).y;
+        ImGui::PopFont();
+        if (hint && *hint) {
+            ImGui::PushFont(style.fonts.small, style.fonts.smallSize);
+            labelH +=
+                3.0f + ImGui::CalcTextSize(hint, nullptr, false, labelW).y;
+            ImGui::PopFont();
+        }
+
+        float controlH = 25.0f;
+        switch (widget) {
+            case SettingsWidget::Checkbox: controlH = 22.0f; break;
+            case SettingsWidget::Combo:
+            case SettingsWidget::FontPicker:
+            case SettingsWidget::ThemePicker:
+            case SettingsWidget::Input:
+                controlH = 27.0f;
+                break;
+            case SettingsWidget::Hotkey: controlH = 26.0f; break;
+            case SettingsWidget::ThemeFileInfo: controlH = 20.0f; break;
+            default: break;
+        }
+        return RowMetrics{controlW, labelW, labelH, controlH,
+                          std::max(labelH, controlH) + kRowPadY * 2.0f};
+    }
+
+    bool drawRow(Config& cfg, const ConfigKey& key, bool chinese, bool last) {
+        if (key.widget == SettingsWidget::None) return false;
+        if (key.widget == SettingsWidget::ThemeFileInfo &&
+            cfg.themeFile.empty()) {
             return false;
         }
-        if (selected < 0 || selected >= static_cast<int>(choices.size())) {
+
+        const char* label = chinese ? key.labelZh : key.labelEn;
+        const char* hint = chinese ? key.hintZh : key.hintEn;
+        const char* tooltip = chinese ? key.tooltipZh : key.tooltipEn;
+        const std::string id = "##" + configKeyName(key);
+        const SettingsWidget widget = key.widget;
+        const bool toggleRow = widget == SettingsWidget::Checkbox;
+
+        const ImVec2 rowPos = ImGui::GetCursorScreenPos();
+        const float avail = ImGui::GetContentRegionAvail().x;
+        const RowMetrics metrics = measureRow(key, chinese, avail);
+        const float controlW = metrics.controlW;
+        const float labelW = metrics.labelW;
+        const float labelH = metrics.labelH;
+        const float controlH = metrics.controlH;
+        const float rowH = metrics.rowH;
+
+        bool changed = false;
+        bool rowHovered = false;
+        if (toggleRow) {
+            ImGui::SetCursorScreenPos(rowPos);
+            const bool pressed =
+                ImGui::InvisibleButton(id.c_str(), ImVec2(avail, rowH));
+            rowHovered = ImGui::IsItemHovered();
+            const bool focused = ImGui::IsItemFocused();
+            const ImGuiID switchId = ImGui::GetItemID();
+            if (pressed) {
+                if (bool* value = configBoolField(cfg, key)) {
+                    *value = !*value;
+                    changed = true;
+                }
+            }
+            if (rowHovered || focused) {
+                uiRowBackdrop(ImGui::GetWindowDrawList(), rowPos,
+                              ImVec2(rowPos.x + avail, rowPos.y + rowH),
+                              style, rowHovered, focused && !rowHovered);
+            }
+            const bool on = configBoolField(cfg, key)
+                                ? *configBoolField(cfg, key)
+                                : false;
+            uiToggleSwitch(ImGui::GetWindowDrawList(), switchId,
+                           ImVec2(rowPos.x + avail - 38.0f,
+                                  rowPos.y + (rowH - 22.0f) * 0.5f),
+                           on, style, rowHovered);
+        }
+
+        const float textY = rowPos.y + (rowH - labelH) * 0.5f;
+        ImGui::SetCursorScreenPos(ImVec2(rowPos.x, textY));
+        ImGui::PushFont(style.fonts.body, style.fonts.bodySize);
+        ImGui::PushStyleColor(ImGuiCol_Text, style.palette.text);
+        ImGui::PushTextWrapPos(rowPos.x + labelW);
+        ImGui::TextUnformatted(label);
+        ImGui::PopTextWrapPos();
+        ImGui::PopStyleColor();
+        ImGui::PopFont();
+        if (hint && *hint) {
+            ImGui::PushFont(style.fonts.small, style.fonts.smallSize);
+            ImGui::PushStyleColor(ImGuiCol_Text, style.palette.textDim);
+            ImGui::SetCursorScreenPos(
+                ImVec2(rowPos.x, ImGui::GetCursorScreenPos().y + 3.0f));
+            ImGui::PushTextWrapPos(rowPos.x + labelW);
+            ImGui::TextUnformatted(hint);
+            ImGui::PopTextWrapPos();
+            ImGui::PopStyleColor();
+            ImGui::PopFont();
+        }
+
+        bool controlHovered = false;
+        if (!toggleRow) {
+            const float controlX = rowPos.x + avail - controlW;
+            const float controlY = rowPos.y + (rowH - controlH) * 0.5f;
+            ImGui::SetCursorScreenPos(ImVec2(controlX, controlY));
+
+            switch (widget) {
+                case SettingsWidget::SliderInt: {
+                    if (int* value = configIntField(cfg, key)) {
+                        changed = uiSliderInt(
+                            id.c_str(), value, static_cast<int>(key.uiMin),
+                            static_cast<int>(key.uiMax), controlW, style);
+                        controlHovered = ImGui::IsItemHovered();
+                    }
+                    break;
+                }
+                case SettingsWidget::SliderFloat: {
+                    if (float* value = configFloatField(cfg, key)) {
+                        const bool percent =
+                            std::string_view(key.key) == "opacity";
+                        changed = uiSliderFloat(
+                            id.c_str(), value, static_cast<float>(key.uiMin),
+                            static_cast<float>(key.uiMax), controlW, style,
+                            percent);
+                        controlHovered = ImGui::IsItemHovered();
+                    }
+                    break;
+                }
+                case SettingsWidget::ScrollbackMb: {
+                    // The config stores bytes; the panel works in whole MB.
+                    if (int* value = configIntField(cfg, key)) {
+                        int mb = *value / (1024 * 1024);
+                        changed = uiSliderInt(id.c_str(), &mb,
+                                              static_cast<int>(key.uiMin),
+                                              static_cast<int>(key.uiMax),
+                                              controlW, style);
+                        *value = mb * 1024 * 1024;
+                        controlHovered = ImGui::IsItemHovered();
+                    }
+                    break;
+                }
+                case SettingsWidget::Combo: {
+                    if (!key.enumGet || !key.enumValues) break;
+                    std::array<const char*, 8> items{};
+                    const int count =
+                        std::min<int>(key.enumCount,
+                                      static_cast<int>(items.size()));
+                    const int current = key.enumGet(cfg);
+                    int selected = 0;
+                    for (int i = 0; i < count; ++i) {
+                        items[static_cast<std::size_t>(i)] =
+                            chinese ? key.enumValues[i].labelZh
+                                    : key.enumValues[i].labelEn;
+                        if (key.enumValues[i].value == current) selected = i;
+                    }
+                    const bool open =
+                        uiBeginSelect(id.c_str(), items[selected], controlW,
+                                      style);
+                    controlHovered = ImGui::IsItemHovered();
+                    if (open) {
+                        for (int i = 0; i < count; ++i) {
+                            ImGui::PushID(i);
+                            const bool isSelected = i == selected;
+                            if (isSelected) {
+                                ImGui::PushStyleColor(ImGuiCol_Text,
+                                                      style.palette.accent);
+                            }
+                            if (ImGui::Selectable(
+                                    items[static_cast<std::size_t>(i)],
+                                    isSelected)) {
+                                key.enumSet(
+                                    cfg,
+                                    key.enumValues[i].value);
+                                changed = true;
+                                ImGui::CloseCurrentPopup();
+                            }
+                            if (isSelected) ImGui::PopStyleColor();
+                            ImGui::PopID();
+                        }
+                    }
+                    uiEndSelect(open);
+                    break;
+                }
+                case SettingsWidget::Input: {
+                    std::array<char, 512>& value = buffer(key);
+                    ImGui::SetNextItemWidth(controlW);
+                    ImGui::InputText(id.c_str(), value.data(), value.size());
+                    changed = ImGui::IsItemDeactivatedAfterEdit();
+                    controlHovered = ImGui::IsItemHovered();
+                    break;
+                }
+                case SettingsWidget::Hotkey: {
+                    std::array<char, 512>& value = buffer(key);
+                    changed =
+                        hotkeyRow(key, value, chinese, controlW,
+                                  &controlHovered) ||
+                        changed;
+                    break;
+                }
+                case SettingsWidget::FontPicker: {
+                    changed = fontCombo(cfg, chinese, controlW,
+                                        &controlHovered) ||
+                              changed;
+                    break;
+                }
+                case SettingsWidget::ThemePicker: {
+                    changed = themeCombo(cfg, chinese, controlW,
+                                         &controlHovered) ||
+                              changed;
+                    break;
+                }
+                case SettingsWidget::ThemeFileInfo: {
+                    const std::string name =
+                        std::filesystem::path(cfg.themeFile)
+                            .filename()
+                            .string();
+                    ImGui::PushFont(style.fonts.small, style.fonts.smallSize);
+                    ImGui::PushStyleColor(ImGuiCol_Text,
+                                          style.palette.textDim);
+                    ImGui::TextUnformatted(name.c_str());
+                    ImGui::PopStyleColor();
+                    ImGui::PopFont();
+                    controlHovered = ImGui::IsItemHovered();
+                    break;
+                }
+                case SettingsWidget::Checkbox:
+                case SettingsWidget::None:
+                    break;
+            }
+            if (tooltip && (controlHovered || rowHovered) &&
+                ImGui::IsWindowHovered()) {
+                uiTooltip(tooltip);
+            }
+        } else if (tooltip && rowHovered) {
+            uiTooltip(tooltip);
+        }
+
+        if (!last) {
+            ImGui::GetWindowDrawList()->AddLine(
+                ImVec2(rowPos.x + 2.0f, rowPos.y + rowH),
+                ImVec2(rowPos.x + avail - 2.0f, rowPos.y + rowH),
+                uiU32(style.palette.separator), 1.0f);
+        }
+        // Contribute the full row height to the auto-resizing card. Going
+        // back to the row start before submitting the dummy avoids
+        // SetCursorScreenPos() pushing past the known content boundary.
+        ImGui::SetCursorScreenPos(rowPos);
+        ImGui::Dummy(ImVec2(avail, rowH + (last ? 0.0f : 1.0f)));
+        return changed;
+    }
+
+    float cardHeightForRows(const std::vector<const ConfigKey*>& rows,
+                            bool chinese, float extra) const {
+        // Reserve the body scrollbar width even on the first frame; the row
+        // measurement may then be slightly conservative, never too small.
+        const float bodyW = ImGui::GetContentRegionAvail().x;
+        const float rowAvail = std::max(160.0f, bodyW - 36.0f - 8.0f);
+        float height = extra;
+        for (std::size_t i = 0; i < rows.size(); ++i) {
+            height += measureRow(*rows[i], chinese, rowAvail).rowH;
+            if (i + 1 < rows.size()) height += 1.0f;
+        }
+        return height + 14.0f;  // 6px card padding top/bottom + 2px slack
+    }
+
+    bool drawTab(Config& cfg, SettingsTab tab, bool chinese) {
+        bool changed = false;
+        std::vector<SettingsGroup> groups;
+        for (const ConfigKey* key : settingsKeys(tab)) {
+            if (key->widget == SettingsWidget::ThemeFileInfo &&
+                cfg.themeFile.empty()) {
+                continue;
+            }
+            if (std::find(groups.begin(), groups.end(), key->group) ==
+                groups.end()) {
+                groups.push_back(key->group);
+            }
+        }
+
+        for (SettingsGroup group : groups) {
+            std::vector<const ConfigKey*> rows;
+            for (const ConfigKey* key : settingsKeys(tab)) {
+                if (key->group != group) continue;
+                if (key->widget == SettingsWidget::ThemeFileInfo &&
+                    cfg.themeFile.empty()) {
+                    continue;
+                }
+                rows.push_back(key);
+            }
+            if (rows.empty()) continue;
+
+            if (const char* label = groupLabel(group, chinese)) {
+                uiSectionLabel(style, label);
+            }
+            ImGui::PushID(static_cast<int>(std::to_underlying(tab)) * 100 +
+                          static_cast<int>(std::to_underlying(group)));
+            const bool extraSwatches =
+                tab == SettingsTab::Appearance && group == SettingsGroup::Theme;
+            const float cardH = cardHeightForRows(
+                rows, chinese, extraSwatches ? 34.0f : 0.0f);
+            uiCardBegin(style, "##card", cardH);
+            for (std::size_t i = 0; i < rows.size(); ++i) {
+                const bool last =
+                    (i + 1 == rows.size()) && !extraSwatches;
+                changed = drawRow(cfg, *rows[i], chinese, last) || changed;
+            }
+            if (extraSwatches) drawThemeSwatches(cfg.theme);
+            uiCardEnd();
+            ImGui::PopID();
+        }
+        return changed;
+    }
+
+    bool drawSearchResults(Config& cfg, bool chinese,
+                           const std::vector<SearchHit>& hits) {
+        if (hits.empty()) {
+            const ImVec2 start = ImGui::GetCursorScreenPos();
+            const float avail = ImGui::GetContentRegionAvail().x;
+            const float cx = start.x + avail * 0.5f;
+            ImDrawList* draw = ImGui::GetWindowDrawList();
+            uiDrawIcon(draw, UiIcon::Search,
+                       ImVec2(cx, start.y + 84.0f), 30.0f,
+                       uiU32(style.palette.textFaint), 1.4f);
+            const char* title =
+                chinese ? "没有找到匹配的设置" : "No matching settings";
+            const char* hint = chinese ? "换个关键词试试"
+                                       : "Try a different keyword";
+            const float titleW =
+                style.fonts.body
+                    ->CalcTextSizeA(style.fonts.bodySize, FLT_MAX, 0.0f, title)
+                    .x;
+            const float hintW =
+                style.fonts.small
+                    ->CalcTextSizeA(style.fonts.smallSize, FLT_MAX, 0.0f, hint)
+                    .x;
+            draw->AddText(style.fonts.body, style.fonts.bodySize,
+                          ImVec2(cx - titleW * 0.5f, start.y + 112.0f),
+                          uiU32(style.palette.textDim), title);
+            draw->AddText(style.fonts.small, style.fonts.smallSize,
+                          ImVec2(cx - hintW * 0.5f, start.y + 136.0f),
+                          uiU32(style.palette.textFaint), hint);
+            ImGui::Dummy(ImVec2(avail, 180.0f));
             return false;
         }
-        selectThemeChoice(cfg,
-                          choices[static_cast<std::size_t>(selected)].preset);
-        return true;
+
+        bool changed = false;
+        for (std::size_t i = 0; i < hits.size();) {
+            const SettingsTab tab = hits[i].tab;
+            std::vector<const ConfigKey*> rows;
+            while (i < hits.size() && hits[i].tab == tab) {
+                rows.push_back(hits[i].key);
+                ++i;
+            }
+            uiSectionLabel(style, tabTitle(tab, chinese));
+            ImGui::PushID(static_cast<int>(std::to_underlying(tab)));
+            uiCardBegin(style, "##search.card",
+                        cardHeightForRows(rows, chinese, 0.0f));
+            for (std::size_t j = 0; j < rows.size(); ++j) {
+                changed = drawRow(cfg, *rows[j], chinese,
+                                  j + 1 == rows.size()) ||
+                          changed;
+            }
+            uiCardEnd();
+            ImGui::PopID();
+        }
+        return changed;
+    }
+
+    void drawSidebar(Config& cfg, bool chinese,
+                     const std::string& configPath) {
+        (void)cfg;
+        const ImVec2 pos = ImGui::GetWindowPos();
+        const ImVec2 win = ImGui::GetWindowSize();
+        const bool rail = win.x < 780.0f;
+        const float width = rail ? kRailWidth : kSidebarWidth;
+        ImDrawList* draw = ImGui::GetWindowDrawList();
+
+        draw->AddRectFilled(pos, ImVec2(pos.x + width, pos.y + win.y),
+                            uiU32(style.palette.sidebarBg), 14.0f,
+                            ImDrawFlags_RoundCornersLeft);
+        draw->AddLine(ImVec2(pos.x + width - 0.5f, pos.y + 1.0f),
+                      ImVec2(pos.x + width - 0.5f, pos.y + win.y - 1.0f),
+                      uiU32(style.palette.separator), 1.0f);
+
+        const float pad = rail ? 12.0f : 18.0f;
+        float y = pos.y + 18.0f;
+        if (rail) {
+            const ImVec2 tileMin(pos.x + pad, y);
+            const ImVec2 tileMax(tileMin.x + 44.0f, tileMin.y + 44.0f);
+            draw->AddRectFilled(tileMin, tileMax,
+                                uiU32(style.palette.accentSoft), 11.0f);
+            const char* mark = "P";
+            const float mw =
+                style.fonts.title
+                    ->CalcTextSizeA(style.fonts.titleSize, FLT_MAX, 0.0f, mark)
+                    .x;
+            draw->AddText(style.fonts.title, style.fonts.titleSize,
+                          ImVec2((tileMin.x + tileMax.x - mw) * 0.5f,
+                                 (tileMin.y + tileMax.y -
+                                  style.fonts.titleSize) *
+                                     0.5f - 2.0f),
+                          uiU32(style.palette.accent), mark);
+            y += 58.0f;
+        } else {
+            draw->AddCircleFilled(ImVec2(pos.x + pad + 3.0f, y + 6.0f), 3.0f,
+                                  uiU32(style.palette.accent));
+            draw->AddText(style.fonts.small, style.fonts.smallSize,
+                          ImVec2(pos.x + pad + 12.0f, y - 2.0f),
+                          uiU32(style.palette.textDim), "popterm");
+            const char* title = chinese ? "设置" : "Settings";
+            draw->AddText(style.fonts.title, style.fonts.titleSize,
+                          ImVec2(pos.x + pad, y + 16.0f),
+                          uiU32(style.palette.text), title);
+            y += 52.0f;
+
+            // Search field: one painted rounded surface with a transparent
+            // InputText on top. The input shrinks by the clear button's width
+            // so the cross never overlaps it (an overlapping item would only
+            // become hoverable one frame after it was hovered, swallowing the
+            // first click).
+            const float fieldX = pos.x + pad;
+            const float fieldW = width - pad * 2.0f;
+            const bool hasQuery = search[0] != '\0';
+            const ImVec2 fieldPos(fieldX, y);
+            const ImVec2 fieldMax(fieldX + fieldW, y + 27.0f);
+            const bool fieldHovered =
+                ImGui::IsMouseHoveringRect(fieldPos, fieldMax);
+            draw->AddRectFilled(fieldPos, fieldMax,
+                                uiU32(fieldHovered ? style.palette.fieldHover
+                                                   : style.palette.fieldBg),
+                                9.0f);
+            draw->AddRect(fieldPos, fieldMax,
+                          uiU32(style.palette.fieldBorder), 9.0f, 0, 1.0f);
+
+            ImGui::SetCursorScreenPos(fieldPos);
+            ImGui::SetNextItemWidth(fieldW - (hasQuery ? 26.0f : 0.0f));
+            ImGui::PushStyleVar(ImGuiStyleVar_FramePadding,
+                                ImVec2(28.0f, 6.0f));
+            ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 0.0f);
+            ImGui::PushStyleColor(ImGuiCol_FrameBg, kTransparentField);
+            ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, kTransparentField);
+            ImGui::PushStyleColor(ImGuiCol_FrameBgActive, kTransparentField);
+            ImGui::PushStyleColor(ImGuiCol_Border, kTransparentField);
+            ImGui::PushStyleColor(ImGuiCol_NavCursor, kTransparentField);
+            if (ImGui::InputTextWithHint(
+                    "##settings.search", chinese ? "搜索设置" : "Search",
+                    search.data(), search.size())) {
+                pendingScrollReset = true;
+            }
+            ImGui::PopStyleColor(5);
+            ImGui::PopStyleVar(2);
+            const bool focused =
+                ImGui::IsItemActive() || ImGui::IsItemFocused();
+            uiDrawIcon(draw, UiIcon::Search,
+                       ImVec2(fieldPos.x + 14.0f, fieldPos.y + 13.5f), 13.0f,
+                       uiU32(focused ? style.palette.accent
+                                     : style.palette.textFaint),
+                       1.4f);
+            if (focused) {
+                draw->AddRect(fieldPos, fieldMax,
+                              uiU32(uiWithAlpha(style.palette.accent, 0.75f)),
+                              9.0f, 0, 1.5f);
+            }
+            if (hasQuery) {
+                if (uiIconButton("##search.clear", UiIcon::Close,
+                                 ImVec2(fieldMax.x - 24.0f,
+                                        fieldPos.y + 2.0f),
+                                 22.0f, style)) {
+                    search[0] = '\0';
+                    pendingScrollReset = true;
+                }
+            }
+            y += 42.0f;
+        }
+
+        // While a search is showing, no page is displayed, so no sidebar item
+        // is marked as selected; clicking one clears the query.
+        const bool searching = search[0] != '\0';
+        const int selected =
+            searching ? -1 : static_cast<int>(std::to_underlying(activeTab));
+        const float navStart = y + (rail ? 0.0f : 6.0f);
+        if (!searching) {
+            const float pillTarget =
+                navStart + static_cast<float>(selected - 1) *
+                               (kNavItemHeight + kNavGap);
+            const float pillY =
+                uiTween(ImGui::GetID("##settings.navpill"), pillTarget, 18.0f);
+            draw->AddRectFilled(
+                ImVec2(pos.x + 12.0f, pillY),
+                ImVec2(pos.x + width - 12.0f, pillY + kNavItemHeight),
+                uiU32(style.palette.accentSoft), 9.0f);
+            if (!rail) {
+                draw->AddRectFilled(
+                    ImVec2(pos.x + 12.0f, pillY + 9.0f),
+                    ImVec2(pos.x + 15.0f,
+                           pillY + kNavItemHeight - 9.0f),
+                    uiU32(style.palette.accent), 1.5f);
+            }
+        }
+
+        for (int i = 1; i < std::to_underlying(SettingsTab::Count); ++i) {
+            const auto tab = static_cast<SettingsTab>(i);
+            const float itemY = navStart + static_cast<float>(i - 1) *
+                                             (kNavItemHeight + kNavGap);
+            ImGui::SetCursorScreenPos(ImVec2(pos.x + 12.0f, itemY));
+            ImGui::PushID(i);
+            ImGui::InvisibleButton("##nav",
+                                   ImVec2(width - 24.0f, kNavItemHeight));
+            const bool hovered = ImGui::IsItemHovered();
+            const bool pressed = ImGui::IsItemClicked();
+            const bool focused = ImGui::IsItemFocused();
+            ImGui::PopID();
+            if (pressed) {
+                activeTab = tab;
+                search[0] = '\0';
+                pendingScrollReset = true;
+            }
+            if (hovered && i != selected) {
+                draw->AddRectFilled(
+                    ImVec2(pos.x + 12.0f, itemY),
+                    ImVec2(pos.x + width - 12.0f, itemY + kNavItemHeight),
+                    uiU32(style.palette.rowHover), 9.0f);
+            }
+            if (focused && !hovered) {
+                draw->AddRect(
+                    ImVec2(pos.x + 12.0f, itemY),
+                    ImVec2(pos.x + width - 12.0f, itemY + kNavItemHeight),
+                    uiU32(uiWithAlpha(style.palette.accent, 0.6f)), 9.0f, 0,
+                    1.5f);
+            }
+            const ImU32 iconColor =
+                i == selected ? uiU32(style.palette.accent)
+                              : uiU32(style.palette.textDim);
+            const ImVec2 iconCenter =
+                rail ? ImVec2(pos.x + width * 0.5f,
+                              itemY + kNavItemHeight * 0.5f)
+                     : ImVec2(pos.x + 30.0f, itemY + kNavItemHeight * 0.5f);
+            uiDrawIcon(draw, tabIcon(tab), iconCenter, 18.0f, iconColor, 1.5f);
+            if (!rail) {
+                draw->AddText(
+                    style.fonts.body, style.fonts.bodySize,
+                    ImVec2(pos.x + 48.0f,
+                           itemY + (kNavItemHeight - style.fonts.bodySize) *
+                                       0.5f - 1.0f),
+                    i == selected ? uiU32(style.palette.text)
+                                  : uiU32(style.palette.textDim),
+                    tabTitle(tab, chinese));
+            } else if (hovered &&
+                       ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal)) {
+                uiTooltip(tabTitle(tab, chinese));
+            }
+        }
+
+        if (!rail && configPath.size() > 0 && win.y > 430.0f) {
+            const float bottom = pos.y + win.y - 16.0f;
+            ImGui::PushFont(style.fonts.small, style.fonts.smallSize);
+            const std::string full = configPath;
+            const std::filesystem::path path(full);
+            std::string name = path.filename().string();
+            if (name.empty()) name = full;
+            const std::string dir = path.parent_path().string();
+            const float textW = width - pad * 2.0f - 4.0f;
+            const std::string label = chinese ? "配置文件" : "Config file";
+            draw->AddText(style.fonts.small, style.fonts.smallSize,
+                          ImVec2(pos.x + pad, bottom - 42.0f),
+                          uiU32(style.palette.textFaint), label.c_str());
+            const std::string shortName = uiEllipsize(name.c_str(), textW);
+            draw->AddText(style.fonts.small, style.fonts.smallSize,
+                          ImVec2(pos.x + pad, bottom - 26.0f),
+                          uiU32(style.palette.textDim), shortName.c_str());
+            if (!dir.empty()) {
+                const std::string shortDir = uiEllipsize(dir.c_str(), textW);
+                draw->AddText(style.fonts.small, style.fonts.smallSize,
+                              ImVec2(pos.x + pad, bottom - 11.0f),
+                              uiU32(style.palette.textFaint),
+                              shortDir.c_str());
+            }
+            ImGui::PopFont();
+            if (ImGui::IsWindowHovered() &&
+                ImGui::IsMouseHoveringRect(
+                    ImVec2(pos.x + pad, bottom - 44.0f),
+                    ImVec2(pos.x + width - pad, bottom))) {
+                uiTooltip(full.c_str());
+            }
+        }
+    }
+
+    void drawFooter(const std::string&, bool chinese, FrameResult* result) {
+        const ImVec2 pos = ImGui::GetWindowPos();
+        const ImVec2 win = ImGui::GetWindowSize();
+        const float rail = win.x < 780.0f ? kRailWidth : kSidebarWidth;
+        const float padX = win.x - rail < 560.0f ? 22.0f : 30.0f;
+        const float contentX = pos.x + rail;
+        const float footerTop = pos.y + win.y - kFooterHeight;
+        ImDrawList* draw = ImGui::GetWindowDrawList();
+        draw->AddLine(ImVec2(contentX + padX, footerTop),
+                      ImVec2(pos.x + win.x - padX, footerTop),
+                      uiU32(style.palette.separator), 1.0f);
+
+        const float btnW = 88.0f;
+        const float btnH = 30.0f;
+        const float buttonX = pos.x + win.x - padX - btnW;
+        const float centerY = footerTop + kFooterHeight * 0.5f;
+
+        ImGui::PushFont(style.fonts.body, style.fonts.bodySize);
+        ImGui::SetCursorScreenPos(
+            ImVec2(buttonX, centerY - btnH * 0.5f));
+        if (uiPrimaryButton(chinese ? "完成" : "Done", style, btnW, btnH)) {
+            result->close = true;
+        }
+        ImGui::PopFont();
+
+        const float left = contentX + padX;
+        const float maxW = buttonX - 16.0f - left;
+        if (!status.empty()) {
+            draw->AddCircleFilled(ImVec2(left + 4.0f, centerY), 3.5f,
+                                  uiU32(style.palette.danger));
+            ImGui::PushFont(style.fonts.small, style.fonts.smallSize);
+            const std::string text = uiEllipsize(status.c_str(), maxW - 14.0f);
+            draw->AddText(style.fonts.small, style.fonts.smallSize,
+                          ImVec2(left + 14.0f,
+                                 centerY - style.fonts.smallSize * 0.5f - 1.0f),
+                          uiU32(style.palette.danger), text.c_str());
+            ImGui::PopFont();
+            if (ImGui::IsWindowHovered() &&
+                ImGui::IsMouseHoveringRect(
+                    ImVec2(left, footerTop + 8.0f),
+                    ImVec2(left + maxW, footerTop + kFooterHeight - 8.0f))) {
+                uiTooltip(status.c_str());
+            }
+        } else {
+            const std::vector<std::string> esc{"Esc"};
+            const float escW = uiDrawKeycaps(
+                draw, ImVec2(left, centerY - 11.0f), esc, style, false);
+            ImGui::PushFont(style.fonts.small, style.fonts.smallSize);
+            const char* hint = chinese ? "关闭 · 更改即时保存"
+                                       : "close · changes save instantly";
+            const std::string text =
+                uiEllipsize(hint, maxW - escW - 10.0f);
+            draw->AddText(style.fonts.small, style.fonts.smallSize,
+                          ImVec2(left + escW + 9.0f,
+                                 centerY - style.fonts.smallSize * 0.5f - 1.0f),
+                          uiU32(style.palette.textDim), text.c_str());
+            ImGui::PopFont();
+        }
+    }
+
+    void drawContent(Config& cfg, bool chinese,
+                     const std::string& configPath, FrameResult* result) {
+        const ImVec2 pos = ImGui::GetWindowPos();
+        const ImVec2 win = ImGui::GetWindowSize();
+        const float rail = win.x < 780.0f ? kRailWidth : kSidebarWidth;
+        const float contentW = win.x - rail;
+        const float padX = contentW < 560.0f ? 22.0f : 30.0f;
+        const float contentX = pos.x + rail;
+        const bool searching = search[0] != '\0';
+        const std::vector<SearchHit> hits =
+            searching ? collectSearchHits(cfg, chinese)
+                      : std::vector<SearchHit>{};
+        ImDrawList* draw = ImGui::GetWindowDrawList();
+
+        const char* title =
+            searching ? (chinese ? "搜索结果" : "Search results")
+                      : tabTitle(activeTab, chinese);
+        std::string subtitle;
+        if (searching) {
+            subtitle = chinese ? "找到 " + std::to_string(hits.size()) +
+                                     " 项设置"
+                               : std::to_string(hits.size()) + " results for \"" +
+                                     search.data() + "\"";
+        } else {
+            subtitle = tabSubtitle(activeTab, chinese);
+        }
+        draw->AddText(style.fonts.title, style.fonts.titleSize,
+                      ImVec2(contentX + padX, pos.y + 20.0f),
+                      uiU32(style.palette.text), title);
+        ImGui::PushFont(style.fonts.small, style.fonts.smallSize);
+        const std::string shortSubtitle =
+            uiEllipsize(subtitle.c_str(), contentW - padX * 2.0f - 50.0f);
+        ImGui::PopFont();
+        draw->AddText(style.fonts.small, style.fonts.smallSize,
+                      ImVec2(contentX + padX,
+                             pos.y + 20.0f + style.fonts.titleSize + 8.0f),
+                      uiU32(style.palette.textDim), shortSubtitle.c_str());
+
+        const float closeBox = 28.0f;
+        const ImVec2 closePos(pos.x + win.x - padX - closeBox + 4.0f,
+                              pos.y + 19.0f);
+        if (uiIconButton("##settings.close", UiIcon::Close, closePos, closeBox,
+                         style)) {
+            result->close = true;
+        }
+        if (ImGui::IsItemHovered()) {
+            uiTooltip(chinese ? "关闭 (Esc)" : "Close (Esc)");
+        }
+
+        // Drag handle over the header. The title text is drawn with the draw
+        // list, so this button can own the whole header except the close
+        // button.
+        ImGui::SetCursorScreenPos(
+            ImVec2(contentX + padX - 6.0f, pos.y + 12.0f));
+        ImGui::InvisibleButton(
+            "##settings.drag",
+            ImVec2(contentW - padX * 2.0f - closeBox - 16.0f, 52.0f));
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeAll);
+        }
+        if (ImGui::IsItemActive() &&
+            ImGui::IsMouseDragging(ImGuiMouseButton_Left)) {
+            const ImGuiViewport* vp = ImGui::GetMainViewport();
+            ImVec2 next(pos.x + ImGui::GetIO().MouseDelta.x,
+                        pos.y + ImGui::GetIO().MouseDelta.y);
+            next.x = std::clamp(next.x, vp->WorkPos.x - win.x + 100.0f,
+                                vp->WorkPos.x + vp->WorkSize.x - 100.0f);
+            next.y = std::clamp(next.y, vp->WorkPos.y,
+                                vp->WorkPos.y + vp->WorkSize.y - 60.0f);
+            ImGui::SetWindowPos(next);
+        }
+
+        const float bodyTop = pos.y + kHeaderHeight;
+        const float bodyH = win.y - kHeaderHeight - kFooterHeight;
+        ImGui::SetCursorScreenPos(ImVec2(contentX + padX, bodyTop));
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
+        ImGui::BeginChild("##settings.body",
+                          ImVec2(contentW - padX * 2.0f, bodyH),
+                          ImGuiChildFlags_None);
+        if (pendingScrollReset) {
+            ImGui::SetScrollY(0.0f);
+            pendingScrollReset = false;
+        }
+        if (searching) {
+            result->changed =
+                drawSearchResults(cfg, chinese, hits) || result->changed;
+        } else {
+            result->changed =
+                drawTab(cfg, activeTab, chinese) || result->changed;
+        }
+        ImGui::EndChild();
+        ImGui::PopStyleVar();
+
+        drawFooter(configPath, chinese, result);
     }
 
     FrameResult draw(Config* cfg, const std::string& configPath) {
-        applyStyle(cfg->theme);
+        style.palette = uiPaletteFromTheme(cfg->theme);
+        uiApplyStyle(style.palette);
 
         const ImGuiViewport* vp = ImGui::GetMainViewport();
         ImGui::GetBackgroundDrawList()->AddRectFilled(
             vp->Pos, ImVec2(vp->Pos.x + vp->Size.x, vp->Pos.y + vp->Size.y),
-            IM_COL32(0, 0, 0, 110));
+            IM_COL32(0, 0, 0, 148));
 
         const UiLanguage language = resolveUiLanguage(cfg->language);
-        const bool zh = language == UiLanguage::Chinese;
-        auto T = [zh](const char* en, const char* zhText) {
-            return zh ? zhText : en;
-        };
+        const bool chinese = language == UiLanguage::Chinese;
 
-        // Movable and resizable so the terminal stays visible while a live
-        // setting (especially font size) is adjusted. Position and size are
-        // only forced when the window appears, so drags and resizes stick for
-        // the rest of the open session.
-        const ImVec2 size(std::min(vp->WorkSize.x - 32.0f, 600.0f),
-                          std::min(vp->WorkSize.y - 32.0f, 520.0f));
-        const ImVec2 minSize(
-            std::min(480.0f, std::max(1.0f, vp->WorkSize.x - 32.0f)),
-            std::min(300.0f, std::max(1.0f, vp->WorkSize.y - 32.0f)));
+        const float maxW = std::max(320.0f, vp->WorkSize.x - 32.0f);
+        const float maxH = std::max(320.0f, vp->WorkSize.y - 32.0f);
+        const ImVec2 size(std::min(kDefaultWidth, maxW),
+                          std::min(kDefaultHeight, maxH));
+        const ImVec2 minSize(std::min(kMinWidth, maxW),
+                             std::min(kMinHeight, maxH));
         ImGui::SetNextWindowPos(
             ImVec2(vp->WorkPos.x + (vp->WorkSize.x - size.x) * 0.5f,
                    vp->WorkPos.y + (vp->WorkSize.y - size.y) * 0.5f),
             ImGuiCond_Appearing);
         ImGui::SetNextWindowSize(size, ImGuiCond_Appearing);
-        ImGui::SetNextWindowSizeConstraints(minSize,
-                                            ImVec2(FLT_MAX, FLT_MAX));
+        ImGui::SetNextWindowSizeConstraints(minSize, ImVec2(maxW, maxH));
 
         FrameResult result;
-        const std::string title =
-            std::string(T("popterm settings", "popterm 设置")) +
-            "###popterm.settings";
-        ImGui::Begin(title.c_str(), nullptr,
-                     ImGuiWindowFlags_NoCollapse |
-                         ImGuiWindowFlags_NoSavedSettings);
+        ImGui::PushFont(style.fonts.body, style.fonts.bodySize);
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 14.0f);
+        ImGui::PushStyleColor(ImGuiCol_WindowBg, style.palette.windowBg);
+        ImGui::Begin("###popterm.settings", nullptr,
+                     ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoCollapse |
+                         ImGuiWindowFlags_NoSavedSettings |
+                         ImGuiWindowFlags_NoScrollbar |
+                         ImGuiWindowFlags_NoScrollWithMouse);
 
-        ImGui::TextUnformatted(T("Settings", "设置"));
-        ImGui::Separator();
-
-        const float footerH = ImGui::GetFrameHeightWithSpacing() + 6.0f;
-        ImGui::BeginChild("body", ImVec2(0, -footerH),
-                          ImGuiChildFlags_None);
-        // Explicit literal format (not a translated format string) so the
-        // compiler can check the arguments; user text is always an argument.
-        const std::string configLine =
-            std::string(T("Config: ", "配置文件：")) + configPath;
-        ImGui::TextDisabled("%s", configLine.c_str());
-        ImGui::Spacing();
-
-        if (ImGui::BeginTabBar("tabs")) {
-            const std::string appearanceTab =
-                std::string(T("Appearance", "外观")) + "###appearance";
-            if (ImGui::BeginTabItem(appearanceTab.c_str())) {
-                result.changed = drawTab(*cfg, SettingsTab::Appearance, zh);
-                ImGui::EndTabItem();
+        const ImVec2 pos = ImGui::GetWindowPos();
+        const ImVec2 win = ImGui::GetWindowSize();
+        {
+            // A soft drop shadow drawn behind the rounded panel. Layered
+            // translucent rectangles are the only blur-free approximation
+            // ImDrawList offers.
+            ImDrawList* bg = ImGui::GetBackgroundDrawList();
+            for (int i = 5; i >= 0; --i) {
+                const float grow = static_cast<float>(i) * 4.0f;
+                bg->AddRectFilled(
+                    ImVec2(pos.x - grow, pos.y - grow + 4.0f),
+                    ImVec2(pos.x + win.x + grow, pos.y + win.y + grow + 6.0f),
+                    IM_COL32(0, 0, 0, 7 + i * 2),
+                    14.0f + grow, ImDrawFlags_RoundCornersAll);
             }
-            const std::string windowTab =
-                std::string(T("Window", "窗口")) + "###window";
-            if (ImGui::BeginTabItem(windowTab.c_str())) {
-                result.changed =
-                    drawTab(*cfg, SettingsTab::Window, zh) || result.changed;
-                ImGui::EndTabItem();
-            }
-            const std::string terminalTab =
-                std::string(T("Terminal", "终端")) + "###terminal";
-            if (ImGui::BeginTabItem(terminalTab.c_str())) {
-                result.changed =
-                    drawTab(*cfg, SettingsTab::Terminal, zh) || result.changed;
-                ImGui::EndTabItem();
-            }
-            const std::string behaviorTab =
-                std::string(T("Behavior", "行为")) + "###behavior";
-            if (ImGui::BeginTabItem(behaviorTab.c_str())) {
-                result.changed =
-                    drawTab(*cfg, SettingsTab::Behavior, zh) || result.changed;
-                ImGui::EndTabItem();
-            }
-            const std::string shortcutsTab =
-                std::string(T("Shortcuts", "快捷键")) + "###shortcuts";
-            if (ImGui::BeginTabItem(shortcutsTab.c_str())) {
-                ImGui::TextDisabled(
-                    "%s", T("Click a field, then press the combination. "
-                            "Esc cancels; Clear disables.",
-                            "点击字段后按下组合键；Esc 取消；清除表示禁用。"));
-                ImGui::Spacing();
-                result.changed =
-                    drawTab(*cfg, SettingsTab::Shortcuts, zh) || result.changed;
-                ImGui::EndTabItem();
-            }
-            ImGui::EndTabBar();
         }
-        ImGui::EndChild();
 
-        ImGui::Separator();
-        if (!status.empty()) {
-            ImGui::TextColored(ImVec4(0.95f, 0.45f, 0.45f, 1.0f), "%s",
-                               status.c_str());
-            ImGui::SameLine();
-        }
-        const float closeWidth = 88.0f;
-        ImGui::SetCursorPosX(
-            std::max(ImGui::GetCursorPosX(),
-                     ImGui::GetWindowWidth() - closeWidth -
-                         ImGui::GetStyle().WindowPadding.x));
-        if (ImGui::Button(T("Close", "关闭"), ImVec2(closeWidth, 0))) {
-            result.close = true;
-        }
+        drawSidebar(*cfg, chinese, configPath);
+        drawContent(*cfg, chinese, configPath, &result);
+
+        ImGui::GetWindowDrawList()->AddRect(
+            pos, ImVec2(pos.x + win.x, pos.y + win.y),
+            uiU32(style.palette.cardBorder), 14.0f, 0, 1.0f);
 
         // Latched in processEvent() so an active InputText cannot swallow it.
         // An open combo popup consumes the first Esc itself, so the panel only
@@ -732,8 +1471,11 @@ struct SettingsWindow::Impl {
             result.close = true;
         }
 
-        writeBack(cfg);
         ImGui::End();
+        ImGui::PopStyleColor();
+        ImGui::PopStyleVar(2);
+        ImGui::PopFont();
+        writeBack(cfg);
         return result;
     }
 };
@@ -759,8 +1501,11 @@ Result<void> SettingsWindow::init(SDL_Window* window, SDL_Renderer* renderer,
     io.LogFilename = nullptr;
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
     ImGui::StyleColorsDark();
-    applyStyle(cfg.theme);
-    impl_->loadFont(cfg);
+    if (!uiLoadFonts(&impl_->style.fonts)) {
+        logWarn("settings: UI fonts fell back to the built-in face");
+    }
+    impl_->style.palette = uiPaletteFromTheme(cfg.theme);
+    uiApplyStyle(impl_->style.palette);
     impl_->scanFonts();
 
     if (!ImGui_ImplSDL3_InitForSDLRenderer(window, renderer)) {

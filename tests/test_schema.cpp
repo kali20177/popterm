@@ -551,7 +551,7 @@ void testFontZoomRows() {
         CHECK(key->stringField == row.member);
         CHECK(key->widget == SettingsWidget::Hotkey);
         CHECK(key->tab == SettingsTab::Shortcuts);
-        CHECK(key->group == SettingsGroup::None);
+        CHECK(key->group == SettingsGroup::General);
         CHECK(key->panelOrder == row.panelOrder);
         CHECK(key->emitInDiff);
         CHECK(key->deprecatedSince == 0);
