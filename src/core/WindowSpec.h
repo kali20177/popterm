@@ -11,9 +11,11 @@
 namespace pt {
 
 struct WindowSpec {
-    PlacementMode placement = PlacementMode::DropDownTop;
-    int widthPx = 960;
-    int heightPx = 480;
+    // A centred, normal-aspect window is a better first-run default than a
+    // wide drop-down strip that the settings window would dwarf.
+    PlacementMode placement = PlacementMode::Center;
+    int widthPx = 1000;
+    int heightPx = 620;
     int marginPx = 10;        // distance from the screen edge for drop-down
     int screenPaddingPx = 16; // keep some breathing room from screen edges
     // Normal stacking by default: the popup still comes to the front when it

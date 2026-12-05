@@ -311,7 +311,7 @@ void testDefaults() {
 #endif
     CHECK(defaultConfig().themeName == "catppuccin-mocha");
     CHECK(findConfigKey("font.size")->defaultValueText() == "14");
-    CHECK(findConfigKey("window.width")->defaultValueText() == "960");
+    CHECK(findConfigKey("window.width")->defaultValueText() == "1000");
     CHECK(findConfigKey("term.bell")->defaultValueText() == "\"visual\"");
 }
 
@@ -359,8 +359,13 @@ void testCompleteness() {
         }
     };
 
-    diffHas("window.placement",
-            [](Config& c) { c.window.placement = PlacementMode::Center; });
+    // Mutate away from whatever the default is, so the check survives a
+    // default-placement change.
+    diffHas("window.placement", [](Config& c) {
+        c.window.placement = c.window.placement == PlacementMode::Center
+                                 ? PlacementMode::DropDownTop
+                                 : PlacementMode::Center;
+    });
     diffHas("window.ease",
             [](Config& c) { c.window.animation.ease = Ease::OutBack; });
     diffHas("window.animation", [](Config& c) {
