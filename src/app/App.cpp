@@ -400,9 +400,16 @@ struct App::Impl {
     // SDL events into router inputs and executes the returned actions.
     InputRouter input_{};
 
-    // Settings panel (Dear ImGui, lazily initialised on first open).
+    // Settings window (Dear ImGui, lazily initialised on first open). It owns
+    // its own top-level SDL window, so the terminal's grid, size and focus are
+    // independent of it.
     SettingsWindow settings_;
     bool settingsOpen_ = false;
+    bool settingsFocused_ = false;
+    // Set by any focus loss and consumed after the event batch drains: moving
+    // focus between the terminal and the settings window also produces a
+    // focus-lost event, which must not look like the app going away.
+    bool focusHidePending_ = false;
     Config settingsSnapshot_{};
     Config settingsDraft_{};
 
@@ -628,7 +635,18 @@ struct App::Impl {
     void loadBindings();
     void applyWindowChrome();
     void openSettings();
-    void closeSettings();
+    // focusTerminal returns the keyboard to the popup after the settings
+    // window goes away. Hide paths pass false so the popup is not raised just
+    // before it animates out.
+    void closeSettings(bool focusTerminal = true);
+    // Either popterm window counts as the app having focus. The popup must
+    // only hide when focus left both of them.
+    bool appFocused() const;
+    // Events carrying the settings window's ID belong to ImGui, not to the
+    // terminal's focus/input bookkeeping.
+    void handleSettingsEvent(const SDL_Event& event);
+    // Applies hide_on_focus_loss once the current event batch has settled.
+    void evaluateFocusLoss(uint64_t nowMs);
     // Validates the panel draft, patches the config file and applies it live.
     // Returns false when nothing was applied; the panel stays open with the
     // error visible.
@@ -714,6 +732,10 @@ struct App::Impl {
     int cellX(float windowX) const;
     int cellY(float windowY) const;
     void renderFrame();
+    // The settings window has its own renderer; it is presented there and its
+    // edits are applied after the present, exactly like the in-window overlay
+    // used to do inside renderFrame().
+    void renderSettingsFrame();
     // Crt style: the placeholder picture over the scene.
     void paintCrtPlaceholder(int w, int h, const CrtFrame& crt);
 };
@@ -965,7 +987,7 @@ int App::Impl::run(std::string_view initialCommand) {
         clearWindowUiState();
         clearPreedit();
         closeContextMenu();
-        closeSettings();
+        closeSettings(false);
         SDL_ClearComposition(window_);
     };
 
@@ -981,7 +1003,7 @@ int App::Impl::run(std::string_view initialCommand) {
 
     running_ = true;
     while (running_) {
-        // While the window is on screen, animating, or the settings panel is
+        // While the window is on screen, animating, or the settings window is
         // open we want a 60 Hz tick; while hidden a slower wake-up is enough to
         // service the IPC socket. A show queued behind the shell's first
         // output polls at 1 ms: the I/O pump runs after the event wait and the
@@ -998,6 +1020,10 @@ int App::Impl::run(std::string_view initialCommand) {
                 handleEvent(event);
             } while (SDL_WaitEventTimeout(&event, 0));
         }
+        // The whole batch is in now, so a focus transfer between the terminal
+        // and the settings window has both halves; only a loss with neither
+        // window focused starts the hide countdown.
+        if (focusHidePending_) evaluateFocusLoss(SDL_GetTicks());
 
         single_.poll([this](std::string_view command) {
             handleCommand(command);
@@ -1143,16 +1169,14 @@ int App::Impl::run(std::string_view initialCommand) {
             }
         }
         if (wc_.takeHideDue()) {
-            // The delayed hide closes the settings panel first so the panel
-            // cannot outlive the popup.
-            closeSettings();
+            // hideWindow() closes the settings window, so it cannot outlive
+            // the popup it belongs to.
             hideWindow();
         }
 
         const bool onScreen = wc_.isVisible() || wc_.isAnimating();
-        if (!settingsOpen_) updateTextInputArea();
-        if (!settingsOpen_ && onScreen && wc_.isVisible() && focused_ &&
-            activeTabPtr &&
+        updateTextInputArea();
+        if (onScreen && wc_.isVisible() && focused_ && activeTabPtr &&
             activeTabPtr->engine().modes().cursorBlink) {
             if (nowMs >= blinkNextMs_) {
                 cursorOn_ = !cursorOn_;
@@ -1164,9 +1188,12 @@ int App::Impl::run(std::string_view initialCommand) {
             blinkNextMs_ = nowMs + 500;
         }
 
-        if (onScreen && (dirty_ || wc_.isAnimating() || settingsOpen_)) {
+        if (onScreen && (dirty_ || wc_.isAnimating())) {
             renderFrame();
         }
+        // The settings window is an independent surface; it keeps presenting
+        // even when the popup is mid-hide or already gone.
+        if (settingsOpen_) renderSettingsFrame();
 
         // The tray is not needed to paint. Wait for the first presented frame;
         // a hidden start has nothing to paint (no show queued), so the first
@@ -1492,7 +1519,7 @@ void App::Impl::closeTab(size_t index) {
         // show, so an empty popup cannot reappear.
         tabBarScroll_ = 0;
         tabBarMaxScroll_ = 0;
-        closeSettings();
+        closeSettings(false);
         windowTitle_ = "popterm";
         if (window_) SDL_SetWindowTitle(window_, "popterm");
         hideWindow();
@@ -1805,6 +1832,8 @@ void App::Impl::clearWindowUiState() {
 
 void App::Impl::hideWindow() {
     logDebug("window: hide requested");
+    // The settings window belongs to the popup; it must not outlive it.
+    closeSettings(false);
     // Stale hover would make the next click look like it landed on a visible
     // close cross (and a stale double-click would select the wrong word).
     // Unify the bookkeeping with the toggle/tray hide path.
@@ -2637,7 +2666,7 @@ void App::Impl::syncSelectionWithEngine() {
 }
 
 // The URL under a window point in one pane, or nullopt when that point is not
-// on that pane's grid: chrome, another pane, padding, the settings panel, or
+// on that pane's grid: chrome, another pane, padding, an open context menu, or
 // anywhere while the window animates (raw points then do not map onto the
 // logical-space grid).
 std::optional<UrlSpan> App::Impl::linkAtPoint(int paneId, float x, float y,
@@ -2649,7 +2678,7 @@ std::optional<UrlSpan> App::Impl::linkAtPoint(int paneId, float x, float y,
     const PaneSlot* slot = paneSlot(*tab, paneId);
     if (!session || !slot) return std::nullopt;
     if (!wc_.isVisible() || wc_.isAnimating()) return std::nullopt;
-    if (settingsOpen_ || input_.menuOpen()) return std::nullopt;
+    if (input_.menuOpen()) return std::nullopt;
     const GridGeometry geom = paneGeometry(*slot);
     const bool paneFocused = paneId == tab->focused;
     // Chrome only exists on the focused pane.
@@ -4349,6 +4378,27 @@ void App::Impl::runActions(const InputActions& actions) {
 }
 
 void App::Impl::handleEvent(const SDL_Event& event) {
+    if (event.type == SDL_EVENT_QUIT) {
+        logDebug("event: SDL quit");
+        running_ = false;
+        return;
+    }
+
+    // The settings window is a separate top-level window: its input belongs to
+    // ImGui, and the terminal keeps receiving its own input behind it. A
+    // window destroyed earlier in this batch (settings closes on Esc/×) can
+    // still have events queued; SDL cannot resolve them to a window, and they
+    // must not act on the terminal that is now in front.
+    SDL_Window* eventWindow = SDL_GetWindowFromEvent(&event);
+    if (!eventWindow) {
+        // Global notifications we do not act on (display, theme, locale).
+        return;
+    }
+    if (settingsOpen_ && eventWindow == settings_.window()) {
+        handleSettingsEvent(event);
+        return;
+    }
+
     // Moving the window to a display with another backing scale changes the
     // device pixel ratio; the font atlas has to follow it.
     if (event.type == SDL_EVENT_WINDOW_DISPLAY_CHANGED ||
@@ -4356,7 +4406,6 @@ void App::Impl::handleEvent(const SDL_Event& event) {
         logDebug("display: display or pixel size changed");
         refreshPixelDensity();
     }
-    if (event.type == SDL_EVENT_QUIT) logDebug("event: SDL quit");
     if (event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) {
         logDebug("event: window close requested; hiding");
     }
@@ -4367,64 +4416,12 @@ void App::Impl::handleEvent(const SDL_Event& event) {
                                                              : "lost");
     }
 
-    // While the settings panel is open it owns all input; the terminal keeps
-    // rendering behind it but receives nothing.
-    if (settingsOpen_) {
-        settings_.processEvent(event);
-        switch (event.type) {
-            case SDL_EVENT_QUIT:
-                running_ = false;
-                break;
-            case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
-                closeSettings();
-                hideWindow();
-                break;
-            case SDL_EVENT_WINDOW_FOCUS_GAINED:
-                focused_ = true;
-                wc_.focusGained();
-                if (TerminalSession* tab = activeSession()) {
-                    tab->engine().focusEvent(true);
-                }
-                startTextInput();
-                dirty_ = true;
-                break;
-            case SDL_EVENT_WINDOW_FOCUS_LOST:
-                focused_ = false;
-                if (TerminalSession* tab = activeSession()) {
-                    tab->engine().focusEvent(false);
-                }
-                clearPreedit();
-                clearHoverLink();
-                dirty_ = true;
-                if (cfg_.hideOnFocusLoss) {
-                    if (cfg_.hideDelayMs > 0) {
-                        logDebug("window: focus lost; hiding in {} ms",
-                                 cfg_.hideDelayMs);
-                        wc_.focusLost(SDL_GetTicks(), cfg_.hideDelayMs);
-                    } else {
-                        closeSettings();
-                        hideWindow();
-                    }
-                }
-                break;
-            case SDL_EVENT_WINDOW_RESIZED:
-                onWindowResized(event.window.data1, event.window.data2);
-                break;
-            default:
-                break;
-        }
-        return;
-    }
-
     // No live session (last tab closed while the window is still animating
     // out): keep the window plumbing responsive but touch no engine. Settings
     // creation and tab shortcuts still work here, which is what lets a stranded
     // popup recover.
     if (tabs_.empty()) {
         switch (event.type) {
-            case SDL_EVENT_QUIT:
-                running_ = false;
-                break;
             case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
                 hideWindow();
                 break;
@@ -4452,10 +4449,6 @@ void App::Impl::handleEvent(const SDL_Event& event) {
     }
 
     switch (event.type) {
-        case SDL_EVENT_QUIT:
-            running_ = false;
-            break;
-
         case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
             // Closing the popup hides it; the resident process keeps running.
             hideWindow();
@@ -4566,13 +4559,9 @@ void App::Impl::handleEvent(const SDL_Event& event) {
             if (focused_) {
                 wc_.focusGained();
             } else if (cfg_.hideOnFocusLoss) {
-                if (cfg_.hideDelayMs > 0) {
-                    logDebug("window: focus lost; hiding in {} ms",
-                             cfg_.hideDelayMs);
-                    wc_.focusLost(SDL_GetTicks(), cfg_.hideDelayMs);
-                } else {
-                    hideWindow();
-                }
+                // Decided after the event batch drains: focus may be moving to
+                // the settings window rather than leaving the app.
+                focusHidePending_ = true;
             }
             break;
 
@@ -4681,6 +4670,14 @@ void App::Impl::applyWindowChrome() {
     if (!window_ || !platform_) return;
     platform_->applyWindowChrome(window_, cfg_.window.cornerRadiusPx,
                                  cfg_.window.shadow);
+    // The borderless settings window draws its own rounded card; the platform
+    // chrome supplies the matching native shadow/clip and, on macOS, the wide
+    // edge-resize overlay.
+    if (settingsOpen_ && settings_.window()) {
+        platform_->applyWindowChrome(settings_.window(),
+                                     SettingsWindow::kCornerRadius,
+                                     cfg_.window.shadow);
+    }
     dirty_ = true;
 }
 
@@ -4690,13 +4687,20 @@ std::string App::Impl::configPath() const {
 
 void App::Impl::openSettings() {
     if (settingsOpen_ || !window_ || !sdlRenderer_) return;
-    // The panel takes the pointer; a tab-bar drag that was in flight (e.g.
-    // opened by a hotkey chord while the button was held) must not continue
-    // under it.
+    // A tab-bar drag that was in flight (e.g. opened by a hotkey chord while
+    // the button was held) must not continue under the new window.
     cancelWindowMove();
 
     const int64_t start = benchEnabled_ ? steadyNs() : 0;
-    if (auto init = settings_.init(window_, sdlRenderer_, cfg_); !init) {
+    // Anchor on the popup's resting rect, not its current one: opening
+    // settings can start a show from a hidden or mid-animation state. The
+    // panel fits inside that rect and centres on it.
+    const Rect anchor = wc_.targetRect();
+    Rect bounds{};
+    if (platform_) bounds = platform_->usableBoundsForRect(anchor);
+    if (auto init = settings_.init(cfg_, bounds, anchor,
+                                   cfg_.window.alwaysOnTop);
+        !init) {
         logWarn("settings: {}", init.error().message.c_str());
         return;
     }
@@ -4709,9 +4713,13 @@ void App::Impl::openSettings() {
     settingsDraft_ = cfg_;
     settings_.open(cfg_);
     settingsOpen_ = true;
+    settingsFocused_ = false;
+    focusHidePending_ = false;
+    // Apply the borderless window's rounded clip/shadow before it is shown.
+    applyWindowChrome();
     input_.clearTabBarPress();
     cancelDividerDrag();
-    logInfo("settings panel opened");
+    logInfo("settings window opened");
     clearPreedit();
     clearTabBarHover();
     clearHoverLink();
@@ -4719,31 +4727,80 @@ void App::Impl::openSettings() {
     closeContextMenu();
     closeSearch();
     noteShowRequest();
-    // The panel owns the window now; show() also cancels a queued prompt-show.
+    // Keep the popup on screen behind the settings window: font, theme and
+    // padding changes are previewed there. show() also cancels a queued
+    // prompt-show.
     wc_.show();
+    if (platform_) platform_->activateApp();
+    settings_.show();
     dirty_ = true;
 }
 
-void App::Impl::closeSettings() {
+void App::Impl::closeSettings(bool focusTerminal) {
     // The press state refers to UI that is no longer on screen; never let it
     // swallow the next terminal release.
     input_.clearTabBarPress();
     clearTabBarHover();
     if (!settingsOpen_) return;
     settingsOpen_ = false;
-    logDebug("settings panel closed");
-    // Free the ImGui context and its (CJK-sized) font atlas now rather than
-    // keeping it resident for the whole process. The next open lazily builds a
-    // fresh context; the SDL3 backend supports init/shutdown cycling.
+    settingsFocused_ = false;
+    focusHidePending_ = false;
+    logDebug("settings window closed");
+    // Free the ImGui context, its (CJK-sized) font atlas and the host window
+    // now rather than keeping them resident for the whole process. The next
+    // open lazily builds fresh ones; the SDL3 backend supports init/shutdown
+    // cycling.
     settings_.shutdown();
-    // ImGui stops SDL text input when the focused field loses focus, which is
-    // exactly what closing the panel does. The window-level flag stays off
-    // until restarted, so the terminal would get key events but no
-    // SDL_EVENT_TEXT_INPUT: Enter works, typed text does not.
-    startTextInput();
     dirty_ = true;
+    // Closing the settings window normally hands the keyboard back to the
+    // popup, which is still on screen for live preview. Hide paths pass false
+    // because the popup is about to animate out.
+    if (focusTerminal && window_ && wc_.isVisible() && !wc_.isAnimating()) {
+        raiseWindow();
+    }
     // Settings may be the only content left after the last tab closed.
-    if (tabs_.empty() && wc_.visibility() != Visibility::Hidden) hideWindow();
+    if (focusTerminal && tabs_.empty() &&
+        wc_.visibility() != Visibility::Hidden) {
+        hideWindow();
+    }
+}
+
+bool App::Impl::appFocused() const {
+    return focused_ || (settingsOpen_ && settingsFocused_);
+}
+
+void App::Impl::handleSettingsEvent(const SDL_Event& event) {
+    switch (event.type) {
+        case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
+            // The system close button only closes the settings window; the
+            // popup behind it keeps running.
+            closeSettings();
+            return;
+        case SDL_EVENT_WINDOW_FOCUS_GAINED:
+            settingsFocused_ = true;
+            // Cancels a hide deadline armed while focus was elsewhere.
+            wc_.focusGained();
+            break;
+        case SDL_EVENT_WINDOW_FOCUS_LOST:
+            settingsFocused_ = false;
+            if (cfg_.hideOnFocusLoss) focusHidePending_ = true;
+            break;
+        default:
+            break;
+    }
+    // Hotkey capture, text editing and hover state live in the panel.
+    settings_.processEvent(event);
+}
+
+void App::Impl::evaluateFocusLoss(uint64_t nowMs) {
+    focusHidePending_ = false;
+    if (!cfg_.hideOnFocusLoss || appFocused()) return;
+    if (cfg_.hideDelayMs > 0) {
+        logDebug("window: focus lost; hiding in {} ms", cfg_.hideDelayMs);
+        wc_.focusLost(nowMs, cfg_.hideDelayMs);
+    } else {
+        hideWindow();
+    }
 }
 
 bool App::Impl::applySettings() {
@@ -4850,6 +4907,9 @@ void App::Impl::applyConfig(Config next) {
     // the grid; a snap queued by an earlier drag must not pin it again.
     resizeSnapDeadlineMs_.reset();
     applyWindowChrome();
+    // The settings window mirrors the popup's stacking so the always-on-top
+    // terminal cannot bury it.
+    if (settingsOpen_) settings_.setAlwaysOnTop(cfg_.window.alwaysOnTop);
     registerHotkey();
 
     // Font metrics, padding and the tab bar height may have changed the grid
@@ -4984,8 +5044,9 @@ void App::Impl::showWindow() {
 
     // A visible popup that lost focus is behind another app under the default
     // non-topmost stacking. Recall it instead of re-requesting a show, which
-    // is a no-op while Visible.
-    if (wc_.isVisible() && !focused_) {
+    // is a no-op while Visible. The settings window counts as app focus: the
+    // popup is not "behind another app" while the user edits settings.
+    if (wc_.isVisible() && !appFocused()) {
         logDebug("window: show requested; recalling unfocused popup");
         recallWindow();
         return;
@@ -5017,19 +5078,22 @@ void App::Impl::toggleWindow() {
     }
     // Visible but unfocused means the popup sits behind another app (the
     // default non-topmost behavior): the hotkey recalls it. A focused window
-    // is already the user's target, so the hotkey keeps its hide meaning.
+    // — including focus held by its settings window — is already the user's
+    // target, so the hotkey keeps its hide meaning.
     logDebug("window: toggle requested (visible={}, focused={}, "
              "contentReady={})",
-             wc_.isVisible(), focused_, tab && tab->gotOutput());
-    if (wc_.isVisible() && !focused_) {
+             wc_.isVisible(), appFocused(), tab && tab->gotOutput());
+    if (wc_.isVisible() && !appFocused()) {
         recallWindow();
         return;
     }
     // The controller upgrades a queued prompt-show to an immediate show and
     // decides show vs hide from the state it just applied. A returning true
     // means it started the hide, so the same bookkeeping as hideWindow() runs
-    // here: no search bar, hover link or live selection drag may survive it.
+    // here: no settings window, search bar, hover link or live selection drag
+    // may survive it.
     if (wc_.toggle(tab && tab->gotOutput())) {
+        closeSettings(false);
         clearWindowUiState();
     }
 }
@@ -5050,8 +5114,8 @@ void App::Impl::setupTray() {
         toggleWindow();
     };
     actions.settings = [this]() {
-        // Same sequence as the IPC `settings` command: the panel is drawn
-        // inside the window, so a hidden popup must be shown first.
+        // Same sequence as the IPC `settings` command: bring the popup up as
+        // the live preview behind the settings window, then open it.
         noteShowRequest();
         showWindow();
         openSettings();
@@ -5084,7 +5148,6 @@ void App::Impl::handleCommand(std::string_view command) {
         noteShowRequest();
         showWindow();
     } else if (command == "hide") {
-        closeSettings();
         hideWindow();
     } else if (command == "settings") {
         noteShowRequest();
@@ -5240,9 +5303,8 @@ void App::Impl::renderFrame() {
         }
     }
 
-    // The last tab may be gone (hide animation) or settings may be open with
-    // no session at all: draw the background first, then the settings panel,
-    // instead of returning before it.
+    // The last tab may be gone while the window is still animating out: draw
+    // the background first instead of returning before it.
     TerminalSession* active = activeSession();
     VTermEngine* term = active ? &active->engine() : nullptr;
 
@@ -5443,11 +5505,11 @@ void App::Impl::renderFrame() {
         renderer_.draw(scene);
     }
 
-    // Restore the clip and viewport before the settings panel: the panel is
-    // not part of the window transition and must not be clipped or shifted.
-    // An unrestored state would leak into the panel and the next frame. Crt is
-    // the exception: its placeholder covers the whole window, panel included,
-    // so the clip lives until the placeholder is painted.
+    // Restore the clip and viewport before the crt placeholder and the cover
+    // layer: both cover the whole window and must not inherit the transition's
+    // clip. An unrestored state would leak into the next frame. Crt is the
+    // exception: its placeholder is painted below, so the clip lives until
+    // then.
     if (clipped && !crtActive) {
         checkSdl(SDL_SetRenderClipRect(sdlRenderer_, nullptr), warnedClip_,
                  "SDL_SetRenderClipRect");
@@ -5457,12 +5519,6 @@ void App::Impl::renderFrame() {
                  warnedViewport_, "SDL_SetRenderViewport");
     }
 
-    SettingsWindow::FrameResult settingsResult;
-    if (settingsOpen_) {
-        settingsResult = settings_.frame(&settingsDraft_, configPath());
-    }
-    // Drawn after the panel because the placeholder owns the whole window: the
-    // fake picture is what the summon shows, panel and all.
     if (crtActive) {
         paintCrtPlaceholder(w, h, crt);
         checkSdl(SDL_SetRenderClipRect(sdlRenderer_, nullptr), warnedClip_,
@@ -5481,34 +5537,15 @@ void App::Impl::renderFrame() {
                  "SDL_RenderFillRect");
     }
 
-    // Clear the repaint request before presenting. The actions below run
-    // after the present and set dirty_ again (a live apply re-renders the
-    // panel, closing it repaints the terminal). Clearing it at the end of the
-    // frame would discard that request and leave the old frame on screen
-    // whenever no blink timer forces a redraw.
+    // Clear the repaint request before presenting. Work queued in the rest of
+    // this turn may set dirty_ again (a live settings apply re-renders the
+    // terminal). Clearing it at the end of the frame would discard that
+    // request and leave the old frame on screen whenever no blink timer forces
+    // a redraw.
     dirty_ = false;
     checkSdl(SDL_RenderPresent(sdlRenderer_), warnedPresent_,
              "SDL_RenderPresent");
     renderedFirstFrame_ = true;
-
-    // Apply after presenting so the frame the user clicked stays intact even
-    // when applying changes the font atlas or window geometry. A failed apply
-    // keeps the panel open so its error stays visible.
-    if (settingsResult.changed && settingsOpen_) {
-        if (!applySettings()) settingsResult.close = false;
-    }
-    if (settingsResult.close) {
-        // A text field that was still focused when Close/Esc arrived has
-        // already been merged into the draft by writeBack(), but ImGui only
-        // reports its deactivation on the next frame, which the panel will
-        // not see. Flush it here so closing never drops a typed edit.
-        if (settingsOpen_ &&
-            !settingsDraft_.diff(settingsSnapshot_).empty() &&
-            !applySettings()) {
-            logWarn("settings: uncommitted edit discarded on close");
-        }
-        closeSettings();
-    }
 
     if (benchEnabled_) {
         const int64_t now = steadyNs();
@@ -5540,6 +5577,31 @@ void App::Impl::renderFrame() {
         for (const auto& [paneId, session] : tab->sessions) {
             session->engine().clearDamage();
         }
+    }
+}
+
+void App::Impl::renderSettingsFrame() {
+    if (!settingsOpen_) return;
+    SettingsWindow::FrameResult result =
+        settings_.frame(&settingsDraft_, configPath());
+
+    // Apply after presenting so the frame the user clicked stays intact even
+    // when applying changes the font atlas or window geometry. A failed apply
+    // keeps the window open so its error stays visible.
+    if (result.changed && settingsOpen_) {
+        if (!applySettings()) result.close = false;
+    }
+    if (result.close) {
+        // A text field that was still focused when Close/Esc arrived has
+        // already been merged into the draft by writeBack(), but ImGui only
+        // reports its deactivation on the next frame, which the panel will
+        // not see. Flush it here so closing never drops a typed edit.
+        if (settingsOpen_ &&
+            !settingsDraft_.diff(settingsSnapshot_).empty() &&
+            !applySettings()) {
+            logWarn("settings: uncommitted edit discarded on close");
+        }
+        closeSettings();
     }
 }
 

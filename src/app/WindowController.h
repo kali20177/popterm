@@ -86,6 +86,9 @@ public:
     bool isPendingShow() const { return pc_.isPendingShow(); }
 
     Rect rect() const { return pc_.rect(); }
+    // The resting rect the popup will settle at, even while hidden or
+    // animating. The settings window centres on it.
+    Rect targetRect() const { return pc_.targetRect(); }
     float opacity() const { return pc_.opacity(); }
     const PresentationCapabilities& capabilities() const {
         return pc_.capabilities();

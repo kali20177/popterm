@@ -26,6 +26,7 @@
 #include "core/Hotkey.h"
 #include "core/Locale.h"
 #include "core/Log.h"
+#include "core/WindowHitTest.h"
 #include "ui/SettingsUi.h"
 
 namespace pt {
@@ -191,7 +192,7 @@ constexpr float kRailWidth = 68.0f;
 constexpr float kDefaultWidth = 900.0f;
 constexpr float kDefaultHeight = 620.0f;
 constexpr float kMinWidth = 660.0f;
-constexpr float kMinHeight = 440.0f;
+constexpr float kMinHeight = 400.0f;
 constexpr float kHeaderHeight = 80.0f;
 constexpr float kFooterHeight = 56.0f;
 constexpr float kNavItemHeight = 34.0f;
@@ -207,6 +208,20 @@ struct SettingsWindow::Impl {
     SDL_Window* window = nullptr;
     SDL_Renderer* renderer = nullptr;
     bool initialized = false;
+    // Last title pushed to the host window, so a language switch updates it
+    // once instead of on every frame.
+    std::string windowTitle;
+    // Borderless-window drag. The header item owns the press; the host window
+    // follows the global pointer, because the ImGui-local delta collapses as
+    // soon as the window moves with it.
+    bool draggingWindow = false;
+    int dragStartWindowX = 0;
+    int dragStartWindowY = 0;
+    float dragStartMouseX = 0.0f;
+    float dragStartMouseY = 0.0f;
+    // Minimum client size, clamped to the screen at creation time.
+    int minWindowW = static_cast<int>(kMinWidth);
+    int minWindowH = static_cast<int>(kMinHeight);
     std::string status;
     // Esc is latched from processEvent() before ImGui sees the key, so an
     // active text field cannot swallow it. An open combo popup consumes the
@@ -237,6 +252,168 @@ struct SettingsWindow::Impl {
     SettingsTab activeTab = SettingsTab::Appearance;
     std::array<char, 128> search{};
     bool pendingScrollReset = true;
+
+    // The panel's own top-level window. It is created hidden and only shown
+    // after ImGui is ready, so the first visible frame is complete. It opens
+    // inside the popup that launched it and centred on it, with its height
+    // capped well below the popup's so the terminal stays visible for live
+    // preview. A screen smaller than the preferred size also wins.
+    bool createHost(const Rect& screenBounds, const Rect& anchorRect,
+                    bool alwaysOnTop) {
+        Rect screen = screenBounds;
+        if (screen.w <= 0 || screen.h <= 0) {
+            SDL_Rect usable{};
+            if (SDL_GetDisplayUsableBounds(SDL_GetPrimaryDisplay(), &usable)) {
+                screen = Rect{usable.x, usable.y, usable.w, usable.h};
+            } else {
+                screen = Rect{0, 0, static_cast<int>(kDefaultWidth),
+                              static_cast<int>(kDefaultHeight)};
+            }
+        }
+        constexpr float kMargin = 16.0f;
+        const float maxW =
+            std::max(320.0f, static_cast<float>(screen.w) - kMargin * 2.0f);
+        const float maxH =
+            std::max(320.0f, static_cast<float>(screen.h) - kMargin * 2.0f);
+        const int maxIw = static_cast<int>(maxW);
+        const int maxIh = static_cast<int>(maxH);
+        minWindowW = std::min(static_cast<int>(kMinWidth), maxIw);
+        minWindowH = std::min(static_cast<int>(kMinHeight), maxIh);
+
+        const bool hasAnchor = anchorRect.w > 0 && anchorRect.h > 0;
+        int w = static_cast<int>(std::min(kDefaultWidth, maxW));
+        int h = static_cast<int>(std::min(kDefaultHeight, maxH));
+        if (hasAnchor) {
+            // Fit inside the popup, but keep it visibly shorter: matching the
+            // popup's height read as a second copy of the terminal and hid the
+            // live preview completely. The usable minimum still wins on very
+            // small terminals.
+            w = std::min(w, anchorRect.w);
+            h = std::min(h, anchorRect.h * 4 / 5);
+        }
+        w = std::clamp(w, minWindowW, maxIw);
+        h = std::clamp(h, minWindowH, maxIh);
+
+        int x = screen.x + (screen.w - w) / 2;
+        int y = screen.y + (screen.h - h) / 2;
+        if (hasAnchor) {
+            x = anchorRect.x + (anchorRect.w - w) / 2;
+            y = anchorRect.y + (anchorRect.h - h) / 2;
+        }
+        // Keep the whole window on the usable area even when the anchor sits
+        // against a screen edge.
+        x = std::clamp(x, screen.x, screen.x + screen.w - w);
+        y = std::clamp(y, screen.y, screen.y + screen.h - h);
+
+        // Borderless and transparent: the panel draws its own rounded card,
+        // and the platform window chrome (macOS) supplies the native shadow
+        // and edge dragging. The system title bar is what the panel replaced.
+        window = SDL_CreateWindow(
+            "popterm", w, h,
+            SDL_WINDOW_HIDDEN | SDL_WINDOW_BORDERLESS |
+                SDL_WINDOW_TRANSPARENT | SDL_WINDOW_RESIZABLE |
+                SDL_WINDOW_HIGH_PIXEL_DENSITY);
+        if (!window) {
+            logWarn("settings: SDL_CreateWindow failed: {}", SDL_GetError());
+            return false;
+        }
+        SDL_SetWindowMinimumSize(window, minWindowW, minWindowH);
+        SDL_SetWindowPosition(window, x, y);
+        // Resize bands for the frameless window. The header drag is an ImGui
+        // item, so this never answers DRAGGABLE. Cocoa ignores RESIZE_* and
+        // the platform chrome's AppKit overlay handles the edges instead.
+        if (!SDL_SetWindowHitTest(
+                window,
+                [](SDL_Window* win, const SDL_Point* area,
+                   void*) -> SDL_HitTestResult {
+                    int ww = 0;
+                    int hh = 0;
+                    if (!area || !SDL_GetWindowSize(win, &ww, &hh)) {
+                        return SDL_HITTEST_NORMAL;
+                    }
+                    switch (windowHitZone(ww, hh, area->x, area->y,
+                                          kResizeEdgePx, kResizeCornerPx)) {
+                        case WindowHitZone::Left:
+                            return SDL_HITTEST_RESIZE_LEFT;
+                        case WindowHitZone::Right:
+                            return SDL_HITTEST_RESIZE_RIGHT;
+                        case WindowHitZone::Top:
+                            return SDL_HITTEST_RESIZE_TOP;
+                        case WindowHitZone::Bottom:
+                            return SDL_HITTEST_RESIZE_BOTTOM;
+                        case WindowHitZone::TopLeft:
+                            return SDL_HITTEST_RESIZE_TOPLEFT;
+                        case WindowHitZone::TopRight:
+                            return SDL_HITTEST_RESIZE_TOPRIGHT;
+                        case WindowHitZone::BottomLeft:
+                            return SDL_HITTEST_RESIZE_BOTTOMLEFT;
+                        case WindowHitZone::BottomRight:
+                            return SDL_HITTEST_RESIZE_BOTTOMRIGHT;
+                        case WindowHitZone::None:
+                            break;
+                    }
+                    return SDL_HITTEST_NORMAL;
+                },
+                nullptr)) {
+            logWarn("settings: SDL_SetWindowHitTest failed: {}",
+                    SDL_GetError());
+        }
+        // Mirror the terminal's stacking: an always-on-top popup would
+        // otherwise cover its own settings window whenever it takes focus.
+        if (!SDL_SetWindowAlwaysOnTop(window, alwaysOnTop)) {
+            logWarn("settings: SDL_SetWindowAlwaysOnTop failed: {}",
+                    SDL_GetError());
+        }
+        windowTitle = "popterm Settings";
+        SDL_SetWindowTitle(window, windowTitle.c_str());
+
+        renderer = SDL_CreateRenderer(window, nullptr);
+        if (!renderer) {
+            logWarn("settings: SDL_CreateRenderer failed: {}", SDL_GetError());
+            SDL_DestroyWindow(window);
+            window = nullptr;
+            return false;
+        }
+        if (!SDL_SetRenderVSync(renderer, 1)) {
+            logWarn("settings: SDL_SetRenderVSync failed: {}", SDL_GetError());
+        }
+        return true;
+    }
+
+    void destroyHost() {
+        windowTitle.clear();
+        draggingWindow = false;
+        if (renderer) {
+            SDL_DestroyRenderer(renderer);
+            renderer = nullptr;
+        }
+        if (window) {
+            SDL_DestroyWindow(window);
+            window = nullptr;
+        }
+    }
+
+    // Call immediately after submitting the header drag item.
+    void dragHostWindow() {
+        if (!window) return;
+        if (ImGui::IsItemActivated()) {
+            draggingWindow = true;
+            SDL_GetWindowPosition(window, &dragStartWindowX, &dragStartWindowY);
+            SDL_GetGlobalMouseState(&dragStartMouseX, &dragStartMouseY);
+        }
+        if (draggingWindow && ImGui::IsItemActive()) {
+            float mx = 0.0f;
+            float my = 0.0f;
+            SDL_GetGlobalMouseState(&mx, &my);
+            SDL_SetWindowPosition(
+                window,
+                dragStartWindowX +
+                    static_cast<int>(std::lround(mx - dragStartMouseX)),
+                dragStartWindowY +
+                    static_cast<int>(std::lround(my - dragStartMouseY)));
+        }
+        if (draggingWindow && !ImGui::IsItemActive()) draggingWindow = false;
+    }
 
     void ensureBuffers() {
         if (text.size() != configKeys().size()) {
@@ -1037,9 +1214,11 @@ struct SettingsWindow::Impl {
         const float width = rail ? kRailWidth : kSidebarWidth;
         ImDrawList* draw = ImGui::GetWindowDrawList();
 
-        draw->AddRectFilled(pos, ImVec2(pos.x + width, pos.y + win.y),
-                            uiU32(style.palette.sidebarBg), 14.0f,
-                            ImDrawFlags_RoundCornersLeft);
+        draw->AddRectFilled(
+            pos, ImVec2(pos.x + width, pos.y + win.y),
+            uiU32(style.palette.sidebarBg),
+            static_cast<float>(SettingsWindow::kCornerRadius),
+            ImDrawFlags_RoundCornersLeft);
         draw->AddLine(ImVec2(pos.x + width - 0.5f, pos.y + 1.0f),
                       ImVec2(pos.x + width - 0.5f, pos.y + win.y - 1.0f),
                       uiU32(style.palette.separator), 1.0f);
@@ -1356,9 +1535,8 @@ struct SettingsWindow::Impl {
             uiTooltip(chinese ? "关闭 (Esc)" : "Close (Esc)");
         }
 
-        // Drag handle over the header. The title text is drawn with the draw
-        // list, so this button can own the whole header except the close
-        // button.
+        // Borderless window: the header doubles as the title bar. The button
+        // stays clear of the close box so that click still lands on it.
         ImGui::SetCursorScreenPos(
             ImVec2(contentX + padX - 6.0f, pos.y + 12.0f));
         ImGui::InvisibleButton(
@@ -1367,17 +1545,7 @@ struct SettingsWindow::Impl {
         if (ImGui::IsItemHovered()) {
             ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeAll);
         }
-        if (ImGui::IsItemActive() &&
-            ImGui::IsMouseDragging(ImGuiMouseButton_Left)) {
-            const ImGuiViewport* vp = ImGui::GetMainViewport();
-            ImVec2 next(pos.x + ImGui::GetIO().MouseDelta.x,
-                        pos.y + ImGui::GetIO().MouseDelta.y);
-            next.x = std::clamp(next.x, vp->WorkPos.x - win.x + 100.0f,
-                                vp->WorkPos.x + vp->WorkSize.x - 100.0f);
-            next.y = std::clamp(next.y, vp->WorkPos.y,
-                                vp->WorkPos.y + vp->WorkSize.y - 60.0f);
-            ImGui::SetWindowPos(next);
-        }
+        dragHostWindow();
 
         const float bodyTop = pos.y + kHeaderHeight;
         const float bodyH = win.y - kHeaderHeight - kFooterHeight;
@@ -1407,61 +1575,39 @@ struct SettingsWindow::Impl {
         style.palette = uiPaletteFromTheme(cfg->theme);
         uiApplyStyle(style.palette);
 
-        const ImGuiViewport* vp = ImGui::GetMainViewport();
-        ImGui::GetBackgroundDrawList()->AddRectFilled(
-            vp->Pos, ImVec2(vp->Pos.x + vp->Size.x, vp->Pos.y + vp->Size.y),
-            IM_COL32(0, 0, 0, 148));
-
         const UiLanguage language = resolveUiLanguage(cfg->language);
         const bool chinese = language == UiLanguage::Chinese;
+        const std::string title =
+            chinese ? "popterm 设置" : "popterm Settings";
+        if (window && title != windowTitle) {
+            windowTitle = title;
+            SDL_SetWindowTitle(window, title.c_str());
+        }
 
-        const float maxW = std::max(320.0f, vp->WorkSize.x - 32.0f);
-        const float maxH = std::max(320.0f, vp->WorkSize.y - 32.0f);
-        const ImVec2 size(std::min(kDefaultWidth, maxW),
-                          std::min(kDefaultHeight, maxH));
-        const ImVec2 minSize(std::min(kMinWidth, maxW),
-                             std::min(kMinHeight, maxH));
-        ImGui::SetNextWindowPos(
-            ImVec2(vp->WorkPos.x + (vp->WorkSize.x - size.x) * 0.5f,
-                   vp->WorkPos.y + (vp->WorkSize.y - size.y) * 0.5f),
-            ImGuiCond_Appearing);
-        ImGui::SetNextWindowSize(size, ImGuiCond_Appearing);
-        ImGui::SetNextWindowSizeConstraints(minSize, ImVec2(maxW, maxH));
+        // The panel is the whole client area. The borderless host window is
+        // transparent, so the rounded card itself defines the silhouette and
+        // the platform chrome's clip/shadow follow it.
+        const ImGuiViewport* vp = ImGui::GetMainViewport();
+        ImGui::SetNextWindowPos(vp->WorkPos);
+        ImGui::SetNextWindowSize(vp->WorkSize);
 
         FrameResult result;
         ImGui::PushFont(style.fonts.body, style.fonts.bodySize);
         ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
-        ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 14.0f);
+        ImGui::PushStyleVar(
+            ImGuiStyleVar_WindowRounding,
+            static_cast<float>(SettingsWindow::kCornerRadius));
         ImGui::PushStyleColor(ImGuiCol_WindowBg, style.palette.windowBg);
         ImGui::Begin("###popterm.settings", nullptr,
                      ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoCollapse |
+                         ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove |
+                         ImGuiWindowFlags_NoBringToFrontOnFocus |
                          ImGuiWindowFlags_NoSavedSettings |
                          ImGuiWindowFlags_NoScrollbar |
                          ImGuiWindowFlags_NoScrollWithMouse);
 
-        const ImVec2 pos = ImGui::GetWindowPos();
-        const ImVec2 win = ImGui::GetWindowSize();
-        {
-            // A soft drop shadow drawn behind the rounded panel. Layered
-            // translucent rectangles are the only blur-free approximation
-            // ImDrawList offers.
-            ImDrawList* bg = ImGui::GetBackgroundDrawList();
-            for (int i = 5; i >= 0; --i) {
-                const float grow = static_cast<float>(i) * 4.0f;
-                bg->AddRectFilled(
-                    ImVec2(pos.x - grow, pos.y - grow + 4.0f),
-                    ImVec2(pos.x + win.x + grow, pos.y + win.y + grow + 6.0f),
-                    IM_COL32(0, 0, 0, 7 + i * 2),
-                    14.0f + grow, ImDrawFlags_RoundCornersAll);
-            }
-        }
-
         drawSidebar(*cfg, chinese, configPath);
         drawContent(*cfg, chinese, configPath, &result);
-
-        ImGui::GetWindowDrawList()->AddRect(
-            pos, ImVec2(pos.x + win.x, pos.y + win.y),
-            uiU32(style.palette.cardBorder), 14.0f, 0, 1.0f);
 
         // Latched in processEvent() so an active InputText cannot swallow it.
         // An open combo popup consumes the first Esc itself, so the panel only
@@ -1484,15 +1630,13 @@ SettingsWindow::SettingsWindow() : impl_(std::make_unique<Impl>()) {}
 
 SettingsWindow::~SettingsWindow() { shutdown(); }
 
-Result<void> SettingsWindow::init(SDL_Window* window, SDL_Renderer* renderer,
-                                  const Config& cfg) {
+Result<void> SettingsWindow::init(const Config& cfg, const Rect& screenBounds,
+                                  const Rect& anchorRect, bool alwaysOnTop) {
     if (!impl_) impl_ = std::make_unique<Impl>();
     if (impl_->initialized) return {};
-    if (!window || !renderer) {
-        return fail("settings window: no SDL window/renderer");
+    if (!impl_->createHost(screenBounds, anchorRect, alwaysOnTop)) {
+        return fail("settings window: could not create the host window");
     }
-    impl_->window = window;
-    impl_->renderer = renderer;
 
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
@@ -1508,13 +1652,15 @@ Result<void> SettingsWindow::init(SDL_Window* window, SDL_Renderer* renderer,
     uiApplyStyle(impl_->style.palette);
     impl_->scanFonts();
 
-    if (!ImGui_ImplSDL3_InitForSDLRenderer(window, renderer)) {
+    if (!ImGui_ImplSDL3_InitForSDLRenderer(impl_->window, impl_->renderer)) {
         ImGui::DestroyContext();
+        impl_->destroyHost();
         return fail("ImGui SDL3 backend init failed");
     }
-    if (!ImGui_ImplSDLRenderer3_Init(renderer)) {
+    if (!ImGui_ImplSDLRenderer3_Init(impl_->renderer)) {
         ImGui_ImplSDL3_Shutdown();
         ImGui::DestroyContext();
+        impl_->destroyHost();
         return fail("ImGui SDLRenderer3 backend init failed");
     }
     impl_->initialized = true;
@@ -1522,16 +1668,37 @@ Result<void> SettingsWindow::init(SDL_Window* window, SDL_Renderer* renderer,
 }
 
 void SettingsWindow::shutdown() {
-    if (!impl_ || !impl_->initialized) return;
-    ImGui_ImplSDLRenderer3_Shutdown();
-    ImGui_ImplSDL3_Shutdown();
-    ImGui::DestroyContext();
-    impl_->initialized = false;
-    impl_->window = nullptr;
-    impl_->renderer = nullptr;
+    if (!impl_) return;
+    if (impl_->initialized) {
+        ImGui_ImplSDLRenderer3_Shutdown();
+        ImGui_ImplSDL3_Shutdown();
+        ImGui::DestroyContext();
+        impl_->initialized = false;
+    }
+    impl_->destroyHost();
 }
 
 bool SettingsWindow::ready() const { return impl_ && impl_->initialized; }
+
+SDL_Window* SettingsWindow::window() const {
+    return impl_ ? impl_->window : nullptr;
+}
+
+void SettingsWindow::show() {
+    if (!impl_ || !impl_->window) return;
+    SDL_ShowWindow(impl_->window);
+    if (!SDL_RaiseWindow(impl_->window)) {
+        logWarn("settings: SDL_RaiseWindow failed: {}", SDL_GetError());
+    }
+}
+
+void SettingsWindow::setAlwaysOnTop(bool onTop) {
+    if (!impl_ || !impl_->window) return;
+    if (!SDL_SetWindowAlwaysOnTop(impl_->window, onTop)) {
+        logWarn("settings: SDL_SetWindowAlwaysOnTop failed: {}",
+                SDL_GetError());
+    }
+}
 
 void SettingsWindow::open(const Config& cfg) {
     if (impl_) impl_->seed(cfg);
@@ -1547,8 +1714,16 @@ SettingsWindow::FrameResult SettingsWindow::frame(
 
     const FrameResult result = impl_->draw(draft, configPath);
     ImGui::Render();
+
+    // This renderer belongs to the settings window alone. Clearing to
+    // transparent keeps the area outside the rounded card (and any strip a
+    // resize exposes before ImGui catches up) see-through, which is what the
+    // borderless transparent window and its native shadow expect.
+    (void)SDL_SetRenderDrawColor(impl_->renderer, 0, 0, 0, 0);
+    (void)SDL_RenderClear(impl_->renderer);
     ImGui_ImplSDLRenderer3_RenderDrawData(ImGui::GetDrawData(),
                                           impl_->renderer);
+    (void)SDL_RenderPresent(impl_->renderer);
     return result;
 }
 

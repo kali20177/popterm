@@ -1,11 +1,18 @@
-// In-window settings panel, built with Dear ImGui.
+// Dedicated settings window hosting the Dear ImGui panel.
+//
+// The panel owns a normal top-level window instead of floating inside the
+// terminal popup: the terminal may be much smaller than the panel, and a
+// panel clamped to the terminal's viewport was both clipped and confined to
+// it. With its own window the system title bar moves and resizes it, the
+// terminal stays visible behind it for live preview, and neither window's
+// size constrains the other.
 //
 // ImGui is initialised lazily the first time the panel opens, so the resident
 // terminal's cold start never touches it. The app calls shutdown() when the
-// panel closes, releasing the (CJK-sized) font atlas; the next open builds a
-// fresh context. The panel edits a Config draft and reports each committed
-// edit; the app validates, persists and applies it immediately. Closing the
-// panel never reverts anything.
+// panel closes, releasing the (CJK-sized) font atlas and the host window; the
+// next open builds a fresh context and a fresh window. The panel edits a
+// Config draft and reports each committed edit; the app validates, persists
+// and applies it immediately. Closing the panel never reverts anything.
 #pragma once
 
 #include <memory>
@@ -15,6 +22,7 @@
 
 #include "app/Config.h"
 #include "core/Result.h"
+#include "core/Types.h"
 
 struct SDL_Window;
 struct SDL_Renderer;
@@ -23,6 +31,11 @@ namespace pt {
 
 class SettingsWindow {
 public:
+    // Rounded corner radius of the borderless panel. The platform window
+    // chrome clips the host window at the same radius so the native shadow
+    // follows the drawn shape.
+    static constexpr int kCornerRadius = 14;
+
     // One frame's user actions. `changed` means the draft was edited and is
     // ready to validate/save/apply; `close` means the panel should be closed.
     struct FrameResult {
@@ -36,21 +49,33 @@ public:
     SettingsWindow(const SettingsWindow&) = delete;
     SettingsWindow& operator=(const SettingsWindow&) = delete;
 
-    // Lazily creates the ImGui context. Safe to call repeatedly.
-    Result<void> init(SDL_Window* window, SDL_Renderer* renderer,
-                      const Config& cfg);
+    // Creates the host window, its renderer and the ImGui context. The window
+    // fits inside `anchorRect` (the popup's resting rect) and is centred on
+    // it; its height is capped at 80% of the popup's so the terminal stays
+    // visible above and below, unless the usable minimum is bigger.
+    // `screenBounds` is the usable area of the anchor's display. Safe to call
+    // repeatedly.
+    Result<void> init(const Config& cfg, const Rect& screenBounds,
+                      const Rect& anchorRect, bool alwaysOnTop);
     void shutdown();
     bool ready() const;
+
+    // The host window, for routing SDL events. Null while closed.
+    SDL_Window* window() const;
 
     // Starts an editing session: seeds the text buffers from `cfg`.
     void open(const Config& cfg);
 
-    // Builds the UI and renders it on top of the last terminal frame.
+    // Builds the UI, renders and presents the host window.
     FrameResult frame(Config* draft, const std::string& configPath);
 
     void processEvent(const SDL_Event& event);
 
+    // Shows and raises the host window; call after init() and open().
+    void show();
+
     void setStatus(std::string text);
+    void setAlwaysOnTop(bool onTop);
 
 private:
     struct Impl;

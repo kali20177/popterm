@@ -155,9 +155,12 @@ public:
 
     Rect rect() const { return current_.rect; }
     float opacity() const { return current_.opacity; }
+    // The rect the window settles at: the placement rest, or the user's pin.
+    // App anchors the settings window to it, so the settings open attached to
+    // the popup even when the popup is hidden or mid-animation.
+    Rect targetRect() const;
 
 private:
-    Rect targetRect() const;
     // Re-run the state switch against targetRect(). Shared by every path that
     // changes the resting rect but not the content size.
     PresentationFrame applyTarget(uint64_t nowMs);
