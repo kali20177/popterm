@@ -97,8 +97,14 @@ void uiDrawIcon(ImDrawList* draw, UiIcon icon, ImVec2 center, float size,
 // point where it started, so the card below keeps the full width.
 void uiSectionLabel(const UiStyle& style, const char* text);
 
-// Rounded, auto-height card. Pushes its own style values; uiCardEnd() must be
-// paired with it even when BeginChild() returns false.
+// Padding plus border a card puts around its rows, both sides together per
+// axis. The panel sizes a card before drawing it, so the frame is read from
+// the same values uiCardBegin() pushes.
+ImVec2 uiCardFrame();
+
+// Rounded card of the height the caller measured. Pushes its own style
+// values; uiCardEnd() must be paired with it even when BeginChild() returns
+// false.
 void uiCardBegin(const UiStyle& style, const char* id, float height);
 void uiCardEnd();
 

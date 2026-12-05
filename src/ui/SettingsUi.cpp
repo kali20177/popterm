@@ -625,10 +625,21 @@ void uiSectionLabel(const UiStyle& style, const char* text) {
     ImGui::SetCursorScreenPos(v2(start.x, ImGui::GetCursorScreenPos().y));
 }
 
+// Card chrome: one padding and one border on every side. A card is sized
+// before it is drawn, so uiCardFrame() reports these same values.
+constexpr float kCardPadX = 18.0f;
+constexpr float kCardPadY = 6.0f;
+constexpr float kCardBorder = 1.0f;
+
+ImVec2 uiCardFrame() {
+    return v2((kCardPadX + kCardBorder) * 2.0f,
+              (kCardPadY + kCardBorder) * 2.0f);
+}
+
 void uiCardBegin(const UiStyle& style, const char* id, float height) {
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(18.0f, 6.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, v2(kCardPadX, kCardPadY));
     ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 12.0f);
-    ImGui::PushStyleVar(ImGuiStyleVar_ChildBorderSize, 1.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_ChildBorderSize, kCardBorder);
     ImGui::PushStyleColor(ImGuiCol_ChildBg, style.palette.cardBg);
     ImGui::PushStyleColor(ImGuiCol_Border, style.palette.cardBorder);
     ImGui::BeginChild(id, ImVec2(0.0f, height),

@@ -1080,26 +1080,46 @@ struct SettingsWindow::Impl {
                 ImVec2(rowPos.x + avail - 2.0f, rowPos.y + rowH),
                 uiU32(style.palette.separator), 1.0f);
         }
-        // Contribute the full row height to the auto-resizing card. Going
-        // back to the row start before submitting the dummy avoids
-        // SetCursorScreenPos() pushing past the known content boundary.
+        // Close the row with a Dummy() of its full height plus the separator,
+        // so the card's cursor moves by exactly what rowAdvance() budgeted:
+        // ImGui adds ItemSpacing.y after the dummy as well. Going back to the
+        // row start first avoids SetCursorScreenPos() pushing past the known
+        // content boundary.
         ImGui::SetCursorScreenPos(rowPos);
         ImGui::Dummy(ImVec2(avail, rowH + (last ? 0.0f : 1.0f)));
         return changed;
     }
 
+    // Height a row adds to its card: the row, the separator under it and the
+    // ItemSpacing.y ImGui appends to the closing Dummy(). The last row's
+    // spacing lands past the content edge, so it is not part of the card.
+    float rowAdvance(const RowMetrics& metrics, bool last) const {
+        if (last) return metrics.rowH;
+        return metrics.rowH + 1.0f + ImGui::GetStyle().ItemSpacing.y;
+    }
+
+    // `trailing` is the height of content drawn after the rows (the theme
+    // swatches). Such rows all get a separator and spacing underneath, which
+    // is also how drawTab() submits them.
     float cardHeightForRows(const std::vector<const ConfigKey*>& rows,
-                            bool chinese, float extra) const {
-        // Reserve the body scrollbar width even on the first frame; the row
-        // measurement may then be slightly conservative, never too small.
+                            bool chinese, float trailing) const {
+        // Measure at the width the rows are drawn at. Once the body scrollbar
+        // is up, GetContentRegionAvail() has already lost its width; before it
+        // is up the width is reserved anyway, so a label measured on the
+        // first frame may wrap early but never late.
+        const ImVec2 frame = uiCardFrame();
         const float bodyW = ImGui::GetContentRegionAvail().x;
-        const float rowAvail = std::max(160.0f, bodyW - 36.0f - 8.0f);
-        float height = extra;
+        const float scrollbar = ImGui::GetScrollMaxY() > 0.0f
+                                    ? 0.0f
+                                    : ImGui::GetStyle().ScrollbarSize;
+        const float rowAvail =
+            std::max(160.0f, bodyW - frame.x - scrollbar);
+        float height = trailing + frame.y;
         for (std::size_t i = 0; i < rows.size(); ++i) {
-            height += measureRow(*rows[i], chinese, rowAvail).rowH;
-            if (i + 1 < rows.size()) height += 1.0f;
+            height += rowAdvance(measureRow(*rows[i], chinese, rowAvail),
+                                 i + 1 == rows.size() && trailing <= 0.0f);
         }
-        return height + 14.0f;  // 6px card padding top/bottom + 2px slack
+        return height;
     }
 
     bool drawTab(Config& cfg, SettingsTab tab, bool chinese) {
