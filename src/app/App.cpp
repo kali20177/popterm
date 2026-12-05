@@ -584,8 +584,11 @@ struct App::Impl {
     // display back into view, exactly like a summon from hidden.
     void recallWindow();
     // Tab-bar drag: the router reports the threshold crossing, App owns the
-    // SDL position calls and the anchor taken at that moment.
+    // SDL position calls and the anchor taken at that moment. The move is
+    // sampled every loop turn (not only on motion events, which a fast fling
+    // can starve) and on each motion event for lower latency.
     void beginWindowMove();
+    void tickWindowMove();
     void cancelWindowMove();
     // Tab-bar double-click: fill the usable screen area, or restore the
     // pre-zoom frame. Not fullscreen; see WindowController::toggleZoom().
@@ -1024,6 +1027,9 @@ int App::Impl::run(std::string_view initialCommand) {
         // and the settings window has both halves; only a loss with neither
         // window focused starts the hide countdown.
         if (focusHidePending_) evaluateFocusLoss(SDL_GetTicks());
+        // The tab-bar drag follows the pointer by sampling, so a missing or
+        // sparse motion stream cannot freeze the window under the cursor.
+        tickWindowMove();
 
         single_.poll([this](std::string_view command) {
             handleCommand(command);
@@ -3406,24 +3412,7 @@ void App::Impl::handleMouseMotion(const SDL_Event& event) {
     // A tab-bar drag owns the pointer until the release: move the window by
     // the global mouse delta and keep the router out of it.
     if (draggingWindow_) {
-        float gx = 0.0f;
-        float gy = 0.0f;
-        const SDL_MouseButtonFlags buttons = SDL_GetGlobalMouseState(&gx, &gy);
-        if ((buttons & SDL_BUTTON_LMASK) == 0) {
-            // The release can be lost when the window moves under the pointer
-            // (or the compositor drops the grab). End the drag rather than
-            // staying stuck and swallowing the next click.
-            draggingWindow_ = false;
-            input_.clearTabBarPress();
-            return;
-        }
-        const int nx =
-            dragAnchor_.windowX +
-            static_cast<int>(std::lround(gx - dragAnchor_.mouseX));
-        const int ny =
-            dragAnchor_.windowY +
-            static_cast<int>(std::lround(gy - dragAnchor_.mouseY));
-        wc_.moveTo(nx, ny);
+        tickWindowMove();
         return;
     }
 
@@ -4987,9 +4976,15 @@ void App::Impl::beginWindowMove() {
         logInfo("window move: buttons={} mouse={:.0f},{:.0f} window={},{}",
                 static_cast<unsigned>(buttons), gx, gy, wx, wy);
     }
-    if (buttons == 0) return;
-    if (!SDL_GetWindowPosition(window_, &dragAnchor_.windowX,
+    if ((buttons & SDL_BUTTON_LMASK) == 0 ||
+        !SDL_GetWindowPosition(window_, &dragAnchor_.windowX,
                                &dragAnchor_.windowY)) {
+        // The press crossed the threshold but the drag cannot start (the
+        // button was released during the event wait, or the window vanished).
+        // The router already claimed the pointer for the move; drop that claim
+        // or every later motion would be swallowed with nothing moving the
+        // window. The press itself stays swallowed until its release.
+        input_.cancelWindowMove();
         return;
     }
     dragAnchor_.mouseX = gx;
@@ -4997,6 +4992,34 @@ void App::Impl::beginWindowMove() {
     draggingWindow_ = true;
     clearTabBarHover();
     dirty_ = true;
+}
+
+// Applies one sample of the tab-bar drag. The window must follow the pointer
+// even when motion events stop arriving while it is being moved under the
+// cursor (a fast fling does this), so the loop samples the global pointer
+// every turn; a motion event only adds an earlier update. The settings panel
+// drags its window the same way, which is why it never freezes.
+void App::Impl::tickWindowMove() {
+    if (!draggingWindow_) return;
+    float gx = 0.0f;
+    float gy = 0.0f;
+    const SDL_MouseButtonFlags buttons = SDL_GetGlobalMouseState(&gx, &gy);
+    if ((buttons & SDL_BUTTON_LMASK) == 0) {
+        // The release can be lost when the window moves under the pointer (or
+        // the compositor drops the grab). End the drag rather than staying
+        // stuck and swallowing the next click. The router keeps the strip
+        // press swallowed until its release, so a late mouse-up still cannot
+        // reach the shell.
+        draggingWindow_ = false;
+        input_.cancelWindowMove();
+        dirty_ = true;
+        return;
+    }
+    const int nx = dragAnchor_.windowX +
+                   static_cast<int>(std::lround(gx - dragAnchor_.mouseX));
+    const int ny = dragAnchor_.windowY +
+                   static_cast<int>(std::lround(gy - dragAnchor_.mouseY));
+    wc_.moveTo(nx, ny);
 }
 
 void App::Impl::cancelWindowMove() {

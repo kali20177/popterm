@@ -1151,6 +1151,32 @@ void testWindowMoveGate() {
             router.pointerDown(pressAt(400.0f, 300.0f), scene);
         CHECK(has(actions, InputActionType::SelectionStart));
     }
+
+    // App could not start the move it was told about (the button was already
+    // up, or the window position could not be read): the router must stop
+    // claiming motion, or every later move would be swallowed with nothing
+    // moving the window. The press's release still belongs to the strip.
+    {
+        PointerScene scene = makeScene(bar);
+        scene.windowMovable = true;
+        InputRouter router;
+        (void)router.pointerDown(pressAt(px, py), scene);
+        InputActions actions =
+            router.pointerMove(moveTo(px + 40.0f, py), scene);
+        CHECK(has(actions, InputActionType::BeginWindowMove));
+        router.cancelWindowMove();
+        actions = router.pointerMove(moveTo(px + 80.0f, py), scene);
+        CHECK(!has(actions, InputActionType::Consume));
+        actions = router.pointerUp(releaseAt(px + 80.0f, py), scene);
+        CHECK(has(actions, InputActionType::Consume));
+        CHECK(!has(actions, InputActionType::ActivateTab));
+
+        // The next press still arms and drags normally.
+        actions = router.pointerDown(pressAt(px, py), scene);
+        CHECK(has(actions, InputActionType::Consume));
+        actions = router.pointerMove(moveTo(px + 40.0f, py), scene);
+        CHECK(has(actions, InputActionType::BeginWindowMove));
+    }
 }
 
 // Cmd (macOS) / Ctrl (elsewhere) on a tab body is a reorder drag: it uses the

@@ -367,6 +367,10 @@ public:
     }
     void resetClickState();
     void cancelSelectionDrag() { selDragging_ = false; }
+    // App could not start (or had to stop) the window move it was told about.
+    // Motion must route normally again, but the strip press stays swallowed
+    // until its release so no lone mouse-up reaches the shell.
+    void cancelWindowMove() { windowMoveStarted_ = false; }
 
 private:
     bool updateTabBarHover(const TabBarOverlay& bar, float x, float y,
