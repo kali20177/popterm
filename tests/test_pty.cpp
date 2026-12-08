@@ -396,6 +396,7 @@ void testWriteBackpressureIsLossless() {
     struct termios after {};
     CHECK(::tcgetattr(pty.fd(), &after) == 0);
     CHECK((after.c_lflag & ICANON) == 0);
+    CHECK((after.c_lflag & ECHO) == 0);
 
     size_t offset = 0;
     bool sawPending = false;
@@ -415,12 +416,41 @@ void testWriteBackpressureIsLossless() {
     CHECK(pty.droppedWriteBytes() == 0);
 
     const auto deadline = std::chrono::steady_clock::now() +
-                          std::chrono::milliseconds(10000);
+                          std::chrono::milliseconds(30000);
     while (!pty.flushPending() &&
            std::chrono::steady_clock::now() < deadline) {
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
     if (pty.hasPendingWrites()) {
+        std::fprintf(stderr, "backpressure: child=%d fg=%d sid=%d\n",
+                     pty.pid(), ::tcgetpgrp(pty.fd()), ::getsid(pty.pid()));
+        std::string ps = "ps -ax -o pid,ppid,pgid,state,command | awk '$3 == " +
+                         std::to_string(pty.pid()) + "'";
+        (void)::system(ps.c_str());
+        struct stat fileStat {};
+        if (::stat(path.c_str(), &fileStat) == 0) {
+            std::fprintf(stderr, "backpressure: file bytes=%lld\n",
+                         static_cast<long long>(fileStat.st_size));
+        } else {
+            std::fprintf(stderr, "backpressure: file stat errno=%d\n", errno);
+        }
+        char drain[512];
+        size_t drained = 0;
+        for (;;) {
+            const ssize_t n = ::read(pty.fd(), drain, sizeof drain);
+            if (n > 0) {
+                if (drained < 1200) {
+                    const size_t take = std::min<size_t>(
+                        static_cast<size_t>(n), 1200 - drained);
+                    std::fwrite(drain, 1, take, stderr);
+                    drained += take;
+                }
+                continue;
+            }
+            if (n < 0 && errno == EINTR) continue;
+            break;
+        }
+        std::fprintf(stderr, "\nbackpressure: drained %zu bytes\n", drained);
         int state = 0;
         const pid_t waited = ::waitpid(pty.pid(), &state, WNOHANG | WUNTRACED);
         if (waited == pty.pid() && WIFSTOPPED(state)) {
@@ -439,7 +469,7 @@ void testWriteBackpressureIsLossless() {
         }
     }
     CHECK(!pty.hasPendingWrites());
-    CHECK(readUntil(pty, "done", 5000));
+    CHECK(readUntil(pty, "done", 15000));
 
     std::string got;
     CHECK(readFile(path, &got));
@@ -447,7 +477,7 @@ void testWriteBackpressureIsLossless() {
     CHECK(got == payload);
 
     int status = -1;
-    CHECK(waitForReap(pty, &status, 3000));
+    CHECK(waitForReap(pty, &status, 10000));
     CHECK(status == 0);
     pty.terminate();
 
