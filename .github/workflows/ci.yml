@@ -77,6 +77,9 @@ jobs:
               msg=$(tail -c 1500 "$RUNNER_TEMP/ctest.log" | tr '\n' ' ')
             fi
             echo "::error::ctest failed (exit $status): $msg"
+            detail=$(grep -A40 -F '***Failed' "$RUNNER_TEMP/ctest.log" \
+              | tr '\n' ' ' | cut -c1-1500)
+            echo "::error::ctest output: ${detail:-none}"
             exit "$status"
           fi
 
@@ -233,6 +236,9 @@ jobs:
               msg=$(tail -c 1500 "$RUNNER_TEMP/ctest.log" | tr '\n' ' ')
             fi
             echo "::error::ctest failed (exit $status): $msg"
+            detail=$(grep -A40 -F '***Failed' "$RUNNER_TEMP/ctest.log" \
+              | tr '\n' ' ' | cut -c1-1500)
+            echo "::error::ctest output: ${detail:-none}"
             exit "$status"
           fi
 
