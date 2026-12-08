@@ -7,6 +7,7 @@
 # Options:
 #   --build-dir DIR    CMake build directory (default: <repo>/build)
 #   --no-build         use an existing build directory as-is
+#   --no-bundle        keep Homebrew library paths (skip dylibbundler)
 #   --output-dir DIR   where to write the .dmg (default: <repo>/dist)
 #   --version VERSION  artifact version (default: project(VERSION) in CMakeLists.txt)
 #   --arch ARCH        artifact architecture label (default: binary arch / universal)
@@ -37,6 +38,7 @@ OUTPUT_DIR="$REPO_ROOT/dist"
 VERSION=""
 ARCH=""
 DO_BUILD=1
+DO_BUNDLE=1
 
 usage() {
     cat <<'EOF'
@@ -48,6 +50,7 @@ Usage:
 Options:
   --build-dir DIR    CMake build directory (default: <repo>/build)
   --no-build         use an existing build directory as-is
+  --no-bundle        keep Homebrew library paths (skip dylibbundler)
   --output-dir DIR   where to write the .dmg (default: <repo>/dist)
   --version VERSION  artifact version (default: project(VERSION))
   --arch ARCH        artifact architecture label (default: binary arch)
@@ -58,6 +61,9 @@ Environment:
                              produces an ad-hoc signature.
   POPTERM_NOTARY_PROFILE     notarytool keychain profile. Notarization runs
                              only when this is set (and requires an identity).
+
+The default --bundle step needs dylibbundler (brew install dylibbundler); it
+copies Homebrew dylibs into the app and rewrites their install names.
 EOF
 }
 
@@ -86,6 +92,10 @@ while [ "$#" -gt 0 ]; do
             ;;
         --no-build)
             DO_BUILD=0
+            shift
+            ;;
+        --no-bundle)
+            DO_BUNDLE=0
             shift
             ;;
         --output-dir)
@@ -182,19 +192,50 @@ mkdir -p "$STAGE/root"
 ditto "$APP" "$STAGE/root/popterm.app"
 ln -s /Applications "$STAGE/root/Applications"
 
+APP_STAGE="$STAGE/root/popterm.app"
+FRAMEWORKS="$APP_STAGE/Contents/Frameworks"
+
+if [ "$DO_BUNDLE" -eq 1 ]; then
+    command -v dylibbundler >/dev/null 2>&1 || die \
+        "dylibbundler not found (brew install dylibbundler) or pass --no-bundle"
+    note "bundling non-system dylibs into Contents/Frameworks"
+    dylibbundler -od -b -ns \
+        -x "$APP_STAGE/Contents/MacOS/popterm" \
+        -d "$FRAMEWORKS" \
+        -p "@executable_path/../Frameworks"
+    if otool -L "$APP_STAGE/Contents/MacOS/popterm" | \
+        grep -E '/opt/homebrew|/usr/local'; then
+        die "the executable still references non-system libraries"
+    fi
+    if find "$FRAMEWORKS" -type f -name '*.dylib' -exec otool -L {} \; | \
+        grep -E '/opt/homebrew|/usr/local'; then
+        die "bundled libraries still reference non-system paths"
+    fi
+else
+    note "--no-bundle: keeping Homebrew library paths"
+fi
+
 SIGNED_WITH_IDENTITY=0
 if [ -n "$IDENTITY" ] && [ "$IDENTITY" != "-" ]; then
     note "signing with identity: $IDENTITY"
-    # There is no nested framework in the bundle today; if one is added, sign
-    # it before the outer bundle instead of relying on --deep.
+    # Sign nested dylibs before the outer bundle so the Developer ID
+    # signature covers every Mach-O in Contents/Frameworks.
+    for lib in "$FRAMEWORKS"/*.dylib; do
+        [ -e "$lib" ] || continue
+        codesign --force --options runtime --timestamp --sign "$IDENTITY" "$lib"
+    done
     codesign --force --options runtime --timestamp --sign "$IDENTITY" \
-        "$STAGE/root/popterm.app"
+        "$APP_STAGE"
     SIGNED_WITH_IDENTITY=1
 else
     note "POPTERM_CODESIGN_IDENTITY is not set; ad-hoc signing"
-    codesign --force --deep --sign - "$STAGE/root/popterm.app"
+    for lib in "$FRAMEWORKS"/*.dylib; do
+        [ -e "$lib" ] || continue
+        codesign --force --sign - "$lib"
+    done
+    codesign --force --deep --sign - "$APP_STAGE"
 fi
-codesign --verify --deep --strict --verbose=2 "$STAGE/root/popterm.app"
+codesign --verify --deep --strict --verbose=2 "$APP_STAGE"
 
 mkdir -p "$OUTPUT_DIR"
 DMG="$OUTPUT_DIR/popterm-${VERSION}-macos-${ARCH}.dmg"
@@ -220,7 +261,8 @@ if [ -z "$PROFILE" ]; then
         note "the dmg is Developer ID signed but NOT notarized"
     else
         note "POPTERM_NOTARY_PROFILE is not set; skipping notarization"
-        note "the dmg is ad-hoc signed and is only runnable on this Mac"
+        note "the dmg is ad-hoc signed and NOT notarized"
+        note "other Macs need a Gatekeeper override (see docs/packaging.md)"
     fi
 else
     SUBMIT_LOG="$STAGE/notarytool.log"

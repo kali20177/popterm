@@ -1,0 +1,280 @@
+# Build downloadable installers and publish them as a GitHub Release.
+#
+# A v* tag runs the package jobs and publishes the release. workflow_dispatch
+# runs the same jobs on the selected branch without publishing, so packaging
+# changes can be tested before a tag exists.
+
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CMAKE_VERSION: 3.31.6
+  SDL3_VERSION: 3.4.22
+  FMT_VERSION: 9.1.0
+  IMGUI_VERSION: v1.93.0
+
+jobs:
+  macos:
+    name: macOS dmg (arm64)
+    runs-on: macos-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve version
+        run: |
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            VERSION="${GITHUB_REF_NAME#v}"
+            VERSION="${VERSION%-rc*}"
+          else
+            VERSION=$(sed -n \
+              's/^project(popterm VERSION \([^ ]*\).*/\1/p' CMakeLists.txt)
+          fi
+          [ -n "$VERSION" ] || { echo "::error::cannot resolve version"; exit 1; }
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+
+      - name: Install dependencies
+        run: brew install sdl3 freetype fmt harfbuzz ninja dylibbundler
+
+      - name: Fetch Dear ImGui
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/imgui.tar.gz" \
+            "https://github.com/ocornut/imgui/archive/refs/tags/${IMGUI_VERSION}.tar.gz"
+          mkdir -p "$RUNNER_TEMP/imgui"
+          tar -xzf "$RUNNER_TEMP/imgui.tar.gz" \
+            -C "$RUNNER_TEMP/imgui" --strip-components=1
+
+      - name: Configure
+        run: >-
+          cmake --preset release
+          -DFETCHCONTENT_SOURCE_DIR_IMGUI="$RUNNER_TEMP/imgui"
+
+      - name: Build
+        run: cmake --build --preset release
+
+      - name: Test
+        run: ctest --preset release
+
+      - name: Package dmg
+        run: |
+          packaging/macos/package.sh --no-build --build-dir build \
+            --output-dir dist --version "$VERSION"
+          DMG=$(ls dist/*.dmg)
+          echo "DMG=$DMG" >> "$GITHUB_ENV"
+
+      - name: Verify bundled app
+        run: |
+          MOUNT="$RUNNER_TEMP/dmg"
+          mkdir -p "$MOUNT"
+          hdiutil attach "$DMG" -mountpoint "$MOUNT" -nobrowse -quiet
+          trap 'hdiutil detach "$MOUNT" -quiet || true' EXIT
+          APP="$MOUNT/popterm.app"
+          "$APP/Contents/MacOS/popterm" --version | grep -F "$VERSION"
+          if otool -L "$APP/Contents/MacOS/popterm" | \
+             grep -E '/opt/homebrew|/usr/local'; then
+            echo "::error::executable still links Homebrew libraries"
+            exit 1
+          fi
+          if find "$APP/Contents/Frameworks" -type f -name '*.dylib' \
+               -exec otool -L {} \; | grep -E '/opt/homebrew|/usr/local'; then
+            echo "::error::bundled dylibs still reference Homebrew paths"
+            exit 1
+          fi
+          test -x "$APP/Contents/MacOS/popterm"
+          hdiutil detach "$MOUNT" -quiet
+          trap - EXIT
+
+      - name: Upload dmg
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-dmg
+          path: dist/*.dmg
+          if-no-files-found: error
+
+  linux:
+    name: ${{ matrix.name }} deb
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Ubuntu 22.04
+            os: ubuntu-22.04
+            cc: gcc-12
+            cxx: g++-12
+            extra_packages: gcc-12 g++-12
+            suffix: ubuntu22.04
+          - name: Ubuntu 24.04
+            os: ubuntu-24.04
+            cc: gcc
+            cxx: g++
+            extra_packages: gcc g++
+            suffix: ubuntu24.04
+    env:
+      CC: ${{ matrix.cc }}
+      CXX: ${{ matrix.cxx }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve version
+        run: |
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            VERSION="${GITHUB_REF_NAME#v}"
+            VERSION="${VERSION%-rc*}"
+          else
+            VERSION=$(sed -n \
+              's/^project(popterm VERSION \([^ ]*\).*/\1/p' CMakeLists.txt)
+          fi
+          [ -n "$VERSION" ] || { echo "::error::cannot resolve version"; exit 1; }
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential ninja-build pkg-config curl ca-certificates \
+            ${{ matrix.extra_packages }} \
+            libfreetype-dev libharfbuzz-dev libdbus-1-dev \
+            libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev \
+            libxfixes-dev libxss-dev libxtst-dev libgl1-mesa-dev \
+            libasound2-dev libudev-dev \
+            libwayland-dev libwayland-bin libxkbcommon-dev \
+            wayland-protocols libdecor-0-dev \
+            fonts-dejavu-core fonts-noto-color-emoji
+
+      - name: Install CMake
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/cmake.tar.gz" \
+            "https://github.com/Kitware/CMake/releases/download/v${CMAKE_VERSION}/cmake-${CMAKE_VERSION}-linux-x86_64.tar.gz"
+          mkdir -p "$RUNNER_TEMP/cmake"
+          tar -xzf "$RUNNER_TEMP/cmake.tar.gz" \
+            -C "$RUNNER_TEMP/cmake" --strip-components=1
+          echo "$RUNNER_TEMP/cmake/bin" >> "$GITHUB_PATH"
+
+      - name: Build static SDL3
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/SDL3.tar.gz" \
+            "https://github.com/libsdl-org/SDL/releases/download/release-${SDL3_VERSION}/SDL3-${SDL3_VERSION}.tar.gz"
+          mkdir -p "$RUNNER_TEMP/SDL3"
+          tar -xzf "$RUNNER_TEMP/SDL3.tar.gz" \
+            -C "$RUNNER_TEMP/SDL3" --strip-components=1
+          cmake -S "$RUNNER_TEMP/SDL3" -B "$RUNNER_TEMP/SDL3-build" \
+            -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DSDL_STATIC=ON -DSDL_SHARED=OFF \
+            -DSDL_X11=ON -DSDL_WAYLAND=OFF \
+            -DSDL_TESTS=OFF -DSDL_EXAMPLES=OFF
+          cmake --build "$RUNNER_TEMP/SDL3-build"
+          sudo "$RUNNER_TEMP/cmake/bin/cmake" --install "$RUNNER_TEMP/SDL3-build"
+          sudo ldconfig
+
+      - name: Build static fmt
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/fmt.tar.gz" \
+            "https://github.com/fmtlib/fmt/archive/refs/tags/${FMT_VERSION}.tar.gz"
+          mkdir -p "$RUNNER_TEMP/fmt"
+          tar -xzf "$RUNNER_TEMP/fmt.tar.gz" \
+            -C "$RUNNER_TEMP/fmt" --strip-components=1
+          cmake -S "$RUNNER_TEMP/fmt" -B "$RUNNER_TEMP/fmt-build" \
+            -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_SHARED_LIBS=OFF -DFMT_TEST=OFF -DFMT_DOC=OFF
+          cmake --build "$RUNNER_TEMP/fmt-build"
+          sudo "$RUNNER_TEMP/cmake/bin/cmake" --install "$RUNNER_TEMP/fmt-build"
+          sudo ldconfig
+
+      - name: Fetch Dear ImGui
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/imgui.tar.gz" \
+            "https://github.com/ocornut/imgui/archive/refs/tags/${IMGUI_VERSION}.tar.gz"
+          mkdir -p "$RUNNER_TEMP/imgui"
+          tar -xzf "$RUNNER_TEMP/imgui.tar.gz" \
+            -C "$RUNNER_TEMP/imgui" --strip-components=1
+
+      - name: Configure
+        run: >-
+          cmake --preset release
+          -DFETCHCONTENT_SOURCE_DIR_IMGUI="$RUNNER_TEMP/imgui"
+
+      - name: Build
+        run: cmake --build --preset release
+
+      - name: Verify static SDL3 and fmt
+        run: |
+          build/popterm --version | grep -F "$VERSION"
+          if ldd build/popterm | grep -E 'libSDL3|libfmt'; then
+            echo "::error::SDL3/fmt are still linked dynamically"
+            exit 1
+          fi
+          if readelf -d build/popterm | grep -E 'RPATH|RUNPATH' | \
+             grep -q '/usr/local'; then
+            echo "::error::binary has a /usr/local RUNPATH"
+            readelf -d build/popterm
+            exit 1
+          fi
+
+      - name: Test
+        run: ctest --preset release
+
+      - name: Build deb
+        run: |
+          packages=()
+          while IFS= read -r lib; do
+            pkg=$(dpkg -S "$lib" 2>/dev/null | head -n1 | cut -d: -f1 || true)
+            [ -n "$pkg" ] && packages+=("$pkg")
+          done < <(ldd build/popterm | awk '/=> \// {print $3}' | sort -u)
+          DEPS=$(printf '%s\n' "${packages[@]}" | sort -u | paste -sd, -)
+          [ -n "$DEPS" ] || { echo "::error::cannot derive Depends"; exit 1; }
+          echo "Depends: $DEPS"
+          POPTERM_DEB_DEPENDS="$DEPS" packaging/linux/build-deb.sh \
+            --no-build --build-dir build --output-dir dist --version "$VERSION"
+          ARCH=$(dpkg --print-architecture)
+          DEB="dist/popterm_${VERSION}_${ARCH}_${{ matrix.suffix }}.deb"
+          mv "dist/popterm_${VERSION}_${ARCH}.deb" "$DEB"
+          dpkg-deb --field "$DEB" Package Version Architecture Depends
+
+      - name: Upload deb
+        uses: actions/upload-artifact@v4
+        with:
+          name: deb-${{ matrix.suffix }}
+          path: dist/*.deb
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    if: github.ref_type == 'tag' && !contains(github.ref_name, '-rc')
+    needs: [macos, linux]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download installers
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Resolve version
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          [ -n "$VERSION" ] || { echo "::error::cannot resolve version"; exit 1; }
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" \
+            --title "popterm $VERSION" \
+            --notes-file packaging/RELEASE_NOTES.md \
+            artifacts/*/*.dmg artifacts/*/*.deb

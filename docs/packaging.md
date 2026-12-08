@@ -3,14 +3,27 @@
 两个脚本都在 `packaging/` 下，产物写进 `dist/`（已被 git 忽略），都支持用
 `--no-build` 复用现有构建目录，都不保存任何凭据。`--help` 列出全部参数。
 
+`.github/workflows/release.yml` 在 `v*` tag 上构建并发布可下载的 dmg/deb；在
+main 上手动触发只构建和打包，不发 Release。安装说明模板是
+`packaging/RELEASE_NOTES.md`，见本页最后的 GitHub Release 一节。
+
 ## macOS：`dist/popterm-<version>-macos-<arch>.dmg`
 
+先装打包工具：
+
 ```bash
-# 需要的话先在 ./build 里构建 Release，然后 ad-hoc 签名并生成 dmg。
+brew install dylibbundler
+```
+
+```bash
+# 需要的话先在 ./build 里构建 Release，然后打库、ad-hoc 签名并生成 dmg。
 packaging/macos/package.sh
 
 # 复用 release preset 的构建，不重新编译。
 packaging/macos/package.sh --no-build --build-dir build
+
+# 只在本机测试：不打包动态库，产物仍然依赖构建机的 Homebrew 路径。
+packaging/macos/package.sh --no-bundle
 
 # Developer ID 签名加公证（钥匙串里的 profile 只需建一次）。
 xcrun notarytool store-credentials popterm-notary   # 交互式
@@ -22,10 +35,13 @@ packaging/macos/package.sh
 脚本做的事：
 
 - 除非给了 `--no-build`，否则用 CMake 和 Ninja 构建 `popterm.app`；
-- 把 bundle 复制到暂存目录，旁边放一个 `/Applications` 软链，在那里签名：有
-  Developer ID 时用 `codesign --force --options runtime --timestamp`，
-  `POPTERM_CODESIGN_IDENTITY` 未设置或为 `-` 时用
-  `codesign --force --deep --sign -`；
+- 把 bundle 复制到暂存目录，旁边放一个 `/Applications` 软链；
+- 默认用 `dylibbundler -od -b` 把非系统动态库（SDL3、fmt、FreeType、HarfBuzz
+  及其依赖）复制到 `Contents/Frameworks`，把可执行文件和库的安装名改成
+  `@executable_path/../Frameworks/...`；`--no-bundle` 跳过这一步；
+- 在暂存目录签名：有 Developer ID 时先逐个签 `Contents/Frameworks/*.dylib`，
+  再签外层 bundle；`POPTERM_CODESIGN_IDENTITY` 未设置或为 `-` 时用 ad-hoc
+  签名；
 - 用 `codesign --verify --deep --strict` 校验 bundle；
 - 用 `hdiutil create` / `hdiutil verify` 生成并校验压缩 dmg；
 - 只有设置了 `POPTERM_NOTARY_PROFILE` 才用
@@ -38,11 +54,25 @@ dmg 里是 `popterm.app` 和一个 `/Applications` 软链。拖进去（或 `cp 
 `cmake --install build --prefix /Applications` 也能把 `popterm.app` 装到前缀根
 目录。
 
+没有 Developer ID 和公证时，dmg 是 ad-hoc 签名。别的 Mac 从浏览器下载后
+Gatekeeper 会拦截，需要右键「打开」或
+
+```bash
+xattr -dr com.apple.quarantine /Applications/popterm.app
+```
+
+不要把 ad-hoc 产物说成已经签名或公证。CI 的 macOS runner 是 Apple Silicon，
+发布物是 arm64；Intel Mac 需要自己构建。
+
 回滚：留着上一个 `popterm.app`（比如改名成 `popterm-previous.app`），需要时换
 回去，再跑 `popterm --restart`。`--restart` 让正在运行的实例退出并启动当前
 二进制，所以旧进程不会继续执行已经被替换的代码。
 
 ## Linux：`dist/popterm_<version>_<arch>.deb`
+
+`build-deb.sh` 本地构建默认按动态 SDL3/fmt 打包；GitHub Release 的 `.deb` 由
+`.github/workflows/release.yml` 从源码构建静态 SDL3/fmt，Ubuntu 22.04/24.04
+不需要预装 SDL3。
 
 ```bash
 sudo apt install dpkg-dev cmake ninja-build pkg-config libfreetype-dev \
@@ -52,15 +82,16 @@ packaging/linux/build-deb.sh
 # 或复用已有构建
 packaging/linux/build-deb.sh --no-build --build-dir build
 
-sudo apt install ./dist/popterm_0.1.0_arm64.deb
+sudo apt install ./dist/popterm_0.0.1_arm64.deb
 ```
 
 脚本先搭一个包根，再调 `dpkg-deb --build --root-owner-group`（不用 fakeroot）。
 它要求 Linux 和 `dpkg-deb`，缺工具会带着说明直接中止。
 
-默认 `Depends` 按 Debian 12 / Ubuntu 24.04 写，包含 `libfmt9 (>= 9.1)`。更新的
-发行版可能把 fmt 的运行时库换成别的包名（例如 `libfmt11`），这时用
-`POPTERM_DEB_DEPENDS` 覆盖整条依赖。
+`build-deb.sh` 的默认 `Depends` 是给动态构建用的，包含
+`libsdl3-0 (>= 3.4)` 和 `libfmt9 (>= 9.1)`。静态发布构建用 `ldd` + `dpkg -S`
+生成实际依赖，再通过 `POPTERM_DEB_DEPENDS` 覆盖，所以发布包不需要
+libsdl3-0/libfmt9。发行版换了运行时库包名时也用这个变量覆盖整条依赖。
 
 | 路径 | 用途 |
 |---|---|
@@ -87,24 +118,42 @@ systemd unit 启动的是静默常驻的实例，希望登录后先安静待命�
 然后给 `/usr/bin/popterm --toggle` 绑一个桌面快捷键（GNOME 在「设置 → 键盘 →
 自定义快捷键」）。装了桌面条目之后，桌面能读到应用列表的地方也会出现 popterm。
 
-`Depends` 是尽力而为的：`libc6 (>= 2.34)`、`libstdc++6 (>= 12)`、
-`libfreetype6 (>= 2.11)`、`libsdl3-0 (>= 3.4)`、`libx11-6`；`Recommends` 默认是
-`fonts-dejavu-core, fonts-noto-color-emoji`。Debian 12 和 Ubuntu 22.04 都没打包
-SDL3，需要装 backport 或静态链接 SDL3。包名不一致时用
-`POPTERM_DEB_DEPENDS`、`POPTERM_DEB_RECOMMENDS`、`POPTERM_DEB_MAINTAINER`
-覆盖。默认维护者是占位值，分发前记得改。
+动态构建的 `Depends` 是尽力而为的：`libc6 (>= 2.34)`、
+`libstdc++6 (>= 12)`、`libfreetype6 (>= 2.11)`、`libsdl3-0 (>= 3.4)`、
+`libx11-6`；`Recommends` 默认是 `fonts-dejavu-core, fonts-noto-color-emoji`。
+Debian 12 和 Ubuntu 22.04 都没打包 SDL3，动态构建需要装 backport 或静态链接；
+发布工作流走静态链接。包名不一致时用 `POPTERM_DEB_DEPENDS`、
+`POPTERM_DEB_RECOMMENDS`、`POPTERM_DEB_MAINTAINER` 覆盖。默认维护者是占位值，
+分发前记得改。
 
 图标：脚本会安装 `packaging/linux/popterm.png` / `.svg` 或 `$POPTERM_ICON`
 指向的文件（存在时），并在桌面条目里加 `Icon=popterm`。没有图标就不写这个键，
-包照样能用。如果构建机装了 `libdbus-1-dev`，二进制会链接 `libdbus-1.so`，这时
-应该往 `POPTERM_DEB_DEPENDS` 里补 `libdbus-1-3`；不补只是托盘在缺该库的系统上
-不可用，其他功能不受影响。见 [dependencies.md](dependencies.md)。
+包照样能用。如果构建机装了 `libdbus-1-dev`，动态构建的二进制会链接 `libdbus-1.so`，这时
+应该往 `POPTERM_DEB_DEPENDS` 里补 `libdbus-1-3`；发布工作流从 `ldd` 生成依赖，
+会自动包含。不补只是托盘在缺该库的系统上不可用，其他功能不受影响。见
+[dependencies.md](dependencies.md)。
 
 回滚：留着上一个 `.deb`（apt 也会在 `/var/cache/apt/archives` 里保留旧版本直到
 清理），显式安装它：
 `sudo apt install ./popterm_<old-version>_<arch>.deb`，然后跑
 `popterm --restart`。配了 apt 仓库的话，`sudo apt install popterm=<version>`
 就是同一件事。
+
+## GitHub Release
+
+`.github/workflows/release.yml`：
+
+- `v*` tag：构建 macOS arm64 的 dmg 和 Ubuntu 22.04/24.04 的 deb；三个构建作业
+  都成功后才用 `gh release create` 发布。
+- `workflow_dispatch`：在选中的分支上跑同样的构建和打包，但不发 Release，用来
+  在打 tag 前验证打包链路。
+
+资产名是 `popterm-<version>-macos-arm64.dmg`、
+`popterm_<version>_amd64_ubuntu22.04.deb` 和
+`popterm_<version>_amd64_ubuntu24.04.deb`。安装说明模板是
+`packaging/RELEASE_NOTES.md`。发布物没有 Developer ID 签名和公证，macOS 首次
+运行需要 Gatekeeper 放行；Linux 包静态链接 SDL3/fmt，但仍是 X11 构建，
+Wayland 会话走 XWayland。
 
 ## apt 仓库草图
 
@@ -117,14 +166,14 @@ reprepro -b /srv/apt/popterm init stable
 gpg --full-generate-key       # 仓库签名密钥，然后导出
 
 # 每次发布：
-reprepro -b /srv/apt/popterm includedeb stable dist/popterm_0.1.0_arm64.deb
+reprepro -b /srv/apt/popterm includedeb stable dist/popterm_0.0.1_arm64.deb
 reprepro -b /srv/apt/popterm export stable
 # 用 nginx/S3/rsync 把 /srv/apt/popterm 发布到 HTTPS。客户端再添加：
 #   deb [signed-by=/usr/share/keyrings/popterm.gpg] https://apt.example.invalid/popterm stable main
 
 # aptly 版本：
 #   aptly repo create -distribution=stable -component=main popterm
-#   aptly repo add popterm dist/popterm_0.1.0_arm64.deb
+#   aptly repo add popterm dist/popterm_0.0.1_arm64.deb
 #   aptly publish repo -gpg-key=<key-id> popterm
 ```
 
