@@ -228,14 +228,22 @@ jobs:
 
       - name: Build deb
         run: |
-          packages=()
-          while IFS= read -r lib; do
-            pkg=$(dpkg -S "$lib" 2>/dev/null | head -n1 | cut -d: -f1 || true)
-            [ -n "$pkg" ] && packages+=("$pkg")
-          done < <(ldd build/popterm | awk '/=> \// {print $3}' | sort -u)
-          DEPS=$(printf '%s\n' "${packages[@]}" | sort -u | paste -sd, -)
-          [ -n "$DEPS" ] || { echo "::error::cannot derive Depends"; exit 1; }
-          echo "Depends: $DEPS"
+          DEPS=$(
+            ldd build/popterm | awk '/=> \// {print $3}' | sort -u |
+            while IFS= read -r lib; do
+              pkg=$(dpkg -S "$lib" 2>/dev/null | head -n1 | cut -d: -f1)
+              if [ -z "$pkg" ]; then
+                pkg=$(dpkg -S "$(readlink -f "$lib")" 2>/dev/null |
+                      head -n1 | cut -d: -f1)
+              fi
+              [ -n "$pkg" ] && printf '%s\n' "$pkg"
+            done | sort -u | paste -sd, -
+          )
+          if [ -z "$DEPS" ]; then
+            echo "::error::cannot derive Depends; ldd: $(ldd build/popterm 2>&1 | tr '\n' ' ' | cut -c1-1000)"
+            exit 1
+          fi
+          echo "::notice::deb Depends: $DEPS"
           POPTERM_DEB_DEPENDS="$DEPS" packaging/linux/build-deb.sh \
             --no-build --build-dir build --output-dir dist --version "$VERSION"
           ARCH=$(dpkg --print-architecture)
