@@ -1,3 +1,8 @@
+// glibc exposes cfmakeraw() under _DEFAULT_SOURCE.
+#if defined(__linux__) && !defined(_DEFAULT_SOURCE)
+#define _DEFAULT_SOURCE 1
+#endif
+
 // PTY spawn/terminate behaviour: controlling terminal, readiness, exit
 // status, non-blocking teardown and child reaping.
 #include <fcntl.h>
@@ -7,6 +12,7 @@
 #include <spawn.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <termios.h>
 #include <unistd.h>
 
 #if defined(__APPLE__)
@@ -378,6 +384,15 @@ void testWriteBackpressureIsLossless() {
         return;
     }
     CHECK(readUntil(pty, "ready", 3000));
+
+    // Some CI images have been seen where the shell's `stty raw` does not
+    // take effect, leaving the line discipline in canonical mode: head then
+    // waits for a newline and never drains the payload. The parent owns the
+    // master, so force raw mode on the pty pair directly.
+    struct termios tio {};
+    CHECK(::tcgetattr(pty.fd(), &tio) == 0);
+    ::cfmakeraw(&tio);
+    CHECK(::tcsetattr(pty.fd(), TCSANOW, &tio) == 0);
 
     size_t offset = 0;
     bool sawPending = false;
