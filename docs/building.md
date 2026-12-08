@@ -61,6 +61,23 @@ cmake --preset ubsan            # build-ubsan/
 的 C 代码也会一起插桩。`-DBUILD_TESTING=OFF` 跳过测试程序，但仍然构建
 `popterm_bench_pty`。
 
+## CI
+
+`.github/workflows/ci.yml` 在 push 到 `main`、pull request 和手动触发时，用
+release preset 构建并跑 `ctest --preset release`。矩阵有三个作业：
+
+| 作业 | 依赖来源 |
+|---|---|
+| macOS（Apple Silicon） | Homebrew 的 `sdl3`、`freetype`、`fmt`、`harfbuzz` |
+| Ubuntu 22.04 | `g++-12`；CMake 3.31.6、SDL3 3.4.22、fmt 9.1.0 从源码装，其余走 apt |
+| Ubuntu 24.04 | 发行版 GCC 13 和 fmt 9.1；CMake 3.31.6、SDL3 3.4.22 从源码装 |
+
+Linux 作业把 SDL3 和 fmt 装到 `/usr/local`，让 `cmake/Dependencies.cmake` 的
+`find_package(... CONFIG)` 直接命中。Dear ImGui 不经过 Gitee 镜像：CI 从 GitHub
+下载 v1.93.0 源码，用 `-DFETCHCONTENT_SOURCE_DIR_IMGUI=...` 指过去。上传的
+artifact 只是构建产物，仍动态链接构建机的 Homebrew 或 `/usr/local` 库，不是签好
+名的发布包。
+
 ## 模块布局
 
 构建产物是若干模块库，而不是一个大可执行文件：`popterm_core`、`popterm_term`、

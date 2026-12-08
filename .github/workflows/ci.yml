@@ -1,0 +1,174 @@
+# Build and test popterm on the three supported development platforms.
+#
+# The Linux jobs build SDL3 from source because no supported Ubuntu release
+# packages SDL3 3.4 yet. Ubuntu 22.04 additionally needs GCC 12, CMake 3.24+
+# and fmt 9.1+ (the distribution ships GCC 11, CMake 3.22 and fmt 8.1).
+#
+# Dear ImGui is fetched from upstream GitHub rather than the Gitee mirror
+# declared in third_party/CMakeLists.txt: FETCHCONTENT_SOURCE_DIR_IMGUI keeps
+# CI independent of Gitee availability, as docs/dependencies.md recommends.
+#
+# The uploaded artifacts are CI build outputs, not distributable packages:
+# they link libraries from the build machine (Homebrew or /usr/local).
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CMAKE_VERSION: 3.31.6
+  SDL3_VERSION: 3.4.22
+  FMT_VERSION: 9.1.0
+  IMGUI_VERSION: v1.93.0
+
+jobs:
+  macos:
+    name: macOS (Apple Silicon)
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: brew install sdl3 freetype fmt harfbuzz ninja
+
+      - name: Fetch Dear ImGui
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/imgui.tar.gz" \
+            "https://github.com/ocornut/imgui/archive/refs/tags/${IMGUI_VERSION}.tar.gz"
+          mkdir -p "$RUNNER_TEMP/imgui"
+          tar -xzf "$RUNNER_TEMP/imgui.tar.gz" \
+            -C "$RUNNER_TEMP/imgui" --strip-components=1
+
+      - name: Configure
+        run: >-
+          cmake --preset release
+          -DFETCHCONTENT_SOURCE_DIR_IMGUI="$RUNNER_TEMP/imgui"
+
+      - name: Build
+        run: cmake --build --preset release
+
+      - name: Test
+        run: ctest --preset release
+
+      - name: Upload app bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: popterm-macos-arm64-ci
+          path: build/popterm.app
+          if-no-files-found: error
+
+  linux:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Ubuntu 22.04 (GCC 12)
+            os: ubuntu-22.04
+            cc: gcc-12
+            cxx: g++-12
+            extra_packages: gcc-12 g++-12
+            build_fmt: true
+            artifact: popterm-ubuntu-22.04-ci
+          - name: Ubuntu 24.04 (GCC 13)
+            os: ubuntu-24.04
+            cc: gcc
+            cxx: g++
+            extra_packages: gcc g++ libfmt-dev
+            build_fmt: false
+            artifact: popterm-ubuntu-24.04-ci
+    env:
+      CC: ${{ matrix.cc }}
+      CXX: ${{ matrix.cxx }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential ninja-build pkg-config curl ca-certificates \
+            ${{ matrix.extra_packages }} \
+            libfreetype-dev libharfbuzz-dev libdbus-1-dev \
+            libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev \
+            libxfixes-dev libxss-dev libgl1-mesa-dev \
+            libasound2-dev libudev-dev \
+            libwayland-dev libwayland-bin libxkbcommon-dev \
+            wayland-protocols libdecor-0-dev \
+            fonts-dejavu-core fonts-noto-color-emoji
+
+      - name: Install CMake
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/cmake.tar.gz" \
+            "https://github.com/Kitware/CMake/releases/download/v${CMAKE_VERSION}/cmake-${CMAKE_VERSION}-linux-x86_64.tar.gz"
+          mkdir -p "$RUNNER_TEMP/cmake"
+          tar -xzf "$RUNNER_TEMP/cmake.tar.gz" \
+            -C "$RUNNER_TEMP/cmake" --strip-components=1
+          echo "$RUNNER_TEMP/cmake/bin" >> "$GITHUB_PATH"
+
+      - name: Build SDL3
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/SDL3.tar.gz" \
+            "https://github.com/libsdl-org/SDL/releases/download/release-${SDL3_VERSION}/SDL3-${SDL3_VERSION}.tar.gz"
+          mkdir -p "$RUNNER_TEMP/SDL3"
+          tar -xzf "$RUNNER_TEMP/SDL3.tar.gz" \
+            -C "$RUNNER_TEMP/SDL3" --strip-components=1
+          cmake -S "$RUNNER_TEMP/SDL3" -B "$RUNNER_TEMP/SDL3-build" \
+            -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DSDL_TESTS=OFF -DSDL_EXAMPLES=OFF
+          sudo "$RUNNER_TEMP/cmake/bin/cmake" --install "$RUNNER_TEMP/SDL3-build"
+          sudo ldconfig
+
+      - name: Build fmt
+        if: matrix.build_fmt
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/fmt.tar.gz" \
+            "https://github.com/fmtlib/fmt/archive/refs/tags/${FMT_VERSION}.tar.gz"
+          mkdir -p "$RUNNER_TEMP/fmt"
+          tar -xzf "$RUNNER_TEMP/fmt.tar.gz" \
+            -C "$RUNNER_TEMP/fmt" --strip-components=1
+          cmake -S "$RUNNER_TEMP/fmt" -B "$RUNNER_TEMP/fmt-build" \
+            -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DFMT_TEST=OFF -DFMT_DOC=OFF
+          sudo "$RUNNER_TEMP/cmake/bin/cmake" --install "$RUNNER_TEMP/fmt-build"
+          sudo ldconfig
+
+      - name: Fetch Dear ImGui
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/imgui.tar.gz" \
+            "https://github.com/ocornut/imgui/archive/refs/tags/${IMGUI_VERSION}.tar.gz"
+          mkdir -p "$RUNNER_TEMP/imgui"
+          tar -xzf "$RUNNER_TEMP/imgui.tar.gz" \
+            -C "$RUNNER_TEMP/imgui" --strip-components=1
+
+      - name: Configure
+        run: >-
+          cmake --preset release
+          -DFETCHCONTENT_SOURCE_DIR_IMGUI="$RUNNER_TEMP/imgui"
+
+      - name: Build
+        run: cmake --build --preset release
+
+      - name: Test
+        run: ctest --preset release
+
+      - name: Upload binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: build/popterm
+          if-no-files-found: error

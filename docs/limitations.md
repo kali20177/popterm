@@ -214,10 +214,11 @@
   这类带修饰键的组合没法用合成按键事件验证（macOS 给注入事件报的修饰位是 0）；
   菜单项和 `popterm --settings` 做过端到端验证，设置窗口打开时的实时字号生效、
   终端打字、两个窗口互相切换焦点和都失焦后一起隐藏也验证过。
-- macOS 签名与公证、Linux `.deb`/apt 仓库、自动更新和 CI 不在当前验证范围：
-  没有签名、公证和仓库凭据的机器只能验证构建和脚本语法，不能说明安装链路
-  可用；仓库目前也没有 CI 配置，验证以本地构建和 ctest 为准。见
-  [packaging.md](packaging.md)。
+- macOS 签名与公证、Linux `.deb`/apt 仓库和自动更新不在当前验证范围：没有
+  签名、公证和仓库凭据的机器只能验证构建和脚本语法，不能说明安装链路可用。
+  CI（`.github/workflows/ci.yml`）只覆盖 macOS 与 Ubuntu 22.04/24.04 的构建和
+  ctest，产物未签名，也不代表 `.dmg`/`.deb` 可以安装；结果以远端运行记录为准。
+  见 [packaging.md](packaging.md)。
 - ImGui 只用于独立的设置窗口；终端网格从不经过它（见设计红线）。
 - PTY 自己拥有 `TERM`（`xterm-256color`）、`COLORTERM` 和 `TERM_PROGRAM`
   （`popterm`），启动者的取值被忽略，所以从 `TERM=dumb` 或 tmux/screen 里启动

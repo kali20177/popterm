@@ -32,7 +32,9 @@ FreeType、fmt 和 vendored libvterm，HarfBuzz 可选。常驻进程持有隐�
   测法。
 - 提交前至少跑 `ctest --preset release`。改动 PTY、IPC、配置解析或渲染时，
   再跑 `ctest --preset asan`。
-- 仓库目前没有 CI 配置；验证以本地构建和 ctest 为准，不要假设远端会自动跑测试。
+- CI（`.github/workflows/ci.yml`）在 macOS、Ubuntu 22.04、Ubuntu 24.04 上构建并
+  跑 release 测试；提交前仍要自己跑 `ctest --preset release`，不要把 CI 当成唯一
+  验证。
 
 ## 分层
 

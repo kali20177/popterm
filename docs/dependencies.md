@@ -113,6 +113,11 @@ DBusMenu 信号、watcher 重启后的重新注册）。
 - [ ] 更新本文件的版本表
 - [ ] 提交信息写明依赖名与旧/新版本
 
-## 待补
+## CI
 
-- CI 矩阵（macOS + Debian 12 + Ubuntu 22.04 with g++-12），目前没有 `.github/` 或 CI 配置。
+`.github/workflows/ci.yml` 覆盖 macOS、Ubuntu 22.04、Ubuntu 24.04 的 release
+构建与 ctest。CI 额外安装的 CMake、SDL3、fmt 版本固定在 workflow 的 `env` 里：
+升级本文件的版本表时，必须同步改那里。Ubuntu 的两个版本都没有 SDL3 3.4，
+CI 从源码安装；22.04 还从源码补 CMake 和 fmt。Dear ImGui 在 CI 里用
+`-DFETCHCONTENT_SOURCE_DIR_IMGUI` 绕开 Gitee。Debian 12、签名、公证和 `.deb`
+安装不在 CI 范围内。具体步骤见 [building.md](building.md)。

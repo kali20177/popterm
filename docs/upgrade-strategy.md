@@ -10,7 +10,7 @@
 | 配置 | 未知键忽略；`Config::patchFile` 保留注释/未知键；`[app] config_version` + 迁移链（P1b） | 迁移链目前只有 v0 → v1 基线步骤 |
 | 主题 | 预设 slug 不可变；别名表 + `[theme] name` 加载时归一/弃用警告；16 色 palette；外部主题导入后内联写回 | 生产表暂无真实旧拼写（机制已就绪） |
 | IPC | 单行命令 + `hello` 握手（protocol 2，握手携带实际加载的配置路径）；`--restart` 先退出旧进程再启动新二进制 | `hide/quit` 故意不握手（旧 daemon 仍可关闭/隐藏） |
-| 依赖 | libvterm vendored；ImGui 固定到 commit；SDL3/FreeType/HarfBuzz 有配置期版本门槛，见 `dependencies.md` | 没有 CI 矩阵 |
+| 依赖 | libvterm vendored；ImGui 固定到 commit；SDL3/FreeType/HarfBuzz 有配置期版本门槛，见 `dependencies.md` | CI 只覆盖 macOS 与 Ubuntu 22.04/24.04 的构建和 ctest |
 | 分发 | macOS `.app` bundle；`packaging/macos/package.sh` 产出 `.dmg`（ad-hoc 或 Developer ID 签名，可选公证）；`packaging/linux/build-deb.sh` 产出 `.deb`（desktop 文件 + systemd user unit） | 真实签名/公证与 apt 仓库需要发布凭据/基础设施；Sparkle 未集成 |
 
 ## 四层升级
@@ -110,7 +110,7 @@
 
 ### 4. 依赖
 
-见 [`dependencies.md`](dependencies.md)。原则：版本固定、升级有检查清单、libvterm vendored、ImGui 固定到 commit；升级检查清单要求覆盖 macOS + 两个 Debian 系发行版（目前是手动执行，CI 矩阵尚未搭建，见路线图 P2d）。
+见 [`dependencies.md`](dependencies.md)。原则：版本固定、升级有检查清单、libvterm vendored、ImGui 固定到 commit；升级检查清单要求覆盖 macOS + 两个 Debian 系发行版。CI 矩阵（macOS、Ubuntu 22.04/24.04）会跑构建和 ctest，但实机启动、签名和打包仍要手动执行（见路线图 P2d）。
 
 Linux 托盘是唯一新增的可选构建依赖：`dbus-1`（`libdbus-1-dev`）由 configure 可选探测，
 缺失时 `LinuxTray.cpp` 编译为无操作后端，二进制照常启动。升级后是否出现托盘图标取决于
@@ -150,5 +150,5 @@ tools/bench-startup.sh --warmup 1 --runs 10 --binary build/popterm.app
 | P2a（已完成） | 打包脚本：macOS `.dmg`（ad-hoc/Developer ID 签名，可选公证）；Linux `.deb` + desktop 文件 + systemd user unit | `packaging/macos/package.sh`、`packaging/linux/build-deb.sh` 存在且 `bash -n` 通过；本机可用 ad-hoc 签名产出 dmg 并通过 `hdiutil verify`；`docs/packaging.md` 有完整命令 |
 | P2b（需要发布凭据/基础设施） | Developer ID 签名 + 公证；apt 仓库（reprepro/aptly） | 用真实 Developer ID 和 notarytool profile 产出通过 `spctl --assess` 的 dmg；apt 仓库可被 `apt install` |
 | P2c（可选，暂缓） | Sparkle 自动更新 | 有签名 appcast 与 `SUPublicEDKey`，更新包经 EdDSA 签名；未签名开发构建不自动更新 |
-| P2d（未开始） | CI 矩阵 | 三平台构建通过 |
+| P2d（已配置） | CI 矩阵 | `.github/workflows/ci.yml` 在 macOS、Ubuntu 22.04、Ubuntu 24.04 上构建并跑 ctest；以首次远端运行通过为准 |
 | P3（部分完成） | Wayland 降级链：能力位 + 启动提示 + DE 快捷键 + XWayland 开关 | Wayland 启动日志给出 layer-shell/portal/`popterm --toggle` 指引；`POPTERM_XWAYLAND=1` 在 `SDL_Init` 前强制 x11 并走现有 X11 路径；`wlr-layer-shell` 与 GlobalShortcuts portal 仍待实现（见设计方案 6.1） |
