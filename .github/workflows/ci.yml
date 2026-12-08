@@ -61,19 +61,20 @@ jobs:
 
       - name: Test
         run: |
-          if ctest --preset release; then
-            exit 0
+          set +e
+          ctest --preset release 2>&1 | tee "$RUNNER_TEMP/ctest.log"
+          status=${PIPESTATUS[0]}
+          if [ "$status" -ne 0 ]; then
+            {
+              echo '## ctest failed'
+              echo '```'
+              tail -60 "$RUNNER_TEMP/ctest.log"
+              echo '```'
+            } >>"$GITHUB_STEP_SUMMARY"
+            msg=$(tail -40 "$RUNNER_TEMP/ctest.log" | tr '\n' ' ' | cut -c1-1500)
+            echo "::error::ctest failed (exit $status): $msg"
+            exit "$status"
           fi
-          # The full CTest log needs authentication; surface the failed test
-          # names as an annotation so the public run page shows them.
-          log=build/Testing/Temporary/LastTest.log
-          summary=""
-          if [ -f "$log" ]; then
-            summary=$(sed -n '/The following tests FAILED:/,/^$/p' "$log" \
-              | tr '\n' ' ' | cut -c1-1200)
-          fi
-          echo "::error::ctest failed: ${summary:-see LastTest.log}"
-          exit 1
 
       - name: Upload app bundle
         uses: actions/upload-artifact@v4
@@ -135,32 +136,64 @@ jobs:
 
       - name: Build SDL3
         run: |
-          curl -fsSL -o "$RUNNER_TEMP/SDL3.tar.gz" \
-            "https://github.com/libsdl-org/SDL/releases/download/release-${SDL3_VERSION}/SDL3-${SDL3_VERSION}.tar.gz"
-          mkdir -p "$RUNNER_TEMP/SDL3"
-          tar -xzf "$RUNNER_TEMP/SDL3.tar.gz" \
-            -C "$RUNNER_TEMP/SDL3" --strip-components=1
-          cmake -S "$RUNNER_TEMP/SDL3" -B "$RUNNER_TEMP/SDL3-build" \
-            -G Ninja -DCMAKE_BUILD_TYPE=Release \
-            -DSDL_TESTS=OFF -DSDL_EXAMPLES=OFF
-          cmake --build "$RUNNER_TEMP/SDL3-build"
-          sudo "$RUNNER_TEMP/cmake/bin/cmake" --install "$RUNNER_TEMP/SDL3-build"
-          sudo ldconfig
+          set +e
+          (
+            set -e
+            curl -fsSL -o "$RUNNER_TEMP/SDL3.tar.gz" \
+              "https://github.com/libsdl-org/SDL/releases/download/release-${SDL3_VERSION}/SDL3-${SDL3_VERSION}.tar.gz"
+            mkdir -p "$RUNNER_TEMP/SDL3"
+            tar -xzf "$RUNNER_TEMP/SDL3.tar.gz" \
+              -C "$RUNNER_TEMP/SDL3" --strip-components=1
+            cmake -S "$RUNNER_TEMP/SDL3" -B "$RUNNER_TEMP/SDL3-build" \
+              -G Ninja -DCMAKE_BUILD_TYPE=Release \
+              -DSDL_TESTS=OFF -DSDL_EXAMPLES=OFF
+            cmake --build "$RUNNER_TEMP/SDL3-build"
+            sudo "$RUNNER_TEMP/cmake/bin/cmake" --install "$RUNNER_TEMP/SDL3-build"
+            sudo ldconfig
+          ) >"$RUNNER_TEMP/sdl3-build.log" 2>&1
+          status=$?
+          if [ "$status" -ne 0 ]; then
+            {
+              echo '## SDL3 build failed'
+              echo '```'
+              tail -40 "$RUNNER_TEMP/sdl3-build.log"
+              echo '```'
+            } >>"$GITHUB_STEP_SUMMARY"
+            msg=$(tail -25 "$RUNNER_TEMP/sdl3-build.log" | tr '\n' ' ' | cut -c1-1500)
+            echo "::error::SDL3 build failed (exit $status): $msg"
+            exit "$status"
+          fi
 
       - name: Build fmt
         if: matrix.build_fmt
         run: |
-          curl -fsSL -o "$RUNNER_TEMP/fmt.tar.gz" \
-            "https://github.com/fmtlib/fmt/archive/refs/tags/${FMT_VERSION}.tar.gz"
-          mkdir -p "$RUNNER_TEMP/fmt"
-          tar -xzf "$RUNNER_TEMP/fmt.tar.gz" \
-            -C "$RUNNER_TEMP/fmt" --strip-components=1
-          cmake -S "$RUNNER_TEMP/fmt" -B "$RUNNER_TEMP/fmt-build" \
-            -G Ninja -DCMAKE_BUILD_TYPE=Release \
-            -DFMT_TEST=OFF -DFMT_DOC=OFF
-          cmake --build "$RUNNER_TEMP/fmt-build"
-          sudo "$RUNNER_TEMP/cmake/bin/cmake" --install "$RUNNER_TEMP/fmt-build"
-          sudo ldconfig
+          set +e
+          (
+            set -e
+            curl -fsSL -o "$RUNNER_TEMP/fmt.tar.gz" \
+              "https://github.com/fmtlib/fmt/archive/refs/tags/${FMT_VERSION}.tar.gz"
+            mkdir -p "$RUNNER_TEMP/fmt"
+            tar -xzf "$RUNNER_TEMP/fmt.tar.gz" \
+              -C "$RUNNER_TEMP/fmt" --strip-components=1
+            cmake -S "$RUNNER_TEMP/fmt" -B "$RUNNER_TEMP/fmt-build" \
+              -G Ninja -DCMAKE_BUILD_TYPE=Release \
+              -DFMT_TEST=OFF -DFMT_DOC=OFF
+            cmake --build "$RUNNER_TEMP/fmt-build"
+            sudo "$RUNNER_TEMP/cmake/bin/cmake" --install "$RUNNER_TEMP/fmt-build"
+            sudo ldconfig
+          ) >"$RUNNER_TEMP/fmt-build.log" 2>&1
+          status=$?
+          if [ "$status" -ne 0 ]; then
+            {
+              echo '## fmt build failed'
+              echo '```'
+              tail -40 "$RUNNER_TEMP/fmt-build.log"
+              echo '```'
+            } >>"$GITHUB_STEP_SUMMARY"
+            msg=$(tail -25 "$RUNNER_TEMP/fmt-build.log" | tr '\n' ' ' | cut -c1-1500)
+            echo "::error::fmt build failed (exit $status): $msg"
+            exit "$status"
+          fi
 
       - name: Fetch Dear ImGui
         run: |
@@ -180,19 +213,20 @@ jobs:
 
       - name: Test
         run: |
-          if ctest --preset release; then
-            exit 0
+          set +e
+          ctest --preset release 2>&1 | tee "$RUNNER_TEMP/ctest.log"
+          status=${PIPESTATUS[0]}
+          if [ "$status" -ne 0 ]; then
+            {
+              echo '## ctest failed'
+              echo '```'
+              tail -60 "$RUNNER_TEMP/ctest.log"
+              echo '```'
+            } >>"$GITHUB_STEP_SUMMARY"
+            msg=$(tail -40 "$RUNNER_TEMP/ctest.log" | tr '\n' ' ' | cut -c1-1500)
+            echo "::error::ctest failed (exit $status): $msg"
+            exit "$status"
           fi
-          # The full CTest log needs authentication; surface the failed test
-          # names as an annotation so the public run page shows them.
-          log=build/Testing/Temporary/LastTest.log
-          summary=""
-          if [ -f "$log" ]; then
-            summary=$(sed -n '/The following tests FAILED:/,/^$/p' "$log" \
-              | tr '\n' ' ' | cut -c1-1200)
-          fi
-          echo "::error::ctest failed: ${summary:-see LastTest.log}"
-          exit 1
 
       - name: Upload binary
         uses: actions/upload-artifact@v4
