@@ -467,6 +467,18 @@ int runPtyHelper(int argc, char** argv) {
         helperReport(kReadyFd, kSlaveFailed);
         return 127;
     }
+
+    // The shell is the session leader; make its process group the terminal's
+    // foreground group. A login shell left in the background stops on its
+    // first terminal read (SIGTTIN), which breaks interactive programs.
+    struct sigaction ignoreTtou {};
+    struct sigaction previousTtou {};
+    ignoreTtou.sa_handler = SIG_IGN;
+    sigemptyset(&ignoreTtou.sa_mask);
+    ::sigaction(SIGTTOU, &ignoreTtou, &previousTtou);
+    (void)::tcsetpgrp(slave, ::getpgrp());
+    ::sigaction(SIGTTOU, &previousTtou, nullptr);
+
     if (::dup2(slave, 0) < 0 || ::dup2(slave, 1) < 0 ||
         ::dup2(slave, 2) < 0) {
         helperReport(kReadyFd, kSlaveFailed);

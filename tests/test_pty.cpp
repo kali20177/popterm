@@ -393,6 +393,9 @@ void testWriteBackpressureIsLossless() {
     CHECK(::tcgetattr(pty.fd(), &tio) == 0);
     ::cfmakeraw(&tio);
     CHECK(::tcsetattr(pty.fd(), TCSANOW, &tio) == 0);
+    struct termios after {};
+    CHECK(::tcgetattr(pty.fd(), &after) == 0);
+    CHECK((after.c_lflag & ICANON) == 0);
 
     size_t offset = 0;
     bool sawPending = false;
@@ -416,6 +419,24 @@ void testWriteBackpressureIsLossless() {
     while (!pty.flushPending() &&
            std::chrono::steady_clock::now() < deadline) {
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    if (pty.hasPendingWrites()) {
+        int state = 0;
+        const pid_t waited = ::waitpid(pty.pid(), &state, WNOHANG | WUNTRACED);
+        if (waited == pty.pid() && WIFSTOPPED(state)) {
+            std::fprintf(stderr, "backpressure: child stopped by signal %d\n",
+                         WSTOPSIG(state));
+        } else if (waited == pty.pid() && WIFSIGNALED(state)) {
+            std::fprintf(stderr, "backpressure: child killed by signal %d\n",
+                         WTERMSIG(state));
+        } else if (waited == pty.pid() && WIFEXITED(state)) {
+            std::fprintf(stderr, "backpressure: child exited %d\n",
+                         WEXITSTATUS(state));
+        } else {
+            std::fprintf(stderr,
+                         "backpressure: child state waitpid=%d errno=%d\n",
+                         static_cast<int>(waited), errno);
+        }
     }
     CHECK(!pty.hasPendingWrites());
     CHECK(readUntil(pty, "done", 5000));
@@ -563,6 +584,7 @@ void testControllingTerminal() {
     std::string err;
     CHECK(spawnOk(pty, exitOptions("exec 3</dev/tty && printf ctty-ok"), &err));
     CHECK(err.empty());
+    CHECK(::tcgetpgrp(pty.fd()) == pty.pid());
     CHECK(readUntil(pty, "ctty-ok", 3000));
 
     int status = -1;
