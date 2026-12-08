@@ -60,7 +60,20 @@ jobs:
         run: cmake --build --preset release
 
       - name: Test
-        run: ctest --preset release
+        run: |
+          if ctest --preset release; then
+            exit 0
+          fi
+          # The full CTest log needs authentication; surface the failed test
+          # names as an annotation so the public run page shows them.
+          log=build/Testing/Temporary/LastTest.log
+          summary=""
+          if [ -f "$log" ]; then
+            summary=$(sed -n '/The following tests FAILED:/,/^$/p' "$log" \
+              | tr '\n' ' ' | cut -c1-1200)
+          fi
+          echo "::error::ctest failed: ${summary:-see LastTest.log}"
+          exit 1
 
       - name: Upload app bundle
         uses: actions/upload-artifact@v4
@@ -130,6 +143,7 @@ jobs:
           cmake -S "$RUNNER_TEMP/SDL3" -B "$RUNNER_TEMP/SDL3-build" \
             -G Ninja -DCMAKE_BUILD_TYPE=Release \
             -DSDL_TESTS=OFF -DSDL_EXAMPLES=OFF
+          cmake --build "$RUNNER_TEMP/SDL3-build"
           sudo "$RUNNER_TEMP/cmake/bin/cmake" --install "$RUNNER_TEMP/SDL3-build"
           sudo ldconfig
 
@@ -144,6 +158,7 @@ jobs:
           cmake -S "$RUNNER_TEMP/fmt" -B "$RUNNER_TEMP/fmt-build" \
             -G Ninja -DCMAKE_BUILD_TYPE=Release \
             -DFMT_TEST=OFF -DFMT_DOC=OFF
+          cmake --build "$RUNNER_TEMP/fmt-build"
           sudo "$RUNNER_TEMP/cmake/bin/cmake" --install "$RUNNER_TEMP/fmt-build"
           sudo ldconfig
 
@@ -164,7 +179,20 @@ jobs:
         run: cmake --build --preset release
 
       - name: Test
-        run: ctest --preset release
+        run: |
+          if ctest --preset release; then
+            exit 0
+          fi
+          # The full CTest log needs authentication; surface the failed test
+          # names as an annotation so the public run page shows them.
+          log=build/Testing/Temporary/LastTest.log
+          summary=""
+          if [ -f "$log" ]; then
+            summary=$(sed -n '/The following tests FAILED:/,/^$/p' "$log" \
+              | tr '\n' ' ' | cut -c1-1200)
+          fi
+          echo "::error::ctest failed: ${summary:-see LastTest.log}"
+          exit 1
 
       - name: Upload binary
         uses: actions/upload-artifact@v4
