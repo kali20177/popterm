@@ -482,6 +482,7 @@ struct App::Impl {
     void snapResizeToCells();
     FontSpec displayFont() const;
     bool updatePixelDensity();
+    void logRasterDensity() const;
     void refreshPixelDensity();
     // One zoom step (or a reset) from the font size currently in effect.
     void zoomFont(int deltaPx);
@@ -867,23 +868,7 @@ int App::Impl::run(std::string_view initialCommand) {
     checkSdl(SDL_SetRenderVSync(sdlRenderer_, 1), warnedVsync_,
              "SDL_SetRenderVSync");
     updatePixelDensity();
-    {
-        int pointsW = 0;
-        int pointsH = 0;
-        int pixelsW = 0;
-        int pixelsH = 0;
-        SDL_GetWindowSize(window_, &pointsW, &pointsH);
-        SDL_GetWindowSizeInPixels(window_, &pixelsW, &pixelsH);
-        const float scale = SDL_GetWindowDisplayScale(window_);
-        const float ratio =
-            pointsW > 0 && pixelsW > 0
-                ? static_cast<float>(pixelsW) / static_cast<float>(pointsW)
-                : 0.0f;
-        logInfo("display: raster density {:.2f}x (scale {:.2f}, ratio {:.3f}, "
-                "{}x{} points, {}x{} pixels)",
-                static_cast<double>(pixelDensity_), static_cast<double>(scale),
-                static_cast<double>(ratio), pointsW, pointsH, pixelsW, pixelsH);
-    }
+    logRasterDensity();
     benchStage("window+gfx");
 
     if (auto init = renderer_.init(sdlRenderer_, displayFont(), cfg_.theme);
@@ -2195,8 +2180,8 @@ FontSpec App::Impl::displayFont() const {
 // every glyph a tiny bitmap blown up over its cell (blocky text), while one
 // that is too large only wastes memory. The ratio wobbles with integer window
 // sizes on a fractional-scale compositor, so resolvePixelDensity() absorbs
-// sub-2% moves instead of rebuilding the atlas. Returns true when the density
-// actually changed.
+// moves under 0.02 instead of rebuilding the atlas. Returns true when the
+// density actually changed.
 bool App::Impl::updatePixelDensity() {
     if (!window_) return false;
 
@@ -2218,6 +2203,27 @@ bool App::Impl::updatePixelDensity() {
     return true;
 }
 
+void App::Impl::logRasterDensity() const {
+    if (!window_) return;
+    int pointsW = 0;
+    int pointsH = 0;
+    int pixelsW = 0;
+    int pixelsH = 0;
+    SDL_GetWindowSize(window_, &pointsW, &pointsH);
+    SDL_GetWindowSizeInPixels(window_, &pixelsW, &pixelsH);
+    const float displayScale = SDL_GetWindowDisplayScale(window_);
+    const float backingRatio =
+        pointsW > 0 && pixelsW > 0
+            ? static_cast<float>(pixelsW) / static_cast<float>(pointsW)
+            : 0.0f;
+    logInfo("display: raster density {:.2f}x (display scale {:.2f}, backing "
+            "ratio {:.3f}, {}x{} points, {}x{} pixels)",
+            static_cast<double>(pixelDensity_),
+            static_cast<double>(displayScale),
+            static_cast<double>(backingRatio), pointsW, pointsH, pixelsW,
+            pixelsH);
+}
+
 // A window dragged between displays with different backing scales changes its
 // device pixel ratio: re-rasterise the atlas at the new density and re-fit the
 // grid, since rounded cell metrics can shift by a pixel.
@@ -2225,21 +2231,7 @@ void App::Impl::refreshPixelDensity() {
     if (!window_) return;
     if (!updatePixelDensity()) return;
 
-    int windowW = 0;
-    int windowH = 0;
-    int pixelsW = 0;
-    int pixelsH = 0;
-    SDL_GetWindowSize(window_, &windowW, &windowH);
-    SDL_GetWindowSizeInPixels(window_, &pixelsW, &pixelsH);
-    const float scale = SDL_GetWindowDisplayScale(window_);
-    const float ratio =
-        windowW > 0 && pixelsW > 0
-            ? static_cast<float>(pixelsW) / static_cast<float>(windowW)
-            : 0.0f;
-    logInfo("display: raster density {:.2f}x (scale {:.2f}, ratio {:.3f}, "
-            "window {}x{} points)",
-            static_cast<double>(pixelDensity_), static_cast<double>(scale),
-            static_cast<double>(ratio), windowW, windowH);
+    logRasterDensity();
 
     if (auto font = renderer_.setFont(displayFont()); !font) {
         logWarn("font reload after display change failed: {}",
@@ -4410,8 +4402,9 @@ void App::Impl::handleEvent(const SDL_Event& event) {
     // Moving the window to a display with another backing scale changes the
     // device pixel ratio; the font atlas has to follow it.
     if (event.type == SDL_EVENT_WINDOW_DISPLAY_CHANGED ||
+        event.type == SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED ||
         event.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED) {
-        logDebug("display: display or pixel size changed");
+        logDebug("display: display, scale or pixel size changed");
         refreshPixelDensity();
     }
     if (event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) {

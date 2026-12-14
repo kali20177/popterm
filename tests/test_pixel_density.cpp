@@ -34,6 +34,7 @@ void expectResolution(float current, float measured, float expected,
 
 void testFirstMeasurement() {
     expectResolution(1.0f, 1.25f, 1.25f, true, "first 125% measurement");
+    expectResolution(1.0f, 1.75f, 1.75f, true, "first 175% measurement");
     expectResolution(1.0f, 2.0f, 2.0f, true, "first 200% measurement");
     expectResolution(1.0f, 1.0f, 1.0f, false, "first 100% measurement");
 }
@@ -44,37 +45,64 @@ void testFractionalRoundingIsSteady() {
     expectResolution(1.25f, 1.250557f, 1.25f, false, "odd width at 125%");
     expectResolution(1.25f, 1.249444f, 1.25f, false, "even width at 125%");
     expectResolution(1.5f, 1.502f, 1.5f, false, "rounding at 150%");
+    expectResolution(1.75f, 1.7505f, 1.75f, false, "rounding at 175%");
     expectResolution(2.0f, 1.998f, 2.0f, false, "rounding at 200%");
 }
 
 void testRealScaleChanges() {
     expectResolution(1.0f, 1.25f, 1.25f, true, "100% to 125%");
+    expectResolution(1.0f, 1.75f, 1.75f, true, "100% to 175%");
     expectResolution(1.25f, 1.5f, 1.5f, true, "125% to 150%");
     expectResolution(1.5f, 1.0f, 1.0f, true, "150% back to 100%");
+    expectResolution(1.75f, 1.5f, 1.5f, true, "175% to 150%");
+    expectResolution(1.75f, 2.0f, 2.0f, true, "175% to 200%");
     expectResolution(1.0f, 2.0f, 2.0f, true, "100% to 200%");
-    expectResolution(1.25f, 1.333333f, 1.33f, true, "125% to 133%");
+    expectResolution(1.25f, 1.333333f, 1.333333f, true, "125% to 133%");
 }
 
-void testQuantizesNoise() {
-    // The stored density must not carry the compositor's rounding noise
-    // forward, even when this is the first measurement.
-    expectResolution(1.0f, 1.250557f, 1.25f, true, "first noisy 125%");
-    expectResolution(1.0f, 1.333333f, 1.33f, true, "first 133%");
+void testStoresMeasurementWithoutRounding() {
+    // The tolerance absorbs jitter; the stored raster scale stays exact so a
+    // 133% display is not rasterised at 1.33 instead of 1.3333.
+    expectResolution(1.0f, 1.250557f, 1.250557f, true, "first noisy 125%");
+    expectResolution(1.0f, 1.333333f, 1.333333f, true, "first 133%");
 }
 
 void testClampAndInvalid() {
-    expectResolution(1.0f, 0.0f, 1.0f, false, "zero measurement");
-    expectResolution(2.0f, -1.0f, 2.0f, false, "negative measurement");
-    expectResolution(2.0f, NAN, 2.0f, false, "NaN measurement");
-    expectResolution(1.0f, 0.5f, 1.0f, false, "below 1x clamps to current");
+    expectResolution(2.0f, 0.0f, 1.0f, true, "zero falls back to 1x");
+    expectResolution(2.0f, -1.0f, 1.0f, true, "negative falls back to 1x");
+    expectResolution(2.0f, NAN, 1.0f, true, "NaN falls back to 1x");
+    expectResolution(2.0f, 0.5f, 1.0f, true, "below 1x clamps to 1x");
+    expectResolution(1.0f, 0.5f, 1.0f, false, "below 1x at 1x is steady");
     expectResolution(1.0f, 8.0f, 4.0f, true, "above 4x clamps to 4x");
     expectResolution(4.0f, 8.0f, 4.0f, false, "already at 4x");
 }
 
 void testToleranceBoundary() {
-    expectResolution(1.25f, 1.26f, 1.25f, false, "1% drift");
-    expectResolution(1.25f, 1.27f, 1.25f, false, "2% drift");
+    expectResolution(1.25f, 1.26f, 1.25f, false, "0.01 drift");
+    expectResolution(1.25f, 1.27f, 1.25f, false, "0.02 drift");
     expectResolution(1.25f, 1.28f, 1.28f, true, "over tolerance");
+}
+
+void testSummonSequenceRebuildsOnce() {
+    // The ratios a 900x600 popup can report while it settles on a 125%
+    // compositor. The atlas must be rebuilt once, at startup, not per frame.
+    float density = 1.0f;
+    int changes = 0;
+    const float ratios[] = {1.25f, 1.250557f, 1.249444f, 1.250557f, 1.25f};
+    for (const float ratio : ratios) {
+        const PixelDensityUpdate update = resolvePixelDensity(density, ratio);
+        if (update.changed) {
+            ++changes;
+            density = update.density;
+        }
+    }
+    if (changes != 1 || std::fabs(density - 1.25f) > 1e-6f) {
+        std::fprintf(stderr,
+                     "summon sequence: %d change(s), final density %.6f; "
+                     "expected 1 change and 1.25\n",
+                     changes, static_cast<double>(density));
+        ++gFailures;
+    }
 }
 
 }  // namespace
@@ -83,9 +111,10 @@ int main() {
     testFirstMeasurement();
     testFractionalRoundingIsSteady();
     testRealScaleChanges();
-    testQuantizesNoise();
+    testStoresMeasurementWithoutRounding();
     testClampAndInvalid();
     testToleranceBoundary();
+    testSummonSequenceRebuildsOnce();
 
     if (gFailures) {
         std::fprintf(stderr, "%d test(s) failed\n", gFailures);
