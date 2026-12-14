@@ -14,15 +14,6 @@ namespace {
 
 int gFailures = 0;
 
-#define CHECK(cond)                                                       \
-    do {                                                                  \
-        if (!(cond)) {                                                    \
-            std::fprintf(stderr, "%s:%d: CHECK failed: %s\n", __FILE__,   \
-                         __LINE__, #cond);                                \
-            ++gFailures;                                                  \
-        }                                                                 \
-    } while (0)
-
 void expectResolution(float current, float measured, float expected,
                       bool expectedChanged, const char* what) {
     const PixelDensityUpdate got = resolvePixelDensity(current, measured);
@@ -92,15 +83,26 @@ void testToleranceBoundary() {
     expectResolution(1.25f, 1.28f, 1.28f, true, "over tolerance");
 }
 
+void expectRatio(int points, int pixels, float expected, const char* what) {
+    const float got = pixelsPerPoint(points, pixels);
+    if (std::fabs(got - expected) > 1e-6f) {
+        std::fprintf(stderr,
+                     "%s: pixelsPerPoint(%d, %d) = %.6f, expected %.6f\n",
+                     what, points, pixels, static_cast<double>(got),
+                     static_cast<double>(expected));
+        ++gFailures;
+    }
+}
+
 void testPixelsPerPoint() {
-    CHECK(std::fabs(pixelsPerPoint(900, 1125) - 1.25f) < 1e-6f);
-    CHECK(std::fabs(pixelsPerPoint(898, 1123) - 1.250557f) < 1e-6f);
-    CHECK(std::fabs(pixelsPerPoint(960, 960) - 1.0f) < 1e-6f);
+    expectRatio(900, 1125, 1.25f, "125% width");
+    expectRatio(898, 1123, 1.250557f, "125% odd width");
+    expectRatio(960, 960, 1.0f, "100%");
     // A missing measurement is 1x, not zero: the caller must never set a
     // zero render scale.
-    CHECK(std::fabs(pixelsPerPoint(0, 1125) - 1.0f) < 1e-6f);
-    CHECK(std::fabs(pixelsPerPoint(900, 0) - 1.0f) < 1e-6f);
-    CHECK(std::fabs(pixelsPerPoint(0, 0) - 1.0f) < 1e-6f);
+    expectRatio(0, 1125, 1.0f, "missing points");
+    expectRatio(900, 0, 1.0f, "missing pixels");
+    expectRatio(0, 0, 1.0f, "missing both");
 }
 
 void testSummonSequenceRebuildsOnce() {

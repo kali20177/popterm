@@ -204,11 +204,12 @@ struct SettingsWindow::Impl {
     std::string status;
     // ImGui lays the panel out in window points, while SDL's renderer
     // addresses physical pixels. On a fractional/HiDPI display the two differ
-    // (1.25x on this GNOME session), so the renderer must scale the draw data;
-    // otherwise the panel is drawn at 1x in a larger framebuffer and mouse
-    // hit-testing lands off the controls.
-    float renderScaleX = 0.0f;
-    float renderScaleY = 0.0f;
+    // (e.g. 1.25x on a 125% display), so the renderer must scale the draw data
+    // to the measured ratio; otherwise the panel is drawn at 1x in a larger
+    // framebuffer and mouse hit-testing lands off the controls.
+    bool renderScaleValid = false;
+    float renderScaleX = 1.0f;
+    float renderScaleY = 1.0f;
     // Esc is latched from processEvent() before ImGui sees the key, so an
     // active text field cannot swallow it. An open combo popup consumes the
     // first Esc itself, so the panel only closes on the next one.
@@ -352,8 +353,7 @@ struct SettingsWindow::Impl {
         }
         windowTitle = "popterm Settings";
         SDL_SetWindowTitle(window, windowTitle.c_str());
-        renderScaleX = 0.0f;
-        renderScaleY = 0.0f;
+        renderScaleValid = false;
 
         renderer = SDL_CreateRenderer(window, nullptr);
         if (!renderer) {
@@ -379,6 +379,49 @@ struct SettingsWindow::Impl {
             SDL_DestroyWindow(window);
             window = nullptr;
         }
+    }
+
+    // ImGui's draw data is in window points; the SDL renderer addresses
+    // backing pixels. Keep the renderer scale equal to the measured ratio so
+    // both the geometry and the mouse hit-testing use the same coordinates.
+    void syncRenderScale() {
+        if (!window || !renderer) return;
+        int pointsW = 0;
+        int pointsH = 0;
+        int pixelsW = 0;
+        int pixelsH = 0;
+        if (!SDL_GetWindowSize(window, &pointsW, &pointsH) ||
+            !SDL_GetWindowSizeInPixels(window, &pixelsW, &pixelsH)) {
+            return;
+        }
+        if (pointsW <= 0 || pointsH <= 0 || pixelsW <= 0 || pixelsH <= 0) {
+            return;
+        }
+        const float scaleX = pixelsPerPoint(pointsW, pixelsW);
+        const float scaleY = pixelsPerPoint(pointsH, pixelsH);
+        if (renderScaleValid && scaleX == renderScaleX &&
+            scaleY == renderScaleY) {
+            return;
+        }
+        if (!SDL_SetRenderScale(renderer, scaleX, scaleY)) {
+            logWarn("settings: SDL_SetRenderScale failed: {}", SDL_GetError());
+        }
+        renderScaleValid = true;
+        renderScaleX = scaleX;
+        renderScaleY = scaleY;
+        float centerX = 0.0f;
+        float centerY = 0.0f;
+        if (!SDL_RenderCoordinatesFromWindow(
+                renderer, static_cast<float>(pointsW) / 2.0f,
+                static_cast<float>(pointsH) / 2.0f, &centerX, &centerY)) {
+            logWarn("settings: SDL_RenderCoordinatesFromWindow failed: {}",
+                    SDL_GetError());
+        }
+        logDebug("settings: render scale {:.2f}x{:.2f} ({}x{} points, {}x{} "
+                 "pixels, center maps to {:.1f},{:.1f})",
+                 static_cast<double>(scaleX), static_cast<double>(scaleY),
+                 pointsW, pointsH, pixelsW, pixelsH,
+                 static_cast<double>(centerX), static_cast<double>(centerY));
     }
 
     // Call immediately after submitting the header drag item.
@@ -1671,31 +1714,7 @@ SettingsWindow::FrameResult SettingsWindow::frame(
     const FrameResult result = impl_->draw(draft, configPath);
     ImGui::Render();
 
-    int pointsW = 0;
-    int pointsH = 0;
-    int pixelsW = 0;
-    int pixelsH = 0;
-    SDL_GetWindowSize(impl_->window, &pointsW, &pointsH);
-    SDL_GetWindowSizeInPixels(impl_->window, &pixelsW, &pixelsH);
-    const float scaleX = pixelsPerPoint(pointsW, pixelsW);
-    const float scaleY = pixelsPerPoint(pointsH, pixelsH);
-    if (scaleX != impl_->renderScaleX || scaleY != impl_->renderScaleY) {
-        if (!SDL_SetRenderScale(impl_->renderer, scaleX, scaleY)) {
-            logWarn("settings: SDL_SetRenderScale failed: {}", SDL_GetError());
-        }
-        impl_->renderScaleX = scaleX;
-        impl_->renderScaleY = scaleY;
-        float centerX = 0.0f;
-        float centerY = 0.0f;
-        SDL_RenderCoordinatesFromWindow(
-            impl_->renderer, static_cast<float>(pointsW) / 2.0f,
-            static_cast<float>(pointsH) / 2.0f, &centerX, &centerY);
-        logInfo("settings: render scale {:.2f}x{:.2f} ({}x{} points, {}x{} "
-                "pixels, center maps to {:.1f},{:.1f})",
-                static_cast<double>(scaleX), static_cast<double>(scaleY),
-                pointsW, pointsH, pixelsW, pixelsH,
-                static_cast<double>(centerX), static_cast<double>(centerY));
-    }
+    impl_->syncRenderScale();
 
     // This renderer belongs to the settings window alone. Clearing to
     // transparent keeps the area outside the rounded card (and any strip a

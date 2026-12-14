@@ -2190,9 +2190,8 @@ bool App::Impl::updatePixelDensity() {
     int pointsH = 0;
     int pixelsW = 0;
     int pixelsH = 0;
-    if (SDL_GetWindowSize(window_, &pointsW, &pointsH) && pointsW > 0 &&
-        pointsH > 0 && SDL_GetWindowSizeInPixels(window_, &pixelsW, &pixelsH) &&
-        pixelsW > 0 && pixelsH > 0) {
+    if (SDL_GetWindowSize(window_, &pointsW, &pointsH) &&
+        SDL_GetWindowSizeInPixels(window_, &pixelsW, &pixelsH)) {
         measured = pixelsPerPoint(pointsW, pixelsW);
     }
 
@@ -4732,8 +4731,9 @@ void App::Impl::openSettings() {
     // Wayland ignores SDL_SetWindowPosition for ordinary toplevels. Making the
     // settings panel a child of the popup lets the compositor place it as a
     // transient window instead of dropping it at the session's default spot.
-    if (const char* driver = SDL_GetCurrentVideoDriver();
-        driver != nullptr && SDL_strcmp(driver, "wayland") == 0 &&
+    // A backend that can place its own toplevel (X11, macOS) keeps using the
+    // position passed to createHost().
+    if (platform_ && !platform_->capabilities().nativePlacement &&
         settings_.window() != nullptr) {
         if (!SDL_SetWindowParent(settings_.window(), window_)) {
             logWarn("settings: SDL_SetWindowParent failed: {}",
