@@ -441,11 +441,10 @@ bool uiLoadFonts(UiFonts* fonts) {
     if (!uiFace) {
         ImFont* fallback = io.Fonts->AddFontDefault();
         fonts->body = fonts->small = fonts->title = fonts->mono = fallback;
-        const float size = fallback ? fallback->LegacySize : 13.0f;
-        fonts->bodySize = size;
-        fonts->smallSize = 12.0f;
-        fonts->titleSize = 20.0f;
-        fonts->monoSize = size;
+        fonts->bodySize = 17.0f;
+        fonts->smallSize = 14.0f;
+        fonts->titleSize = 23.0f;
+        fonts->monoSize = 17.0f;
         logWarn("settings: no system UI font found; using the ImGui default");
         return false;
     }
@@ -469,28 +468,30 @@ bool uiLoadFonts(UiFonts* fonts) {
 
     // One face, three sizes: ImGui 1.92+ bakes a requested size from the
     // same font data, so loading the (large) CJK face once per size would
-    // multiply both the file read and the atlas for no visual gain.
-    loadSized(15.0f, &fonts->body);
-    fonts->bodySize = 15.0f;
+    // multiply both the file read and the atlas for no visual gain. The 17pt
+    // body is matched to the default 14px terminal font; 14pt is secondary
+    // text and 23pt is the panel title.
+    loadSized(17.0f, &fonts->body);
+    fonts->bodySize = 17.0f;
     fonts->small = fonts->body;
-    fonts->smallSize = 12.0f;
+    fonts->smallSize = 14.0f;
     fonts->title = fonts->body;
-    fonts->titleSize = 20.0f;
+    fonts->titleSize = 23.0f;
 
     if (!fonts->body) {
         // A file existed but was unreadable; fall back to the built-in face.
         ImFont* fallback = io.Fonts->AddFontDefault();
         fonts->body = fonts->small = fonts->title = fallback;
-        const float size = fallback ? fallback->LegacySize : 13.0f;
-        fonts->bodySize = size;
-        fonts->smallSize = 12.0f;
-        fonts->titleSize = 20.0f;
+        fonts->bodySize = 17.0f;
+        fonts->smallSize = 14.0f;
+        fonts->titleSize = 23.0f;
         logWarn("settings: could not load {}; using the ImGui default",
                 uiFace->path.c_str());
     }
     const FaceSpec* monoFace = firstExisting(monoCandidates);
-    fonts->mono = monoFace ? addFace(*monoFace, 12.0f, false, nullptr) : nullptr;
-    fonts->monoSize = 12.0f;
+    fonts->mono =
+        monoFace ? addFace(*monoFace, 13.0f, false, nullptr) : nullptr;
+    fonts->monoSize = 13.0f;
     if (!fonts->mono) {
         fonts->mono = fonts->body;
         fonts->monoSize = fonts->bodySize;
