@@ -77,6 +77,29 @@ elseif(UNIX)
             "libdbus-1-dev to enable them)")
     endif()
 
+    # Optional Wayland client dependency: native xdg_toplevel.move for
+    # dragging the popup and settings windows on Wayland. Missing headers only
+    # disable the compositor move capability; all other behavior stays.
+    set(WAYLAND_CLIENT_FOUND FALSE)
+    if(PKG_CONFIG_FOUND)
+        pkg_check_modules(WAYLAND_CLIENT QUIET IMPORTED_TARGET wayland-client)
+    endif()
+    if(WAYLAND_CLIENT_FOUND)
+        target_sources(popterm_platform_os PRIVATE
+            linux/WaylandWindowMove.cpp)
+        target_link_libraries(popterm_platform_os
+            PRIVATE PkgConfig::WAYLAND_CLIENT)
+        target_compile_definitions(popterm_platform_os
+            PRIVATE POPTERM_HAVE_WAYLAND=1)
+        message(STATUS
+            "popterm: wayland-client ${WAYLAND_CLIENT_VERSION} found -> "
+            "Wayland window drag enabled")
+    else()
+        message(STATUS
+            "popterm: wayland-client not found -> Wayland window drag "
+            "disabled (install libwayland-dev to enable it)")
+    endif()
+
 else()
     message(FATAL_ERROR "popterm supports macOS and Linux only")
 endif()

@@ -271,9 +271,11 @@ struct App::Impl {
     // The limiter is global: every tab and pane shares this deadline, so one
     // chatty program cannot starve the others indefinitely.
     uint64_t nextNotificationMs_ = 0;
-    // The platform can position the window itself (macOS/X11); Wayland cannot,
-    // so the tab-bar drag stays disabled there.
+    // The window can follow a tab-bar drag: directly when the platform places
+    // it (macOS/X11), or through xdg_toplevel.move on Wayland.
     bool windowMovable_ = false;
+    // The Wayland compositor owns interactive moves (no global mouse state).
+    bool compositorMove_ = false;
     // Anchor for the tab-bar drag: the window origin and global mouse position
     // taken when the threshold was crossed.
     struct WindowDragAnchor {
@@ -925,18 +927,24 @@ int App::Impl::run(std::string_view initialCommand) {
         logError("platform layer unavailable");
         return fail();
     }
+    platform_->attachWindow(window_);
     const PlatformCapabilities caps = platform_->capabilities();
     logInfo("platform: hotkey={} screenBounds={} activateApp={} pollEvents={} "
             "windowChrome={} audibleBell={} tray={} notifications={} "
-            "nativePlacement={} layerShell={} globalShortcutsPortal={} "
-            "xdgActivation={}",
+            "nativePlacement={} compositorMove={} layerShell={} "
+            "globalShortcutsPortal={} xdgActivation={}",
             caps.hotkey, caps.screenBounds, caps.activateApp, caps.pollEvents,
             caps.windowChrome, caps.audibleBell, caps.tray, caps.notifications,
-            caps.nativePlacement, caps.layerShell, caps.globalShortcutsPortal,
-            caps.xdgActivation);
-    // Wayland cannot position a toplevel itself; keep the tab-bar drag
-    // disabled there so a small click wobble never swallows a tab click.
-    windowMovable_ = caps.nativePlacement;
+            caps.nativePlacement, caps.compositorMove, caps.layerShell,
+            caps.globalShortcutsPortal, caps.xdgActivation);
+    // The tab-bar drag is enabled where the window can follow the pointer:
+    // native placement positions it directly, Wayland hands the move to the
+    // compositor after the same 4 pt threshold.
+    compositorMove_ = caps.compositorMove;
+    windowMovable_ = caps.nativePlacement || caps.compositorMove;
+    settings_.setWindowMoveCallback([this](SDL_Window* win) {
+        return compositorMove_ && platform_ && platform_->startWindowMove(win);
+    });
 
     if (!wc_.init(window_, cfg_.window)) {
         logError("window controller init failed");
@@ -4989,6 +4997,17 @@ void App::Impl::raiseWindow() {
 // where it already is and follows the cursor without a jump.
 void App::Impl::beginWindowMove() {
     if (draggingWindow_ || !window_) return;
+    if (compositorMove_) {
+        if (!platform_ || !platform_->startWindowMove(window_)) {
+            logDebug("window move: compositor request unavailable");
+            input_.cancelWindowMove();
+            return;
+        }
+        logDebug("window move: compositor xdg_toplevel.move");
+        clearTabBarHover();
+        dirty_ = true;
+        return;
+    }
     float gx = 0.0f;
     float gy = 0.0f;
     const SDL_MouseButtonFlags buttons = SDL_GetGlobalMouseState(&gx, &gy);

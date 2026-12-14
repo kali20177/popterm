@@ -2,8 +2,9 @@
 #
 # SDL3 and FreeType are looked up through their CMake packages first (which
 # supports non-pkg-config prefixes and cross toolchains) and through
-# pkg-config second. HarfBuzz is optional; X11 and dbus-1 belong to the Linux
-# platform target and are handled in src/platform/CMakeLists.txt.
+# pkg-config second. HarfBuzz is optional; X11, dbus-1 and wayland-client
+# belong to the Linux platform target and are handled in
+# src/platform/CMakeLists.txt.
 
 include(HeaderVersion)
 

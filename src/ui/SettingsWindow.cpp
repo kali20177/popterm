@@ -198,6 +198,7 @@ struct SettingsWindow::Impl {
     int dragStartWindowY = 0;
     float dragStartMouseX = 0.0f;
     float dragStartMouseY = 0.0f;
+    SettingsWindow::WindowMoveCallback startCompositorMove;
     // Minimum client size, clamped to the screen at creation time.
     int minWindowW = static_cast<int>(kMinWidth);
     int minWindowH = static_cast<int>(kMinHeight);
@@ -428,6 +429,13 @@ struct SettingsWindow::Impl {
     void dragHostWindow() {
         if (!window) return;
         if (ImGui::IsItemActivated()) {
+            // Wayland cannot position a toplevel directly; hand the move to
+            // the compositor while the press is still active so it owns the
+            // pointer grab. X11/macOS keep the application-driven drag.
+            if (startCompositorMove && startCompositorMove(window)) {
+                draggingWindow = false;
+                return;
+            }
             draggingWindow = true;
             SDL_GetWindowPosition(window, &dragStartWindowX, &dragStartWindowY);
             SDL_GetGlobalMouseState(&dragStartMouseX, &dragStartMouseY);
@@ -1697,6 +1705,10 @@ void SettingsWindow::setAlwaysOnTop(bool onTop) {
         logWarn("settings: SDL_SetWindowAlwaysOnTop failed: {}",
                 SDL_GetError());
     }
+}
+
+void SettingsWindow::setWindowMoveCallback(WindowMoveCallback callback) {
+    if (impl_) impl_->startCompositorMove = std::move(callback);
 }
 
 void SettingsWindow::open(const Config& cfg) {

@@ -30,11 +30,12 @@ Debian 和 Ubuntu 需要 SDL3 3.4 以上、FreeType 2.5.0 以上、fmt 9.1 以�
 CMake，以及支持 C++23 的编译器（GCC 12+ 或 Clang 16+）。Debian 12 和 Ubuntu 22.04
 都没有打包 SDL3，需要自己构建或找个 backport；Ubuntu 22.04 的 fmt 只有 8.1，也低于
 9.1 的下限，同样需要从源码构建。CMake 先找 CMake 包，找不到再退回 pkg-config。
+可选安装 `libwayland-dev` 以在原生 Wayland 下启用拖动窗口；缺少它只关闭这一项能力。
 Ubuntu 22.04 自带的是 GCC 11，太旧，需要装 `g++-12` 并让 CMake 用它：
 
 ```bash
 sudo apt install build-essential g++-12 cmake ninja-build pkg-config \
-    libfreetype-dev libfmt-dev libx11-dev
+    libfreetype-dev libfmt-dev libx11-dev libwayland-dev
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=g++-12
 cmake --build build
 ./build/popterm --help

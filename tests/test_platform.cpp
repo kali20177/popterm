@@ -93,6 +93,7 @@ void testCapabilitiesDefaultFalse() {
     CHECK(!caps.tray);
     CHECK(!caps.notifications);
     CHECK(!caps.nativePlacement);
+    CHECK(!caps.compositorMove);
     CHECK(!caps.layerShell);
     CHECK(!caps.globalShortcutsPortal);
     CHECK(!caps.xdgActivation);
@@ -109,6 +110,7 @@ void testCapabilitiesCanBeSet() {
     caps.tray = true;
     caps.notifications = true;
     caps.nativePlacement = true;
+    caps.compositorMove = true;
     caps.layerShell = true;
     caps.globalShortcutsPortal = true;
     caps.xdgActivation = true;
@@ -125,6 +127,7 @@ void testCapabilitiesCanBeSet() {
     CHECK(got.tray);
     CHECK(got.notifications);
     CHECK(got.nativePlacement);
+    CHECK(got.compositorMove);
     CHECK(got.layerShell);
     CHECK(got.globalShortcutsPortal);
     CHECK(got.xdgActivation);
@@ -135,6 +138,8 @@ void testDefaultMethodsAreSafeNoOps() {
 
     // None of these may crash or require an SDL window.
     platform.activateApp();
+    platform.attachWindow(nullptr);
+    CHECK(!platform.startWindowMove(nullptr));
     platform.pollEvents();
     platform.applyWindowChrome(nullptr, 12, true);
     platform.beep();

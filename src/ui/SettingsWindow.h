@@ -15,6 +15,7 @@
 // and applies it immediately. Closing the panel never reverts anything.
 #pragma once
 
+#include <functional>
 #include <memory>
 #include <string>
 
@@ -76,6 +77,12 @@ public:
 
     void setStatus(std::string text);
     void setAlwaysOnTop(bool onTop);
+
+    // Optional compositor move for the title-area drag (Wayland). The callback
+    // receives the host window and returns true when the compositor took over
+    // the move; false keeps the SDL_SetWindowPosition fallback.
+    using WindowMoveCallback = std::function<bool(SDL_Window*)>;
+    void setWindowMoveCallback(WindowMoveCallback callback);
 
 private:
     struct Impl;

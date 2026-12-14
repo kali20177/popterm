@@ -85,6 +85,7 @@ sixel 解码器，只产出 RGBA8888；SDL 侧只使用现有的 `SDL_CreateText
 |---|---|---|
 | wlr-layer-shell 定位 | wayland-client + wlr-layer-shell 协议（`wayland-scanner` 生成头） | 未实现；`LinuxPlatform.cpp` 顶部保留 seam 注释 |
 | GlobalShortcuts portal | libdbus-1（`dbus-1`）或 GDBus | 未实现；`LinuxPlatform.cpp` 顶部保留 seam 注释 |
+| Wayland 原生窗口拖动 | `wayland-client`（开发包 `libwayland-dev`） | 已实现：`src/platform/CMakeLists.txt` 用 `pkg_check_modules(WAYLAND_CLIENT QUIET IMPORTED_TARGET wayland-client)` 探测；找到时编译 `WaylandWindowMove.cpp`、链接 `PkgConfig::WAYLAND_CLIENT` 并定义 `POPTERM_HAVE_WAYLAND=1`，用私有 `wl_pointer` 记录按下 serial，在拖动阈值后发 `xdg_toplevel.move`；未找到时不编译该文件，`capabilities().compositorMove=false`，Wayland 下禁用拖动但点击不受影响。**不是必需依赖** |
 | Linux 托盘（StatusNotifierItem + DBusMenu） | libdbus-1（`dbus-1`），开发包 `libdbus-1-dev` | 已实现：`src/platform/CMakeLists.txt` 用 `pkg_check_modules(DBUS QUIET IMPORTED_TARGET dbus-1)` 探测；找到时链接 `PkgConfig::DBUS` 并定义 `POPTERM_HAVE_DBUS=1`，`LinuxTray.cpp` 编译 SNI 后端；未找到时同一文件编译为无操作后端，日志提示一次，`capabilities().tray=false`。**不是必需依赖**，不安装 DBus 开发包也能正常构建和运行 |
 | XWayland 兜底 | 无新增（SDL3 的 x11 后端 + 现有 Xlib） | 已实现：`POPTERM_XWAYLAND=1` 在 `SDL_Init` 前强制 `SDL_HINT_VIDEO_DRIVER=x11` |
 
@@ -101,7 +102,10 @@ DBusMenu 信号、watcher 重启后的重新注册）。
 （未启用托盘的构建不需要它）。若构建机装了 `libdbus-1-dev`、二进制因此链接了
 `libdbus-1.so`，Debian 系发行版上应在 `POPTERM_DEB_DEPENDS` 里补上
 `libdbus-1-3`（或确认目标系统已安装）；不补只会让托盘在缺少该库的系统上不可用，
-不影响其他功能。macOS 构建不涉及该依赖。
+不影响其他功能。Wayland 拖动同理：构建机找到 `wayland-client` 时二进制会链接
+`libwayland-client.so`，本地动态 `.deb` 的默认 `Depends` 已包含
+`libwayland-client0`；发布工作流用 `ldd` 加 `dpkg -S` 自动推导实际库包。macOS
+构建不涉及这些依赖。
 
 ## 升级检查清单
 

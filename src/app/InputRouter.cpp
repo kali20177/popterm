@@ -579,6 +579,15 @@ InputActions InputRouter::pointerMove(const PointerMove& in,
 InputActions InputRouter::pointerDown(const PointerButtonInput& in,
                                       const PointerScene& scene) {
     InputActions actions;
+    // A press while a compositor window move is live means the matching
+    // release was lost (some compositors end the move without delivering the
+    // pointer-up). Drop the stale claim before the new press is routed.
+    if (in.down && in.button == kMouseLeft && windowMoveStarted_) {
+        windowMoveStarted_ = false;
+        tabBarPressArmed_ = false;
+        tabBarPressConsumed_ = false;
+        pendingTabBarActions_.clear();
+    }
     // A press while a reorder drag is live means the matching release was
     // lost (the window moved under the pointer, a grab was dropped). Abandon
     // the stale drag so the new interaction starts clean.

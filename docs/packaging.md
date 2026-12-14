@@ -120,7 +120,8 @@ systemd unit 启动的是静默常驻的实例，希望登录后先安静待命�
 
 动态构建的 `Depends` 是尽力而为的：`libc6 (>= 2.34)`、
 `libstdc++6 (>= 12)`、`libfreetype6 (>= 2.11)`、`libsdl3-0 (>= 3.4)`、
-`libx11-6`；`Recommends` 默认是 `fonts-dejavu-core, fonts-noto-color-emoji`。
+`libx11-6`、`libwayland-client0`；`Recommends` 默认是
+`fonts-dejavu-core, fonts-noto-color-emoji`。
 Debian 12 和 Ubuntu 22.04 都没打包 SDL3，动态构建需要装 backport 或静态链接；
 发布工作流走静态链接。包名不一致时用 `POPTERM_DEB_DEPENDS`、
 `POPTERM_DEB_RECOMMENDS`、`POPTERM_DEB_MAINTAINER` 覆盖。默认维护者是占位值，
@@ -130,8 +131,9 @@ Debian 12 和 Ubuntu 22.04 都没打包 SDL3，动态构建需要装 backport �
 指向的文件（存在时），并在桌面条目里加 `Icon=popterm`。没有图标就不写这个键，
 包照样能用。如果构建机装了 `libdbus-1-dev`，动态构建的二进制会链接 `libdbus-1.so`，这时
 应该往 `POPTERM_DEB_DEPENDS` 里补 `libdbus-1-3`；发布工作流从 `ldd` 生成依赖，
-会自动包含。不补只是托盘在缺该库的系统上不可用，其他功能不受影响。见
-[dependencies.md](dependencies.md)。
+会自动包含。不补只是托盘在缺该库的系统上不可用，其他功能不受影响。构建机装了
+`libwayland-dev` 时二进制会链接 `libwayland-client.so`，对应运行时包是
+`libwayland-client0`，默认 `Depends` 已包含。见 [dependencies.md](dependencies.md)。
 
 回滚：留着上一个 `.deb`（apt 也会在 `/var/cache/apt/archives` 里保留旧版本直到
 清理），显式安装它：

@@ -17,17 +17,22 @@
 //   4. POPTERM_XWAYLAND=1, which forces SDL_HINT_VIDEO_DRIVER=x11 before
 //      SDL_Init and then uses the normal X11 placement/hotkey path.
 //
-// This file deliberately does not depend on Wayland protocols or D-Bus. The
-// optional D-Bus backends live in LinuxTray.cpp (StatusNotifierItem tray) and
-// LinuxNotifications.cpp (org.freedesktop.Notifications); both only compile
-// their D-Bus paths when configure found dbus-1. See the seam notes below for
-// the exact interfaces the deferred backends need.
+// This file deliberately does not depend on D-Bus or generated Wayland
+// protocol headers. The optional D-Bus backends live in LinuxTray.cpp
+// (StatusNotifierItem tray) and LinuxNotifications.cpp
+// (org.freedesktop.Notifications), and the optional Wayland drag helper in
+// WaylandWindowMove.cpp, each compiled only when configure found its
+// dependency. See the seam notes below for the exact interfaces the deferred
+// backends need.
 
 #include "platform/IPlatform.h"
 #include "platform/PlatformStartup.h"
 #include "platform/ProcessCwd.h"
 #include "platform/linux/LinuxNotifications.h"
 #include "platform/linux/LinuxTray.h"
+#if defined(POPTERM_HAVE_WAYLAND)
+#include "platform/linux/WaylandWindowMove.h"
+#endif
 
 #include <SDL3/SDL.h>
 
@@ -433,6 +438,11 @@ public:
         // Placement: only X11 lets the app move its own toplevel. Layer-shell
         // and the portal are deferred seams (see the top of this file).
         caps.nativePlacement = x11;
+#if defined(POPTERM_HAVE_WAYLAND)
+        // Native Wayland hands interactive moves to the compositor after the
+        // app's own drag threshold (xdg_toplevel.move).
+        caps.compositorMove = waylandMove_ && waylandMove_->available();
+#endif
         caps.layerShell = false;
         caps.globalShortcutsPortal = false;
         // SDL3's Wayland backend uses xdg_activation_v1 for SDL_RaiseWindow.
@@ -452,6 +462,27 @@ public:
     }
 
     void activateApp() override {}
+
+    void attachWindow(SDL_Window* window) override {
+#if defined(POPTERM_HAVE_WAYLAND)
+        if (waylandMove_ || !window) return;
+        const char* driver = SDL_GetCurrentVideoDriver();
+        if (!driver || std::strcmp(driver, "wayland") != 0) return;
+        auto move = std::make_unique<WaylandWindowMove>(window);
+        if (move->available()) waylandMove_ = std::move(move);
+#else
+        (void)window;
+#endif
+    }
+
+    bool startWindowMove(SDL_Window* window) override {
+#if defined(POPTERM_HAVE_WAYLAND)
+        return waylandMove_ && waylandMove_->start(window);
+#else
+        (void)window;
+        return false;
+#endif
+    }
 
     void pollEvents() override {
         // Two independent sources: the X11 hotkey connection (X11 only) and
@@ -487,6 +518,9 @@ private:
     std::unique_ptr<IHotkey> hotkey_;
     std::function<void()> poll_;
     std::unique_ptr<ITray> tray_ = createLinuxTray();
+#if defined(POPTERM_HAVE_WAYLAND)
+    std::unique_ptr<WaylandWindowMove> waylandMove_;
+#endif
     bool audibleBell_ = false;
     StartupDecision startup_{};
 };

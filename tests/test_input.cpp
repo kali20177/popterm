@@ -959,6 +959,32 @@ void testWindowMoveThreshold() {
     CHECK(!has(actions, InputActionType::ActivateTab));
 }
 
+// A compositor move can end without delivering the pointer-up. The next press
+// must drop the stale move state and route normally instead of swallowing
+// every later motion.
+void testWindowMoveLostReleaseRecovers() {
+    const TabBarOverlay bar = makeBar(900);
+    PointerScene scene = makeScene(bar);
+    scene.windowMovable = true;
+    const TabBarItem& second = bar.items[1];
+    const float px = static_cast<float>(second.rect.x + 2);
+    const float py = static_cast<float>(second.rect.y + 2);
+
+    InputRouter router;
+    (void)router.pointerDown(pressAt(px, py), scene);
+    InputActions actions = router.pointerMove(moveTo(px + 40.0f, py), scene);
+    CHECK(has(actions, InputActionType::BeginWindowMove));
+
+    // Lost release: a fresh press on the tab starts a normal click candidate.
+    actions = router.pointerDown(pressAt(px, py), scene);
+    CHECK(!has(actions, InputActionType::ActivateTab));
+    CHECK(has(actions, InputActionType::Consume));
+    actions = router.pointerUp(releaseAt(px, py), scene);
+    const InputAction* activate =
+        find(actions, InputActionType::ActivateTab);
+    CHECK(activate != nullptr && activate->tabId == second.id);
+}
+
 // Every strip control (tab, close cross, plus, gear) keeps working: the action
 // moves from press to release and reports the same id/kind.
 void testDeferredTabClickFiresOnRelease() {
@@ -2531,6 +2557,7 @@ int main() {
     testCancelSelectionDrag();
     testTabCrossRules();
     testWindowMoveThreshold();
+    testWindowMoveLostReleaseRecovers();
     testDeferredTabClickFiresOnRelease();
     testTabBarDoubleClickZooms();
     testWindowMoveGate();

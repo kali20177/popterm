@@ -87,6 +87,10 @@ struct PlatformCapabilities {
     // The app can position the window itself (macOS, X11). False on a Wayland
     // toplevel, where only the compositor decides placement.
     bool nativePlacement = false;
+    // The compositor can start an interactive window move on request
+    // (Wayland xdg_toplevel.move). The app still tracks the press threshold
+    // and calls startWindowMove() once the drag begins.
+    bool compositorMove = false;
     // wlr-layer-shell is available for overlay placement (Wayland). False
     // until a layer-shell backend exists; never true on X11/macOS.
     bool layerShell = false;
@@ -124,6 +128,16 @@ public:
 
     // Brings the application/window to the front.
     virtual void activateApp() {}
+
+    // Called once after the main window exists and before it is shown.
+    // Wayland uses this to watch pointer presses before the first click.
+    virtual void attachWindow(SDL_Window* /*window*/) {}
+
+    // Starts a compositor-driven interactive move for `window` using the
+    // latest press on it. Returns false when the backend cannot start one
+    // (non-Wayland, missing seat/serial, or a stale press); callers must then
+    // fall back or cancel the drag without swallowing the click.
+    virtual bool startWindowMove(SDL_Window* /*window*/) { return false; }
 
     // Per-frame pump for platform event sources (e.g. the dedicated X11
     // connection used by the hotkey grab). Called from the main loop.

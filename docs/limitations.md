@@ -6,9 +6,11 @@
 - Wayland 在运行时判断（`SDL_GetCurrentVideoDriver()` 加 `WAYLAND_DISPLAY`）。纯
   Wayland 的 toplevel 会报 `nativePlacement=false`、`layerShell=false`、
   `globalShortcutsPortal=false`、`hotkey=false`；`xdgActivation=true`，因为 SDL3
-  的 Wayland 后端用 xdg-activation 实现 `SDL_RaiseWindow`。X11 和 XWayland 报
-  `nativePlacement=true`，并尝试 `XGrabKey`。兜底方案见
-  [Wayland（Linux）](usage.md#wayland-linux)；layer-shell 和 portal 都还没实现。
+  的 Wayland 后端用 xdg-activation 实现 `SDL_RaiseWindow`。构建时找到
+  `wayland-client` 时还会报 `compositorMove=true`，用合成器的
+  `xdg_toplevel.move` 拖动窗口。X11 和 XWayland 报 `nativePlacement=true`，并尝试
+  `XGrabKey`。兜底方案见 [Wayland（Linux）](usage.md#wayland-linux)；layer-shell
+  和 portal 都还没实现。
 - 托盘按构建和平台可选。macOS 始终带 NSStatusItem（bundle 是 `LSUIElement`，
   菜单栏是它唯一的入口）。Linux 上只有 `pkg-config` 找到 `dbus-1` 时才编译
   StatusNotifierItem 后端；libdbus-1 从不是必需依赖。没有它的构建会在第一次要
@@ -71,7 +73,11 @@
 - 窗口缩放、移动和层级有平台限制。macOS 用一个透明浮层加宽 AppKit 原生的缩放
   带：8pt 的边带、14pt 的角，包含 tab 上方的顶部条。X11/Wayland 用 SDL 的命中
   测试带（5px 边、12px 角，其余正常）。Wayland 不允许应用给 toplevel 定位，所以
-  那里禁用 tab 栏拖动，tab 点击保持按下即生效；缩放仍由合成器处理。
+  移动交给合成器的 `xdg_toplevel.move`：tab 条和设置窗口标题区按下后先留在应用
+  里，超过 4pt 阈值再请求移动，因此 tab、关闭叉、加号、齿轮的点击在松开时生效，
+  双击空白区仍能缩放。这需要构建时 `pkg-config` 找到 `wayland-client`；没找到的
+  构建禁用拖动，点击保持按下即生效。只在 GNOME 50.1 的隔离 headless Wayland 会话
+  里做过端到端验证，Sway 等其他合成器没有验证；缩放仍由合成器处理。
   `[tabs] show = false` 会去掉唯一的应用内拖动手柄：macOS 上窗口就没法移动了
   （Linux 的窗口管理器还提供 Super/Alt 拖动）。调整过的尺寸和位置只在本次进程内
   有效；重启回到 `[window]` 的 `width`/`height` 加 `placement`，改 `placement`
