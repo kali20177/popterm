@@ -62,6 +62,9 @@ popterm_add_test(popterm_hotkey_tests test_hotkey.cpp)
 target_link_libraries(popterm_hotkey_tests PRIVATE
     popterm_core ${POPTERM_SDL3_TARGET})
 
+popterm_add_test(popterm_pixel_density_tests test_pixel_density.cpp)
+target_link_libraries(popterm_pixel_density_tests PRIVATE popterm_core)
+
 # --- configuration layer ---------------------------------------------------
 popterm_add_test(popterm_config_tests test_config.cpp)
 target_link_libraries(popterm_config_tests PRIVATE popterm_config)

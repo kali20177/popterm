@@ -34,6 +34,7 @@
 #include "core/Locale.h"
 #include "core/Log.h"
 #include "core/PaneTree.h"
+#include "core/PixelDensity.h"
 #include "core/Rail.h"
 #include "core/Scrollbar.h"
 #include "core/Selection.h"
@@ -873,9 +874,15 @@ int App::Impl::run(std::string_view initialCommand) {
         int pixelsH = 0;
         SDL_GetWindowSize(window_, &pointsW, &pointsH);
         SDL_GetWindowSizeInPixels(window_, &pixelsW, &pixelsH);
-        logInfo("display: raster density {:.2f}x ({}x{} points, {}x{} pixels)",
-                static_cast<double>(pixelDensity_), pointsW, pointsH, pixelsW,
-                pixelsH);
+        const float scale = SDL_GetWindowDisplayScale(window_);
+        const float ratio =
+            pointsW > 0 && pixelsW > 0
+                ? static_cast<float>(pixelsW) / static_cast<float>(pointsW)
+                : 0.0f;
+        logInfo("display: raster density {:.2f}x (scale {:.2f}, ratio {:.3f}, "
+                "{}x{} points, {}x{} pixels)",
+                static_cast<double>(pixelDensity_), static_cast<double>(scale),
+                static_cast<double>(ratio), pointsW, pointsH, pixelsW, pixelsH);
     }
     benchStage("window+gfx");
 
@@ -2186,12 +2193,14 @@ FontSpec App::Impl::displayFont() const {
 // store, not trusted from SDL_GetWindowPixelDensity() alone: the atlas has to
 // match the pixels the renderer writes, and a ratio that is too small makes
 // every glyph a tiny bitmap blown up over its cell (blocky text), while one
-// that is too large only wastes memory. Clamped so a bogus ratio can never
-// rasterise below 1x. Returns true when the value changed.
+// that is too large only wastes memory. The ratio wobbles with integer window
+// sizes on a fractional-scale compositor, so resolvePixelDensity() absorbs
+// sub-2% moves instead of rebuilding the atlas. Returns true when the density
+// actually changed.
 bool App::Impl::updatePixelDensity() {
     if (!window_) return false;
 
-    float density = SDL_GetWindowPixelDensity(window_);
+    float measured = SDL_GetWindowPixelDensity(window_);
     int pointsW = 0;
     int pointsH = 0;
     int pixelsW = 0;
@@ -2199,13 +2208,13 @@ bool App::Impl::updatePixelDensity() {
     if (SDL_GetWindowSize(window_, &pointsW, &pointsH) && pointsW > 0 &&
         pointsH > 0 && SDL_GetWindowSizeInPixels(window_, &pixelsW, &pixelsH) &&
         pixelsW > 0 && pixelsH > 0) {
-        density = static_cast<float>(pixelsW) / static_cast<float>(pointsW);
+        measured = static_cast<float>(pixelsW) / static_cast<float>(pointsW);
     }
-    if (!(density > 0.0f)) density = 1.0f;
-    density = std::clamp(density, 1.0f, 4.0f);
 
-    if (density == pixelDensity_) return false;
-    pixelDensity_ = density;
+    const PixelDensityUpdate update =
+        resolvePixelDensity(pixelDensity_, measured);
+    if (!update.changed) return false;
+    pixelDensity_ = update.density;
     return true;
 }
 
@@ -2218,9 +2227,19 @@ void App::Impl::refreshPixelDensity() {
 
     int windowW = 0;
     int windowH = 0;
+    int pixelsW = 0;
+    int pixelsH = 0;
     SDL_GetWindowSize(window_, &windowW, &windowH);
-    logInfo("display: raster density {:.2f}x (window {}x{} points)",
-            static_cast<double>(pixelDensity_), windowW, windowH);
+    SDL_GetWindowSizeInPixels(window_, &pixelsW, &pixelsH);
+    const float scale = SDL_GetWindowDisplayScale(window_);
+    const float ratio =
+        windowW > 0 && pixelsW > 0
+            ? static_cast<float>(pixelsW) / static_cast<float>(windowW)
+            : 0.0f;
+    logInfo("display: raster density {:.2f}x (scale {:.2f}, ratio {:.3f}, "
+            "window {}x{} points)",
+            static_cast<double>(pixelDensity_), static_cast<double>(scale),
+            static_cast<double>(ratio), windowW, windowH);
 
     if (auto font = renderer_.setFont(displayFont()); !font) {
         logWarn("font reload after display change failed: {}",
