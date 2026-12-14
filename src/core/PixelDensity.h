@@ -17,6 +17,15 @@ struct PixelDensityUpdate {
     bool changed = false;
 };
 
+// Backing pixels per window point on one axis. A zero or failed measurement
+// (SDL not initialized, window minimized) is treated as 1x, the same fallback
+// the renderer uses when it cannot query the window size.
+inline float pixelsPerPoint(int points, int pixels) {
+    return points > 0 && pixels > 0
+               ? static_cast<float>(pixels) / static_cast<float>(points)
+               : 1.0f;
+}
+
 // `current` is the density already applied to the font atlas; `measured` is
 // pixels-per-point from the window's backing store. A non-positive
 // measurement falls back to 1x, matching the previous behaviour. The value is

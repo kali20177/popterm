@@ -2193,7 +2193,7 @@ bool App::Impl::updatePixelDensity() {
     if (SDL_GetWindowSize(window_, &pointsW, &pointsH) && pointsW > 0 &&
         pointsH > 0 && SDL_GetWindowSizeInPixels(window_, &pixelsW, &pixelsH) &&
         pixelsW > 0 && pixelsH > 0) {
-        measured = static_cast<float>(pixelsW) / static_cast<float>(pointsW);
+        measured = pixelsPerPoint(pointsW, pixelsW);
     }
 
     const PixelDensityUpdate update =
@@ -2212,10 +2212,7 @@ void App::Impl::logRasterDensity() const {
     SDL_GetWindowSize(window_, &pointsW, &pointsH);
     SDL_GetWindowSizeInPixels(window_, &pixelsW, &pixelsH);
     const float displayScale = SDL_GetWindowDisplayScale(window_);
-    const float backingRatio =
-        pointsW > 0 && pixelsW > 0
-            ? static_cast<float>(pixelsW) / static_cast<float>(pointsW)
-            : 0.0f;
+    const float backingRatio = pixelsPerPoint(pointsW, pixelsW);
     logInfo("display: raster density {:.2f}x (display scale {:.2f}, backing "
             "ratio {:.3f}, {}x{} points, {}x{} pixels)",
             static_cast<double>(pixelDensity_),
@@ -4732,6 +4729,17 @@ void App::Impl::openSettings() {
     // padding changes are previewed there. show() also cancels a queued
     // prompt-show.
     wc_.show();
+    // Wayland ignores SDL_SetWindowPosition for ordinary toplevels. Making the
+    // settings panel a child of the popup lets the compositor place it as a
+    // transient window instead of dropping it at the session's default spot.
+    if (const char* driver = SDL_GetCurrentVideoDriver();
+        driver != nullptr && SDL_strcmp(driver, "wayland") == 0 &&
+        settings_.window() != nullptr) {
+        if (!SDL_SetWindowParent(settings_.window(), window_)) {
+            logWarn("settings: SDL_SetWindowParent failed: {}",
+                    SDL_GetError());
+        }
+    }
     if (platform_) platform_->activateApp();
     settings_.show();
     dirty_ = true;
