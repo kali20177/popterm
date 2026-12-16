@@ -76,8 +76,9 @@
   移动交给合成器的 `xdg_toplevel.move`：tab 条和设置窗口标题区按下后先留在应用
   里，超过 4pt 阈值再请求移动，因此 tab、关闭叉、加号、齿轮的点击在松开时生效，
   双击空白区仍能缩放。这需要构建时 `pkg-config` 找到 `wayland-client`；没找到的
-  构建禁用拖动，点击保持按下即生效。只在 GNOME 50.1 的隔离 headless Wayland 会话
-  里做过端到端验证，Sway 等其他合成器没有验证；缩放仍由合成器处理。
+  构建禁用拖动，点击保持按下即生效，设置标题区也不会退回每帧调用无效的 SDL 定位。
+  X11/macOS 的设置标题区保持应用内拖动。只在 GNOME 50.1 的隔离 headless Wayland
+  会话里做过端到端验证，Sway 等其他合成器没有验证；缩放仍由合成器处理。
   `[tabs] show = false` 会去掉唯一的应用内拖动手柄：macOS 上窗口就没法移动了
   （Linux 的窗口管理器还提供 Super/Alt 拖动）。调整过的尺寸和位置只在本次进程内
   有效；重启回到 `[window]` 的 `width`/`height` 加 `placement`，改 `placement`
@@ -216,10 +217,10 @@
   JetBrainsMono NFM 和 CaskaydiaMono NFM 验证过（Powerline 拼接、devicons、
   Font Awesome、plane-15 Material Design 图标，以及混合 CJK）。
 - 设置面板提供中文和英文，是无边框的独立设置窗口：拖顶部标题区移动，拖边缘或
-  角缩放。macOS 用平台层的 AppKit 缩放浮层，X11/Wayland 用 SDL 命中测试带；
-  Wayland 不允许应用给 toplevel 定位，所以标题区拖动不移动窗口（和主弹窗
-  一致）。每次提交的改动立即生效并写盘（没有应用/取消这一步）；「完成」、右上
-  角的 × 或 Esc 收起它。快捷键行捕获下一个组合（Esc 取消捕获，右侧的 × 清除
+  角缩放。macOS/X11 用应用内拖动，Wayland 用 SDL 命中测试带缩放，标题区在带
+  `wayland-client` 的构建里超过 4pt 后交给合成器移动；没有该依赖时标题区不移动
+  且不尝试无效定位。每次提交的改动立即生效并写盘（没有应用/取消这一步）；
+  「完成」、右上角的 × 或 Esc 收起它。快捷键行捕获下一个组合（Esc 取消捕获，右侧的 × 清除
   绑定）；组合的格式化和解析往返由 `popterm_hotkey_tests` 覆盖。`Cmd/Ctrl+,`
   这类带修饰键的组合没法用合成按键事件验证（macOS 给注入事件报的修饰位是 0）；
   菜单项和 `popterm --settings` 做过端到端验证，设置窗口打开时的实时字号生效、

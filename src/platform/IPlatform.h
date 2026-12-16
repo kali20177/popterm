@@ -135,8 +135,9 @@ public:
 
     // Starts a compositor-driven interactive move for `window` using the
     // latest press on it. Returns false when the backend cannot start one
-    // (non-Wayland, missing seat/serial, or a stale press); callers must then
-    // fall back or cancel the drag without swallowing the click.
+    // (non-Wayland, missing seat/serial, or a stale press); callers must cancel
+    // the drag or fall back to application positioning only where the platform
+    // supports it, without swallowing the click.
     virtual bool startWindowMove(SDL_Window* /*window*/) { return false; }
 
     // Per-frame pump for platform event sources (e.g. the dedicated X11

@@ -24,12 +24,15 @@ public:
     WaylandWindowMove(const WaylandWindowMove&) = delete;
     WaylandWindowMove& operator=(const WaylandWindowMove&) = delete;
 
-    // True when the display, wl_seat and wl_pointer are all available.
+    // True when the display and seat are bound. The pointer is created lazily
+    // from the seat's capability events, so a headless seat that gains a
+    // pointer after startup can still use the helper.
     bool available() const;
 
     // Requests xdg_toplevel.move for `window` using the latest left press on
-    // its surface. Returns false when the press is gone, not on that window,
-    // or the compositor protocol objects are unavailable.
+    // its surface. Returns false when no pointer capability is currently
+    // present, the press is gone, not on that window, or the compositor
+    // protocol objects are unavailable.
     bool start(SDL_Window* window);
 
 private:

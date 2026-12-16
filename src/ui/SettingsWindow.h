@@ -78,10 +78,12 @@ public:
     void setStatus(std::string text);
     void setAlwaysOnTop(bool onTop);
 
-    // Optional compositor move for the title-area drag (Wayland). The callback
-    // receives the host window and returns true when the compositor took over
-    // the move; false keeps the SDL_SetWindowPosition fallback.
-    using WindowMoveCallback = std::function<bool(SDL_Window*)>;
+    // Where a title-area drag goes once it crosses the 4 pt threshold.
+    // Application positions the host window directly (X11/macOS); Compositor
+    // hands it to xdg_toplevel.move (Wayland); Disabled leaves the panel
+    // stationary (Wayland without compositor move).
+    enum class WindowDragMode { Disabled, Application, Compositor };
+    using WindowMoveCallback = std::function<WindowDragMode(SDL_Window*)>;
     void setWindowMoveCallback(WindowMoveCallback callback);
 
 private:

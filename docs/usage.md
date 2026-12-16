@@ -347,8 +347,9 @@ macOS 走 `UNUserNotificationCenter`，需要 bundle 标识和用户授权。授
 超过终端，高度最多取终端的 80%，并在终端窗口上居中（最小 660×400），让上下
 留出终端可见区域；屏幕放不下时再按可用区域缩小。Wayland 不允许应用自己摆放
 普通顶层窗口，所以设置窗口声明为弹窗的子窗口，由合成器决定位置（通常相对弹窗
-居中）；标题区拖动在带 `wayland-client` 的构建里会交给合成器移动窗口，缩放仍然
-有效。
+居中）；标题区拖动在带 `wayland-client` 的构建里会在超过 4pt 后交给合成器移动
+窗口，缩放仍然有效；没有 `wayland-client` 时标题区不拖动，也不会每帧尝试应用
+内定位。
 
 字体一行是可筛选的下拉框，系统字体目录和用户字体目录里每个字体家族一条。样式
 文件（`Regular`、`Bold`、`Italic` 等）和扩展名不会列出，因为光栅化器自己会找
@@ -430,12 +431,13 @@ Wayland 没有核心的全局热键协议，普通 toplevel 也不能自己决�
 纯 Wayland 下，启动日志会有一行可操作的提示，说明这些兜底路径。已经走 X11
 兜底时，日志会改为打印选中的 X11 驱动。
 
-纯 Wayland 下，弹窗的 tab 条和设置窗口的标题区可以拖动窗口：按下事件先进入
-应用，跨过 4pt 阈值后才调用合成器的 `xdg_toplevel.move`，所以 tab、关闭叉、
-加号、齿轮的单击和 tab 条双击缩放都不会被拖动吞掉。拖动能力来自 `wayland-client`
-开发包（Debian/Ubuntu 是 `libwayland-dev`）；没装它时构建仍会成功，只是禁用
-Wayland 拖动。已在 GNOME 50.1 的隔离 headless Wayland 会话里验证，其他合成器
-尚未逐一验证。
+纯 Wayland 下，弹窗的 tab 条和设置窗口的标题区都可以拖动窗口：按下事件先进入
+应用，跨过 4pt 阈值后才移动。tab 条越过阈值后调用合成器的 `xdg_toplevel.move`，
+所以 tab、关闭叉、加号、齿轮的单击和 tab 条双击缩放都不会被拖动吞掉。拖动能力
+来自 `wayland-client` 开发包（Debian/Ubuntu 是 `libwayland-dev`）；没装它时构建
+仍会成功，只是禁用 Wayland 拖动，也不会退回无效的 SDL 应用内定位。合成器 move
+失败（例如 press serial 已失效）时同样直接取消，不来回尝试定位窗口。已在 GNOME
+50.1 的隔离 headless Wayland 会话里验证，其他合成器尚未逐一验证。
 
 ## Shell 集成（OSC 133）
 

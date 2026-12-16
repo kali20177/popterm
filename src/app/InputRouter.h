@@ -149,9 +149,10 @@ struct PointerScene {
     const TabBarOverlay* tabBar = nullptr;
     MenuMetrics menu;
     bool windowVisible = true;  // false while the show/hide animation runs
-    // The platform can move the window itself (macOS/X11). False on Wayland,
-    // where only the compositor places windows: tab clicks then stay
-    // press-based instead of becoming a dead drag.
+    // The platform can move the window: directly (macOS/X11) or through the
+    // Wayland compositor after the drag threshold. False only when no move
+    // path is available, so tab clicks then stay press-based instead of
+    // becoming a dead drag.
     bool windowMovable = false;
     bool hasTabs = false;
     bool mouseReporting = false;
@@ -334,6 +335,10 @@ public:
     bool hoverGear() const { return hoverGear_; }
     bool scrollbarHovered() const { return scrollbarHovered_; }
     bool scrollbarDragging() const { return scrollbarDragging_; }
+    // A threshold crossing claimed the drag until its release (or an explicit
+    // cancel). App defers the platform move request to the end of the event
+    // batch and skips it when the release already cleared this claim.
+    bool windowMoveStarted() const { return windowMoveStarted_; }
     // A selection drag owns its pane until the release, even when the pointer
     // crosses into a neighbouring pane.
     bool selectionDragging() const { return selDragging_; }

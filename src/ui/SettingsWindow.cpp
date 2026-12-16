@@ -173,6 +173,7 @@ constexpr float kDefaultHeight = 620.0f;
 constexpr float kMinWidth = 660.0f;
 constexpr float kMinHeight = 400.0f;
 constexpr float kHeaderHeight = 64.0f;
+constexpr float kHeaderDragThresholdPx = 4.0f;
 constexpr float kFooterHeight = 56.0f;
 constexpr float kNavItemHeight = 34.0f;
 constexpr float kNavGap = 4.0f;
@@ -190,15 +191,20 @@ struct SettingsWindow::Impl {
     // Last title pushed to the host window, so a language switch updates it
     // once instead of on every frame.
     std::string windowTitle;
-    // Borderless-window drag. The header item owns the press; the host window
-    // follows the global pointer, because the ImGui-local delta collapses as
-    // soon as the window moves with it.
-    bool draggingWindow = false;
+    // Borderless-window drag. The header item owns the press until it crosses
+    // the same 4 pt threshold as the tab bar; the callback then chooses
+    // between compositor move, application positioning or no drag. The host
+    // window follows the global pointer in application mode, because the
+    // ImGui-local delta collapses as soon as the window moves with it.
+    enum class DragState { Idle, Pressed, Application, Compositor };
+    DragState dragState = DragState::Idle;
+    float dragPressX = 0.0f;
+    float dragPressY = 0.0f;
     int dragStartWindowX = 0;
     int dragStartWindowY = 0;
     float dragStartMouseX = 0.0f;
     float dragStartMouseY = 0.0f;
-    SettingsWindow::WindowMoveCallback startCompositorMove;
+    SettingsWindow::WindowMoveCallback startWindowMove;
     // Minimum client size, clamped to the screen at creation time.
     int minWindowW = static_cast<int>(kMinWidth);
     int minWindowH = static_cast<int>(kMinHeight);
@@ -371,7 +377,7 @@ struct SettingsWindow::Impl {
 
     void destroyHost() {
         windowTitle.clear();
-        draggingWindow = false;
+        dragState = DragState::Idle;
         if (renderer) {
             SDL_DestroyRenderer(renderer);
             renderer = nullptr;
@@ -425,25 +431,85 @@ struct SettingsWindow::Impl {
                  static_cast<double>(centerX), static_cast<double>(centerY));
     }
 
+    // A compositor move owns the pointer until the gesture ends, and some
+    // compositors end it without delivering the pointer-up. Clear the ImGui
+    // mouse state immediately so the drag item cannot stay active and the
+    // next click still starts from a released button. The synthetic release
+    // also clears the SDL3 backend's internal button mask without touching
+    // SDL's real mouse state.
+    void clearImGuiMouseAfterCompositorMove() {
+        ImGui::GetIO().ClearInputMouse();
+        SDL_Event up{};
+        up.type = SDL_EVENT_MOUSE_BUTTON_UP;
+        up.button.windowID = window ? SDL_GetWindowID(window) : 0;
+        up.button.button = SDL_BUTTON_LEFT;
+        up.button.down = false;
+        ImGui_ImplSDL3_ProcessEvent(&up);
+    }
+
     // Call immediately after submitting the header drag item.
     void dragHostWindow() {
         if (!window) return;
         if (ImGui::IsItemActivated()) {
-            // Wayland cannot position a toplevel directly; hand the move to
-            // the compositor while the press is still active so it owns the
-            // pointer grab. X11/macOS keep the application-driven drag.
-            if (startCompositorMove && startCompositorMove(window)) {
-                draggingWindow = false;
+            dragState = DragState::Idle;
+            if (ImGui::IsItemActive() &&
+                ImGui::IsMouseDown(ImGuiMouseButton_Left) &&
+                ImGui::IsMousePosValid()) {
+                const ImVec2 mouse = ImGui::GetIO().MousePos;
+                dragPressX = mouse.x;
+                dragPressY = mouse.y;
+                dragState = DragState::Pressed;
+            }
+        }
+        if (!ImGui::IsItemActive()) {
+            dragState = DragState::Idle;
+            return;
+        }
+        if (dragState == DragState::Pressed) {
+            const ImVec2 mouse = ImGui::GetIO().MousePos;
+            if (!ImGui::IsMousePosValid(&mouse)) return;
+            const float dx = mouse.x - dragPressX;
+            const float dy = mouse.y - dragPressY;
+            if (dx * dx + dy * dy <=
+                kHeaderDragThresholdPx * kHeaderDragThresholdPx) {
                 return;
             }
-            draggingWindow = true;
-            SDL_GetWindowPosition(window, &dragStartWindowX, &dragStartWindowY);
-            SDL_GetGlobalMouseState(&dragStartMouseX, &dragStartMouseY);
+            const WindowDragMode mode =
+                startWindowMove ? startWindowMove(window)
+                                : WindowDragMode::Disabled;
+            if (mode == WindowDragMode::Compositor) {
+                dragState = DragState::Compositor;
+                clearImGuiMouseAfterCompositorMove();
+                return;
+            }
+            if (mode == WindowDragMode::Application) {
+                float mx = 0.0f;
+                float my = 0.0f;
+                const SDL_MouseButtonFlags buttons =
+                    SDL_GetGlobalMouseState(&mx, &my);
+                if ((buttons & SDL_BUTTON_LMASK) == 0 ||
+                    !SDL_GetWindowPosition(window, &dragStartWindowX,
+                                           &dragStartWindowY)) {
+                    dragState = DragState::Idle;
+                    return;
+                }
+                dragStartMouseX = mx;
+                dragStartMouseY = my;
+                dragState = DragState::Application;
+                return;
+            }
+            dragState = DragState::Idle;
+            return;
         }
-        if (draggingWindow && ImGui::IsItemActive()) {
+        if (dragState == DragState::Application) {
             float mx = 0.0f;
             float my = 0.0f;
-            SDL_GetGlobalMouseState(&mx, &my);
+            const SDL_MouseButtonFlags buttons =
+                SDL_GetGlobalMouseState(&mx, &my);
+            if ((buttons & SDL_BUTTON_LMASK) == 0) {
+                dragState = DragState::Idle;
+                return;
+            }
             SDL_SetWindowPosition(
                 window,
                 dragStartWindowX +
@@ -451,7 +517,6 @@ struct SettingsWindow::Impl {
                 dragStartWindowY +
                     static_cast<int>(std::lround(my - dragStartMouseY)));
         }
-        if (draggingWindow && !ImGui::IsItemActive()) draggingWindow = false;
     }
 
     void ensureBuffers() {
@@ -1708,7 +1773,7 @@ void SettingsWindow::setAlwaysOnTop(bool onTop) {
 }
 
 void SettingsWindow::setWindowMoveCallback(WindowMoveCallback callback) {
-    if (impl_) impl_->startCompositorMove = std::move(callback);
+    if (impl_) impl_->startWindowMove = std::move(callback);
 }
 
 void SettingsWindow::open(const Config& cfg) {

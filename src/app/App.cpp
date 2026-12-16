@@ -285,6 +285,10 @@ struct App::Impl {
         float mouseY = 0.0f;
     };
     bool draggingWindow_ = false;
+    // The router reported the threshold crossing during event handling; the
+    // compositor request waits until the batch is drained so the private
+    // Wayland pointer state matches the release/new press already queued.
+    bool pendingWindowMove_ = false;
     WindowDragAnchor dragAnchor_{};
     // A live edge drag leaves the window at an arbitrary size while it runs;
     // snapping to whole cells waits until the drag settles. Snapping on every
@@ -942,9 +946,22 @@ int App::Impl::run(std::string_view initialCommand) {
     // compositor after the same 4 pt threshold.
     compositorMove_ = caps.compositorMove;
     windowMovable_ = caps.nativePlacement || caps.compositorMove;
-    settings_.setWindowMoveCallback([this](SDL_Window* win) {
-        return compositorMove_ && platform_ && platform_->startWindowMove(win);
-    });
+    settings_.setWindowMoveCallback(
+        [this](SDL_Window* win) -> SettingsWindow::WindowDragMode {
+            if (!platform_) return SettingsWindow::WindowDragMode::Disabled;
+            if (compositorMove_) {
+                if (platform_->startWindowMove(win)) {
+                    logDebug("settings: compositor xdg_toplevel.move");
+                    return SettingsWindow::WindowDragMode::Compositor;
+                }
+                logDebug("settings: compositor move unavailable");
+                return SettingsWindow::WindowDragMode::Disabled;
+            }
+            if (platform_->capabilities().nativePlacement) {
+                return SettingsWindow::WindowDragMode::Application;
+            }
+            return SettingsWindow::WindowDragMode::Disabled;
+        });
 
     if (!wc_.init(window_, cfg_.window)) {
         logError("window controller init failed");
@@ -1022,6 +1039,10 @@ int App::Impl::run(std::string_view initialCommand) {
             do {
                 handleEvent(event);
             } while (SDL_WaitEventTimeout(&event, 0));
+        }
+        if (pendingWindowMove_) {
+            pendingWindowMove_ = false;
+            if (input_.windowMoveStarted()) beginWindowMove();
         }
         // The whole batch is in now, so a focus transfer between the terminal
         // and the settings window has both halves; only a loss with neither
@@ -4003,7 +4024,7 @@ void App::Impl::runActions(const InputActions& actions) {
                 dirty_ = true;
                 break;
             case InputActionType::BeginWindowMove:
-                beginWindowMove();
+                pendingWindowMove_ = true;
                 break;
             case InputActionType::ScrollTabs:
                 if (action.delta != 0) {
@@ -5065,6 +5086,7 @@ void App::Impl::tickWindowMove() {
 }
 
 void App::Impl::cancelWindowMove() {
+    pendingWindowMove_ = false;
     draggingWindow_ = false;
     // The router keeps the press until release; focus loss, a hide or settings
     // opening must not leave an armed tab click behind for the next event.

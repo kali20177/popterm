@@ -133,6 +133,11 @@ popterm_add_test(popterm_platform_tests test_platform.cpp)
 target_link_libraries(popterm_platform_tests PRIVATE
     popterm_platform ${POPTERM_SDL3_TARGET})
 
+# SettingsWindow header drag: threshold, drag modes and ImGui mouse reset.
+# Uses SDL's dummy video driver plus the software renderer; no display needed.
+popterm_add_test(popterm_settings_tests test_settings.cpp)
+target_link_libraries(popterm_settings_tests PRIVATE popterm_ui)
+
 # --- CLI usage / persistence checks ---------------------------------------
 add_test(NAME popterm_cli_tests
     COMMAND ${CMAKE_COMMAND}
