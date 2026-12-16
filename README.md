@@ -19,7 +19,9 @@ Linux 需要 SDL3 3.4 以上和 C++23 编译器。要装的包和 preset 见
 ## 能力
 
 - 全局热键。macOS 用 Carbon `RegisterEventHotKey`，不需要辅助功能权限；X11 用
-  `XGrabKey`。
+  `XGrabKey`；Wayland 用 `org.freedesktop.portal.GlobalShortcuts`（构建时找到
+  libdbus-1 时启用该后端，绑定由桌面确认；桌面没有 portal 或用户拒绝时退回桌面
+  快捷键）。
 - 六种窗口落点和六种登场动画，可以自由组合。
 - 基于 libvterm 的终端：256 色与真彩色、宽字符、按字节限制的滚动历史与粘性
   视口、跨软换行搜索、OSC 8 链接、URL 悬停、输入法预编辑、多 tab；一个 tab
@@ -33,8 +35,8 @@ Linux 需要 SDL3 3.4 以上和 C++23 编译器。要装的包和 preset 见
 - 文字按显示器像素密度渲染，带 CJK 和 emoji 回退链。
 
 没做的部分也照实列出：bidi 与跨字素簇整形、完整的 kitty 图形协议、窗格
-swap/跨 tab 移动/布局持久化、Wayland layer-shell 与 GlobalShortcuts portal、
-签名发布产物、apt 仓库、Sparkle 自动更新。详见
+swap/跨 tab 移动/布局持久化、Wayland layer-shell、签名发布产物、apt 仓库、
+Sparkle 自动更新。详见
 [docs/limitations.md](docs/limitations.md)。
 
 ## 文档

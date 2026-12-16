@@ -59,10 +59,11 @@
 bundle/可执行文件名决定，公开接口改不了，所以 `ps`/活动监视器里的进程名仍是
 `popterm`。
 
-热键由程序自己抓取：macOS 用 Carbon `RegisterEventHotKey`，X11 用 `XGrabKey`。
-macOS 上不需要辅助功能权限。默认绑定是 `super+grave`（macOS 上就是 Cmd 加 Tab
-上方那个键），示例配置里用的是 `ctrl+alt+grave`。见
-[configuration.md](configuration.md) 的 `[keys] hotkey`。
+热键由程序自己抓取或向桌面申请：macOS 用 Carbon `RegisterEventHotKey`，X11 用
+`XGrabKey`，纯 Wayland 用 desktop portal 的
+`org.freedesktop.portal.GlobalShortcuts`。macOS 上不需要辅助功能权限。默认绑定是
+`super+grave`（macOS 上就是 Cmd 加 Tab 上方那个键），示例配置里用的是
+`ctrl+alt+grave`。见 [configuration.md](configuration.md) 的 `[keys] hotkey`。
 
 ## 终端按键
 
@@ -413,8 +414,14 @@ Wayland 没有核心的全局热键协议，普通 toplevel 也不能自己决�
 
 1. **wlr-layer-shell 落点**（计划中，未实现）。KDE Plasma、Sway、Hyprland 可以
    放置 overlay surface；GNOME Mutter 不支持。
-2. **GlobalShortcuts portal**（计划中，未实现）。走 D-Bus 的
-   `org.freedesktop.portal.GlobalShortcuts`，可用性随桌面版本变化。
+2. **GlobalShortcuts portal**（已实现，需要构建时找到 libdbus-1）。启动时常驻
+   进程通过 D-Bus 调用 `org.freedesktop.portal.GlobalShortcuts` 的
+   `CreateSession` 和 `BindShortcuts`，把 `[keys] hotkey` 作为首选触发键提交；
+   portal 在快捷键触发时发回 `Activated`，popterm 据此显隐窗口。GNOME 50 第一次
+   绑定会弹出「Add Keyboard Shortcuts（添加键盘快捷键）」确认框，里面预填配置里
+   的首选触发键（默认 `Super+grave`），点 Add 后才生效；之后绑定由桌面保存，也可
+   在系统设置里修改。portal 不可用、构建没带 libdbus-1 或用户取消确认时，日志会
+   给出可操作的兜底提示。
 3. **桌面快捷键加 IPC**（始终可用）。在桌面的自定义快捷键里绑定
    `popterm --toggle`；GNOME 的位置是「设置 → 键盘 → 自定义快捷键」。
 4. **XWayland 兜底**（需要手动开启）：
@@ -428,7 +435,7 @@ Wayland 没有核心的全局热键协议，普通 toplevel 也不能自己决�
    XIM。这个变量在 Linux 以外会被忽略，且只影响新启动的常驻实例；要替换正在
    跑的实例，用 `POPTERM_XWAYLAND=1 popterm --restart`。
 
-纯 Wayland 下，启动日志会有一行可操作的提示，说明这些兜底路径。已经走 X11
+纯 Wayland 下，启动日志会有一行可操作的提示，说明这些兜底路径；已经走 X11
 兜底时，日志会改为打印选中的 X11 驱动。
 
 纯 Wayland 下，弹窗的 tab 条和设置窗口的标题区都可以拖动窗口：按下事件先进入

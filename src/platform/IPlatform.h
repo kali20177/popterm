@@ -18,11 +18,18 @@ public:
     virtual ~IHotkey() = default;
 
     // Registers a system-wide hotkey. cb is invoked on the main thread (the
-    // platform layer is responsible for marshalling if needed).
+    // platform layer is responsible for marshalling if needed). A backend may
+    // finish registration asynchronously; pollEvents() drives that work and
+    // logs the eventual outcome.
     virtual bool registerHotkey(const HotkeySpec& spec,
                                 std::function<void()> cb,
                                 std::string* err) = 0;
     virtual void unregister() = 0;
+
+    // True while a registration is active. Asynchronous backends report true
+    // while a session is pending confirmation or already bound, and false
+    // after a failure or cancellation so callers can retry.
+    virtual bool isRegistered() const { return false; }
 };
 
 // What the tray menu can ask the application to do. The app installs these
@@ -94,8 +101,10 @@ struct PlatformCapabilities {
     // wlr-layer-shell is available for overlay placement (Wayland). False
     // until a layer-shell backend exists; never true on X11/macOS.
     bool layerShell = false;
-    // org.freedesktop.portal.GlobalShortcuts can register system-wide hotkeys
-    // (Wayland). False until the portal backend exists.
+    // The org.freedesktop.portal.GlobalShortcuts backend is compiled in and
+    // used for Wayland hotkeys. The flag reports the backend, not a confirmed
+    // binding: the compositor may still be showing its consent dialog or may
+    // lack the portal interface.
     bool globalShortcutsPortal = false;
     // Window activation/raising can use the Wayland xdg-activation protocol
     // (SDL's Wayland backend uses it for SDL_RaiseWindow).

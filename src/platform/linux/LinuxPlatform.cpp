@@ -7,27 +7,29 @@
 // D-Bus tray, which exists on Wayland too.
 //
 // Wayland: the compositor protocol has no global hotkey mechanism usable by a
-// regular toplevel and a toplevel cannot place itself, so IPlatform::hotkey()
-// returns nullptr and the startup guidance points at the fallbacks. The
-// supported degradation order is:
+// regular toplevel and a toplevel cannot place itself. Global hotkeys use the
+// org.freedesktop.portal.GlobalShortcuts backend in LinuxGlobalShortcuts.cpp
+// when libdbus-1 was found at configure time; its asynchronous session is
+// drained through IPlatform::pollEvents as well. Placement still degrades in
+// this order:
 //
 //   1. wlr-layer-shell placement (deferred, not implemented here);
-//   2. GlobalShortcuts portal hotkeys (deferred, not implemented here);
+//   2. GlobalShortcuts portal hotkeys (implemented when dbus-1 is found);
 //   3. a desktop shortcut bound to `popterm --toggle` (always works);
 //   4. POPTERM_XWAYLAND=1, which forces SDL_HINT_VIDEO_DRIVER=x11 before
 //      SDL_Init and then uses the normal X11 placement/hotkey path.
 //
-// This file deliberately does not depend on D-Bus or generated Wayland
-// protocol headers. The optional D-Bus backends live in LinuxTray.cpp
-// (StatusNotifierItem tray) and LinuxNotifications.cpp
-// (org.freedesktop.Notifications), and the optional Wayland drag helper in
-// WaylandWindowMove.cpp, each compiled only when configure found its
-// dependency. See the seam notes below for the exact interfaces the deferred
-// backends need.
+// This file does not depend on D-Bus or generated Wayland protocol headers.
+// The optional D-Bus backends live in LinuxTray.cpp (StatusNotifierItem tray),
+// LinuxNotifications.cpp (org.freedesktop.Notifications) and
+// LinuxGlobalShortcuts.cpp (GlobalShortcuts portal), and the optional Wayland
+// drag helper in WaylandWindowMove.cpp, each compiled only when configure found
+// its dependency.
 
 #include "platform/IPlatform.h"
 #include "platform/PlatformStartup.h"
 #include "platform/ProcessCwd.h"
+#include "platform/linux/LinuxGlobalShortcuts.h"
 #include "platform/linux/LinuxNotifications.h"
 #include "platform/linux/LinuxTray.h"
 #if defined(POPTERM_HAVE_WAYLAND)
@@ -103,10 +105,10 @@ bool fail(std::string* err, std::string message) {
 // backend before SDL selects a driver, registerHotkey() still refuses instead
 // of attempting an Xlib grab.
 constexpr const char* kWaylandHotkeyError =
-    "global hotkeys are not available on Wayland (the GlobalShortcuts portal "
-    "is not implemented); bind `popterm --toggle` in your desktop's keyboard "
-    "shortcut settings (GNOME: Settings > Keyboard > Custom Shortcuts) or "
-    "start with POPTERM_XWAYLAND=1";
+    "global hotkeys through the X11 backend are not available on Wayland; use "
+    "the GlobalShortcuts portal, bind `popterm --toggle` in your desktop's "
+    "keyboard shortcut settings (GNOME: Settings > Keyboard > Custom "
+    "Shortcuts) or start with POPTERM_XWAYLAND=1";
 
 // ---------------------------------------------------------------------------
 // Deferred display-server backends (not compiled; see the design doc 6.1)
@@ -122,17 +124,6 @@ constexpr const char* kWaylandHotkeyError =
 //   SDL backend hook or a separate wl_surface with its own renderer. Until
 //   then capabilities().layerShell and capabilities().nativePlacement stay
 //   false on Wayland.
-//
-// GlobalShortcuts portal
-//   TODO(wayland-global-shortcuts): implement when libdbus-1 (or GDBus) is an
-//   optional build dependency. D-Bus service org.freedesktop.portal.Desktop at
-//   /org/freedesktop/portal/desktop, interface
-//   org.freedesktop.portal.GlobalShortcuts:
-//     CreateSession(a{sv}) -> (o handle)
-//     BindShortcuts(o session, a(sa{sv}) shortcuts, s parent_window, a{sv})
-//     signal Activated(o session, s shortcut_id, t timestamp, a{sv})
-//   Until then capabilities().globalShortcutsPortal stays false and the
-//   startup guidance points at the desktop shortcut / `--toggle`.
 //
 // xdg-activation
 //   SDL3's Wayland backend already drives xdg_activation_v1 for
@@ -331,6 +322,8 @@ public:
 
     void unregister() override { release(); }
 
+    bool isRegistered() const override { return display_ != nullptr; }
+
     // Drains pending X11 events without blocking. Called from the main loop
     // through IPlatform::pollEvents; a no-op until a grab has been registered.
     void pump() {
@@ -411,21 +404,18 @@ public:
         const bool wayland = startup_.waylandSession;
 
         PlatformCapabilities caps;
-        // Under Wayland the X11 backend exists but registration always fails;
-        // report the truthful "no native hotkey" answer so the caller does not
-        // retry it. The portal/desktop-shortcut fallback is not a hotkey
-        // backend and is reported separately.
-        caps.hotkey = x11 && hotkey_ != nullptr;
+        // The selected hotkey backend: XGrabKey on X11, or the asynchronous
+        // GlobalShortcuts portal on Wayland when dbus-1 was compiled in.
+        caps.hotkey = hotkey_ != nullptr && (x11 || wayland);
         caps.screenBounds = true;
         // SDL_RaiseWindow plus the window manager's own _NET_ACTIVE_WINDOW
         // handling already focus the window, so activateApp() is a deliberate
         // no-op rather than a missing feature.
         caps.activateApp = true;
-        // True when at least one event source has to be drained: the X11
-        // hotkey pump, or the D-Bus tray connection (which also exists under
-        // Wayland, so this cannot be gated on the X11 backend alone).
-        caps.pollEvents = (x11 && static_cast<bool>(poll_)) ||
-                          linuxTrayCompiledIn();
+        // True when at least one event source has to be drained: the X11 or
+        // portal hotkey pump, or the D-Bus tray connection (which also exists
+        // under Wayland, so this cannot be gated on the X11 backend alone).
+        caps.pollEvents = static_cast<bool>(poll_) || linuxTrayCompiledIn();
         // SDL/compositors already round and shadow windows on Linux.
         caps.windowChrome = false;
         caps.audibleBell = audibleBell_;
@@ -436,7 +426,8 @@ public:
         // false when the service name has no owner.
         caps.notifications = linuxNotificationsCompiledIn();
         // Placement: only X11 lets the app move its own toplevel. Layer-shell
-        // and the portal are deferred seams (see the top of this file).
+        // is still a deferred seam (see the top of this file); the portal
+        // covers hotkeys only.
         caps.nativePlacement = x11;
 #if defined(POPTERM_HAVE_WAYLAND)
         // Native Wayland hands interactive moves to the compositor after the
@@ -444,17 +435,19 @@ public:
         caps.compositorMove = waylandMove_ && waylandMove_->available();
 #endif
         caps.layerShell = false;
-        caps.globalShortcutsPortal = false;
+        caps.globalShortcutsPortal =
+            wayland && linuxGlobalShortcutsCompiledIn() && hotkey_ != nullptr;
         // SDL3's Wayland backend uses xdg_activation_v1 for SDL_RaiseWindow.
         caps.xdgActivation = wayland;
         return caps;
     }
 
-    // The X11 backend is only exposed when it can actually grab: a Wayland
-    // toplevel has no global-hotkey protocol (the caller falls back to the
-    // portal/desktop shortcut described by capabilities()).
+    // The selected backend: XGrabKey on X11, or the GlobalShortcuts portal on
+    // Wayland when compiled in. Null when neither backend is available.
     IHotkey* hotkey() override {
-        return isX11Backend(startup_) ? hotkey_.get() : nullptr;
+        return (isX11Backend(startup_) || startup_.waylandSession)
+                   ? hotkey_.get()
+                   : nullptr;
     }
 
     Rect activeScreenUsableBounds() override {
@@ -485,9 +478,9 @@ public:
     }
 
     void pollEvents() override {
-        // Two independent sources: the X11 hotkey connection (X11 only) and
-        // the D-Bus tray, whose queued menu events are dispatched here. The
-        // tray must be pumped under Wayland too, where poll_ is empty.
+        // Two independent sources: the hotkey backend connection (X11 grab or
+        // Wayland portal session) and the D-Bus tray, whose queued menu events
+        // are dispatched here. The tray must be pumped under Wayland too.
         if (poll_) poll_();
         if (tray_) tray_->pollEvents();
     }
@@ -543,16 +536,22 @@ std::unique_ptr<IPlatform> createPlatform() {
     const std::string guidance = startupGuidanceMessage(startup);
     if (!guidance.empty()) logInfo("{}", guidance.c_str());
 
-    auto x11Hotkey = std::make_unique<X11Hotkey>();
-    X11Hotkey* rawHotkey = x11Hotkey.get();
-    hotkey = std::move(x11Hotkey);
-    // Install the X11 pump only for the X11 backend (an as-yet unknown driver
-    // in a non-Wayland session is allowed). The pump is inert until
-    // registerHotkey() succeeds and again after unregister(); under Wayland
-    // registration always fails, so pollEvents stays empty and no X11
-    // connection is ever opened.
     if (isX11Backend(startup)) {
+        auto x11Hotkey = std::make_unique<X11Hotkey>();
+        X11Hotkey* rawHotkey = x11Hotkey.get();
+        hotkey = std::move(x11Hotkey);
+        // The pump is inert until registerHotkey() succeeds and again after
+        // unregister(), so no X11 connection is opened before a grab.
         poll = [rawHotkey]() { rawHotkey->pump(); };
+    } else if (startup.waylandSession && linuxGlobalShortcutsCompiledIn()) {
+        auto portalHotkey = std::make_unique<LinuxPortalHotkey>();
+        LinuxPortalHotkey* rawPortal = portalHotkey.get();
+        hotkey = std::move(portalHotkey);
+        poll = [rawPortal]() { rawPortal->poll(); };
+    } else if (startup.waylandSession) {
+        logWarn("wayland: GlobalShortcuts portal disabled (built without "
+                "dbus-1); bind `popterm --toggle` in desktop settings or set "
+                "POPTERM_XWAYLAND=1");
     }
     // XBell is available whenever a display can be opened; the capability is a
     // startup snapshot, while beep() keeps its per-call connection attempt.

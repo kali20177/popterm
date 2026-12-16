@@ -40,6 +40,7 @@ if(APPLE)
 elseif(UNIX)
     add_library(popterm_platform_os STATIC
         linux/LinuxPlatform.cpp
+        linux/LinuxGlobalShortcuts.cpp
         linux/LinuxNotifications.cpp
         linux/LinuxTray.cpp
     )
@@ -53,11 +54,13 @@ elseif(UNIX)
         PUBLIC popterm_platform
         PRIVATE ${POPTERM_SDL3_TARGET} X11::X11)
 
-    # Optional D-Bus dependency: the StatusNotifierItem tray (LinuxTray.cpp)
-    # and desktop notifications (LinuxNotifications.cpp) need libdbus-1.
-    # Detection is never fatal - without it both files compile to documented
-    # no-ops and capabilities().tray/notifications stay false, so a plain build
-    # (or a system without D-Bus development headers) keeps working.
+    # Optional D-Bus dependency: the StatusNotifierItem tray (LinuxTray.cpp),
+    # desktop notifications (LinuxNotifications.cpp) and GlobalShortcuts portal
+    # hotkeys (LinuxGlobalShortcuts.cpp) need libdbus-1.
+    # Detection is never fatal - without it those backends compile to
+    # documented no-ops and capabilities().tray/notifications/globalShortcutsPortal
+    # stay false, so a plain build (or a system without D-Bus development
+    # headers) keeps working.
     # DBus detection needs pkg-config; without it both are simply disabled.
     set(DBUS_FOUND FALSE)
     if(PKG_CONFIG_FOUND)
@@ -69,12 +72,13 @@ elseif(UNIX)
             PRIVATE POPTERM_HAVE_DBUS=1)
         message(STATUS
             "popterm: dbus-1 ${DBUS_VERSION} found -> Linux tray "
-            "(StatusNotifierItem) and desktop notifications enabled")
+            "(StatusNotifierItem), desktop notifications and GlobalShortcuts "
+            "portal enabled")
     else()
         message(STATUS
-            "popterm: dbus-1 not found -> Linux tray and desktop "
-            "notifications disabled (hotkey/IPC still work; install "
-            "libdbus-1-dev to enable them)")
+            "popterm: dbus-1 not found -> Linux tray, desktop notifications "
+            "and GlobalShortcuts portal disabled (X11 hotkey and desktop "
+            "shortcut/IPC still work; install libdbus-1-dev to enable them)")
     endif()
 
     # Optional Wayland client dependency: native xdg_toplevel.move for

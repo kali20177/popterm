@@ -87,14 +87,14 @@ std::string startupGuidanceMessage(const StartupDecision& decision) {
     switch (decision.guidance) {
         case StartupGuidance::WaylandFallback:
             return "wayland: wlr-layer-shell placement unavailable; hotkeys "
-                   "require the GlobalShortcuts portal or a desktop shortcut "
-                   "bound to `popterm --toggle`; set POPTERM_XWAYLAND=1 to "
-                   "force the XWayland fallback";
+                   "use the GlobalShortcuts portal when available, otherwise "
+                   "bind `popterm --toggle` in desktop settings; set "
+                   "POPTERM_XWAYLAND=1 to force the XWayland fallback";
         case StartupGuidance::XWaylandUnavailable:
             return "wayland: POPTERM_XWAYLAND=1 was requested but SDL selected "
-                   "the wayland driver (is XWayland running?); hotkeys require "
-                   "the GlobalShortcuts portal or a desktop shortcut bound to "
-                   "`popterm --toggle`";
+                   "the wayland driver (is XWayland running?); hotkeys use the "
+                   "GlobalShortcuts portal when available, otherwise bind "
+                   "`popterm --toggle` in desktop settings";
         case StartupGuidance::XWaylandActive:
             return "x11: POPTERM_XWAYLAND=1 requested; the x11 (XWayland) "
                    "driver is selected, so native placement and XGrabKey "

@@ -243,6 +243,10 @@ struct App::Impl {
     IoThread io_;
     WindowController wc_;
     std::unique_ptr<IPlatform> platform_{};
+    // Last configured hotkey string handed to the platform backend. An
+    // unrelated settings change reuses a still-active registration (including a
+    // pending portal session); a failed or cancelled one can retry on reload.
+    std::optional<std::string> attemptedHotkey_;
     SingleInstance single_{};
 
     // Tabs. Each tab owns a pane tree; the focused pane owns the visible
@@ -2426,10 +2430,15 @@ void App::Impl::syncLogicalPresentation() {
 void App::Impl::registerHotkey() {
     IHotkey* hotkey = platform_ ? platform_->hotkey() : nullptr;
     if (!hotkey) return;
-    // On a plain Wayland session the X11 backend cannot register anything.
-    // createPlatform() already logged the actionable fallback (portal/desktop
-    // shortcut/POPTERM_XWAYLAND=1); do not retry and log a second failure.
+    // On a plain Wayland session without the portal backend no hotkey path
+    // exists. createPlatform() already logged the actionable fallback
+    // (portal/desktop shortcut/POPTERM_XWAYLAND=1); do not retry.
     if (!platform_->capabilities().hotkey) return;
+    if (attemptedHotkey_ && *attemptedHotkey_ == cfg_.hotkey &&
+        hotkey->isRegistered()) {
+        return;
+    }
+    attemptedHotkey_ = cfg_.hotkey;
 
     hotkey->unregister();
 
@@ -2454,9 +2463,9 @@ void App::Impl::registerHotkey() {
         logWarn("hotkey {} could not be registered ({}); bind `popterm "
                 "--toggle` in your desktop settings",
                 hotkeyToString(spec).c_str(), err.c_str());
-        return;
     }
-    logInfo("hotkey {} registered", hotkeyToString(spec).c_str());
+    // Success is logged by the backend: X11/macOS confirm synchronously, the
+    // GlobalShortcuts portal confirms asynchronously in pollEvents().
 }
 
 void App::Impl::onWindowResized(int eventW, int eventH) {

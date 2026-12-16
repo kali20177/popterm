@@ -79,7 +79,7 @@ IPC 的 reload 命令会让常驻实例重新读取文件；没有文件监听�
 | `[term] notifications` | `true` / `false` | 窗口未聚焦时显示 OSC 9 / OSC 777 桌面通知（默认 `true`）；平台没有通知能力时退回闪窗 |
 | `[input] mac_option_as_meta` | `true` / `false` | 仅 macOS：`true` 时 Option 是 Meta 键，`Option+字母` 发 ESC 前缀；默认 `false`，保留键盘布局合成的字符（见下文「macOS 的 Option 键」） |
 | `[misc] padding` | 0..10000 | 终端网格四周的内边距，单位 pt（默认 8） |
-| `[keys] hotkey` | 组合键 | 全局显隐热键（默认 `super+grave`） |
+| `[keys] hotkey` | 组合键 | 全局显隐热键（默认 `super+grave`）；纯 Wayland 下作为 GlobalShortcuts portal 的首选触发键，首次绑定时由桌面确认 |
 | `[keys] clear_screen` | 组合键或 `""` | 清空本地回滚历史和选区，再向 shell 发送 `Ctrl+L` 重画屏幕（macOS 默认 `super+k`，Linux 默认 `ctrl+shift+k`；空即关闭） |
 | `[keys] scroll_up`、`scroll_down`、`page_up`、`page_down`、`scroll_top`、`scroll_bottom`、`copy`、`paste`、`search`、`settings`、`new_tab`、`close_tab`、`next_tab`、`prev_tab` | 组合键或 `""` | 终端快捷键（空即关闭） |
 | `[keys] split_vertical`、`split_horizontal`、`focus_pane_left`、`focus_pane_right`、`focus_pane_up`、`focus_pane_down`、`resize_pane_left`、`resize_pane_right`、`resize_pane_up`、`resize_pane_down` | 组合键或 `""` | 窗格分屏、焦点和大小（分屏和调整大小默认跟 Windows Terminal；焦点在 macOS 默认 `super+alt+方向键`，Linux 默认 `alt+方向键`；`split_vertical` = 新窗格在右，`split_horizontal` = 新窗格在下；空即关闭） |

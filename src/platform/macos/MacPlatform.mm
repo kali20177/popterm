@@ -313,6 +313,7 @@ public:
     bool registerHotkey(const HotkeySpec& spec, std::function<void()> cb,
                         std::string* err) override;
     void unregister() override;
+    bool isRegistered() const override;
 
 private:
     struct Entry {
@@ -322,6 +323,8 @@ private:
 
     std::vector<Entry> entries_;
 };
+
+bool MacHotkey::isRegistered() const { return !entries_.empty(); }
 
 bool MacHotkey::registerHotkey(const HotkeySpec& spec,
                                std::function<void()> cb, std::string* err) {

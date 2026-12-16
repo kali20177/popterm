@@ -30,8 +30,9 @@ popterm 的目标是“单二进制 + 少量系统库”，所以依赖升级必
 | CMake | 3.24 | 根 `CMakeLists.txt`：`cmake_minimum_required(VERSION 3.24)` |
 | 编译器 | GCC 12+ / Clang 16+ / AppleClang 15+ | `cmake/CompilerChecks.cmake`：比较 `CMAKE_CXX_COMPILER_ID` / `CMAKE_CXX_COMPILER_VERSION` |
 
-可选探测不进入上表：Linux 上的 `dbus-1` 只影响托盘（`src/platform/CMakeLists.txt`
-里的 `pkg_check_modules(DBUS QUIET IMPORTED_TARGET dbus-1)`），找到与否都继续 configure；
+可选探测不进入上表：Linux 上的 `dbus-1` 为托盘、桌面通知和 GlobalShortcuts portal
+热键提供可选后端（`src/platform/CMakeLists.txt` 里的
+`pkg_check_modules(DBUS QUIET IMPORTED_TARGET dbus-1)`），找到与否都继续 configure；
 `tests/test_platform.cpp` 不依赖 D-Bus，平台测试在没有会话总线的环境里照常运行。X11 则是
 硬依赖：`LinuxPlatform.cpp` 无条件包含 Xlib，`src/platform/CMakeLists.txt` 使用
 `find_package(X11 REQUIRED)`，避免 configure 通过后编译才失败。
@@ -75,7 +76,7 @@ sixel 解码器，只产出 RGBA8888；SDL 侧只使用现有的 `SDL_CreateText
 2. 在 macOS（Homebrew）和 Linux（发行版包）各跑一次完整 ctest + 实机启动。
 3. 如果用到新的 SDL3 API，确认最低版本仍然满足；否则同步提高本文件、`docs/building.md` 和 CI 镜像版本。
 
-## 可选/未启用的平台依赖（Wayland 降级、Linux 托盘）
+## 可选平台依赖（Wayland 降级、Linux 托盘）
 
 当前构建**不强制**链接以下库；实现对应能力时通过 pkg-config 可选检测，
 缺失只会让对应的 `PlatformCapabilities` 位保持 false 或让后端退化为无操作，
@@ -84,7 +85,7 @@ sixel 解码器，只产出 RGBA8888；SDL 侧只使用现有的 `SDL_CreateText
 | 能力 | 需要的库 | 现状 |
 |---|---|---|
 | wlr-layer-shell 定位 | wayland-client + wlr-layer-shell 协议（`wayland-scanner` 生成头） | 未实现；`LinuxPlatform.cpp` 顶部保留 seam 注释 |
-| GlobalShortcuts portal | libdbus-1（`dbus-1`）或 GDBus | 未实现；`LinuxPlatform.cpp` 顶部保留 seam 注释 |
+| GlobalShortcuts portal | libdbus-1（`dbus-1`），开发包 `libdbus-1-dev` | 已实现：复用 `src/platform/CMakeLists.txt` 的 `pkg_check_modules(DBUS QUIET IMPORTED_TARGET dbus-1)` 探测；`LinuxGlobalShortcuts.cpp` 始终编入 `popterm_platform_os`，找到时定义 `POPTERM_HAVE_DBUS=1` 启用实现，Wayland 下 `capabilities().hotkey/globalShortcutsPortal=true`，通过私有会话总线连接走 `CreateSession -> BindShortcuts -> Activated`（先向 `org.freedesktop.host.portal.Registry` 登记 `popterm`，失败时沿用调用进程的应用 ID）；未找到时同一文件编译为无操作，两个能力位为 false，退回桌面快捷键或 XWayland。**不是必需依赖** |
 | Wayland 原生窗口拖动 | `wayland-client`（开发包 `libwayland-dev`） | 已实现：`src/platform/CMakeLists.txt` 用 `pkg_check_modules(WAYLAND_CLIENT QUIET IMPORTED_TARGET wayland-client)` 探测；找到时编译 `WaylandWindowMove.cpp`、链接 `PkgConfig::WAYLAND_CLIENT` 并定义 `POPTERM_HAVE_WAYLAND=1`，监听 seat capability，在 pointer capability 出现时创建私有 `wl_pointer` 记录按下 serial，在拖动阈值后发 `xdg_toplevel.move`；未找到时不编译该文件，`capabilities().compositorMove=false`，Wayland 下禁用拖动但点击不受影响。**不是必需依赖** |
 | Linux 托盘（StatusNotifierItem + DBusMenu） | libdbus-1（`dbus-1`），开发包 `libdbus-1-dev` | 已实现：`src/platform/CMakeLists.txt` 用 `pkg_check_modules(DBUS QUIET IMPORTED_TARGET dbus-1)` 探测；找到时链接 `PkgConfig::DBUS` 并定义 `POPTERM_HAVE_DBUS=1`，`LinuxTray.cpp` 编译 SNI 后端；未找到时同一文件编译为无操作后端，日志提示一次，`capabilities().tray=false`。**不是必需依赖**，不安装 DBus 开发包也能正常构建和运行 |
 | XWayland 兜底 | 无新增（SDL3 的 x11 后端 + 现有 Xlib） | 已实现：`POPTERM_XWAYLAND=1` 在 `SDL_Init` 前强制 `SDL_HINT_VIDEO_DRIVER=x11` |
@@ -99,10 +100,11 @@ Linux 托盘实现使用会话总线上的
 DBusMenu 信号、watcher 重启后的重新注册）。
 
 打包提示：`packaging/linux/build-deb.sh` 的默认 `Depends` 不包含 dbus
-（未启用托盘的构建不需要它）。若构建机装了 `libdbus-1-dev`、二进制因此链接了
-`libdbus-1.so`，Debian 系发行版上应在 `POPTERM_DEB_DEPENDS` 里补上
-`libdbus-1-3`（或确认目标系统已安装）；不补只会让托盘在缺少该库的系统上不可用，
-不影响其他功能。Wayland 拖动同理：构建机找到 `wayland-client` 时二进制会链接
+（未启用托盘、通知和 portal 热键的构建不需要它）。若构建机装了
+`libdbus-1-dev`、二进制因此链接了 `libdbus-1.so`，Debian 系发行版上应在
+`POPTERM_DEB_DEPENDS` 里补上 `libdbus-1-3`（或确认目标系统已安装）；不补会让
+托盘、桌面通知和 Wayland portal 热键在缺少该库的系统上不可用，不影响其他功能。
+Wayland 拖动同理：构建机找到 `wayland-client` 时二进制会链接
 `libwayland-client.so`，本地动态 `.deb` 的默认 `Depends` 已包含
 `libwayland-client0`；发布工作流用 `ldd` 加 `dpkg -S` 自动推导实际库包。macOS
 构建不涉及这些依赖。

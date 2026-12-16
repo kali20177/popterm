@@ -151,4 +151,4 @@ tools/bench-startup.sh --warmup 1 --runs 10 --binary build/popterm.app
 | P2b（需要发布凭据/基础设施） | Developer ID 签名 + 公证；apt 仓库（reprepro/aptly） | 用真实 Developer ID 和 notarytool profile 产出通过 `spctl --assess` 的 dmg；apt 仓库可被 `apt install` |
 | P2c（可选，暂缓） | Sparkle 自动更新 | 有签名 appcast 与 `SUPublicEDKey`，更新包经 EdDSA 签名；未签名开发构建不自动更新 |
 | P2d（已配置） | CI 矩阵 | `.github/workflows/ci.yml` 在 macOS、Ubuntu 22.04、Ubuntu 24.04 上构建并跑 ctest；以首次远端运行通过为准 |
-| P3（部分完成） | Wayland 降级链：能力位 + 启动提示 + DE 快捷键 + XWayland 开关 | Wayland 启动日志给出 layer-shell/portal/`popterm --toggle` 指引；`POPTERM_XWAYLAND=1` 在 `SDL_Init` 前强制 x11 并走现有 X11 路径；`wlr-layer-shell` 与 GlobalShortcuts portal 仍待实现（见设计方案 6.1） |
+| P3（部分完成） | Wayland 降级链：能力位 + 启动提示 + DE 快捷键 + XWayland 开关 | Wayland 启动日志给出 layer-shell/portal/`popterm --toggle` 指引；`POPTERM_XWAYLAND=1` 在 `SDL_Init` 前强制 x11 并走现有 X11 路径；GlobalShortcuts portal 已实现，`wlr-layer-shell` 仍待实现 |

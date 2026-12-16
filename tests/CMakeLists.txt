@@ -133,6 +133,18 @@ popterm_add_test(popterm_platform_tests test_platform.cpp)
 target_link_libraries(popterm_platform_tests PRIVATE
     popterm_platform ${POPTERM_SDL3_TARGET})
 
+# Linux GlobalShortcuts portal handshake against a fake portal on a private
+# dbus-daemon. Built only when pkg-config finds dbus-1 dev files; the test
+# itself exits 77 when dbus-daemon cannot be started.
+if(UNIX AND NOT APPLE AND PKG_CONFIG_FOUND)
+    pkg_check_modules(DBUS_TEST QUIET IMPORTED_TARGET dbus-1)
+    if(TARGET PkgConfig::DBUS_TEST)
+        popterm_add_test(popterm_portal_tests test_portal.cpp)
+        target_link_libraries(popterm_portal_tests PRIVATE
+            popterm_platform_os PkgConfig::DBUS_TEST ${POPTERM_SDL3_TARGET})
+    endif()
+endif()
+
 # SettingsWindow header drag: threshold, drag modes and ImGui mouse reset.
 # Uses SDL's dummy video driver plus the software renderer; no display needed.
 popterm_add_test(popterm_settings_tests test_settings.cpp)

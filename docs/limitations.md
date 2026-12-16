@@ -5,12 +5,16 @@
 
 - Wayland 在运行时判断（`SDL_GetCurrentVideoDriver()` 加 `WAYLAND_DISPLAY`）。纯
   Wayland 的 toplevel 会报 `nativePlacement=false`、`layerShell=false`、
-  `globalShortcutsPortal=false`、`hotkey=false`；`xdgActivation=true`，因为 SDL3
-  的 Wayland 后端用 xdg-activation 实现 `SDL_RaiseWindow`。构建时找到
-  `wayland-client` 时还会报 `compositorMove=true`，用合成器的
-  `xdg_toplevel.move` 拖动窗口。X11 和 XWayland 报 `nativePlacement=true`，并尝试
-  `XGrabKey`。兜底方案见 [Wayland（Linux）](usage.md#wayland-linux)；layer-shell
-  和 portal 都还没实现。
+  `xdgActivation=true`，因为 SDL3 的 Wayland 后端用 xdg-activation 实现
+  `SDL_RaiseWindow`。构建时找到 `dbus-1` 时还会报 `hotkey=true`、
+  `globalShortcutsPortal=true`，热键走 `org.freedesktop.portal.GlobalShortcuts`：
+  首次绑定时由桌面确认（GNOME 50 会弹出确认框），GNOME 50.1 已验证，其他桌面
+  尚未逐一验证；没有 `dbus-1` 时两者为 `false`，退回桌面快捷键加 IPC。portal
+  按应用 ID 保存绑定，构建或安装时缺少 `popterm.desktop` 时应用 ID 可能退回
+  启动它的终端，首次确认框可能按那个终端归类。构建时找到 `wayland-client` 时还会报
+  `compositorMove=true`，用合成器的 `xdg_toplevel.move` 拖动窗口。X11 和 XWayland
+  报 `nativePlacement=true`，并尝试 `XGrabKey`。兜底方案见
+  [Wayland（Linux）](usage.md#wayland-linux)；layer-shell 还没实现。
 - 托盘按构建和平台可选。macOS 始终带 NSStatusItem（bundle 是 `LSUIElement`，
   菜单栏是它唯一的入口）。Linux 上只有 `pkg-config` 找到 `dbus-1` 时才编译
   StatusNotifierItem 后端；libdbus-1 从不是必需依赖。没有它的构建会在第一次要
