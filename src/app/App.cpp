@@ -918,8 +918,17 @@ int App::Impl::run(std::string_view initialCommand) {
     updateLogicalPresentation(contentW, contentH);
 
     // The prewarmed session was created at a provisional 100x30 grid before
-    // the font metrics existed; apply the real grid now.
-    if (!tabs_.empty()) resizePanes();
+    // the font metrics existed. Parse any prompt output the shell already
+    // produced at that width before resizing the engine and the PTY: bytes
+    // generated for 100 columns would otherwise wrap when fed after the
+    // resize (zsh's PROMPT_SP reverse `%` marker leaves a stray first line).
+    if (!tabs_.empty()) {
+        for (const auto& [paneId, session] : tabs_[0]->sessions) {
+            (void)paneId;
+            session->drainPendingOutput();
+        }
+        resizePanes();
+    }
     benchStage("engine");
 
     auto started = io_.start();

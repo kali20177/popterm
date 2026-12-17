@@ -1,12 +1,15 @@
 #include "app/TerminalSession.h"
 
 #include <algorithm>
+#include <array>
+#include <cerrno>
 #include <chrono>
 #include <filesystem>
 #include <memory>
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <unistd.h>
 #include <utility>
 
 #include "core/Log.h"
@@ -105,6 +108,26 @@ const VTermEngine& TerminalSession::engine() const { return *engine_; }
 
 void TerminalSession::feed(std::string_view bytes) {
     if (engine_) engine_->feed(bytes);
+}
+
+size_t TerminalSession::drainPendingOutput() {
+    if (!engine_ || pty_.fd() < 0) return 0;
+    size_t total = 0;
+    std::array<char, 64 * 1024> buffer{};
+    for (;;) {
+        const ssize_t n = ::read(pty_.fd(), buffer.data(), buffer.size());
+        if (n > 0) {
+            engine_->feed(std::string_view(buffer.data(),
+                                           static_cast<size_t>(n)));
+            total += static_cast<size_t>(n);
+            if (total >= 1024 * 1024) break;
+            continue;
+        }
+        if (n < 0 && errno == EINTR) continue;
+        break;
+    }
+    if (total > 0) gotOutput_ = true;
+    return total;
 }
 
 void TerminalSession::writeInput(std::string_view bytes) {

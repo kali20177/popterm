@@ -176,6 +176,45 @@ void testCreateFeedExitAndIdempotentClose() {
     io.stop();
 }
 
+// A prewarmed shell starts on a provisional 10x3 grid. Some prompt output
+// (zsh's PROMPT_SP) is laid out for that width; parse it before shrinking to
+// the real grid, or the line wraps and leaves a reverse `%` cell on row 0.
+void testDrainPendingOutputBeforeResize() {
+    IoThread io;  // deliberately not started: this is the prewarm path
+    TerminalSessionOptions options = shellOptions(
+        "sleep 0.05; printf '\\033[7m%%\\033[27m         \\r\\r"
+        "\\033[Jok'");
+    options.pty.cols = options.cols = 10;
+    options.pty.rows = options.rows = 3;
+    auto created = TerminalSession::create(12, 1, options, io);
+    CHECK(created.has_value());
+    if (!created) return;
+    std::unique_ptr<TerminalSession> session = std::move(*created);
+
+    size_t drained = 0;
+    const auto deadline = std::chrono::steady_clock::now() +
+                          std::chrono::seconds(2);
+    while (drained == 0 &&
+           std::chrono::steady_clock::now() < deadline) {
+        drained = session->drainPendingOutput();
+        if (drained == 0) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+    }
+    CHECK(drained > 0);
+    CHECK(session->gotOutput());
+
+    CHECK(session->resize(8, 3));
+    const Cell first = session->engine().cell(0, 0);
+    CHECK((first.flags & kCellReverse) == 0);
+    CHECK(session->engine().toUtf8(0, 0, 2, 0) == "ok");
+    CHECK(session->engine().toUtf8(0, 1, 8, 1).find_first_not_of(' ') ==
+          std::string::npos);
+
+    session->close();
+    CHECK(waitForNoChildren(1000));
+}
+
 void testCreateWithMissingShellFails() {
     IoThread io;
     CHECK(io.start());
@@ -319,6 +358,7 @@ int main(int argc, char** argv) {
     testInheritedDirectoryPriority();
     testSessionStartsWithInheritedCwd();
     testCreateFeedExitAndIdempotentClose();
+    testDrainPendingOutputBeforeResize();
     testCreateWithMissingShellFails();
     testTitleAndNumberAccessors();
 
