@@ -93,7 +93,9 @@ const char* groupLabel(SettingsGroup group, bool chinese) {
         case SettingsGroup::General:
             return chinese ? "通用" : "General";
         case SettingsGroup::Font:
-            return chinese ? "字体" : "Font";
+            return chinese ? "终端字体" : "Terminal font";
+        case SettingsGroup::UiFont:
+            return chinese ? "界面字体" : "UI font";
         case SettingsGroup::Theme:
             return chinese ? "主题" : "Theme";
         case SettingsGroup::Layout:
@@ -243,9 +245,36 @@ struct SettingsWindow::Impl {
     std::vector<std::string> seeded;
 
     UiStyle style;
+    UiFontSpec loadedUiFont{};
     SettingsTab activeTab = SettingsTab::Appearance;
     std::array<char, 128> search{};
     bool pendingScrollReset = true;
+
+    float headerHeight() const {
+        return std::max(kHeaderHeight, style.fonts.titleSize + 41.0f);
+    }
+
+    float footerHeight() const {
+        return std::max(kFooterHeight, style.fonts.bodySize + 39.0f);
+    }
+
+    float navItemHeight() const {
+        return std::max(kNavItemHeight, style.fonts.bodySize + 17.0f);
+    }
+
+    void reloadFonts(const UiFontSpec& spec) {
+        if (!initialized) return;
+        if (spec.path == loadedUiFont.path && spec.px == loadedUiFont.px) {
+            return;
+        }
+        UiFonts fonts;
+        ImGui::GetIO().Fonts->ClearFonts();
+        if (!uiLoadFonts(&fonts, spec)) {
+            logWarn("settings: UI fonts fell back to the built-in face");
+        }
+        style.fonts = fonts;
+        loadedUiFont = spec;
+    }
 
     // The panel's own top-level window. It is created hidden and only shown
     // after ImGui is ready, so the first visible frame is complete. It opens
@@ -627,23 +656,28 @@ struct SettingsWindow::Impl {
         logInfo("settings: {} font families discovered", fontFiles.size());
     }
 
-    bool fontCombo(Config& cfg, bool chinese, float width, bool* hovered) {
+    bool fontCombo(std::string* currentPath, const std::string& id,
+                   bool uiFont, bool chinese, float width, bool* hovered) {
         const char* defaultLabel =
-            chinese ? "系统默认（自动检测）" : "System default (auto)";
+            uiFont ? (chinese ? "系统界面字体（自动检测）"
+                              : "System UI font (auto)")
+                   : (chinese ? "系统默认（自动检测）"
+                              : "System default (auto)");
+        const float rowH = std::max(26.0f, style.fonts.bodySize + 8.0f);
         std::string preview = defaultLabel;
         std::string currentFamily;
-        if (!cfg.font.path.empty()) {
-            currentFamily = fontFamilyName(cfg.font.path);
+        if (!currentPath->empty()) {
+            currentFamily = fontFamilyName(*currentPath);
             preview = currentFamily;
         }
         const std::string lowerCurrent = lowerAscii(currentFamily);
 
         bool changed = false;
-        const bool open = uiBeginSelect("##font.path", preview.c_str(), width,
+        const bool open = uiBeginSelect(id.c_str(), preview.c_str(), width,
                                         style);
         if (hovered) *hovered = ImGui::IsItemHovered();
         if (open) {
-            const std::string filterId = "##font.filter";
+            const std::string filterId = id + ".filter";
             if (ImGui::IsWindowAppearing()) {
                 fontFilter[0] = '\0';
                 // Put the caret in the filter so opening the list is enough to
@@ -660,10 +694,11 @@ struct SettingsWindow::Impl {
             auto row = [&](const std::string& label, const std::string& path,
                            bool selected) {
                 ImGui::PushID(path.c_str());
-                if (ImGui::Selectable(label.c_str(), selected, ImGuiSelectableFlags_None,
-                                      ImVec2(0.0f, 26.0f))) {
-                    if (cfg.font.path != path) {
-                        cfg.font.path = path;
+                if (ImGui::Selectable(label.c_str(), selected,
+                                      ImGuiSelectableFlags_None,
+                                      ImVec2(0.0f, rowH))) {
+                    if (*currentPath != path) {
+                        *currentPath = path;
                         changed = true;
                     }
                     ImGui::CloseCurrentPopup();
@@ -674,13 +709,13 @@ struct SettingsWindow::Impl {
                 ImGui::PopID();
             };
 
-            row(defaultLabel, "", cfg.font.path.empty());
+            row(defaultLabel, "", currentPath->empty());
 
             // A family from outside the scanned folders (custom install,
             // older config) stays visible and selected instead of vanishing
             // from the list.
             bool currentScanned = false;
-            if (!cfg.font.path.empty()) {
+            if (!currentPath->empty()) {
                 for (const FontRow& entry : fontFiles) {
                     if (entry.lowerFamily == lowerCurrent) {
                         currentScanned = true;
@@ -688,9 +723,9 @@ struct SettingsWindow::Impl {
                     }
                 }
             }
-            if (!cfg.font.path.empty() && !currentScanned) {
+            if (!currentPath->empty() && !currentScanned) {
                 row(currentFamily + (chinese ? "（自定义）" : " (custom)"),
-                    cfg.font.path, true);
+                    *currentPath, true);
             }
 
             const std::string needle = lowerAscii(fontFilter.data());
@@ -754,7 +789,10 @@ struct SettingsWindow::Impl {
                 if (ImGui::Selectable(choices[static_cast<std::size_t>(i)]
                                           .label.c_str(),
                                       isSelected, ImGuiSelectableFlags_None,
-                                      ImVec2(0.0f, 30.0f))) {
+                                      ImVec2(0.0f,
+                                             std::max(30.0f,
+                                                      style.fonts.bodySize +
+                                                          12.0f)))) {
                     selectThemeChoice(
                         &cfg,
                         choices[static_cast<std::size_t>(i)].preset);
@@ -822,13 +860,14 @@ struct SettingsWindow::Impl {
 
         const bool capturing = captureIndex == index;
         const float fieldW = controlWidth - 30.0f;
+        const float fieldH = std::max(26.0f, style.fonts.bodySize + 9.0f);
         const ImVec2 fieldPos = ImGui::GetCursorScreenPos();
-        const ImVec2 fieldMax(fieldPos.x + fieldW, fieldPos.y + 26.0f);
+        const ImVec2 fieldMax(fieldPos.x + fieldW, fieldPos.y + fieldH);
         ImDrawList* draw = ImGui::GetWindowDrawList();
 
         ImGui::SetCursorScreenPos(fieldPos);
         const bool pressed = ImGui::InvisibleButton(
-            ("##bind" + configKeyName(key)).c_str(), ImVec2(fieldW, 26.0f));
+            ("##bind" + configKeyName(key)).c_str(), ImVec2(fieldW, fieldH));
         const bool hovered = ImGui::IsItemHovered();
         const bool focused = ImGui::IsItemFocused();
         if (fieldHovered) *fieldHovered = hovered;
@@ -859,30 +898,35 @@ struct SettingsWindow::Impl {
                 chinese ? "请按下组合键…（Esc 取消）" : "Press keys… (Esc cancels)";
             draw->AddText(style.fonts.small, style.fonts.smallSize,
                           ImVec2(fieldPos.x + 10.0f,
-                                 fieldPos.y + (26.0f - style.fonts.smallSize) *
-                                                  0.5f - 1.0f),
+                                 fieldPos.y +
+                                     (fieldH - style.fonts.smallSize) * 0.5f -
+                                     1.0f),
                           uiU32(style.palette.accent), text);
         } else if (value[0] == '\0') {
             const char* text =
                 chinese ? "未设置（点击设置）" : "Not set (click to set)";
             draw->AddText(style.fonts.small, style.fonts.smallSize,
                           ImVec2(fieldPos.x + 10.0f,
-                                 fieldPos.y + (26.0f - style.fonts.smallSize) *
-                                                  0.5f - 1.0f),
+                                 fieldPos.y +
+                                     (fieldH - style.fonts.smallSize) * 0.5f -
+                                     1.0f),
                           uiU32(style.palette.textFaint), text);
         } else {
             bool valid = false;
             const std::vector<std::string> tokens =
                 uiHotkeyTokens(value.data(), &valid);
             if (valid) {
-                uiDrawKeycaps(draw,
-                              ImVec2(fieldPos.x + 8.0f, fieldPos.y + 2.0f),
-                              tokens, style, hovered);
+                const float chipH = std::max(22.0f, style.fonts.monoSize + 8.0f);
+                uiDrawKeycaps(
+                    draw,
+                    ImVec2(fieldPos.x + 8.0f,
+                           fieldPos.y + (fieldH - chipH) * 0.5f),
+                    tokens, style, hovered);
             } else {
                 draw->AddText(style.fonts.small, style.fonts.smallSize,
                               ImVec2(fieldPos.x + 10.0f,
                                      fieldPos.y +
-                                         (26.0f - style.fonts.smallSize) * 0.5f -
+                                         (fieldH - style.fonts.smallSize) * 0.5f -
                                          1.0f),
                               uiU32(style.palette.warning), value.data());
             }
@@ -942,17 +986,22 @@ struct SettingsWindow::Impl {
         labelH = ImGui::CalcTextSize(label, nullptr, false, labelW).y;
         ImGui::PopFont();
 
-        float controlH = 25.0f;
+        const float bodyPx = style.fonts.bodySize;
+        float controlH = std::max(25.0f, bodyPx + 8.0f);
         switch (widget) {
             case SettingsWidget::Checkbox: controlH = 22.0f; break;
             case SettingsWidget::Combo:
             case SettingsWidget::FontPicker:
             case SettingsWidget::ThemePicker:
             case SettingsWidget::Input:
-                controlH = 27.0f;
+                controlH = std::max(27.0f, bodyPx + 10.0f);
                 break;
-            case SettingsWidget::Hotkey: controlH = 26.0f; break;
-            case SettingsWidget::ThemeFileInfo: controlH = 20.0f; break;
+            case SettingsWidget::Hotkey:
+                controlH = std::max(26.0f, bodyPx + 9.0f);
+                break;
+            case SettingsWidget::ThemeFileInfo:
+                controlH = std::max(20.0f, style.fonts.smallSize + 6.0f);
+                break;
             default: break;
         }
         return RowMetrics{controlW, labelW, labelH, controlH,
@@ -1120,9 +1169,13 @@ struct SettingsWindow::Impl {
                     break;
                 }
                 case SettingsWidget::FontPicker: {
-                    changed = fontCombo(cfg, chinese, controlW,
-                                        &controlHovered) ||
-                              changed;
+                    if (std::string* fontPath = configStringField(cfg, key)) {
+                        const bool uiFont =
+                            std::string_view(key.section) == "ui_font";
+                        changed = fontCombo(fontPath, id, uiFont, chinese,
+                                            controlW, &controlHovered) ||
+                                  changed;
+                    }
                     break;
                 }
                 case SettingsWidget::ThemePicker: {
@@ -1355,7 +1408,7 @@ struct SettingsWindow::Impl {
             draw->AddText(style.fonts.title, style.fonts.titleSize,
                           ImVec2(pos.x + pad, y + 16.0f),
                           uiU32(style.palette.text), title);
-            y += 52.0f;
+            y += std::max(52.0f, style.fonts.titleSize + 29.0f);
 
             // Search field: one painted rounded surface with a transparent
             // InputText on top. The input shrinks by the clear button's width
@@ -1365,8 +1418,10 @@ struct SettingsWindow::Impl {
             const float fieldX = pos.x + pad;
             const float fieldW = width - pad * 2.0f;
             const bool hasQuery = search[0] != '\0';
+            const float fieldH =
+                std::max(27.0f, style.fonts.bodySize + 10.0f);
             const ImVec2 fieldPos(fieldX, y);
-            const ImVec2 fieldMax(fieldX + fieldW, y + 27.0f);
+            const ImVec2 fieldMax(fieldX + fieldW, y + fieldH);
             const bool fieldHovered =
                 ImGui::IsMouseHoveringRect(fieldPos, fieldMax);
             draw->AddRectFilled(fieldPos, fieldMax,
@@ -1396,7 +1451,8 @@ struct SettingsWindow::Impl {
             const bool focused =
                 ImGui::IsItemActive() || ImGui::IsItemFocused();
             uiDrawIcon(draw, UiIcon::Search,
-                       ImVec2(fieldPos.x + 14.0f, fieldPos.y + 13.5f), 13.0f,
+                       ImVec2(fieldPos.x + 14.0f, fieldPos.y + fieldH * 0.5f),
+                       13.0f,
                        uiU32(focused ? style.palette.accent
                                      : style.palette.textFaint),
                        1.4f);
@@ -1414,7 +1470,7 @@ struct SettingsWindow::Impl {
                     pendingScrollReset = true;
                 }
             }
-            y += 42.0f;
+            y += fieldH + 15.0f;
         }
 
         // While a search is showing, no page is displayed, so no sidebar item
@@ -1535,16 +1591,17 @@ struct SettingsWindow::Impl {
         const float rail = win.x < 780.0f ? kRailWidth : kSidebarWidth;
         const float padX = win.x - rail < 560.0f ? 22.0f : 30.0f;
         const float contentX = pos.x + rail;
-        const float footerTop = pos.y + win.y - kFooterHeight;
+        const float footerH = footerHeight();
+        const float footerTop = pos.y + win.y - footerH;
         ImDrawList* draw = ImGui::GetWindowDrawList();
         draw->AddLine(ImVec2(contentX + padX, footerTop),
                       ImVec2(pos.x + win.x - padX, footerTop),
                       uiU32(style.palette.separator), 1.0f);
 
         const float btnW = 88.0f;
-        const float btnH = 30.0f;
+        const float btnH = std::max(30.0f, style.fonts.bodySize + 13.0f);
         const float buttonX = pos.x + win.x - padX - btnW;
-        const float centerY = footerTop + kFooterHeight * 0.5f;
+        const float centerY = footerTop + footerH * 0.5f;
 
         ImGui::PushFont(style.fonts.body, style.fonts.bodySize);
         ImGui::SetCursorScreenPos(
@@ -1569,7 +1626,7 @@ struct SettingsWindow::Impl {
             if (ImGui::IsWindowHovered() &&
                 ImGui::IsMouseHoveringRect(
                     ImVec2(left, footerTop + 8.0f),
-                    ImVec2(left + maxW, footerTop + kFooterHeight - 8.0f))) {
+                    ImVec2(left + maxW, footerTop + footerH - 8.0f))) {
                 uiTooltip(status.c_str());
             }
         }
@@ -1619,8 +1676,8 @@ struct SettingsWindow::Impl {
         }
         dragHostWindow();
 
-        const float bodyTop = pos.y + kHeaderHeight;
-        const float bodyH = win.y - kHeaderHeight - kFooterHeight;
+        const float bodyTop = pos.y + headerHeight();
+        const float bodyH = win.y - headerHeight() - footerHeight();
         ImGui::SetCursorScreenPos(ImVec2(contentX + padX, bodyTop));
         ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
         ImGui::BeginChild("##settings.body",
@@ -1717,7 +1774,8 @@ Result<void> SettingsWindow::init(const Config& cfg, const Rect& screenBounds,
     io.LogFilename = nullptr;
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
     ImGui::StyleColorsDark();
-    if (!uiLoadFonts(&impl_->style.fonts)) {
+    impl_->loadedUiFont = cfg.uiFont;
+    if (!uiLoadFonts(&impl_->style.fonts, cfg.uiFont)) {
         logWarn("settings: UI fonts fell back to the built-in face");
     }
     impl_->style.palette = uiPaletteFromTheme(cfg.theme);
@@ -1778,6 +1836,10 @@ void SettingsWindow::setWindowMoveCallback(WindowMoveCallback callback) {
 
 void SettingsWindow::open(const Config& cfg) {
     if (impl_) impl_->seed(cfg);
+}
+
+void SettingsWindow::reloadFonts(const UiFontSpec& spec) {
+    if (impl_) impl_->reloadFonts(spec);
 }
 
 SettingsWindow::FrameResult SettingsWindow::frame(

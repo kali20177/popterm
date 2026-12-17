@@ -32,7 +32,8 @@ Linux 需要 SDL3 3.4 以上和 C++23 编译器。要装的包和 preset 见
 - Kitty 与 sixel 图片（有明确的协议子集），以及 OSC 133 命令标记条。
 - 直接读取 Alacritty、Windows Terminal、iTerm2 的主题文件；设置面板里的改动
   即时生效。
-- 文字按显示器像素密度渲染，带 CJK 和 emoji 回退链。
+- 文字按显示器像素密度渲染，带 CJK 和 emoji 回退链；终端字体与设置面板字体
+  可以分别配置。
 
 没做的部分也照实列出：bidi 与跨字素簇整形、完整的 kitty 图形协议、窗格
 swap/跨 tab 移动/布局持久化、Wayland layer-shell、签名发布产物、apt 仓库、

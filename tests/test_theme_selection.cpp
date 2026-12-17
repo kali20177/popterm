@@ -162,14 +162,23 @@ void testValidationOrder() {
     bad.keyCopy = "super+nope";
     bad.themeName = "definitely-not-a-theme";
 
-    // Font wins when everything is invalid.
+    // Terminal font wins when everything is invalid.
     std::string err = validateSettings(bad, false);
     CHECK(contains(err, "Font file not found"));
     CHECK(!contains(err, "keys.copy"));
     CHECK(!contains(err, "Unknown theme"));
 
-    // Hotkeys come before the theme checks.
+    // The UI font path is checked right after the terminal font.
+    bad.uiFont.path = "/tmp/popterm-no-such-ui-font-for-selection-tests.ttf";
+    err = validateSettings(bad, false);
+    CHECK(contains(err, "Font file not found"));
     bad.font.path.clear();
+    err = validateSettings(bad, false);
+    CHECK(contains(err, "UI font file not found"));
+    CHECK(!contains(err, "keys.copy"));
+    bad.uiFont.path.clear();
+
+    // Hotkeys come before the theme checks.
     err = validateSettings(bad, false);
     CHECK(contains(err, "keys.copy"));
     CHECK(contains(err, "unknown key"));
@@ -186,6 +195,9 @@ void testValidationOrder() {
     zhBad.font.path = "/tmp/popterm-no-such-font-for-selection-tests.ttf";
     CHECK(contains(validateSettings(zhBad, true), "找不到字体文件"));
     zhBad.font.path.clear();
+    zhBad.uiFont.path = "/tmp/popterm-no-such-ui-font-for-selection-tests.ttf";
+    CHECK(contains(validateSettings(zhBad, true), "找不到界面字体文件"));
+    zhBad.uiFont.path.clear();
     zhBad.keyCopy = "super+nope";
     CHECK(contains(validateSettings(zhBad, true), "快捷键"));
     zhBad.keyCopy = "super+c";

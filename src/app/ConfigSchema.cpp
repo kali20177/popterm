@@ -141,6 +141,7 @@ int* intTarget(Config& cfg, const ConfigKey& key) {
         return &(cfg.window.animation.*(key.animationIntField));
     }
     if (key.fontIntField) return &(cfg.font.*(key.fontIntField));
+    if (key.uiFontIntField) return &(cfg.uiFont.*(key.uiFontIntField));
     return nullptr;
 }
 
@@ -175,6 +176,9 @@ const bool* boolTarget(const Config& cfg, const ConfigKey& key) {
 std::string* stringTarget(Config& cfg, const ConfigKey& key) {
     if (key.stringField) return &(cfg.*(key.stringField));
     if (key.fontStringField) return &(cfg.font.*(key.fontStringField));
+    if (key.uiFontStringField) {
+        return &(cfg.uiFont.*(key.uiFontStringField));
+    }
     return nullptr;
 }
 
@@ -657,6 +661,40 @@ constexpr ConfigKey kConfigKeys[] = {
      .uiMax = 2.0,
      .uiStep = 0.01},
 
+    // ----- [ui_font] -------------------------------------------------------
+    {.section = "ui_font",
+     .key = "path",
+     .kind = ConfigValueKind::String,
+     .uiFontStringField = &UiFontSpec::path,
+     .tab = SettingsTab::Appearance,
+     .group = SettingsGroup::UiFont,
+     .panelOrder = 3,
+     .widget = SettingsWidget::FontPicker,
+     .labelEn = "UI font file",
+     .labelZh = "界面字体文件",
+     .tooltipEn = "Font for the settings panel only; empty = platform UI "
+                  "sans. Independent of the terminal font.",
+     .tooltipZh = "只用于设置面板；留空使用系统界面字体，"
+                  "与终端字体互不影响。"},
+    {.section = "ui_font",
+     .key = "size",
+     .kind = ConfigValueKind::Int,
+     .uiFontIntField = &UiFontSpec::px,
+     .minValue = 1,
+     .maxValue = 1024,
+     .valueError = "expected a positive integer for {name}",
+     .tab = SettingsTab::Appearance,
+     .group = SettingsGroup::UiFont,
+     .panelOrder = 4,
+     .widget = SettingsWidget::SliderInt,
+     .labelEn = "UI font size",
+     .labelZh = "界面字号",
+     .tooltipEn = "Base size for panel text; small labels and the title "
+                  "scale with it.",
+     .tooltipZh = "设置面板正文的字号，小字和标题按比例缩放。",
+     .uiMin = 8,
+     .uiMax = 40},
+
     // ----- [term] ----------------------------------------------------------
     {.section = "term",
      .key = "shell",
@@ -795,7 +833,7 @@ constexpr ConfigKey kConfigKeys[] = {
      .valueError = "expected a non-negative integer for {name}",
      .tab = SettingsTab::Appearance,
      .group = SettingsGroup::Layout,
-     .panelOrder = 5,
+     .panelOrder = 7,
      .widget = SettingsWidget::SliderInt,
      .labelEn = "Padding",
      .labelZh = "内边距",
@@ -1237,7 +1275,7 @@ constexpr ConfigKey kConfigKeys[] = {
      .valueError = "expected a quoted string for {name}",
      .tab = SettingsTab::Appearance,
      .group = SettingsGroup::Theme,
-     .panelOrder = 3,
+     .panelOrder = 5,
      .widget = SettingsWidget::ThemePicker,
      .labelEn = "Theme",
      .labelZh = "主题"},
@@ -1249,7 +1287,7 @@ constexpr ConfigKey kConfigKeys[] = {
      .valueError = "expected a quoted string for {name}",
      .tab = SettingsTab::Appearance,
      .group = SettingsGroup::Theme,
-     .panelOrder = 4,
+     .panelOrder = 6,
      .widget = SettingsWidget::ThemeFileInfo,
      .labelEn = "Theme file",
      .labelZh = "主题文件"},
@@ -1509,6 +1547,18 @@ constexpr bool hasFontMember(T FontSpec::*member) {
     return false;
 }
 
+template <typename T>
+constexpr bool hasUiFontMember(T UiFontSpec::*member) {
+    for (const ConfigKey& key : kConfigKeys) {
+        if constexpr (std::is_same_v<T, int>) {
+            if (key.uiFontIntField == member) return true;
+        } else if constexpr (std::is_same_v<T, std::string>) {
+            if (key.uiFontStringField == member) return true;
+        }
+    }
+    return false;
+}
+
 constexpr bool hasThemeColor(Color Theme::*member) {
     for (const ConfigKey& key : kConfigKeys) {
         if (key.colorField == member) return true;
@@ -1516,7 +1566,7 @@ constexpr bool hasThemeColor(Color Theme::*member) {
     return false;
 }
 
-static_assert(std::size(kConfigKeys) == 96,
+static_assert(std::size(kConfigKeys) == 98,
               "update the config schema table-size check when adding a key");
 
 static_assert(hasRootMember(&Config::configVersion));
@@ -1587,6 +1637,9 @@ static_assert(std::to_underlying(AnimationStyle::Auto) == 0 &&
 static_assert(hasFontMember(&FontSpec::px));
 static_assert(hasFontMember(&FontSpec::lineHeight));
 static_assert(hasFontMember(&FontSpec::path));
+
+static_assert(hasUiFontMember(&UiFontSpec::px));
+static_assert(hasUiFontMember(&UiFontSpec::path));
 
 static_assert(hasThemeColor(&Theme::defaultBg));
 static_assert(hasThemeColor(&Theme::defaultFg));

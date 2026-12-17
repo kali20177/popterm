@@ -65,10 +65,17 @@ bool canonicalizeThemeName(Config* cfg) {
 
 std::string validateSettings(const Config& cfg, bool chinese,
                              const std::string& configPath) {
-    // Historical report order: font, then the settings rows in panel order.
+    // Historical report order: terminal font, then UI font, then the
+    // settings rows in panel order.
     if (!cfg.font.path.empty() && !std::filesystem::exists(cfg.font.path)) {
         return std::string(chinese ? "找不到字体文件：" : "Font file not found: ") +
                cfg.font.path;
+    }
+    if (!cfg.uiFont.path.empty() &&
+        !std::filesystem::exists(cfg.uiFont.path)) {
+        return std::string(chinese ? "找不到界面字体文件："
+                                   : "UI font file not found: ") +
+               cfg.uiFont.path;
     }
     // Panel order keeps the historical "hotkey, settings, scrolling, ..."
     // report order when several bindings are invalid.

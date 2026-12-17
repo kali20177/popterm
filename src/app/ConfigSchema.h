@@ -65,6 +65,7 @@ enum class SettingsGroup {
     None,
     General,
     Font,
+    UiFont,
     Theme,
     Layout,
     Placement,
@@ -132,6 +133,9 @@ struct ConfigKey {
     int FontSpec::*fontIntField = nullptr;
     float FontSpec::*fontFloatField = nullptr;
     std::string FontSpec::*fontStringField = nullptr;
+
+    int UiFontSpec::*uiFontIntField = nullptr;
+    std::string UiFontSpec::*uiFontStringField = nullptr;
 
     // Enum keys use hooks because the C++ enum and the config spelling rarely
     // share a numeric value (cursor shape 1..3, placement names).

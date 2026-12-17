@@ -13,6 +13,8 @@
 
 namespace pt {
 
+struct UiFontSpec;
+
 // One system UI face used at three sizes (ImGui's dynamic font atlas bakes a
 // requested size from the same data) plus a monospace face for values and
 // keycaps. The sizes are stored because PushFont() keeps the current size
@@ -71,9 +73,11 @@ float uiTween(ImGuiID id, float target, float speed);
 UiPalette uiPaletteFromTheme(const Theme& theme);
 void uiApplyStyle(const UiPalette& palette);
 
-// Loads the UI faces into the current ImGui context. Returns false when no
-// system UI face was found and the built-in font was used instead.
-bool uiLoadFonts(UiFonts* fonts);
+// Loads the UI faces into the current ImGui context for the configured UI
+// font. Sizes derive from UiFontSpec::px so the default 17 reproduces the
+// historical 17/14/23/13 point set. Returns false when no UI face was found
+// and the built-in font was used instead.
+bool uiLoadFonts(UiFonts* fonts, const UiFontSpec& spec);
 
 enum class UiIcon {
     Appearance,

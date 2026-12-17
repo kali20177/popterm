@@ -67,6 +67,10 @@ public:
     // Starts an editing session: seeds the text buffers from `cfg`.
     void open(const Config& cfg);
 
+    // Rebuilds the ImGui font atlas when the UI font config changed. Call
+    // between frames; a no-op when the font path and size are unchanged.
+    void reloadFonts(const UiFontSpec& spec);
+
     // Builds the UI, renders and presents the host window.
     FrameResult frame(Config* draft, const std::string& configPath);
 

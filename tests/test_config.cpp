@@ -205,6 +205,50 @@ void testPatchFile() {
     std::remove(path.c_str());
 }
 
+// [ui_font] is independent of the terminal [font] section: loading, diff and
+// patch must not cross-write either section.
+void testUiFontConfig() {
+    const std::string path = "/tmp/popterm-config-ui-font-test.toml";
+    std::remove(path.c_str());
+    writeAll(path,
+             "[font]\n"
+             "path = \"/tmp/terminal.ttf\"\n"
+             "size = 14\n"
+             "\n"
+             "[ui_font]\n"
+             "path = \"/tmp/ui.ttf\"\n"
+             "size = 20\n");
+
+    std::string err;
+    const Config cfg = loadConfig(path, &err);
+    CHECK(err.empty());
+    CHECK(cfg.font.path == "/tmp/terminal.ttf");
+    CHECK(cfg.font.px == 14);
+    CHECK(cfg.uiFont.path == "/tmp/ui.ttf");
+    CHECK(cfg.uiFont.px == 20);
+
+    Config changed = cfg;
+    changed.uiFont.px = 22;
+    const auto updates = changed.diff(cfg);
+    CHECK(updates.size() == 1);
+    CHECK(valueOf(updates, "ui_font.size") == "22");
+    CHECK(valueOf(updates, "font.size") == "<missing>");
+
+    auto patched = Config::patchFile(path, updates);
+    CHECK(patched.has_value());
+    if (patched) {
+        const std::string text = readAll(path);
+        CHECK(contains(text, "[ui_font]"));
+        CHECK(contains(text, "size = 22"));
+        const Config reloaded = loadConfig(path, &err);
+        CHECK(err.empty());
+        CHECK(reloaded.uiFont.px == 22);
+        CHECK(reloaded.font.px == 14);
+        CHECK(reloaded.font.path == "/tmp/terminal.ttf");
+    }
+    std::remove(path.c_str());
+}
+
 void testTabsConfig() {
     const std::string path = "/tmp/popterm-config-tabs-test.toml";
     std::remove(path.c_str());
@@ -1541,6 +1585,7 @@ void testDeprecatedKeyWarnsOnce() {
 int main() {
     testDiff();
     testPatchFile();
+    testUiFontConfig();
     testTabsConfig();
     testOsc52Config();
     testCopyOnSelectConfig();

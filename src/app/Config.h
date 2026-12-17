@@ -45,6 +45,7 @@ struct Config {
 
     WindowSpec window{};
     FontSpec font{};
+    UiFontSpec uiFont{};
     Theme theme{};
 
     // UI language: "auto" (follow the OS), "zh" or "en".

@@ -170,6 +170,42 @@ void testCompositorMoveResetsImGuiMouse() {
     settings.shutdown();
 }
 
+void testUiFontReload() {
+    SettingsWindow settings;
+    Config cfg = defaultConfig();
+    if (!settings.init(cfg, Rect{0, 0, 1536, 960},
+                       Rect{0, 0, 1536, 960}, false)) {
+        CHECK(false);
+        return;
+    }
+    settings.open(cfg);
+
+    Harness h(settings);
+    h.frame();
+
+    // Rebuilding the atlas with a new size must be safe between frames; the
+    // next frame lays out with the derived small/title sizes.
+    cfg.uiFont.px = 20;
+    settings.reloadFonts(cfg.uiFont);
+    h.frame();
+    h.frame();
+
+    // A missing path falls back to the platform UI face instead of failing.
+    cfg.uiFont.path = "/tmp/popterm-no-such-ui-font.ttf";
+    settings.reloadFonts(cfg.uiFont);
+    h.frame();
+    h.frame();
+
+    // Unchanged font config is a no-op (and must not invalidate pointers).
+    cfg.uiFont = defaultConfig().uiFont;
+    settings.reloadFonts(cfg.uiFont);
+    h.frame();
+    settings.reloadFonts(cfg.uiFont);
+    h.frame();
+
+    settings.shutdown();
+}
+
 }  // namespace
 
 int main() {
@@ -189,6 +225,7 @@ int main() {
 
     testThresholdAndDisabledMode();
     testCompositorMoveResetsImGuiMouse();
+    testUiFontReload();
     SDL_Quit();
 
     if (gFailures) {

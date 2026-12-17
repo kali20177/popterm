@@ -14,6 +14,7 @@
 
 #include "core/Hotkey.h"
 #include "core/Log.h"
+#include "render/FontSpec.h"
 
 namespace pt {
 namespace {
@@ -427,78 +428,83 @@ void uiApplyStyle(const UiPalette& palette) {
     c[ImGuiCol_ModalWindowDimBg] = ImVec4(0, 0, 0, 0.45f);
 }
 
-bool uiLoadFonts(UiFonts* fonts) {
+bool uiLoadFonts(UiFonts* fonts, const UiFontSpec& spec) {
     if (!fonts) return false;
     ImGuiIO& io = ImGui::GetIO();
     const ImWchar* cjk = io.Fonts->GetGlyphRangesChineseSimplifiedCommon();
-    // Keep the candidate vectors alive for the whole function: firstExisting()
-    // returns a pointer into the vector it was given.
-    const std::vector<FaceSpec> uiCandidates = uiFaceCandidates();
+    // Keep the candidate vectors alive for the whole function: pointers into
+    // them are used while loading.
     const std::vector<FaceSpec> cjkCandidates = cjkFaceCandidates();
     const std::vector<FaceSpec> monoCandidates = monoFaceCandidates();
-    const FaceSpec* uiFace = firstExisting(uiCandidates);
 
+    std::vector<FaceSpec> uiCandidates;
+    if (!spec.path.empty()) {
+        if (std::filesystem::exists(spec.path)) {
+            uiCandidates.push_back(FaceSpec{spec.path, 0});
+        } else {
+            logWarn("settings: UI font {} not found; using the system UI "
+                    "font", spec.path.c_str());
+        }
+    }
+    const std::vector<FaceSpec> defaults = uiFaceCandidates();
+    uiCandidates.insert(uiCandidates.end(), defaults.begin(), defaults.end());
+
+    const float bodyPx =
+        static_cast<float>(std::clamp(spec.px, 1, 1024));
+    const float scale = bodyPx / 17.0f;
+    auto scaled = [scale](float px) {
+        return std::max(1.0f, std::round(px * scale));
+    };
+    fonts->bodySize = bodyPx;
+    fonts->smallSize = scaled(14.0f);
+    fonts->titleSize = scaled(23.0f);
+    fonts->monoSize = scaled(13.0f);
+
+    // A configured file that exists but cannot be parsed falls through to the
+    // platform UI faces instead of leaving the panel without text.
+    ImFont* body = nullptr;
+    const FaceSpec* uiFace = nullptr;
+    for (const FaceSpec& face : uiCandidates) {
+        body = addFace(face, bodyPx, false, nullptr);
+        if (body) {
+            uiFace = &face;
+            break;
+        }
+        logWarn("settings: could not load UI font {}", face.path.c_str());
+    }
     if (!uiFace) {
         ImFont* fallback = io.Fonts->AddFontDefault();
-        fonts->body = fonts->small = fonts->title = fonts->mono = fallback;
-        fonts->bodySize = 17.0f;
-        fonts->smallSize = 14.0f;
-        fonts->titleSize = 23.0f;
-        fonts->monoSize = 17.0f;
+        fonts->body = fonts->small = fonts->title = fallback;
+        fonts->mono = fallback;
+        fonts->monoSize = fonts->bodySize;
         logWarn("settings: no system UI font found; using the ImGui default");
         return false;
     }
 
-    // Merge CJK into each size right after loading that size; ImGui merges
-    // into the most recently added face.
-    auto loadSized = [&](float px, ImFont** out) {
-        *out = addFace(*uiFace, px, false, nullptr);
-        if (!*out) return;
-        const FaceSpec* cjkFace = firstExisting(cjkCandidates);
-        if (!cjkFace) {
-            logWarn("settings: no CJK font found; Chinese labels may be "
-                    "missing");
-            return;
-        }
-        if (!addFace(*cjkFace, px, true, cjk)) {
-            logWarn("settings: could not merge CJK font {}",
-                    cjkFace->path.c_str());
-        }
-    };
-
-    // One face, three sizes: ImGui 1.92+ bakes a requested size from the
-    // same font data, so loading the (large) CJK face once per size would
-    // multiply both the file read and the atlas for no visual gain. The 17pt
-    // body is matched to the default 14px terminal font; 14pt is secondary
-    // text and 23pt is the panel title.
-    loadSized(17.0f, &fonts->body);
-    fonts->bodySize = 17.0f;
-    fonts->small = fonts->body;
-    fonts->smallSize = 14.0f;
-    fonts->title = fonts->body;
-    fonts->titleSize = 23.0f;
-
-    if (!fonts->body) {
-        // A file existed but was unreadable; fall back to the built-in face.
-        ImFont* fallback = io.Fonts->AddFontDefault();
-        fonts->body = fonts->small = fonts->title = fallback;
-        fonts->bodySize = 17.0f;
-        fonts->smallSize = 14.0f;
-        fonts->titleSize = 23.0f;
-        logWarn("settings: could not load {}; using the ImGui default",
-                uiFace->path.c_str());
+    // Merge CJK into the body face; ImGui merges into the most recently added
+    // face. The other sizes reuse the same font data and are baked on demand.
+    fonts->body = body;
+    const FaceSpec* cjkFace = firstExisting(cjkCandidates);
+    if (!cjkFace) {
+        logWarn("settings: no CJK font found; Chinese labels may be missing");
+    } else if (!addFace(*cjkFace, bodyPx, true, cjk)) {
+        logWarn("settings: could not merge CJK font {}",
+                cjkFace->path.c_str());
     }
+    fonts->small = body;
+    fonts->title = body;
+
     const FaceSpec* monoFace = firstExisting(monoCandidates);
-    fonts->mono =
-        monoFace ? addFace(*monoFace, 13.0f, false, nullptr) : nullptr;
-    fonts->monoSize = 13.0f;
+    fonts->mono = monoFace
+                      ? addFace(*monoFace, fonts->monoSize, false, nullptr)
+                      : nullptr;
     if (!fonts->mono) {
         fonts->mono = fonts->body;
         fonts->monoSize = fonts->bodySize;
     } else {
         logDebug("settings: mono font {}", monoFace->path.c_str());
     }
-    logInfo("settings: UI font {}", uiFace->path.c_str());
+    logInfo("settings: UI font {} at {}px", uiFace->path.c_str(), spec.px);
     return true;
 }
 
@@ -824,17 +830,18 @@ float uiDrawKeycaps(ImDrawList* draw, ImVec2 pos,
         hovered ? uiWithAlpha(style.palette.accent, 0.55f)
                 : uiMix(style.palette.windowBg, style.palette.text, 0.18f);
     float x = pos.x;
+    const float chipH = std::max(22.0f, size + 8.0f);
     for (const std::string& token : tokens) {
         const float w = chipWidth(token.c_str(), style.fonts);
         const ImVec2 min(x, pos.y);
-        const ImVec2 max(x + w, pos.y + 22.0f);
+        const ImVec2 max(x + w, pos.y + chipH);
         draw->AddRectFilled(min, max, uiU32(chipBg), 5.0f);
         draw->AddRect(min, max, uiU32(chipBorder), 5.0f, 0, 1.0f);
         const float tw =
             font->CalcTextSizeA(size, FLT_MAX, 0.0f, token.c_str()).x;
         draw->AddText(font, size,
                       v2(x + (w - tw) * 0.5f,
-                         pos.y + (22.0f - size) * 0.5f - 1.0f),
+                         pos.y + (chipH - size) * 0.5f - 1.0f),
                       textColor, token.c_str());
         x += w + 4.0f;
     }

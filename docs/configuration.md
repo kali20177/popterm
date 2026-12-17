@@ -89,8 +89,10 @@ IPC 的 reload 命令会让常驻实例重新读取文件；没有文件监听�
 | `[tabs] show` | `true` / `false` | 显示 tab 条（右端就是设置齿轮） |
 | `[tabs] height` | 0..200 | 条带高度，单位 pt；0 表示按字体行高 |
 | `[rail] show` | `true` / `false` | 滚动条旁的命令标记条，配合 OSC 133 shell 集成；固定行距的阶梯，失败命令标红 |
-| `[font] path` | 文件路径 | 显式指定字体文件；字体不在标准目录里，或要让 Nerd Font 当主字体时才需要 |
-| `[font] size`、`line_height` | int、float | 字号与行距 |
+| `[font] path` | 文件路径 | 终端字体文件；为空使用系统等宽字体，字体不在标准目录里或要让 Nerd Font 当主字体时才需要 |
+| `[font] size`、`line_height` | int、float | 终端字号与行距 |
+| `[ui_font] path` | 文件路径 | 设置面板的字体文件；为空使用系统界面字体，与 `[font]` 互不影响 |
+| `[ui_font] size` | int | 设置面板正文字号，默认 17；小字、标题和等宽数值按比例缩放 |
 | `[theme] name` | 预设 slug | 基础主题，带完整 16 色板（默认 `catppuccin-mocha`） |
 | `[theme] file` | 文件路径 | 加载外部主题（Alacritty、Windows Terminal JSON、iTerm2） |
 | `[theme] background`、`foreground`、`cursor`、`selection` | `#rrggbb` / `#rrggbbaa` | 基础颜色；覆盖预设，alpha 被忽略 |
@@ -277,6 +279,15 @@ popterm --import-theme ~/Downloads/settings.json --scheme "One Half Dark"
 
 ## 字体
 
+终端网格和设置面板各有一套字体配置，互不影响：
+
+- `[font]` 只作用于终端网格（路径、字号、行高）。
+- `[ui_font]` 只作用于设置面板（路径、正文字号）。`path` 留空时按平台探测
+  界面字体（macOS 用 SFNS / Helvetica，Linux 用 DejaVu Sans / Noto Sans 等），
+  设置面板的 CJK 回退照常合并；`size` 默认 17，小字、标题和数值用的等宽字号
+  按正文 17、小字 14、标题 23、等宽 13 的比例推算。面板里的下拉框扫描的字体
+  目录与终端相同。
+
 没有 `[font] path` 时，程序按顺序探测下面的路径，用第一个存在的：
 
 | 平台 | 主字体候选 | 回退（按字形查找） |
@@ -316,3 +327,18 @@ size = 16
 Mono 变体把每个图标都放在一格之内。等宽的「Propo」变体也能用，但宽图标会被缩到
 一格。用 Nerd Font 当主字体时，CJK 和彩色 emoji 回退照常工作。字形允许少量溢出
 （Powerline 分隔符比格子宽 1px、高几个像素），这样拼接出来的状态栏没有缝隙。
+
+### 设置面板字体
+
+设置面板默认用系统界面字体，不需要配置。想换字体时单独写 `[ui_font]`：
+
+```toml
+[ui_font]
+path = "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf"
+size = 17
+```
+
+`[ui_font] path` 和 `[font] path` 是两条独立的路径，改一个不会动另一个。
+`[ui_font] size` 是面板正文的字号，设置面板里改完会立即重建字体图集；字体文件
+不存在时设置面板会拒绝提交，启动或 `--reload` 时遇到找不到的路径则退回系统界面
+字体并记一条警告。界面字体同样会合并 CJK 回退，中文标签不会变成方块。

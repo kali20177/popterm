@@ -24,6 +24,13 @@ struct FontSpec {
     std::vector<std::string> fallbackPaths;
 };
 
+// Settings-panel font. Path empty -> platform UI sans; px is the body text
+// size, and the smaller/title/mono sizes derive from it.
+struct UiFontSpec {
+    std::string path;
+    int px = 17;
+};
+
 // Font zoom is a session-local override of FontSpec::px: it is never written
 // back to the config. The bounds keep a step from producing an unreadable or
 // unusably huge grid, and a step is one logical pixel.

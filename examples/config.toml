@@ -47,12 +47,19 @@ corner_radius = 10
 shadow = true
 
 [font]
-# Nerd Font icons (Powerline/devicons/Font Awesome) need a patched font.
-# Point this at a Nerd Font **Mono** file; empty uses the system monospace.
+# Terminal grid font. Nerd Font icons (Powerline/devicons/Font Awesome) need
+# a patched font. Point this at a Nerd Font **Mono** file; empty uses the
+# system monospace.
 # path = "/Users/you/Library/Fonts/JetBrainsMonoNerdFontMono-Regular.ttf"
 size = 14
 line_height = 1.05
 path = "/Users/kali/Library/Fonts/HackNerdFontMono-Regular.ttf"
+
+[ui_font]
+# Settings panel font, independent of the terminal font above. Empty uses the
+# system UI sans; small labels, the title and mono values scale with `size`.
+# path = "/System/Library/Fonts/SFNS.ttf"
+size = 17
 
 [keys]
 hotkey = "ctrl+alt+grave"

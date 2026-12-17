@@ -4905,6 +4905,7 @@ void App::Impl::applyConfig(Config next) {
     const bool fontPxChanged = next.font.px != cfg_.font.px;
     cfg_ = std::move(next);
     if (fontPxChanged) fontZoomPx_ = 0;
+    if (settingsOpen_) settings_.reloadFonts(cfg_.uiFont);
     const UiLanguage newLanguage = resolveUiLanguage(cfg_.language);
     uiLanguage_ = newLanguage;
 

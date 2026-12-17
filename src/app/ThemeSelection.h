@@ -41,11 +41,12 @@ void selectThemeChoice(Config* cfg, int preset);
 // Returns true when the stored spelling changed.
 bool canonicalizeThemeName(Config* cfg);
 
-// Validation for the Apply button: font path, then every enabled hotkey in
-// panel order, then the theme (name resolves to a preset/alias, a non-empty
-// theme file exists and loads). Returns an empty string when valid, or the
-// first problem in that order. Messages follow `chinese`. Theme file paths are
-// resolved like Config::load does, relative to `configPath` when given.
+// Validation for the Apply button: terminal font path, then UI font path,
+// then every enabled hotkey in panel order, then the theme (name resolves to
+// a preset/alias, a non-empty theme file exists and loads). Returns an empty
+// string when valid, or the first problem in that order. Messages follow
+// `chinese`. Theme file paths are resolved like Config::load does, relative
+// to `configPath` when given.
 std::string validateSettings(const Config& cfg, bool chinese,
                              const std::string& configPath = {});
 

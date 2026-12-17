@@ -159,7 +159,7 @@ Config changedFor(const Config& base, const ConfigKey& key,
 
 void testTableShape() {
     const auto keys = configKeys();
-    CHECK(std::size(keys) == 96);
+    CHECK(std::size(keys) == 98);
     for (std::size_t i = 0; i < keys.size(); ++i) {
         CHECK(keys[i].section != nullptr && *keys[i].section != '\0');
         CHECK(keys[i].key != nullptr && *keys[i].key != '\0');
@@ -311,6 +311,7 @@ void testDefaults() {
 #endif
     CHECK(defaultConfig().themeName == "catppuccin-mocha");
     CHECK(findConfigKey("font.size")->defaultValueText() == "14");
+    CHECK(findConfigKey("ui_font.size")->defaultValueText() == "17");
     CHECK(findConfigKey("window.width")->defaultValueText() == "1000");
     CHECK(findConfigKey("term.bell")->defaultValueText() == "\"visual\"");
 }
@@ -394,7 +395,7 @@ void testCompleteness() {
         CHECK(key.labelEn != nullptr);
         CHECK(key.labelZh != nullptr);
     }
-    CHECK(settingsKeys(SettingsTab::Appearance).size() == 6);
+    CHECK(settingsKeys(SettingsTab::Appearance).size() == 8);
     CHECK(settingsKeys(SettingsTab::Window).size() == 12);
 #if defined(__APPLE__)
     CHECK(settingsKeys(SettingsTab::Terminal).size() == 9);
@@ -815,6 +816,41 @@ void testScannerIntegration() {
     std::remove((path + ".bak").c_str());
 }
 
+// [ui_font] is an independent section next to the terminal [font] rows:
+// empty path falls back to the system UI face and the default body size 17
+// preserves the historical 17/14/23/13 point set.
+void testUiFontRows() {
+    const ConfigKey* path = findConfigKey("ui_font.path");
+    const ConfigKey* size = findConfigKey("ui_font.size");
+    CHECK(path != nullptr && size != nullptr);
+    if (!path || !size) return;
+    CHECK(path->kind == ConfigValueKind::String);
+    CHECK(path->uiFontStringField == &UiFontSpec::path);
+    CHECK(path->defaultValueText() == "\"\"");
+    CHECK(path->widget == SettingsWidget::FontPicker);
+    CHECK(path->tab == SettingsTab::Appearance);
+    CHECK(path->group == SettingsGroup::UiFont);
+    CHECK(path->panelOrder == 3);
+    CHECK(size->kind == ConfigValueKind::Int);
+    CHECK(size->uiFontIntField == &UiFontSpec::px);
+    CHECK(size->defaultValueText() == "17");
+    CHECK(size->widget == SettingsWidget::SliderInt);
+    CHECK(size->tab == SettingsTab::Appearance);
+    CHECK(size->group == SettingsGroup::UiFont);
+    CHECK(size->panelOrder == 4);
+
+    const std::string file = "/tmp/popterm-schema-ui-font.toml";
+    writeAll(file,
+             "[font]\nsize = 14\n\n"
+             "[ui_font]\npath = \"/tmp/ui.ttf\"\nsize = 20\n");
+    const Config cfg = loadConfig(file, nullptr);
+    CHECK(cfg.font.px == 14);
+    CHECK(cfg.uiFont.px == 20);
+    CHECK(cfg.uiFont.path == "/tmp/ui.ttf");
+    std::remove(file.c_str());
+    std::remove((file + ".bak").c_str());
+}
+
 // The settings panel order and ranges were migrated from hand-written rows;
 // these checks pin them so a table edit cannot silently move a control.
 void testPanelMetadata() {
@@ -825,6 +861,12 @@ void testPanelMetadata() {
         }
         return out;
     };
+
+    const std::vector<std::string> appearance{
+        "font.path",       "font.size",        "font.line_height",
+        "ui_font.path",    "ui_font.size",     "theme.name",
+        "theme.file",      "misc.padding"};
+    CHECK(names(SettingsTab::Appearance) == appearance);
 
     const std::vector<std::string> window{
         "window.placement",  "window.width",      "window.height",
@@ -870,6 +912,7 @@ void testPanelMetadata() {
     };
     const Range ranges[] = {
         {"font.size", 8, 40, 1, 1024},
+        {"ui_font.size", 8, 40, 1, 1024},
         {"font.line_height", 0.8, 2.0, 0.0, 10.0},
         {"misc.padding", 0, 40, 0, 10000},
         {"window.width", 400, 3000, 1, 100000},
@@ -906,6 +949,7 @@ int main() {
     testCopyOnSelectRow();
     testNotificationsRow();
     testFontZoomRows();
+    testUiFontRows();
     testPaneZoomRow();
     testMacOptionAsMetaRow();
     testAnimationRow();
