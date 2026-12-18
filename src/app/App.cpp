@@ -1076,8 +1076,9 @@ int App::Impl::run(std::string_view initialCommand) {
         // sparse motion stream cannot freeze the window under the cursor.
         tickWindowMove();
 
-        single_.poll([this](std::string_view command) {
-            handleCommand(command);
+        single_.poll([this](std::string_view command,
+                            std::string_view activationToken) {
+            handleCommand(command, activationToken);
         });
 
         io_.pump(

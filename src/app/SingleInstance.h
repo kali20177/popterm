@@ -52,7 +52,14 @@ public:
 
     // Wire protocol version spoken over the socket. Bump it whenever a new
     // command or reply could be misread by an older daemon.
-    static constexpr int kProtocolVersion = 2;
+    // Version 3 adds an optional activation token after a tab on commands
+    // that can show a window.
+    static constexpr int kProtocolVersion = 3;
+
+    // Reads a usable Wayland activation token from XDG_ACTIVATION_TOKEN.
+    // Returns an empty string when the variable is unset, empty or malformed.
+    // Callers must never log the token or persist it.
+    static std::string activationTokenFromEnvironment();
 
     // The full hello reply: "popterm <version> protocol <n>", followed by
     // " config <path>" when the daemon advertises the config file it loaded.
@@ -61,8 +68,10 @@ public:
     static std::string helloResponse(const std::string& configPath = {});
 
     // Connects, sends one line, waits briefly for "ok" and returns true if the
-    // running instance accepted the command.
-    static bool sendCommand(const std::string& path, std::string_view command);
+    // running instance accepted the command. A non-empty activationToken is
+    // encoded after a tab; an empty token is not written to the socket.
+    static bool sendCommand(const std::string& path, std::string_view command,
+                            std::string_view activationToken = {});
 
     // Asks a running instance for its hello line. Returns false when nobody is
     // listening, the reply times out, or an older daemon answers "ok" instead
@@ -78,11 +87,11 @@ public:
     // protocol is kProtocolVersion. On Incompatible (and on Sent) `version`,
     // `protocol` and `configPath` receive the daemon's report; a legacy daemon
     // that only answers "ok" leaves them empty/0.
-    static SendOutcome sendCompatibleCommand(const std::string& path,
-                                             std::string_view command,
-                                             std::string* version = nullptr,
-                                             int* protocol = nullptr,
-                                             std::string* configPath = nullptr);
+    static SendOutcome sendCompatibleCommand(
+        const std::string& path, std::string_view command,
+        std::string* version = nullptr, int* protocol = nullptr,
+        std::string* configPath = nullptr,
+        std::string_view activationToken = {});
 
     // Read-only pre-flight for `--import-theme`: asks the resident which config
     // file it loaded and decides whether `reload` would re-read the file that
@@ -109,8 +118,11 @@ public:
     int fd() const;
     void close();
 
-    // Reads one or more pending commands and invokes cb for each.
-    void poll(const std::function<void(std::string_view)>& cb);
+    // Reads one or more pending commands and invokes cb for each. The second
+    // argument is the decoded activation token, or empty when the command
+    // carried none.
+    void poll(const std::function<void(std::string_view command,
+                                       std::string_view activationToken)>& cb);
 
 private:
     UniqueFd fd_;

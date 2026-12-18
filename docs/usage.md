@@ -419,13 +419,17 @@ Wayland 没有核心的全局热键协议，普通 toplevel 也不能自己决�
 2. **GlobalShortcuts portal**（已实现，需要构建时找到 libdbus-1）。启动时常驻
    进程通过 D-Bus 调用 `org.freedesktop.portal.GlobalShortcuts` 的
    `CreateSession` 和 `BindShortcuts`，把 `[keys] hotkey` 作为首选触发键提交；
-   portal 在快捷键触发时发回 `Activated`，popterm 据此显隐窗口。GNOME 50 第一次
-   绑定会弹出「Add Keyboard Shortcuts（添加键盘快捷键）」确认框，里面预填配置里
-   的首选触发键（默认 `Super+grave`），点 Add 后才生效；之后绑定由桌面保存，也可
-   在系统设置里修改。portal 不可用、构建没带 libdbus-1 或用户取消确认时，日志会
-   给出可操作的兜底提示。
+   portal 在快捷键触发时发回 `Activated`，popterm 据此显隐窗口。`Activated` 若
+   带有 `activation_token`，popterm 会在构建链接 `wayland-client` 时用它经
+   `xdg_activation_v1` 激活目标窗口（设置窗口也是激活目标），否则退回普通的
+   `SDL_RaiseWindow`。GNOME 50 第一次绑定会弹出「Add Keyboard Shortcuts（添加
+   键盘快捷键）」确认框，里面预填配置里的首选触发键（默认 `Super+grave`），点
+   Add 后才生效；之后绑定由桌面保存，也可在系统设置里修改。portal 不可用、构建
+   没带 libdbus-1 或用户取消确认时，日志会给出可操作的兜底提示。
 3. **桌面快捷键加 IPC**（始终可用）。在桌面的自定义快捷键里绑定
-   `popterm --toggle`；GNOME 的位置是「设置 → 键盘 → 自定义快捷键」。
+   `popterm --toggle`；GNOME 的位置是「设置 → 键盘 → 自定义快捷键」。从这类
+   快捷键启动的客户端会把环境里的非空 `XDG_ACTIVATION_TOKEN` 随 IPC 命令交给
+   常驻实例，用于激活被唤出的窗口；变量缺失或为空时行为不变。
 4. **XWayland 兜底**（需要手动开启）：
 
    ```bash

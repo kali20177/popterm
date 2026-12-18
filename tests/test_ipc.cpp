@@ -12,11 +12,13 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <thread>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 #include "app/SingleInstance.h"
 
@@ -123,6 +125,10 @@ public:
     bool ok() const { return listenFd_ >= 0; }
     bool sawCommand() const { return sawCommand_.load(); }
     int hellos() const { return hellos_.load(); }
+    std::string lastLine() const {
+        std::lock_guard<std::mutex> lock(lineMutex_);
+        return lastLine_;
+    }
 
 private:
     void run() {
@@ -145,6 +151,10 @@ private:
             bool isHello = false;
             if (n > 0) {
                 const std::string_view line(buffer, static_cast<size_t>(n));
+                {
+                    std::lock_guard<std::mutex> lock(lineMutex_);
+                    lastLine_.assign(line);
+                }
                 isHello = line.find("hello") != std::string_view::npos;
                 if (isHello) {
                     hellos_.fetch_add(1);
@@ -165,13 +175,15 @@ private:
     std::atomic<bool> stop_{false};
     std::atomic<bool> sawCommand_{false};
     std::atomic<int> hellos_{0};
+    mutable std::mutex lineMutex_;
+    std::string lastLine_;
     std::thread thread_;
 };
 
 // "popterm <version> protocol <n>" and, since protocol 2, an optional
 // " config <path>" trailer whose path is the raw rest of the line.
 void testHelloResponse() {
-    CHECK(SingleInstance::kProtocolVersion == 2);
+    CHECK(SingleInstance::kProtocolVersion == 3);
 
     const std::string hello = SingleInstance::helloResponse();
     const std::string prefix = "popterm ";
@@ -239,7 +251,7 @@ void testListenCloseLifecycle() {
 
     // Polling before listen() must be safe and must not touch the callback.
     int polls = 0;
-    server.poll([&](std::string_view) { ++polls; });
+    server.poll([&](std::string_view, std::string_view) { ++polls; });
     CHECK(polls == 0);
     CHECK(server.fd() == -1);
 
@@ -351,7 +363,7 @@ void testRoundTripWithRealServer() {
     std::thread poller([&] {
         polling.store(true);
         while (!stop.load()) {
-            server.poll([&](std::string_view line) {
+            server.poll([&](std::string_view line, std::string_view) {
                 if (line == "show") commands.fetch_add(1);
             });
             std::this_thread::sleep_for(std::chrono::milliseconds(2));
@@ -425,7 +437,7 @@ void testSilentClientGetsNoAck() {
     std::atomic<int> commands{0};
     std::thread poller([&] {
         while (!stop.load()) {
-            server.poll([&](std::string_view line) {
+            server.poll([&](std::string_view line, std::string_view) {
                 if (line == "show") commands.fetch_add(1);
             });
             std::this_thread::sleep_for(std::chrono::milliseconds(2));
@@ -690,6 +702,150 @@ void testImportDecisionOldProtocol() {
     removeTempSocket(path);
 }
 
+void testOldProtocolTwoIsRejected() {
+    const std::string path = makeTempSocketPath();
+    CHECK(!path.empty());
+    if (path.empty()) return;
+
+    {
+        FakeServer old(path, "popterm 1.2 protocol 2\n");
+        CHECK(old.ok());
+        if (!old.ok()) {
+            removeTempSocket(path);
+            return;
+        }
+
+        std::string version;
+        int protocol = 0;
+        CHECK(SingleInstance::sendCompatibleCommand(
+                  path, "toggle", &version, &protocol, nullptr,
+                  "activation-token") == SendOutcome::Incompatible);
+        CHECK(version == "1.2");
+        CHECK(protocol == 2);
+        CHECK(!old.sawCommand());
+    }
+    removeTempSocket(path);
+}
+
+void testActivationTokenFromEnvironment() {
+    ::unsetenv("XDG_ACTIVATION_TOKEN");
+    CHECK(SingleInstance::activationTokenFromEnvironment().empty());
+
+    ::setenv("XDG_ACTIVATION_TOKEN", "", 1);
+    CHECK(SingleInstance::activationTokenFromEnvironment().empty());
+
+    ::setenv("XDG_ACTIVATION_TOKEN", "portal-token-123", 1);
+    CHECK(SingleInstance::activationTokenFromEnvironment() ==
+          "portal-token-123");
+
+    ::setenv("XDG_ACTIVATION_TOKEN", "bad\ttoken", 1);
+    CHECK(SingleInstance::activationTokenFromEnvironment().empty());
+
+    ::unsetenv("XDG_ACTIVATION_TOKEN");
+}
+
+// The wire format carries a non-empty token hex-encoded after a tab; an empty
+// token leaves the command byte-for-byte unchanged.
+void testActivationTokenWireFormat() {
+    const std::string path = makeTempSocketPath();
+    CHECK(!path.empty());
+    if (path.empty()) return;
+
+    {
+        FakeServer server(path, SingleInstance::helloResponse() + "\n");
+        CHECK(server.ok());
+        if (!server.ok()) {
+            removeTempSocket(path);
+            return;
+        }
+
+        CHECK(SingleInstance::sendCompatibleCommand(path, "toggle") ==
+              SendOutcome::Sent);
+        CHECK(server.lastLine() == "toggle\n");
+
+        CHECK(SingleInstance::sendCompatibleCommand(
+                  path, "show", nullptr, nullptr, nullptr, "token-123") ==
+              SendOutcome::Sent);
+        CHECK(server.lastLine() == "show\t746f6b656e2d313233\n");
+
+        CHECK(SingleInstance::sendCommand(path, "toggle", ""));
+        CHECK(server.lastLine() == "toggle\n");
+
+        CHECK(SingleInstance::sendCommand(path, "show", "a b"));
+        CHECK(server.lastLine() == "show\t612062\n");
+    }
+    removeTempSocket(path);
+}
+
+// End-to-end socket path for every window-showing command, with and without a
+// token: the daemon callback receives the decoded token beside the command.
+void testCommandsWithAndWithoutActivationToken() {
+    const std::string path = makeTempSocketPath();
+    CHECK(!path.empty());
+    if (path.empty()) return;
+
+    SingleInstance server;
+    std::string err;
+    CHECK(server.listen(path, &err));
+    if (server.fd() < 0) {
+        std::fprintf(stderr, "ipc: listen failed: %s\n", err.c_str());
+        removeTempSocket(path);
+        return;
+    }
+
+    std::atomic<bool> stop{false};
+    std::atomic<bool> polling{false};
+    std::mutex mutex;
+    std::vector<std::pair<std::string, std::string>> received;
+    std::thread poller([&] {
+        polling.store(true);
+        while (!stop.load()) {
+            server.poll([&](std::string_view command,
+                            std::string_view activationToken) {
+                std::lock_guard<std::mutex> lock(mutex);
+                received.emplace_back(std::string(command),
+                                      std::string(activationToken));
+            });
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+    });
+    for (int waited = 0; waited < 200 && !polling.load(); ++waited) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+
+    auto lastReceived = [&] {
+        std::lock_guard<std::mutex> lock(mutex);
+        return received.back();
+    };
+    const char* const commands[] = {"toggle", "show", "settings"};
+    for (const char* command : commands) {
+        CHECK(SingleInstance::sendCompatibleCommand(path, command) ==
+              SendOutcome::Sent);
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            CHECK(!received.empty());
+        }
+        if (!lastReceived().first.empty()) {
+            const auto [gotCommand, gotToken] = lastReceived();
+            CHECK(gotCommand == command);
+            CHECK(gotToken.empty());
+        }
+
+        const std::string token = std::string(command) + " token with space %";
+        CHECK(SingleInstance::sendCompatibleCommand(
+                  path, command, nullptr, nullptr, nullptr, token) ==
+              SendOutcome::Sent);
+        const auto [gotCommand, gotToken] = lastReceived();
+        CHECK(gotCommand == command);
+        CHECK(gotToken == token);
+    }
+
+    stop.store(true);
+    poller.join();
+    server.close();
+    removeTempSocket(path);
+}
+
 // a, ./a and the absolute form of the same file are the same config file;
 // different files (and different protocols' empty spelling) are not.
 void testConfigPathsMatch() {
@@ -760,6 +916,10 @@ int main() {
     testSilentClientGetsNoAck();
     testLegacyServerIsRejected();
     testDifferentProtocolIsIncompatible();
+    testOldProtocolTwoIsRejected();
+    testActivationTokenFromEnvironment();
+    testActivationTokenWireFormat();
+    testCommandsWithAndWithoutActivationToken();
     testQueryParsesConfigPathWithSpaces();
     testImportDecisionDifferentConfig();
     testImportDecisionSameConfig();

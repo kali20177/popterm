@@ -154,6 +154,51 @@ bool readLine(int fd, size_t maxLine, std::string* out) {
     }
 }
 
+constexpr size_t kMaxActivationTokenBytes = 4096;
+constexpr size_t kMaxCommandLineBytes = 16384;
+constexpr char kActivationSeparator = '\t';
+
+bool usableActivationToken(std::string_view token) {
+    if (token.empty() || token.size() > kMaxActivationTokenBytes) return false;
+    for (char c : token) {
+        const unsigned char ch = static_cast<unsigned char>(c);
+        if (ch < 0x20 || ch == 0x7f) return false;
+    }
+    return true;
+}
+
+void appendHex(std::string* out, std::string_view bytes) {
+    static constexpr char kHex[] = "0123456789abcdef";
+    for (char c : bytes) {
+        const unsigned char ch = static_cast<unsigned char>(c);
+        out->push_back(kHex[ch >> 4]);
+        out->push_back(kHex[ch & 0x0f]);
+    }
+}
+
+int hexValue(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+bool decodeHex(std::string_view encoded, std::string* out) {
+    if (encoded.empty() || encoded.size() % 2 != 0 ||
+        encoded.size() > kMaxActivationTokenBytes * 2) {
+        return false;
+    }
+    out->clear();
+    out->reserve(encoded.size() / 2);
+    for (size_t i = 0; i < encoded.size(); i += 2) {
+        const int hi = hexValue(encoded[i]);
+        const int lo = hexValue(encoded[i + 1]);
+        if (hi < 0 || lo < 0) return false;
+        out->push_back(static_cast<char>((hi << 4) | lo));
+    }
+    return true;
+}
+
 }  // namespace
 
 SingleInstance::SingleInstance() = default;
@@ -175,6 +220,14 @@ std::string SingleInstance::defaultPath() {
     return base + "popterm-" + uid + ".sock";
 }
 
+std::string SingleInstance::activationTokenFromEnvironment() {
+    const char* token = std::getenv("XDG_ACTIVATION_TOKEN");
+    if (token == nullptr) return {};
+    std::string value(token);
+    if (!usableActivationToken(value)) return {};
+    return value;
+}
+
 std::string SingleInstance::helloResponse(const std::string& configPath) {
     std::string reply = std::string("popterm ") + POPTERM_VERSION +
                         " protocol " + std::to_string(kProtocolVersion);
@@ -188,11 +241,16 @@ std::string SingleInstance::helloResponse(const std::string& configPath) {
 }
 
 bool SingleInstance::sendCommand(const std::string& path,
-                                 std::string_view command) {
+                                 std::string_view command,
+                                 std::string_view activationToken) {
     UniqueFd fd = connectClient(path);
     if (!fd) return false;
 
     std::string line(command);
+    if (usableActivationToken(activationToken)) {
+        line.push_back(kActivationSeparator);
+        appendHex(&line, activationToken);
+    }
     line.push_back('\n');
     if (!sendAll(fd.get(), line)) return false;
 
@@ -262,7 +320,7 @@ bool SingleInstance::queryProtocol(const std::string& path, std::string* version
 
 SendOutcome SingleInstance::sendCompatibleCommand(
     const std::string& path, std::string_view command, std::string* version,
-    int* protocol, std::string* configPath) {
+    int* protocol, std::string* configPath, std::string_view activationToken) {
     if (version) version->clear();
     if (protocol) *protocol = 0;
     if (configPath) configPath->clear();
@@ -285,7 +343,8 @@ SendOutcome SingleInstance::sendCompatibleCommand(
     if (configPath) *configPath = reportedConfigPath;
     if (reportedProtocol != kProtocolVersion) return SendOutcome::Incompatible;
 
-    return sendCommand(path, command) ? SendOutcome::Sent : SendOutcome::Failed;
+    return sendCommand(path, command, activationToken) ? SendOutcome::Sent
+                                                       : SendOutcome::Failed;
 }
 
 namespace {
@@ -432,7 +491,8 @@ void SingleInstance::close() {
     }
 }
 
-void SingleInstance::poll(const std::function<void(std::string_view)>& cb) {
+void SingleInstance::poll(
+    const std::function<void(std::string_view, std::string_view)>& cb) {
     if (!fd_) return;
 
     for (;;) {
@@ -466,25 +526,54 @@ void SingleInstance::poll(const std::function<void(std::string_view)>& cb) {
         (void)::setsockopt(client.get(), SOL_SOCKET, SO_RCVTIMEO, &timeout,
                            sizeof(timeout));
 
-        // Commands are a few bytes; one read is enough. A partial line is still
-        // accepted as a command (clients send one short line).
-        char buffer[256];
-        const ssize_t n = ::recv(client.get(), buffer, sizeof(buffer), 0);
+        // Command lines are short, but an activation token is hex encoded
+        // after a tab. Read until newline or the bounded line cap; a partial
+        // line without a newline is still accepted as a command.
+        std::string data;
+        char buffer[4096];
+        for (;;) {
+            const ssize_t n = ::recv(client.get(), buffer, sizeof(buffer), 0);
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                break;
+            }
+            if (n == 0) break;
+            data.append(buffer, static_cast<size_t>(n));
+            if (data.find('\n') != std::string::npos) break;
+            if (data.size() >= kMaxCommandLineBytes) break;
+        }
         bool sawCommand = false;
-        if (n > 0) {
-            std::string_view data(buffer, static_cast<size_t>(n));
+        if (!data.empty()) {
+            std::string_view dataView(data);
             size_t start = 0;
-            while (start < data.size()) {
-                const size_t newline = data.find('\n', start);
+            while (start < dataView.size()) {
+                const size_t newline = dataView.find('\n', start);
                 std::string_view line =
                     newline == std::string_view::npos
-                        ? data.substr(start)
-                        : data.substr(start, newline - start);
+                        ? dataView.substr(start)
+                        : dataView.substr(start, newline - start);
                 if (!line.empty() && line.back() == '\r') {
                     line.remove_suffix(1);
                 }
                 if (!line.empty()) {
-                    if (line == "hello") {
+                    std::string_view command = line;
+                    std::string activationToken;
+                    bool malformed = false;
+                    const size_t tab = line.find(kActivationSeparator);
+                    if (tab != std::string_view::npos) {
+                        command = line.substr(0, tab);
+                        const std::string_view encoded = line.substr(tab + 1);
+                        if (command.empty() || !decodeHex(encoded, &activationToken) ||
+                            !usableActivationToken(activationToken)) {
+                            malformed = true;
+                        }
+                    }
+                    if (command == "hello" && !activationToken.empty()) {
+                        malformed = true;
+                    }
+                    if (malformed) {
+                        logWarn("ipc: rejected malformed command line");
+                    } else if (command == "hello") {
                         // Read-only handshake: it must never reach the app, so
                         // a probing client cannot trigger a command.
                         const std::string reply =
@@ -492,7 +581,7 @@ void SingleInstance::poll(const std::function<void(std::string_view)>& cb) {
                         (void)sendAll(client.get(), reply);
                         logDebug("ipc: hello handshake served");
                     } else {
-                        if (cb) cb(line);
+                        if (cb) cb(command, activationToken);
                         sawCommand = true;
                     }
                 }

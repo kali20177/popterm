@@ -322,10 +322,20 @@ int main(int argc, char** argv) {
         const bool gated = command == "show" || command == "toggle" ||
                            command == "settings" || command == "reload";
         if (gated) {
+            // A shortcut launcher puts the compositor's activation token in
+            // XDG_ACTIVATION_TOKEN. Forward it only with commands that may
+            // show a window; an empty token is not written to the socket.
+            std::string activationToken;
+            if (command == "show" || command == "toggle" ||
+                command == "settings") {
+                activationToken =
+                    pt::SingleInstance::activationTokenFromEnvironment();
+            }
             std::string version;
             int protocol = 0;
             switch (pt::SingleInstance::sendCompatibleCommand(
-                socketPath, command, &version, &protocol)) {
+                socketPath, command, &version, &protocol, nullptr,
+                activationToken)) {
             case pt::SendOutcome::Sent:
                 return 0;
             case pt::SendOutcome::Incompatible:

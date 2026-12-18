@@ -9,7 +9,7 @@
 | 版本号 | CMake `project(VERSION)` 注入 `POPTERM_VERSION`；Info.plist 使用 bundle 版本 | 没有 tag/changelog 流程 |
 | 配置 | 未知键忽略；`Config::patchFile` 保留注释/未知键；`[app] config_version` + 迁移链（P1b） | 迁移链目前只有 v0 → v1 基线步骤 |
 | 主题 | 预设 slug 不可变；别名表 + `[theme] name` 加载时归一/弃用警告；16 色 palette；外部主题导入后内联写回 | 生产表暂无真实旧拼写（机制已就绪） |
-| IPC | 单行命令 + `hello` 握手（protocol 2，握手携带实际加载的配置路径）；`--restart` 先退出旧进程再启动新二进制 | `hide/quit` 故意不握手（旧 daemon 仍可关闭/隐藏） |
+| IPC | 单行命令 + `hello` 握手（protocol 3，握手携带实际加载的配置路径；命令可用 tab 后附十六进制 Wayland activation token）；`--restart` 先退出旧进程再启动新二进制 | `hide/quit` 故意不握手（旧 daemon 仍可关闭/隐藏） |
 | 依赖 | libvterm vendored；ImGui 固定到 commit；SDL3/FreeType/HarfBuzz 有配置期版本门槛，见 `dependencies.md` | CI 只覆盖 macOS 与 Ubuntu 22.04/24.04 的构建和 ctest |
 | 分发 | macOS `.app` bundle；`packaging/macos/package.sh` 产出 `.dmg`（ad-hoc 或 Developer ID 签名，可选公证）；`packaging/linux/build-deb.sh` 产出 `.deb`（desktop 文件 + systemd user unit） | 真实签名/公证与 apt 仓库需要发布凭据/基础设施；Sparkle 未集成 |
 
@@ -89,6 +89,11 @@
   `popterm <version> protocol <n>`，protocol 2 起可再跟 ` config <path>`。
   path 是这一行的剩余部分，可以含空格，**不按 token 解析**；没有这个后缀表示
   旧 daemon 或对方未上报配置路径。
+- protocol 3 起，会显示窗口的命令可以在 tab 后附带十六进制编码的 Wayland
+  activation token（`<command>\t<hex>`）；没有 token 时命令线保持原样，空 token
+  不写进 socket。`--toggle/--show/--settings` 客户端读取非空的
+  `XDG_ACTIVATION_TOKEN` 随命令发送，daemon 只把它交给激活路径，不写日志、
+  不写配置、不持久化。
 - daemon 在加载配置之后、socket 开始监听之前调用
   `SingleInstance::setConfigPath()`，`hello` 返回它实际加载的文件。
 - 客户端在 `--show/--toggle/--settings/--reload` 前先 `hello`；版本不匹配时提示
@@ -106,7 +111,8 @@
 - 命令只增不删；未知命令返回错误而不是静默忽略。
 - 不把协议版本写进 socket 路径：那会让新旧实例同时存在，破坏单实例语义；握手更可控。
 - protocol 1 的旧 daemon 无法上报配置路径，升级到 protocol 2 后需要
-  `popterm --restart` 一次。
+  `popterm --restart` 一次；protocol 2 的旧 daemon 或旧客户端在 protocol 3 的
+  `hello` 检查处判为不兼容，同样提示 `--restart`。
 
 ### 4. 依赖
 
