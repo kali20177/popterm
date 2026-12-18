@@ -129,7 +129,7 @@ std::vector<std::string> buildEnvironment(
 #if defined(POPTERM_VERSION)
     addDefault("TERM_PROGRAM_VERSION", POPTERM_VERSION);
 #else
-    addDefault("TERM_PROGRAM_VERSION", "0.0.1");
+    addDefault("TERM_PROGRAM_VERSION", "0.0.2");
 #endif
     return env;
 }

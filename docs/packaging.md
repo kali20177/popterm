@@ -83,7 +83,7 @@ packaging/linux/build-deb.sh
 # 或复用已有构建
 packaging/linux/build-deb.sh --no-build --build-dir build
 
-sudo apt install ./dist/popterm_0.0.1_arm64.deb
+sudo apt install ./dist/popterm_0.0.2_arm64.deb
 ```
 
 脚本先搭一个包根，再调 `dpkg-deb --build --root-owner-group`（不用 fakeroot）。
@@ -174,14 +174,14 @@ reprepro -b /srv/apt/popterm init stable
 gpg --full-generate-key       # 仓库签名密钥，然后导出
 
 # 每次发布：
-reprepro -b /srv/apt/popterm includedeb stable dist/popterm_0.0.1_arm64.deb
+reprepro -b /srv/apt/popterm includedeb stable dist/popterm_0.0.2_arm64.deb
 reprepro -b /srv/apt/popterm export stable
 # 用 nginx/S3/rsync 把 /srv/apt/popterm 发布到 HTTPS。客户端再添加：
 #   deb [signed-by=/usr/share/keyrings/popterm.gpg] https://apt.example.invalid/popterm stable main
 
 # aptly 版本：
 #   aptly repo create -distribution=stable -component=main popterm
-#   aptly repo add popterm dist/popterm_0.0.1_arm64.deb
+#   aptly repo add popterm dist/popterm_0.0.2_arm64.deb
 #   aptly publish repo -gpg-key=<key-id> popterm
 ```
 
