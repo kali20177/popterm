@@ -19,6 +19,9 @@
 #include "platform/IPlatform.h"
 #include "platform/PlatformStartup.h"
 #include "platform/ProcessCwd.h"
+#if defined(__linux__)
+#include "platform/linux/WaylandWindowMove.h"
+#endif
 
 using namespace pt;
 
@@ -361,6 +364,32 @@ void testBackendClassification() {
     CHECK(isX11Backend(decideStartup("", "wayland-0", "1")));
 }
 
+#if defined(__linux__)
+void testWaylandMoveLateSeatState() {
+    // No seat global at startup: the helper must stay attached so a seat
+    // that appears later can be bound.
+    const bool attached = waylandMoveAttached(true, true, false);
+    CHECK(attached);
+    CHECK(!waylandMoveAvailable(attached, false, false));
+
+    // Seat arrives, then the pointer capability follows.
+    CHECK(!waylandMoveAvailable(attached, true, false));
+    CHECK(waylandMoveAvailable(attached, true, true));
+
+    // Removing and recreating the seat tracks availability dynamically.
+    CHECK(!waylandMoveAvailable(attached, false, false));
+    CHECK(!waylandMoveAvailable(attached, false, true));
+    CHECK(waylandMoveAvailable(attached, true, true));
+
+    // Roundtrip/flush failure or a missing display/registry disables it.
+    const bool disabled = waylandMoveAttached(true, true, true);
+    CHECK(!disabled);
+    CHECK(!waylandMoveAvailable(disabled, true, true));
+    CHECK(!waylandMoveAttached(false, true, false));
+    CHECK(!waylandMoveAttached(true, false, false));
+}
+#endif
+
 void testBackendAlwaysOnTopSupport() {
     // Plain Wayland's xdg-shell cannot keep a toplevel above others.
     CHECK(!backendSupportsAlwaysOnTop(decideStartup("wayland", "", "")));
@@ -445,6 +474,9 @@ int main() {
     testXWaylandFlagParsing();
     testStartupDecision();
     testBackendClassification();
+#if defined(__linux__)
+    testWaylandMoveLateSeatState();
+#endif
     testBackendAlwaysOnTopSupport();
     testGuidanceMessages();
     testStartupHintIsSafeToCall();

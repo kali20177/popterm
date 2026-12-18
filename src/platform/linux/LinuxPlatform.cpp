@@ -492,7 +492,10 @@ public:
         if (!driver || std::strcmp(driver, "wayland") != 0) return;
         if (!waylandMove_) {
             auto move = std::make_unique<WaylandWindowMove>(window);
-            if (move->available()) waylandMove_ = std::move(move);
+            // Keep the helper even before any seat exists: a headless
+            // session may add the seat (and pointer) after startup, and the
+            // registry listener binds it when it appears.
+            if (move->attached()) waylandMove_ = std::move(move);
         }
         if (!waylandActivation_) {
             auto activation = std::make_unique<WaylandActivation>(window);

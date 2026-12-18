@@ -275,11 +275,6 @@ struct App::Impl {
     // The limiter is global: every tab and pane shares this deadline, so one
     // chatty program cannot starve the others indefinitely.
     uint64_t nextNotificationMs_ = 0;
-    // The window can follow a tab-bar drag: directly when the platform places
-    // it (macOS/X11), or through xdg_toplevel.move on Wayland.
-    bool windowMovable_ = false;
-    // The Wayland compositor owns interactive moves (no global mouse state).
-    bool compositorMove_ = false;
     // Pure Wayland cannot keep xdg-shell toplevels always on top; skip the
     // SDL call there instead of treating its silent no-op as success.
     bool alwaysOnTopSupported_ = false;
@@ -975,13 +970,14 @@ int App::Impl::run(std::string_view initialCommand) {
     }
     // The tab-bar drag is enabled where the window can follow the pointer:
     // native placement positions it directly, Wayland hands the move to the
-    // compositor after the same 4 pt threshold.
-    compositorMove_ = caps.compositorMove;
-    windowMovable_ = caps.nativePlacement || caps.compositorMove;
+    // compositor after the same 4 pt threshold. The callback re-reads the
+    // capabilities each time because a Wayland seat can appear or disappear
+    // while the process is running.
     settings_.setWindowMoveCallback(
         [this](SDL_Window* win) -> SettingsWindow::WindowDragMode {
             if (!platform_) return SettingsWindow::WindowDragMode::Disabled;
-            if (compositorMove_) {
+            const PlatformCapabilities current = platform_->capabilities();
+            if (current.compositorMove) {
                 if (platform_->startWindowMove(win)) {
                     logDebug("settings: compositor xdg_toplevel.move");
                     return SettingsWindow::WindowDragMode::Compositor;
@@ -989,7 +985,7 @@ int App::Impl::run(std::string_view initialCommand) {
                 logDebug("settings: compositor move unavailable");
                 return SettingsWindow::WindowDragMode::Disabled;
             }
-            if (platform_->capabilities().nativePlacement) {
+            if (current.nativePlacement) {
                 return SettingsWindow::WindowDragMode::Application;
             }
             return SettingsWindow::WindowDragMode::Disabled;
@@ -4026,7 +4022,11 @@ PointerScene App::Impl::pointerScene(const TabBarOverlay& bar, int paneId,
     scene.tabBar = &bar;
     scene.menu = menuMetrics();
     scene.windowVisible = wc_.visibility() == Visibility::Visible;
-    scene.windowMovable = windowMovable_;
+    if (platform_) {
+        const PlatformCapabilities current = platform_->capabilities();
+        scene.windowMovable =
+            current.nativePlacement || current.compositorMove;
+    }
     scene.hasTabs = !tabs_.empty();
     const Tab* tab = activeTabModel();
     if (session && slot) {
@@ -5095,7 +5095,9 @@ void App::Impl::activateWindow(SDL_Window* window,
 // where it already is and follows the cursor without a jump.
 void App::Impl::beginWindowMove() {
     if (draggingWindow_ || !window_) return;
-    if (compositorMove_) {
+    const PlatformCapabilities current =
+        platform_ ? platform_->capabilities() : PlatformCapabilities{};
+    if (current.compositorMove) {
         if (!platform_ || !platform_->startWindowMove(window_)) {
             logDebug("window move: compositor request unavailable");
             input_.cancelWindowMove();
@@ -5104,6 +5106,14 @@ void App::Impl::beginWindowMove() {
         logDebug("window move: compositor xdg_toplevel.move");
         clearTabBarHover();
         dirty_ = true;
+        return;
+    }
+    if (!current.nativePlacement) {
+        // The compositor move seat vanished (or was never there) between the
+        // press and the threshold crossing: never fall back to application
+        // positioning on Wayland.
+        logDebug("window move: no platform move path");
+        input_.cancelWindowMove();
         return;
     }
     float gx = 0.0f;

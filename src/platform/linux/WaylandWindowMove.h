@@ -15,6 +15,19 @@ struct SDL_Window;
 
 namespace pt {
 
+// Pure lifecycle predicates for the helper, exposed so unit tests can cover
+// the late-seat path without a compositor. A helper stays attached without a
+// seat so a seat global that appears later is still bound; it is available
+// for moves only while a seat and its pointer capability are present.
+inline bool waylandMoveAttached(bool hasDisplay, bool hasRegistry,
+                                bool disabled) {
+    return hasDisplay && hasRegistry && !disabled;
+}
+
+inline bool waylandMoveAvailable(bool attached, bool hasSeat, bool hasPointer) {
+    return attached && hasSeat && hasPointer;
+}
+
 class WaylandWindowMove {
 public:
     // `window` must be an SDL window created by the Wayland video backend.
@@ -24,9 +37,14 @@ public:
     WaylandWindowMove(const WaylandWindowMove&) = delete;
     WaylandWindowMove& operator=(const WaylandWindowMove&) = delete;
 
-    // True when the display and seat are bound. The pointer is created lazily
-    // from the seat's capability events, so a headless seat that gains a
-    // pointer after startup can still use the helper.
+    // True while the helper is attached to SDL's display and registry. It
+    // stays true even when no seat global exists yet, so a seat that appears
+    // later is bound without recreating the helper.
+    bool attached() const;
+
+    // True when a seat is bound and its pointer capability is present, i.e.
+    // a compositor move request can be sent right now. Changes dynamically as
+    // seat globals and capabilities arrive or are removed.
     bool available() const;
 
     // Requests xdg_toplevel.move for `window` using the latest left press on

@@ -28,6 +28,7 @@ struct WaylandWindowMove::Impl {
     wl_seat* seat = nullptr;
     wl_pointer* pointer = nullptr;
     uint32_t seatName = 0;
+    bool disabled = false;
 
     // Latest pointer focus and left press. The serial comes from the press,
     // which is what the compositor validates for an interactive move.
@@ -36,9 +37,15 @@ struct WaylandWindowMove::Impl {
     uint32_t pressSerial = 0;
     bool leftDown = false;
 
-    ~Impl() {
+    ~Impl() { disable(); }
+
+    void disable() {
         destroySeat();
-        if (registry) wl_registry_destroy(registry);
+        if (registry) {
+            wl_registry_destroy(registry);
+            registry = nullptr;
+        }
+        disabled = true;
     }
 
     void destroyPointer() {
@@ -65,12 +72,17 @@ struct WaylandWindowMove::Impl {
         seatName = 0;
     }
 
+    bool attached() const {
+        return waylandMoveAttached(display != nullptr, registry != nullptr,
+                                   disabled);
+    }
+
     bool available() const {
-        // A seat is enough to stay attached. Headless sessions can advertise
-        // zero capabilities at startup and gain pointer later (for example
-        // when a remote-desktop virtual pointer attaches); the capability
-        // listener creates a wl_pointer when that happens.
-        return display && seat;
+        // Headless sessions can advertise zero capabilities at startup and
+        // gain a pointer later (for example when a remote-desktop virtual
+        // pointer attaches); the capability listener creates the wl_pointer.
+        return waylandMoveAvailable(attached(), seat != nullptr,
+                                    pointer != nullptr);
     }
 
     static void onEnter(void* data, wl_pointer* /*pointer*/, uint32_t /*serial*/,
@@ -199,15 +211,15 @@ WaylandWindowMove::WaylandWindowMove(SDL_Window* window)
     }
     if (failed) {
         logWarn("wayland: window move seat query failed");
-        impl_->destroySeat();
-        if (impl_->registry) {
-            wl_registry_destroy(impl_->registry);
-            impl_->registry = nullptr;
-        }
+        impl_->disable();
     }
 }
 
 WaylandWindowMove::~WaylandWindowMove() = default;
+
+bool WaylandWindowMove::attached() const {
+    return impl_ && impl_->attached();
+}
 
 bool WaylandWindowMove::available() const {
     return impl_ && impl_->available();
@@ -237,6 +249,7 @@ bool WaylandWindowMove::start(SDL_Window* window) {
     impl_->pressSerial = 0;
     if (wl_display_flush(impl_->display) < 0 && errno != EAGAIN) {
         logWarn("wayland: xdg_toplevel.move flush failed");
+        impl_->disable();
         return false;
     }
     return true;
