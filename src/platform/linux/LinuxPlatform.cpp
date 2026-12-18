@@ -452,7 +452,21 @@ public:
     }
 
     Rect activeScreenUsableBounds() override {
+        // Wayland has no global pointer position (SDL falls back to
+        // window-relative coordinates) and its toplevels do not report a real
+        // position, so follow the display SDL last saw the window on.
+        if (startup_.waylandSession) {
+            return windowDisplayUsableBounds(window_);
+        }
         return queryActiveScreenUsableBounds();
+    }
+
+    Rect usableBoundsForRect(const Rect& rect) override {
+        if (startup_.waylandSession) {
+            const Rect bounds = windowDisplayUsableBounds(window_);
+            if (bounds.w > 0 && bounds.h > 0) return bounds;
+        }
+        return displayUsableBoundsContaining(rect);
     }
 
     void activateApp() override {}
@@ -470,6 +484,7 @@ public:
     }
 
     void attachWindow(SDL_Window* window) override {
+        window_ = window;
 #if defined(POPTERM_HAVE_WAYLAND)
         if (!window) return;
         const char* driver = SDL_GetCurrentVideoDriver();
@@ -529,6 +544,7 @@ public:
     ITray* tray() override { return tray_.get(); }
 
 private:
+    SDL_Window* window_ = nullptr;
     std::unique_ptr<IHotkey> hotkey_;
     std::function<void()> poll_;
     std::unique_ptr<ITray> tray_ = createLinuxTray();

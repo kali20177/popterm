@@ -17,6 +17,7 @@
 #include <string_view>
 
 #include "app/WindowController.h"
+#include "platform/DisplayBounds.h"
 
 using namespace pt;
 
@@ -332,6 +333,80 @@ void testToggleZoomFillsScreenAndRestores(SDL_Window* window,
     }
 }
 
+// On Wayland the compositor moves the window without updating SDL's reported
+// position; the current display follows the window's output, not the stale
+// frame rect. A zoom must fill the new display even though the old rect lies
+// on the previous one.
+void testToggleZoomFollowsWindowDisplay(SDL_Window* window,
+                                        const Capabilities& caps) {
+    constexpr Rect kDisplayA{0, 0, 1920, 1080};
+    constexpr Rect kDisplayB{1920, 0, 2560, 1440};
+    Rect currentDisplay = kDisplayA;
+
+    Harness h(window, caps);
+    h.wc.setScreenBoundsProvider([&currentDisplay] { return currentDisplay; });
+    h.wc.setUserRectScreenProvider(
+        [&currentDisplay](const Rect&) { return currentDisplay; });
+    CHECK(h.init());
+    h.showAndSettle();
+    CHECK(h.wc.rect() == kTarget);
+
+    currentDisplay = kDisplayB;
+    CHECK(h.wc.toggleZoom());
+    CHECK(h.wc.zoomed());
+    CHECK(h.wc.rect() == kDisplayB);
+    if (h.caps.size) {
+        int w = 0;
+        int hgt = 0;
+        CHECK(SDL_GetWindowSize(window, &w, &hgt));
+        CHECK(w == kDisplayB.w);
+        CHECK(hgt == kDisplayB.h);
+    }
+    if (h.caps.position) {
+        int x = 0;
+        int y = 0;
+        CHECK(SDL_GetWindowPosition(window, &x, &y));
+        CHECK(x == kDisplayB.x);
+        CHECK(y == kDisplayB.y);
+    }
+}
+
+// A user resize after the compositor moved the window onto a smaller display
+// clamps against that display, not the one holding the previous pin.
+void testUserRectClampsToMovedDisplay(SDL_Window* window,
+                                      const Capabilities& caps) {
+    constexpr Rect kDisplayA{0, 0, 1920, 1080};
+    constexpr Rect kDisplayB{1920, 0, 1280, 720};
+    Rect currentDisplay = kDisplayA;
+
+    Harness h(window, caps);
+    h.wc.setScreenBoundsProvider([&currentDisplay] { return currentDisplay; });
+    h.wc.setUserRectScreenProvider(
+        [&currentDisplay](const Rect&) { return currentDisplay; });
+    CHECK(h.init());
+    h.showAndSettle();
+
+    h.wc.setUserRect(Rect{100, 100, 500, 300});
+    h.wc.show();  // pins the current display in the controller
+    currentDisplay = kDisplayB;
+    h.wc.setUserRect(Rect{2000, 100, 1500, 900});
+    // kDisplayB is 1280x720 with 16 px padding: usable size is 1248x688.
+    CHECK(h.wc.rect() == (Rect{2000, 100, 1248, 688}));
+}
+
+void testWindowDisplayUsableBounds(SDL_Window* window) {
+    const SDL_DisplayID primary = SDL_GetPrimaryDisplay();
+    SDL_Rect usable{};
+    if (primary != 0 && SDL_GetDisplayUsableBounds(primary, &usable)) {
+        const Rect expected{usable.x, usable.y, usable.w, usable.h};
+        CHECK(windowDisplayUsableBounds(window) == expected);
+        CHECK(windowDisplayUsableBounds(nullptr) == expected);
+    } else {
+        CHECK(windowDisplayUsableBounds(window) == Rect{});
+        CHECK(windowDisplayUsableBounds(nullptr) == Rect{});
+    }
+}
+
 // The resize floor is recorded as SDL's window minimum and grows a window that
 // is already below it. Enforcing later user resizes is the platform's job; the
 // dummy driver may or may not clamp them, so this test only checks the record.
@@ -545,6 +620,9 @@ int main() {
     testContentSizeWhileVisibleResizes(window, caps);
     testUserRectAndMoveTo(window, caps);
     testToggleZoomFillsScreenAndRestores(window, caps);
+    testToggleZoomFollowsWindowDisplay(window, caps);
+    testUserRectClampsToMovedDisplay(window, caps);
+    testWindowDisplayUsableBounds(window);
     testMinimumContentSize(window, caps);
     testRequestShowDefersUntilContentReady(window, caps);
     testFocusLossReportsHideDueOnce(window, caps);

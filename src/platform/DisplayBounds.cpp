@@ -28,6 +28,13 @@ SDL_DisplayID displayUnderPointer() {
 
 }  // namespace
 
+Rect windowDisplayUsableBounds(SDL_Window* window) {
+    SDL_DisplayID display =
+        window != nullptr ? SDL_GetDisplayForWindow(window) : 0;
+    if (display == 0) display = SDL_GetPrimaryDisplay();
+    return usableBoundsOf(display);
+}
+
 Rect displayUsableBoundsContaining(const Rect& rect) {
     int count = 0;
     SDL_DisplayID* displays = SDL_GetDisplays(&count);

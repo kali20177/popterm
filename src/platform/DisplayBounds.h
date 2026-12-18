@@ -12,6 +12,8 @@
 
 #include "core/Types.h"
 
+struct SDL_Window;
+
 namespace pt {
 
 // Index of the display whose usable area overlaps `rect` the most, or -1 when
@@ -42,5 +44,12 @@ inline int bestDisplayIndex(const Rect& rect, std::span<const Rect> usable) {
 // an unplugged monitor — falls back to the display under the pointer, then the
 // primary display. Returns an empty rect when SDL reports no display.
 Rect displayUsableBoundsContaining(const Rect& rect);
+
+// Usable area of the display that holds `window`, resolved through SDL's
+// window-to-display query (the window's last output on Wayland). This is the
+// reliable choice there because the compositor owns the real window position
+// and SDL_GetGlobalMouseState falls back to window-relative coordinates.
+// Falls back to the primary display when the window has no display yet.
+Rect windowDisplayUsableBounds(SDL_Window* window);
 
 }  // namespace pt

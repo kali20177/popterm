@@ -2178,12 +2178,14 @@ void App::Impl::snapResizeToCells() {
 
     int w = 0;
     int h = 0;
-    int x = 0;
-    int y = 0;
-    if (!SDL_GetWindowSize(window_, &w, &h) ||
-        !SDL_GetWindowPosition(window_, &x, &y)) {
+    if (!SDL_GetWindowSize(window_, &w, &h)) {
         return;
     }
+    int x = 0;
+    int y = 0;
+    const bool positioned =
+        wc_.capabilities().windowPosition &&
+        SDL_GetWindowPosition(window_, &x, &y);
     const WindowSize snapped = nearestWindowSize(w, h);
     if (SDL_getenv("POPTERM_DEBUG_RESIZE")) {
         logInfo("resize snap: raw {}x{} at {},{} -> {}x{}", w, h, x, y,
@@ -2191,7 +2193,13 @@ void App::Impl::snapResizeToCells() {
     }
     if (snapped.w == w && snapped.h == h) return;
 
-    wc_.setUserRect(Rect{x, y, snapped.w, snapped.h});
+    // Wayland returns a display origin rather than the real position, so a
+    // resize there updates only the size and never pins that origin.
+    if (positioned) {
+        wc_.setUserRect(Rect{x, y, snapped.w, snapped.h});
+    } else {
+        wc_.setContentSize(snapped.w, snapped.h);
+    }
 
     // The mapper only applies the size while mapped and the screen clamp can
     // shrink it; the grid must follow the size the window actually settles at
@@ -2204,7 +2212,11 @@ void App::Impl::snapResizeToCells() {
     }
     if (wc_.isVisible() &&
         (finalW != snapped.w || finalH != snapped.h)) {
-        wc_.setUserRect(Rect{x, y, finalW, finalH});
+        if (positioned) {
+            wc_.setUserRect(Rect{x, y, finalW, finalH});
+        } else {
+            wc_.setContentSize(finalW, finalH);
+        }
     }
     computeGrid(finalW, finalH);
     resizePanes();
@@ -2533,9 +2545,12 @@ void App::Impl::onWindowResized(int eventW, int eventH) {
     if (userResize) {
         int windowX = 0;
         int windowY = 0;
-        if (SDL_GetWindowPosition(window_, &windowX, &windowY)) {
+        if (wc_.capabilities().windowPosition &&
+            SDL_GetWindowPosition(window_, &windowX, &windowY)) {
             wc_.setUserRect(Rect{windowX, windowY, w, h});
         } else {
+            // Wayland's SDL_GetWindowPosition is only a display origin, not
+            // the real window position; pin the size without that fake origin.
             wc_.setContentSize(w, h);
         }
         resizeSnapDeadlineMs_ = SDL_GetTicks() + kResizeSnapDelayMs;

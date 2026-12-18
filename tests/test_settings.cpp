@@ -170,6 +170,41 @@ void testCompositorMoveResetsImGuiMouse() {
     settings.shutdown();
 }
 
+// The popup's stale anchor rect still names the old display, but the usable
+// bounds passed for the current display cap the settings size and keep the
+// panel on that display.
+void testInitFollowsCurrentDisplayBounds() {
+    SettingsWindow settings;
+    const Config cfg = defaultConfig();
+    constexpr Rect kSecondDisplay{1920, 0, 800, 500};
+    constexpr Rect kStaleAnchor{0, 0, 1920, 1080};
+    if (!settings.init(cfg, kSecondDisplay, kStaleAnchor, false)) {
+        CHECK(false);
+        return;
+    }
+    SDL_Window* window = settings.window();
+    CHECK(window != nullptr);
+    if (!window) {
+        settings.shutdown();
+        return;
+    }
+    int w = 0;
+    int h = 0;
+    CHECK(SDL_GetWindowSize(window, &w, &h));
+    // 800x500 minus 16 px margins on both sides.
+    CHECK(w <= 768);
+    CHECK(h <= 468);
+    int x = 0;
+    int y = 0;
+    if (SDL_GetWindowPosition(window, &x, &y)) {
+        CHECK(x >= kSecondDisplay.x);
+        CHECK(x + w <= kSecondDisplay.x + kSecondDisplay.w);
+        CHECK(y >= kSecondDisplay.y);
+        CHECK(y + h <= kSecondDisplay.y + kSecondDisplay.h);
+    }
+    settings.shutdown();
+}
+
 void testUiFontReload() {
     SettingsWindow settings;
     Config cfg = defaultConfig();
@@ -225,6 +260,7 @@ int main() {
 
     testThresholdAndDisabledMode();
     testCompositorMoveResetsImGuiMouse();
+    testInitFollowsCurrentDisplayBounds();
     testUiFontReload();
     SDL_Quit();
 

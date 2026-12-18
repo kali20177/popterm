@@ -12,8 +12,12 @@
   尚未逐一验证；没有 `dbus-1` 时两者为 `false`，退回桌面快捷键加 IPC。portal
   按应用 ID 保存绑定，构建或安装时缺少 `popterm.desktop` 时应用 ID 可能退回
   启动它的终端，首次确认框可能按那个终端归类。构建时找到 `wayland-client` 时还会报
-  `compositorMove=true`，用合成器的 `xdg_toplevel.move` 拖动窗口。X11 和 XWayland
-  报 `nativePlacement=true`，并尝试 `XGrabKey`。兜底方案见
+  `compositorMove=true`，用合成器的 `xdg_toplevel.move` 拖动窗口。Wayland 没有
+  标准的工作区协议，SDL 的 `SDL_GetDisplayUsableBounds` 在纯 Wayland 下退化为整块
+  显示器边界，面板、任务栏/Dock 占用的区域不会从可用区里扣掉；popterm 按窗口
+  实际所在的输出选择显示器边界（不依赖鼠标位置或旧的窗口矩形），缩放、窗口尺寸
+  约束和设置窗口上限都按这块边界计算。X11 和 XWayland 报
+  `nativePlacement=true`，并尝试 `XGrabKey`。兜底方案见
   [Wayland（Linux）](usage.md#wayland-linux)；layer-shell 还没实现。
 - 托盘按构建和平台可选。macOS 始终带 NSStatusItem（bundle 是 `LSUIElement`，
   菜单栏是它唯一的入口）。Linux 上只有 `pkg-config` 找到 `dbus-1` 时才编译

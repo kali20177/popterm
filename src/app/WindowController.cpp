@@ -168,6 +168,9 @@ void WindowController::setUserRectScreenProvider(
 
 void WindowController::setContentSize(int w, int h) {
     syncScreenBounds();
+    // The display holding a pin can change under a compositor-owned window
+    // (Wayland moves across outputs); clamp against the current display.
+    refreshPinnedScreenBounds();
     apply(pc_.setContentSize(std::max(1, w), std::max(1, h),
                              SDL_GetTicks()));
 }
@@ -198,6 +201,9 @@ bool WindowController::enforceMinimumContentSize(SDL_Window* window, int w,
 void WindowController::setUserRect(const Rect& rect) {
     if (!window_) return;
     syncScreenBounds();
+    // A user resize/move can land on another display; resolve the pin's
+    // display from the incoming rect before clamping its size against it.
+    pc_.setPinnedScreenBounds(userRectScreen_ ? userRectScreen_(rect) : Rect{});
     apply(pc_.setUserRect(rect, SDL_GetTicks()));
 }
 
