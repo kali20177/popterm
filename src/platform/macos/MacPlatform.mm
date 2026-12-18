@@ -636,11 +636,13 @@ public:
                                     // UNUserNotificationCenter; the user's
                                     // permission is checked per call.
                                     .notifications = true,
-                                    // AppKit positions the panel itself.
-                                    // layerShell/globalShortcutsPortal/
-                                    // xdgActivation stay at their false
-                                    // defaults (Wayland-only concepts).
-                                    .nativePlacement = true};
+                                    // AppKit positions the panel itself and
+                                    // supports always-on-top. layerShell/
+                                    // globalShortcutsPortal/xdgActivation
+                                    // stay at their false defaults
+                                    // (Wayland-only concepts).
+                                    .nativePlacement = true,
+                                    .alwaysOnTop = true};
     }
 
     IHotkey* hotkey() override { return &hotkey_; }

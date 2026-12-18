@@ -83,6 +83,10 @@ bool isX11Backend(const StartupDecision& decision) {
             !decision.waylandSession);
 }
 
+bool backendSupportsAlwaysOnTop(const StartupDecision& decision) {
+    return !decision.waylandSession;
+}
+
 std::string startupGuidanceMessage(const StartupDecision& decision) {
     switch (decision.guidance) {
         case StartupGuidance::WaylandFallback:

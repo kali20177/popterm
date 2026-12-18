@@ -96,6 +96,10 @@ struct PlatformCapabilities {
     // The app can position the window itself (macOS, X11). False on a Wayland
     // toplevel, where only the compositor decides placement.
     bool nativePlacement = false;
+    // The platform can keep a window above other windows. Plain Wayland's
+    // xdg-shell has no such request and SDL's no-op call is not evidence of
+    // success, so this is false there; X11/XWayland/macOS report true.
+    bool alwaysOnTop = false;
     // The compositor can start an interactive window move on request
     // (Wayland xdg_toplevel.move). The app still tracks the press threshold
     // and calls startWindowMove() once the drag begins.

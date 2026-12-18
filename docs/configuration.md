@@ -64,7 +64,7 @@ IPC 的 reload 命令会让常驻实例重新读取文件；没有文件监听�
 | `[app] language` | `auto` / `zh` / `en` | 设置面板语言；`zh-CN`、`zh_CN`、`Chinese`、`en-US` 这类区域写法也接受并存成规范形式，`auto` 跟随系统 |
 | `[app] quit_on_shell_exit` | `true` / `false` | `true` 时 shell 退出就退出整个程序；`false`（默认）只收起窗口，保留热键和常驻进程 |
 | `[app] config_version` | int | 迁移时写入的版本号，不要手改 |
-| `[window] always_on_top` | `true` / `false` | 让窗口压在其他应用上面（默认 `false`；被唤出时仍会到前台） |
+| `[window] always_on_top` | `true` / `false` | 让窗口压在其他应用上面（默认 `false`；被唤出时仍会到前台；纯 Wayland 的 xdg-shell 不支持，这个键会被忽略） |
 | `[window] width`、`height` | int | 初始窗口大小，单位 pt；首次绘制时网格会重新吸附 |
 | `[window] screen_padding` | int | 窗口四周保留多少可用屏幕空间 |
 | `[window] corner_radius` | 0..64 | 圆角（macOS；需要透明窗口） |

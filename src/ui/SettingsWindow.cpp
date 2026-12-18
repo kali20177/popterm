@@ -219,6 +219,7 @@ struct SettingsWindow::Impl {
     bool renderScaleValid = false;
     float renderScaleX = 1.0f;
     float renderScaleY = 1.0f;
+    bool alwaysOnTopSupported = true;
     // Esc is latched from processEvent() before ImGui sees the key, so an
     // active text field cannot swallow it. An open combo popup consumes the
     // first Esc itself, so the panel only closes on the next one.
@@ -383,7 +384,9 @@ struct SettingsWindow::Impl {
         }
         // Mirror the terminal's stacking: an always-on-top popup would
         // otherwise cover its own settings window whenever it takes focus.
-        if (!SDL_SetWindowAlwaysOnTop(window, alwaysOnTop)) {
+        // Plain Wayland cannot honor this; skip the no-op SDL call.
+        if (alwaysOnTopSupported &&
+            !SDL_SetWindowAlwaysOnTop(window, alwaysOnTop)) {
             logWarn("settings: SDL_SetWindowAlwaysOnTop failed: {}",
                     SDL_GetError());
         }
@@ -1821,8 +1824,12 @@ void SettingsWindow::show() {
     }
 }
 
+void SettingsWindow::setAlwaysOnTopSupported(bool supported) {
+    if (impl_) impl_->alwaysOnTopSupported = supported;
+}
+
 void SettingsWindow::setAlwaysOnTop(bool onTop) {
-    if (!impl_ || !impl_->window) return;
+    if (!impl_ || !impl_->window || !impl_->alwaysOnTopSupported) return;
     if (!SDL_SetWindowAlwaysOnTop(impl_->window, onTop)) {
         logWarn("settings: SDL_SetWindowAlwaysOnTop failed: {}",
                 SDL_GetError());

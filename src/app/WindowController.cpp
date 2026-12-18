@@ -156,6 +156,10 @@ void WindowController::setSpec(const WindowSpec& spec) {
 
 const WindowSpec& WindowController::spec() const { return pc_.spec(); }
 
+void WindowController::setAlwaysOnTopSupported(bool supported) {
+    alwaysOnTopSupported_ = supported;
+}
+
 void WindowController::setScreenBoundsProvider(
     std::function<Rect()> provider) {
     screenBounds_ = std::move(provider);
@@ -342,16 +346,19 @@ void WindowController::apply(const PresentationFrame& frame) {
 }
 
 void WindowController::applyGeometry(const Rect& rect, float opacity) {
-    const bool onTop =
-        (SDL_GetWindowFlags(window_) & SDL_WINDOW_ALWAYS_ON_TOP) != 0;
-    if (onTop != pc_.spec().alwaysOnTop) {
-        // Platforms that cannot raise a window would fail on every frame;
-        // report that once instead of flooding the log.
-        if (!alwaysOnTopUnsupported_) {
-            if (!SDL_SetWindowAlwaysOnTop(window_, pc_.spec().alwaysOnTop)) {
-                alwaysOnTopUnsupported_ = true;
-                logWarn("WindowController: SDL_SetWindowAlwaysOnTop failed: {}",
-                        SDL_GetError());
+    if (alwaysOnTopSupported_) {
+        const bool onTop =
+            (SDL_GetWindowFlags(window_) & SDL_WINDOW_ALWAYS_ON_TOP) != 0;
+        if (onTop != pc_.spec().alwaysOnTop) {
+            // Platforms that cannot raise a window would fail on every frame;
+            // report that once instead of flooding the log.
+            if (!alwaysOnTopUnsupported_) {
+                if (!SDL_SetWindowAlwaysOnTop(window_, pc_.spec().alwaysOnTop)) {
+                    alwaysOnTopUnsupported_ = true;
+                    logWarn("WindowController: SDL_SetWindowAlwaysOnTop failed: "
+                            "{}",
+                            SDL_GetError());
+                }
             }
         }
     }

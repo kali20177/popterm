@@ -430,6 +430,7 @@ public:
         // is still a deferred seam (see the top of this file); the portal
         // covers hotkeys only.
         caps.nativePlacement = x11;
+        caps.alwaysOnTop = backendSupportsAlwaysOnTop(startup_);
 #if defined(POPTERM_HAVE_WAYLAND)
         // Native Wayland hands interactive moves to the compositor after the
         // app's own drag threshold (xdg_toplevel.move).

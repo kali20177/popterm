@@ -95,7 +95,9 @@
   处理，窗口可以跟着指针离开屏幕，直到收起后再唤出。
 - `[window] always_on_top` 默认 `false`：被唤出时窗口到前台，但点了别的应用就会
   落到后面（除非设了 `hide_on_focus_loss`，否则仍然可见）。没有这个键的旧配置
-  升级后行为会变；想要过去那种始终置顶，写 `always_on_top = true`。
+  升级后行为会变；想要过去那种始终置顶，写 `always_on_top = true`。纯 Wayland
+  的 xdg-shell 没有置顶请求，这个键在纯 Wayland 下被忽略，popterm 也不会调用
+  SDL 的置顶接口假装成功；X11、XWayland 和 macOS 照常生效。
 - 整窗透明走合成器的逐窗口 alpha，文字会跟着背景一起淡。只让背景透明没有实现。
 - 动画风格有平台限制。`slide` 的内容偏移和 `wipe` 的裁剪在渲染层完成。`wipe` 把
   窗口清成透明，通过裁剪露出桌面，所以需要透明窗口：macOS 支持，X11 需要合成器，

@@ -82,6 +82,9 @@ public:
     void show();
 
     void setStatus(std::string text);
+    // Whether the platform can honor always-on-top. When false, creation and
+    // setAlwaysOnTop() skip SDL_SetWindowAlwaysOnTop entirely (plain Wayland).
+    void setAlwaysOnTopSupported(bool supported);
     void setAlwaysOnTop(bool onTop);
 
     // Where a title-area drag goes once it crosses the 4 pt threshold.

@@ -58,6 +58,10 @@ StartupDecision decideStartup(std::string_view sdlVideoDriver,
 // hotkey/pollEvents/nativePlacement capability bits.
 bool isX11Backend(const StartupDecision& decision);
 
+// True when the selected video backend can keep a window above others.
+// Plain Wayland's xdg-shell cannot; X11 and XWayland can.
+bool backendSupportsAlwaysOnTop(const StartupDecision& decision);
+
 // The one actionable line logged at startup for the selected guidance. Returns
 // an empty string for StartupGuidance::None.
 std::string startupGuidanceMessage(const StartupDecision& decision);

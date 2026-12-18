@@ -93,6 +93,7 @@ void testCapabilitiesDefaultFalse() {
     CHECK(!caps.tray);
     CHECK(!caps.notifications);
     CHECK(!caps.nativePlacement);
+    CHECK(!caps.alwaysOnTop);
     CHECK(!caps.compositorMove);
     CHECK(!caps.layerShell);
     CHECK(!caps.globalShortcutsPortal);
@@ -110,6 +111,7 @@ void testCapabilitiesCanBeSet() {
     caps.tray = true;
     caps.notifications = true;
     caps.nativePlacement = true;
+    caps.alwaysOnTop = true;
     caps.compositorMove = true;
     caps.layerShell = true;
     caps.globalShortcutsPortal = true;
@@ -127,6 +129,7 @@ void testCapabilitiesCanBeSet() {
     CHECK(got.tray);
     CHECK(got.notifications);
     CHECK(got.nativePlacement);
+    CHECK(got.alwaysOnTop);
     CHECK(got.compositorMove);
     CHECK(got.layerShell);
     CHECK(got.globalShortcutsPortal);
@@ -358,6 +361,18 @@ void testBackendClassification() {
     CHECK(isX11Backend(decideStartup("", "wayland-0", "1")));
 }
 
+void testBackendAlwaysOnTopSupport() {
+    // Plain Wayland's xdg-shell cannot keep a toplevel above others.
+    CHECK(!backendSupportsAlwaysOnTop(decideStartup("wayland", "", "")));
+    CHECK(!backendSupportsAlwaysOnTop(
+        decideStartup("wayland", "wayland-0", "1")));
+    // X11 and XWayland (native X11 placement) can.
+    CHECK(backendSupportsAlwaysOnTop(decideStartup("x11", "", "")));
+    CHECK(backendSupportsAlwaysOnTop(
+        decideStartup("x11", "wayland-0", "1")));
+    CHECK(backendSupportsAlwaysOnTop(decideStartup("", "", "")));
+}
+
 void testGuidanceMessages() {
     const std::string wayland =
         startupGuidanceMessage(decideStartup("wayland", "", ""));
@@ -430,6 +445,7 @@ int main() {
     testXWaylandFlagParsing();
     testStartupDecision();
     testBackendClassification();
+    testBackendAlwaysOnTopSupport();
     testGuidanceMessages();
     testStartupHintIsSafeToCall();
 #if defined(__linux__)

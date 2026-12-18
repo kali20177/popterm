@@ -28,6 +28,11 @@ public:
     void setSpec(const WindowSpec& spec);
     const WindowSpec& spec() const;
 
+    // Whether the platform can honor WindowSpec::alwaysOnTop. Plain Wayland
+    // returns false; the adapter then skips SDL_SetWindowAlwaysOnTop entirely
+    // instead of treating its silent no-op as success.
+    void setAlwaysOnTopSupported(bool supported);
+
     // The active screen's usable area (excludes menu bar / taskbar / dock).
     void setScreenBoundsProvider(std::function<Rect()> provider);
     // Usable area of the display that holds the given rect. A pinned window is
@@ -113,6 +118,7 @@ private:
     std::function<Rect(const Rect&)> userRectScreen_;
     bool appliedVisible_ = false;
     bool hideDue_ = false;
+    bool alwaysOnTopSupported_ = true;
     // One-way capability latches: once SDL rejects raising the window or
     // changing its opacity, stop retrying for this window and log once. They
     // are per instance and per window, not per spec, and init() clears them.

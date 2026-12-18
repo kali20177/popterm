@@ -280,6 +280,9 @@ struct App::Impl {
     bool windowMovable_ = false;
     // The Wayland compositor owns interactive moves (no global mouse state).
     bool compositorMove_ = false;
+    // Pure Wayland cannot keep xdg-shell toplevels always on top; skip the
+    // SDL call there instead of treating its silent no-op as success.
+    bool alwaysOnTopSupported_ = false;
     // Anchor for the tab-bar drag: the window origin and global mouse position
     // taken when the threshold was crossed.
     struct WindowDragAnchor {
@@ -873,9 +876,6 @@ int App::Impl::run(std::string_view initialCommand) {
         logError("SDL_CreateWindow failed: {}", SDL_GetError());
         return fail();
     }
-    if (!SDL_SetWindowAlwaysOnTop(window_, cfg_.window.alwaysOnTop)) {
-        logWarn("SDL_SetWindowAlwaysOnTop failed: {}", SDL_GetError());
-    }
     checkSdl(SDL_TextInputActive(window_) || SDL_StartTextInput(window_),
              warnedTextInput_, "SDL_StartTextInput");
 
@@ -955,14 +955,24 @@ int App::Impl::run(std::string_view initialCommand) {
     }
     platform_->attachWindow(window_);
     const PlatformCapabilities caps = platform_->capabilities();
+    alwaysOnTopSupported_ = caps.alwaysOnTop;
     logInfo("platform: hotkey={} screenBounds={} activateApp={} pollEvents={} "
             "windowChrome={} audibleBell={} tray={} notifications={} "
-            "nativePlacement={} compositorMove={} layerShell={} "
+            "nativePlacement={} alwaysOnTop={} compositorMove={} layerShell={} "
             "globalShortcutsPortal={} xdgActivation={}",
             caps.hotkey, caps.screenBounds, caps.activateApp, caps.pollEvents,
             caps.windowChrome, caps.audibleBell, caps.tray, caps.notifications,
-            caps.nativePlacement, caps.compositorMove, caps.layerShell,
-            caps.globalShortcutsPortal, caps.xdgActivation);
+            caps.nativePlacement, caps.alwaysOnTop, caps.compositorMove,
+            caps.layerShell, caps.globalShortcutsPortal, caps.xdgActivation);
+    wc_.setAlwaysOnTopSupported(alwaysOnTopSupported_);
+    settings_.setAlwaysOnTopSupported(alwaysOnTopSupported_);
+    if (alwaysOnTopSupported_) {
+        if (!SDL_SetWindowAlwaysOnTop(window_, cfg_.window.alwaysOnTop)) {
+            logWarn("SDL_SetWindowAlwaysOnTop failed: {}", SDL_GetError());
+        }
+    } else if (cfg_.window.alwaysOnTop) {
+        logInfo("window: [window] always_on_top is ignored on this platform");
+    }
     // The tab-bar drag is enabled where the window can follow the pointer:
     // native placement positions it directly, Wayland hands the move to the
     // compositor after the same 4 pt threshold.
@@ -5003,7 +5013,9 @@ void App::Impl::applyConfig(Config next) {
     applyWindowChrome();
     // The settings window mirrors the popup's stacking so the always-on-top
     // terminal cannot bury it.
-    if (settingsOpen_) settings_.setAlwaysOnTop(cfg_.window.alwaysOnTop);
+    if (settingsOpen_ && alwaysOnTopSupported_) {
+        settings_.setAlwaysOnTop(cfg_.window.alwaysOnTop);
+    }
     registerHotkey();
 
     // Font metrics, padding and the tab bar height may have changed the grid
