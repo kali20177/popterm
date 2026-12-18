@@ -138,6 +138,8 @@ void testDefaultMethodsAreSafeNoOps() {
 
     // None of these may crash or require an SDL window.
     platform.activateApp();
+    CHECK(!platform.activateWindow(nullptr, "token"));
+    CHECK(!platform.activateWindow(nullptr, {}));
     platform.attachWindow(nullptr);
     CHECK(!platform.startWindowMove(nullptr));
     platform.pollEvents();

@@ -213,7 +213,10 @@ public:
     }
 
     void emitActivated(const char* id = "toggle",
-                       const char* session = nullptr) {
+                       const char* session = nullptr,
+                       const char* activationToken = nullptr,
+                       bool includeOptions = true,
+                       bool activationTokenWrongType = false) {
         if (connection_ == nullptr) return;
         const std::string sessionPath =
             session != nullptr ? session : this->sessionPath;
@@ -230,10 +233,39 @@ public:
                                        &sessionArg);
         dbus_message_iter_append_basic(&args, DBUS_TYPE_STRING, &idArg);
         dbus_message_iter_append_basic(&args, DBUS_TYPE_UINT64, &timestamp);
-        DBusMessageIter options;
-        if (dbus_message_iter_open_container(&args, DBUS_TYPE_ARRAY, "{sv}",
-                                             &options)) {
-            dbus_message_iter_close_container(&args, &options);
+        if (includeOptions) {
+            DBusMessageIter options;
+            if (dbus_message_iter_open_container(&args, DBUS_TYPE_ARRAY,
+                                                 "{sv}", &options)) {
+                if (activationToken != nullptr) {
+                    DBusMessageIter entry;
+                    if (dbus_message_iter_open_container(
+                            &options, DBUS_TYPE_DICT_ENTRY, nullptr, &entry)) {
+                        const char* key = "activation_token";
+                        dbus_message_iter_append_basic(
+                            &entry, DBUS_TYPE_STRING, &key);
+                        DBusMessageIter value;
+                        if (activationTokenWrongType) {
+                            if (dbus_message_iter_open_container(
+                                    &entry, DBUS_TYPE_VARIANT, "i", &value)) {
+                                const dbus_int32_t bad = 7;
+                                dbus_message_iter_append_basic(
+                                    &value, DBUS_TYPE_INT32, &bad);
+                                dbus_message_iter_close_container(&entry,
+                                                                  &value);
+                            }
+                        } else if (dbus_message_iter_open_container(
+                                       &entry, DBUS_TYPE_VARIANT, "s",
+                                       &value)) {
+                            dbus_message_iter_append_basic(
+                                &value, DBUS_TYPE_STRING, &activationToken);
+                            dbus_message_iter_close_container(&entry, &value);
+                        }
+                        dbus_message_iter_close_container(&options, &entry);
+                    }
+                }
+                dbus_message_iter_close_container(&args, &options);
+            }
         }
         dbus_connection_send(connection_, message, nullptr);
         dbus_connection_flush(connection_);
@@ -631,7 +663,7 @@ void testPortalHandshake(FakePortal& fake) {
     std::string err;
     CHECK(parseHotkey("super+return", &spec, &err));
     CHECK(portal.registerHotkey(
-        spec, [&activations]() { ++activations; }, &err));
+        spec, [&activations](std::string_view) { ++activations; }, &err));
     CHECK(portal.isRegistered());
 
     CHECK(pumpUntil(portal, fake, [&fake]() { return fake.bindCalled; }));
@@ -674,7 +706,7 @@ void testCancelledBinding(FakePortal& fake) {
     std::string err;
     CHECK(parseHotkey("super+return", &spec, &err));
     CHECK(portal.registerHotkey(
-        spec, [&activations]() { ++activations; }, &err));
+        spec, [&activations](std::string_view) { ++activations; }, &err));
     CHECK(pumpUntil(portal, fake, [&fake]() { return fake.bindCalled; }));
     CHECK(pumpUntil(portal, fake, [&fake]() { return fake.sessionClosed; }));
     CHECK(!portal.isRegistered());
@@ -692,7 +724,7 @@ void testCreateErrorAndRecovery(FakePortal& fake) {
     std::string err;
     CHECK(parseHotkey("ctrl+alt+space", &spec, &err));
     CHECK(portal.registerHotkey(
-        spec, [&activations]() { ++activations; }, &err));
+        spec, [&activations](std::string_view) { ++activations; }, &err));
     CHECK(pumpUntil(portal, fake, [&fake]() { return fake.createCalled; }));
     pumpFor(portal, fake, 20);
     CHECK(!fake.sessionClosed);
@@ -702,7 +734,7 @@ void testCreateErrorAndRecovery(FakePortal& fake) {
     fake.reset();
     // A failed registration must not be treated as active on the next attempt.
     CHECK(portal.registerHotkey(
-        spec, [&activations]() { ++activations; }, &err));
+        spec, [&activations](std::string_view) { ++activations; }, &err));
     CHECK(portal.isRegistered());
     CHECK(pumpUntil(portal, fake, [&fake]() { return fake.bindCalled; }));
     CHECK(fake.preferredTrigger == "<Control><Alt>space");
@@ -728,7 +760,7 @@ void testResponseBeforeReplyAndObjectPathSession(FakePortal& fake) {
     std::string err;
     CHECK(parseHotkey("super+return", &spec, &err));
     CHECK(portal.registerHotkey(
-        spec, [&activations]() { ++activations; }, &err));
+        spec, [&activations](std::string_view) { ++activations; }, &err));
     CHECK(pumpUntil(portal, fake, [&fake]() { return fake.bindCalled; }));
     pumpFor(portal, fake, 20);
     CHECK(portal.isRegistered());
@@ -748,7 +780,7 @@ void testReregistrationClosesOldSession(FakePortal& fake) {
     HotkeySpec spec;
     std::string err;
     CHECK(parseHotkey("super+return", &spec, &err));
-    CHECK(portal.registerHotkey(spec, []() {}, &err));
+    CHECK(portal.registerHotkey(spec, [](std::string_view) {}, &err));
     CHECK(pumpUntil(portal, fake, [&fake]() { return fake.bindCalled; }));
     pumpFor(portal, fake, 10);
     portal.unregister();
@@ -756,7 +788,7 @@ void testReregistrationClosesOldSession(FakePortal& fake) {
 
     fake.reset();
     CHECK(parseHotkey("super+grave", &spec, &err));
-    CHECK(portal.registerHotkey(spec, []() {}, &err));
+    CHECK(portal.registerHotkey(spec, [](std::string_view) {}, &err));
     CHECK(pumpUntil(portal, fake, [&fake]() { return fake.bindCalled; }));
     CHECK(fake.preferredTrigger == "<Super>grave");
     portal.unregister();
@@ -779,7 +811,7 @@ void testBindResultValidation(FakePortal& fake) {
             return;
         }
         if (!portal.registerHotkey(
-                spec, [&activations]() { ++activations; }, &err)) {
+                spec, [&activations](std::string_view) { ++activations; }, &err)) {
             std::fprintf(stderr, "%s: registerHotkey failed: %s\n", label,
                          err.c_str());
             ++gFailures;
@@ -825,7 +857,7 @@ void testBindResultValidation(FakePortal& fake) {
     std::string err;
     CHECK(parseHotkey("super+return", &spec, &err));
     CHECK(portal.registerHotkey(
-        spec, [&activations]() { ++activations; }, &err));
+        spec, [&activations](std::string_view) { ++activations; }, &err));
     CHECK(pumpUntil(portal, fake, [&fake]() { return fake.bindCalled; }));
     CHECK(pumpUntil(portal, fake, [&fake]() { return fake.sessionClosed; }));
     pumpFor(portal, fake, 20);
@@ -833,7 +865,7 @@ void testBindResultValidation(FakePortal& fake) {
 
     fake.reset();
     CHECK(portal.registerHotkey(
-        spec, [&activations]() { ++activations; }, &err));
+        spec, [&activations](std::string_view) { ++activations; }, &err));
     CHECK(portal.isRegistered());
     CHECK(pumpUntil(portal, fake, [&fake]() { return fake.bindCalled; }));
     pumpFor(portal, fake, 20);
@@ -842,6 +874,67 @@ void testBindResultValidation(FakePortal& fake) {
     CHECK(pumpUntil(portal, fake, [&activations]() {
         return activations == 1;
     }));
+    portal.unregister();
+    CHECK(pumpUntil(portal, fake, [&fake]() { return fake.sessionClosed; }));
+}
+
+void testActivatedActivationToken(FakePortal& fake) {
+    fake.reset();
+    LinuxPortalHotkey portal;
+    int activations = 0;
+    std::string lastToken = "stale";
+    HotkeySpec spec;
+    std::string err;
+    CHECK(parseHotkey("super+return", &spec, &err));
+    CHECK(portal.registerHotkey(
+        spec,
+        [&activations, &lastToken](std::string_view token) {
+            ++activations;
+            lastToken.assign(token);
+        },
+        &err));
+    CHECK(pumpUntil(portal, fake, [&fake]() { return fake.bindCalled; }));
+    pumpFor(portal, fake, 20);
+    CHECK(portal.isRegistered());
+
+    fake.emitActivated("toggle", nullptr, "portal-token-1");
+    CHECK(pumpUntil(portal, fake, [&activations]() {
+        return activations == 1;
+    }));
+    CHECK(lastToken == "portal-token-1");
+
+    // Empty options dictionary: callback still fires with no token.
+    lastToken = "stale";
+    fake.emitActivated();
+    CHECK(pumpUntil(portal, fake, [&activations]() {
+        return activations == 2;
+    }));
+    CHECK(lastToken.empty());
+
+    // A non-string activation_token value is treated as absent.
+    lastToken = "stale";
+    fake.emitActivated("toggle", nullptr, "ignored", true, true);
+    CHECK(pumpUntil(portal, fake, [&activations]() {
+        return activations == 3;
+    }));
+    CHECK(lastToken.empty());
+
+    // An empty string token is passed through as empty.
+    lastToken = "stale";
+    fake.emitActivated("toggle", nullptr, "");
+    CHECK(pumpUntil(portal, fake, [&activations]() {
+        return activations == 4;
+    }));
+    CHECK(lastToken.empty());
+
+    // Activated without an options argument still fires the callback.
+    lastToken = "stale";
+    fake.emitActivated("toggle", nullptr, nullptr, false);
+    CHECK(pumpUntil(portal, fake, [&activations]() {
+        return activations == 5;
+    }));
+    CHECK(lastToken.empty());
+
     portal.unregister();
     CHECK(pumpUntil(portal, fake, [&fake]() { return fake.sessionClosed; }));
 }
@@ -857,7 +950,7 @@ void testBindResultWithReboundTrigger(FakePortal& fake) {
     std::string err;
     CHECK(parseHotkey("super+return", &spec, &err));
     CHECK(portal.registerHotkey(
-        spec, [&activations]() { ++activations; }, &err));
+        spec, [&activations](std::string_view) { ++activations; }, &err));
     CHECK(pumpUntil(portal, fake, [&fake]() { return fake.bindCalled; }));
     pumpFor(portal, fake, 20);
     CHECK(portal.isRegistered());
@@ -884,6 +977,7 @@ int main() {
     testCreateErrorAndRecovery(fake);
     testReregistrationClosesOldSession(fake);
     testResponseBeforeReplyAndObjectPathSession(fake);
+    testActivatedActivationToken(fake);
     testBindResultValidation(fake);
     testBindResultWithReboundTrigger(fake);
 

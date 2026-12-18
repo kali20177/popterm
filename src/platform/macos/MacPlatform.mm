@@ -22,6 +22,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -192,7 +193,8 @@ constexpr UInt32 kNoVirtualKey = 0xFFFFFFFFu;
 // Guarded by g_hotkeyMutex: the handler runs on the main thread, but the map
 // is also touched from register/unregister and the guard costs nothing here.
 std::mutex g_hotkeyMutex;
-std::unordered_map<UInt32, std::function<void()>> g_hotkeyCallbacks;
+std::unordered_map<UInt32, std::function<void(std::string_view)>>
+    g_hotkeyCallbacks;
 
 // Installed once for the process lifetime (see createPlatform()).
 EventHandlerRef g_hotkeyHandler = nullptr;
@@ -275,7 +277,7 @@ OSStatus hotkeyEventHandler(EventHandlerCallRef /*nextHandler*/, EventRef event,
         return eventNotHandledErr;
     }
 
-    std::function<void()> callback;
+    std::function<void(std::string_view)> callback;
     {
         std::lock_guard<std::mutex> lock(g_hotkeyMutex);
         auto it = g_hotkeyCallbacks.find(hotkeyId.id);
@@ -285,7 +287,7 @@ OSStatus hotkeyEventHandler(EventHandlerCallRef /*nextHandler*/, EventRef event,
 
     // Copy first, then invoke without the lock: the callback may unregister or
     // register hotkeys itself.
-    if (callback) callback();
+    if (callback) callback({});
     return noErr;
 }
 
@@ -310,7 +312,8 @@ public:
     MacHotkey() = default;
     ~MacHotkey() override { unregister(); }
 
-    bool registerHotkey(const HotkeySpec& spec, std::function<void()> cb,
+    bool registerHotkey(const HotkeySpec& spec,
+                        std::function<void(std::string_view)> cb,
                         std::string* err) override;
     void unregister() override;
     bool isRegistered() const override;
@@ -327,7 +330,8 @@ private:
 bool MacHotkey::isRegistered() const { return !entries_.empty(); }
 
 bool MacHotkey::registerHotkey(const HotkeySpec& spec,
-                               std::function<void()> cb, std::string* err) {
+                               std::function<void(std::string_view)> cb,
+                               std::string* err) {
     if (![NSThread isMainThread]) {
         const std::string message =
             "hotkeys must be registered on the main thread";

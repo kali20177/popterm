@@ -401,6 +401,9 @@ struct App::Impl {
     uint64_t blinkNextMs_ = 0;
 
     std::string windowTitle_ = "popterm";
+    // Compositor activation token saved from the request that started a show;
+    // consumed by onShown once the window is mapped and settled.
+    std::string pendingActivationToken_;
     // Resolved once per config apply; auto-detection on macOS allocates a
     // CFLocale, so it must not run per frame/per tab.
     UiLanguage uiLanguage_ = UiLanguage::English;
@@ -587,14 +590,19 @@ struct App::Impl {
     // because the zoomed layout has one slot and no neighbours.
     PaneLayout unzoomedLayout(const Tab& tab) const;
 
-    void showWindow();
-    void toggleWindow();
+    void showWindow(std::string_view activationToken = {});
+    void toggleWindow(std::string_view activationToken = {});
     // Raise a visible-but-unfocused popup without a hide/show round trip; the
-    // shared summon step for the hotkey, IPC and tray.
-    void raiseWindow();
+    // shared summon step for the hotkey, IPC and tray. `activationToken` is
+    // the Wayland compositor token from the triggering action, if any.
+    void raiseWindow(std::string_view activationToken = {});
     // Raise a visible-but-unfocused popup and pull a pin that drifted off its
     // display back into view, exactly like a summon from hidden.
-    void recallWindow();
+    void recallWindow(std::string_view activationToken = {});
+    // Platform token activation when supported, otherwise SDL_RaiseWindow plus
+    // the platform's application activation.
+    void activateWindow(SDL_Window* window,
+                        std::string_view activationToken = {});
     // Tab-bar drag: the router reports the threshold crossing, App owns the
     // SDL position calls and the anchor taken at that moment. The move is
     // sampled every loop turn (not only on motion events, which a fast fling
@@ -649,7 +657,7 @@ struct App::Impl {
     void noteShowRequest();
     void loadBindings();
     void applyWindowChrome();
-    void openSettings();
+    void openSettings(std::string_view activationToken = {});
     // focusTerminal returns the keyboard to the popup after the settings
     // window goes away. Hide paths pass false so the popup is not raised just
     // before it animates out.
@@ -668,7 +676,8 @@ struct App::Impl {
     bool applySettings();
     void applyConfig(Config next);
     std::string configPath() const;
-    void handleCommand(std::string_view command);
+    void handleCommand(std::string_view command,
+                       std::string_view activationToken = {});
     void reloadConfig();
     void selectAt(int x, int y, int clicks);
     void clearSelection();
@@ -1008,7 +1017,9 @@ int App::Impl::run(std::string_view initialCommand) {
         }
         resetCursorBlink();
         dirty_ = true;
-        if (platform_) platform_->activateApp();
+        const std::string activationToken = std::move(pendingActivationToken_);
+        pendingActivationToken_.clear();
+        if (!settingsOpen_) activateWindow(window_, activationToken);
     };
     wc_.onHidden = [this]() {
         logDebug("window: hidden");
@@ -1872,6 +1883,7 @@ void App::Impl::clearWindowUiState() {
 
 void App::Impl::hideWindow() {
     logDebug("window: hide requested");
+    pendingActivationToken_.clear();
     // The settings window belongs to the popup; it must not outlive it.
     closeSettings(false);
     // Stale hover would make the next click look like it landed on a visible
@@ -2461,10 +2473,10 @@ void App::Impl::registerHotkey() {
     }
     if (!hotkey->registerHotkey(
             spec,
-            [this]() {
+            [this](std::string_view activationToken) {
                 logDebug("hotkey: pressed");
                 noteShowRequest();
-                toggleWindow();
+                toggleWindow(activationToken);
             },
             &err)) {
         // A backend can still fail for a config-independent reason (the chord
@@ -4729,11 +4741,20 @@ std::string App::Impl::configPath() const {
     return cfg_.path.empty() ? Config::defaultPath() : cfg_.path;
 }
 
-void App::Impl::openSettings() {
-    if (settingsOpen_ || !window_ || !sdlRenderer_) return;
+void App::Impl::openSettings(std::string_view activationToken) {
+    if (!window_ || !sdlRenderer_) return;
+    if (settingsOpen_) {
+        if (settings_.window()) {
+            activateWindow(settings_.window(), activationToken);
+        }
+        return;
+    }
     // A tab-bar drag that was in flight (e.g. opened by a hotkey chord while
     // the button was held) must not continue under the new window.
     cancelWindowMove();
+    // Settings is the final activation target: do not let the popup behind it
+    // consume a token meant for the panel.
+    pendingActivationToken_.clear();
 
     const int64_t start = benchEnabled_ ? steadyNs() : 0;
     // Anchor on the popup's resting rect, not its current one: opening
@@ -4787,8 +4808,8 @@ void App::Impl::openSettings() {
                     SDL_GetError());
         }
     }
-    if (platform_) platform_->activateApp();
     settings_.show();
+    activateWindow(settings_.window(), activationToken);
     dirty_ = true;
 }
 
@@ -5010,26 +5031,35 @@ void App::Impl::applyConfig(Config next) {
     dirty_ = true;
 }
 
-void App::Impl::recallWindow() {
+void App::Impl::recallWindow(std::string_view activationToken) {
     logDebug("window: recall visible popup");
     // show() on a visible window is a no-op except for the summon clamp: it
     // pulls a pinned rect that drifted off its display back into view, which
     // is what "the popup came back" has to mean for an off-screen window.
     wc_.show();
-    raiseWindow();
+    raiseWindow(activationToken);
 }
 
-void App::Impl::raiseWindow() {
+void App::Impl::raiseWindow(std::string_view activationToken) {
     if (!window_) return;
     // hide_on_focus_loss may have armed a deadline when the user clicked
     // another app; the summon disarms it so the deadline cannot hide the
     // window moments after it was brought forward.
     wc_.focusGained();
-    if (!SDL_RaiseWindow(window_)) {
+    activateWindow(window_, activationToken);
+    dirty_ = true;
+}
+
+void App::Impl::activateWindow(SDL_Window* window,
+                               std::string_view activationToken) {
+    if (!window) return;
+    if (platform_ && platform_->activateWindow(window, activationToken)) {
+        return;
+    }
+    if (!SDL_RaiseWindow(window)) {
         logWarn("SDL_RaiseWindow failed: {}", SDL_GetError());
     }
     if (platform_) platform_->activateApp();
-    dirty_ = true;
 }
 
 // The router reports the 4 pt threshold crossing; from here App owns the
@@ -5139,11 +5169,12 @@ void App::Impl::toggleWindowZoom() {
     logInfo("window zoom {}", zoomed ? "on" : "off");
 }
 
-void App::Impl::showWindow() {
+void App::Impl::showWindow(std::string_view activationToken) {
     if (!ensureTab()) {
         // No shell could be created: stay hidden rather than presenting an
         // empty window. The hotkey/IPC command can retry.
         logError("no terminal session available; popup stays hidden");
+        pendingActivationToken_.clear();
         wc_.cancelPendingShow();
         return;
     }
@@ -5154,7 +5185,7 @@ void App::Impl::showWindow() {
     // popup is not "behind another app" while the user edits settings.
     if (wc_.isVisible() && !appFocused()) {
         logDebug("window: show requested; recalling unfocused popup");
-        recallWindow();
+        recallWindow(activationToken);
         return;
     }
 
@@ -5163,20 +5194,25 @@ void App::Impl::showWindow() {
     // command cannot keep the window hidden forever.
     const TerminalSession* tab = activeSession();
     if (!tab) {
+        pendingActivationToken_.clear();
         wc_.cancelPendingShow();
         return;
     }
     logDebug("window: show requested (contentReady={})", tab->gotOutput());
+    // The window may map only after the prompt arrives; keep the compositor
+    // token for the activation request when the show settles.
+    pendingActivationToken_.assign(activationToken);
     wc_.requestShow(tab->gotOutput());
 }
 
-void App::Impl::toggleWindow() {
+void App::Impl::toggleWindow(std::string_view activationToken) {
     // The popup may outlive its last shell, so a summon from a hidden/hiding
     // window creates a fresh session first, exactly like showWindow().
     TerminalSession* tab = activeSession();
     if (!tab) {
         if (!ensureTab()) {
             logError("no terminal session available; popup stays hidden");
+            pendingActivationToken_.clear();
             wc_.cancelPendingShow();
             return;
         }
@@ -5190,7 +5226,7 @@ void App::Impl::toggleWindow() {
              "contentReady={})",
              wc_.isVisible(), appFocused(), tab && tab->gotOutput());
     if (wc_.isVisible() && !appFocused()) {
-        recallWindow();
+        recallWindow(activationToken);
         return;
     }
     // The controller upgrades a queued prompt-show to an immediate show and
@@ -5199,8 +5235,11 @@ void App::Impl::toggleWindow() {
     // here: no settings window, search bar, hover link or live selection drag
     // may survive it.
     if (wc_.toggle(tab && tab->gotOutput())) {
+        pendingActivationToken_.clear();
         closeSettings(false);
         clearWindowUiState();
+    } else {
+        pendingActivationToken_.assign(activationToken);
     }
 }
 
@@ -5244,21 +5283,22 @@ void App::Impl::noteShowRequest() {
     benchShowFrameLogged_ = false;
 }
 
-void App::Impl::handleCommand(std::string_view command) {
+void App::Impl::handleCommand(std::string_view command,
+                              std::string_view activationToken) {
     command = trimView(command);
     if (!command.empty()) logDebug("ipc: command '{}'", command);
     if (command == "toggle") {
         noteShowRequest();
-        toggleWindow();
+        toggleWindow(activationToken);
     } else if (command == "show") {
         noteShowRequest();
-        showWindow();
+        showWindow(activationToken);
     } else if (command == "hide") {
         hideWindow();
     } else if (command == "settings") {
         noteShowRequest();
         showWindow();
-        openSettings();
+        openSettings(activationToken);
     } else if (command == "reload") {
         reloadConfig();
     } else if (command == "quit") {

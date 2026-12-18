@@ -37,7 +37,8 @@ public:
     // Starts a portal session. Synchronous failures (missing session bus,
     // unsupported key, send error) fill *err and return false; portal errors
     // and user cancellation arrive asynchronously and are logged by poll().
-    bool registerHotkey(const HotkeySpec& spec, std::function<void()> cb,
+    bool registerHotkey(const HotkeySpec& spec,
+                        std::function<void(std::string_view)> cb,
                         std::string* err) override;
     void unregister() override;
     bool isRegistered() const override;

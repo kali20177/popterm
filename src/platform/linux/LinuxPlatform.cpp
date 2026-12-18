@@ -33,6 +33,7 @@
 #include "platform/linux/LinuxNotifications.h"
 #include "platform/linux/LinuxTray.h"
 #if defined(POPTERM_HAVE_WAYLAND)
+#include "platform/linux/WaylandActivation.h"
 #include "platform/linux/WaylandWindowMove.h"
 #endif
 
@@ -228,7 +229,7 @@ public:
     ~X11Hotkey() override { release(); }
 
     bool registerHotkey(const HotkeySpec& spec,
-                        std::function<void()> cb,
+                        std::function<void(std::string_view)> cb,
                         std::string* err) override {
         release();
 
@@ -331,7 +332,7 @@ public:
         while (XPending(display_) > 0) {
             XEvent event;
             XNextEvent(display_, &event);
-            if (event.type == KeyPress && callback_) callback_();
+            if (event.type == KeyPress && callback_) callback_({});
         }
     }
 
@@ -353,7 +354,7 @@ private:
     Display* display_ = nullptr;
     Window root_ = 0;
     std::vector<std::pair<KeyCode, unsigned int>> grabs_;
-    std::function<void()> callback_;
+    std::function<void(std::string_view)> callback_;
 };
 
 // Whether a throwaway X connection can be opened for XBell. This is a startup
@@ -374,7 +375,7 @@ bool canOpenX11Display() {
 class UnsupportedHotkey final : public IHotkey {
 public:
     bool registerHotkey(const HotkeySpec& /*spec*/,
-                        std::function<void()> /*cb*/,
+                        std::function<void(std::string_view)> /*cb*/,
                         std::string* err) override {
         return fail(err, "global hotkeys are not supported on this platform");
     }
@@ -456,13 +457,33 @@ public:
 
     void activateApp() override {}
 
+    bool activateWindow(SDL_Window* window,
+                        std::string_view activationToken) override {
+#if defined(POPTERM_HAVE_WAYLAND)
+        return waylandActivation_ &&
+               waylandActivation_->activate(window, activationToken);
+#else
+        (void)window;
+        (void)activationToken;
+        return false;
+#endif
+    }
+
     void attachWindow(SDL_Window* window) override {
 #if defined(POPTERM_HAVE_WAYLAND)
-        if (waylandMove_ || !window) return;
+        if (!window) return;
         const char* driver = SDL_GetCurrentVideoDriver();
         if (!driver || std::strcmp(driver, "wayland") != 0) return;
-        auto move = std::make_unique<WaylandWindowMove>(window);
-        if (move->available()) waylandMove_ = std::move(move);
+        if (!waylandMove_) {
+            auto move = std::make_unique<WaylandWindowMove>(window);
+            if (move->available()) waylandMove_ = std::move(move);
+        }
+        if (!waylandActivation_) {
+            auto activation = std::make_unique<WaylandActivation>(window);
+            if (activation->available()) {
+                waylandActivation_ = std::move(activation);
+            }
+        }
 #else
         (void)window;
 #endif
@@ -513,6 +534,7 @@ private:
     std::unique_ptr<ITray> tray_ = createLinuxTray();
 #if defined(POPTERM_HAVE_WAYLAND)
     std::unique_ptr<WaylandWindowMove> waylandMove_;
+    std::unique_ptr<WaylandActivation> waylandActivation_;
 #endif
     bool audibleBell_ = false;
     StartupDecision startup_{};

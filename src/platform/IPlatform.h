@@ -18,11 +18,13 @@ public:
     virtual ~IHotkey() = default;
 
     // Registers a system-wide hotkey. cb is invoked on the main thread (the
-    // platform layer is responsible for marshalling if needed). A backend may
-    // finish registration asynchronously; pollEvents() drives that work and
-    // logs the eventual outcome.
+    // platform layer is responsible for marshalling if needed). The callback
+    // receives the activation token supplied by the compositor for this press
+    // (Wayland GlobalShortcuts portals provide one), or an empty string when
+    // the backend has none. A backend may finish registration asynchronously;
+    // pollEvents() drives that work and logs the eventual outcome.
     virtual bool registerHotkey(const HotkeySpec& spec,
-                                std::function<void()> cb,
+                                std::function<void(std::string_view)> cb,
                                 std::string* err) = 0;
     virtual void unregister() = 0;
 
@@ -137,6 +139,16 @@ public:
 
     // Brings the application/window to the front.
     virtual void activateApp() {}
+
+    // Brings `window` to the front using an optional activation token from the
+    // compositor (GlobalShortcuts portal on Wayland). Returns true when the
+    // platform sent the activation request itself; false keeps the caller's
+    // SDL_RaiseWindow/activateApp fallback. Non-Wayland platforms ignore the
+    // token and return false.
+    virtual bool activateWindow(SDL_Window* /*window*/,
+                                std::string_view /*activationToken*/) {
+        return false;
+    }
 
     // Called once after the main window exists and before it is shown.
     // Wayland uses this to watch pointer presses before the first click.

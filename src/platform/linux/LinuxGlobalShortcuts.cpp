@@ -222,6 +222,34 @@ struct BoundShortcuts {
     bool hasUnexpected = false;
 };
 
+std::string readActivationToken(DBusMessageIter* options) {
+    if (dbus_message_iter_get_arg_type(options) != DBUS_TYPE_ARRAY) return {};
+    DBusMessageIter dict;
+    dbus_message_iter_recurse(options, &dict);
+    while (dbus_message_iter_get_arg_type(&dict) == DBUS_TYPE_DICT_ENTRY) {
+        DBusMessageIter entry;
+        dbus_message_iter_recurse(&dict, &entry);
+        const char* key = nullptr;
+        if (dbus_message_iter_get_arg_type(&entry) == DBUS_TYPE_STRING) {
+            dbus_message_iter_get_basic(&entry, &key);
+        }
+        if (key != nullptr && std::strcmp(key, "activation_token") == 0 &&
+            dbus_message_iter_next(&entry) &&
+            dbus_message_iter_get_arg_type(&entry) == DBUS_TYPE_VARIANT) {
+            DBusMessageIter value;
+            dbus_message_iter_recurse(&entry, &value);
+            if (dbus_message_iter_get_arg_type(&value) == DBUS_TYPE_STRING) {
+                const char* token = nullptr;
+                dbus_message_iter_get_basic(&value, &token);
+                if (token != nullptr) return std::string(token);
+            }
+            return {};
+        }
+        if (!dbus_message_iter_next(&dict)) break;
+    }
+    return {};
+}
+
 BoundShortcuts readBoundShortcuts(DBusMessageIter* results) {
     BoundShortcuts out;
     if (dbus_message_iter_get_arg_type(results) != DBUS_TYPE_ARRAY) return out;
@@ -313,7 +341,8 @@ struct LinuxPortalHotkey::Impl {
 
     ~Impl() { release(); }
 
-    bool registerHotkey(const HotkeySpec& spec, std::function<void()> cb,
+    bool registerHotkey(const HotkeySpec& spec,
+                        std::function<void(std::string_view)> cb,
                         std::string* err) {
         release();
 
@@ -810,17 +839,25 @@ private:
             dbus_message_iter_get_arg_type(&args) == DBUS_TYPE_STRING) {
             dbus_message_iter_get_basic(&args, &shortcutId);
         }
+        std::string activationToken;
+        // Activated(o session, s shortcut_id, t timestamp, a{sv} options).
+        // The timestamp and options are optional from the client's point of
+        // view: a missing or malformed tail still lets the hotkey fire.
+        if (dbus_message_iter_next(&args) &&
+            dbus_message_iter_next(&args)) {
+            activationToken = readActivationToken(&args);
+        }
         if (session != nullptr && shortcutId != nullptr &&
             phase_ == Phase::Bound &&
             std::strcmp(session, sessionPath_.c_str()) == 0 &&
             std::strcmp(shortcutId, kShortcutId) == 0) {
-            if (callback_) callback_();
+            if (callback_) callback_(activationToken);
         }
         return DBUS_HANDLER_RESULT_HANDLED;
     }
 
     DBusConnection* connection_ = nullptr;
-    std::function<void()> callback_;
+    std::function<void(std::string_view)> callback_;
     HotkeySpec spec_;
     std::string trigger_;
     std::string sender_;
@@ -846,9 +883,9 @@ LinuxPortalHotkey::LinuxPortalHotkey() : impl_(std::make_unique<Impl>()) {}
 
 LinuxPortalHotkey::~LinuxPortalHotkey() = default;
 
-bool LinuxPortalHotkey::registerHotkey(const HotkeySpec& spec,
-                                       std::function<void()> cb,
-                                       std::string* err) {
+bool LinuxPortalHotkey::registerHotkey(
+    const HotkeySpec& spec, std::function<void(std::string_view)> cb,
+    std::string* err) {
 #if defined(POPTERM_HAVE_DBUS)
     return impl_->registerHotkey(spec, std::move(cb), err);
 #else

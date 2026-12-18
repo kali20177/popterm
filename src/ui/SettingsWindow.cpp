@@ -1816,9 +1816,8 @@ SDL_Window* SettingsWindow::window() const {
 
 void SettingsWindow::show() {
     if (!impl_ || !impl_->window) return;
-    SDL_ShowWindow(impl_->window);
-    if (!SDL_RaiseWindow(impl_->window)) {
-        logWarn("settings: SDL_RaiseWindow failed: {}", SDL_GetError());
+    if (!SDL_ShowWindow(impl_->window)) {
+        logWarn("settings: SDL_ShowWindow failed: {}", SDL_GetError());
     }
 }
 
