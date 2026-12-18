@@ -1,6 +1,7 @@
 // Marker rail core: command pairing, the visibility predicate and the dash
 // layout. No SDL, no window.
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -209,6 +210,90 @@ void testVisibilityCombinations() {
                        kRailMinPaneCols - 1, true));
     CHECK(railVisible(false, viewportRows + 1, viewportRows, 3,
                       kRailMinPaneCols, true));
+}
+
+// ---------------------------------------------------------------------------
+// Hover growth: one resting width for every mark, smoothly grown by hover.
+// ---------------------------------------------------------------------------
+
+void testRailDashWidth() {
+    CHECK(railDashWidth(0.0f) == static_cast<float>(kRailMarkWidthPx));
+    CHECK(railDashWidth(1.0f) == static_cast<float>(kRailMarkHoverWidthPx));
+    CHECK(railDashWidth(-1.0f) == static_cast<float>(kRailMarkWidthPx));
+    CHECK(railDashWidth(2.0f) == static_cast<float>(kRailMarkHoverWidthPx));
+    const float mid = railDashWidth(0.5f);
+    CHECK(mid > static_cast<float>(kRailMarkWidthPx));
+    CHECK(mid < static_cast<float>(kRailMarkHoverWidthPx));
+    CHECK(std::abs(mid - (static_cast<float>(kRailMarkWidthPx) +
+                          static_cast<float>(kRailMarkHoverWidthPx)) * 0.5f) <
+          1e-4f);
+}
+
+void testRailHoverAnimation() {
+    RailHoverAnimation anim;
+    CHECK(!anim.advance(1000, -1));
+    CHECK(!anim.animating());
+    CHECK(anim.value(0) == 0.0f);
+
+    // The first call with a target reports the retarget but takes no step
+    // yet (zero elapsed time); subsequent ticks ease towards 1.
+    CHECK(anim.advance(1000, 1));
+    CHECK(anim.value(1) == 0.0f);
+    CHECK(anim.advance(1016, 1));
+    const float first = anim.value(1);
+    CHECK(first > 0.0f && first < 1.0f);
+    CHECK(anim.animating());
+    CHECK(anim.advance(1032, 1));
+    const float second = anim.value(1);
+    CHECK(second > first && second < 1.0f);
+
+    // Moving to another row shrinks the old mark and grows the new one in
+    // the same step; untouched commands stay at rest.
+    CHECK(anim.advance(1048, 2));
+    CHECK(anim.value(1) < second);
+    CHECK(anim.value(2) > 0.0f && anim.value(2) < 1.0f);
+    CHECK(anim.value(0) == 0.0f);
+
+    uint64_t t = 1048;
+    for (int i = 0; i < 64 && anim.animating(); ++i) {
+        t += 16;
+        anim.advance(t, 2);
+    }
+    CHECK(!anim.animating());
+    CHECK(anim.value(2) == 1.0f);
+    CHECK(anim.value(1) == 0.0f);
+
+    // Leaving the rail eases the mark back to the resting width.
+    CHECK(anim.advance(t + 16, -1));
+    CHECK(anim.value(2) > 0.0f && anim.value(2) < 1.0f);
+    for (int i = 0; i < 64 && anim.animating(); ++i) {
+        t += 16;
+        anim.advance(t, -1);
+    }
+    CHECK(!anim.animating());
+    CHECK(anim.value(2) == 0.0f);
+
+    // reset forgets in-flight values and restarts the clock.
+    anim.advance(t + 16, 3);
+    anim.advance(t + 32, 3);
+    CHECK(anim.value(3) > 0.0f);
+    anim.reset();
+    CHECK(!anim.animating());
+    CHECK(anim.value(3) == 0.0f);
+    CHECK(anim.advance(5000, 3));
+    CHECK(anim.value(3) == 0.0f);
+
+    // Exponential easing is frame-rate independent: ten 10 ms steps land
+    // where one 100 ms step does.
+    RailHoverAnimation coarse;
+    RailHoverAnimation fine;
+    coarse.advance(0, -1);
+    fine.advance(0, -1);
+    coarse.advance(0, 5);
+    fine.advance(0, 5);
+    coarse.advance(100, 5);
+    for (int i = 1; i <= 10; ++i) fine.advance(static_cast<uint64_t>(i * 10), 5);
+    CHECK(std::abs(coarse.value(5) - fine.value(5)) < 1e-4f);
 }
 
 // ---------------------------------------------------------------------------
@@ -665,6 +750,8 @@ int main() {
     testPairingAdjacentPromptsAndEmpty();
     testPairingDoubleEmitterStream();
     testVisibilityCombinations();
+    testRailDashWidth();
+    testRailHoverAnimation();
     testLayoutDegenerate();
     testTwoCommandsAreOneCompactStack();
     testFixedPitchIgnoresRowSpread();

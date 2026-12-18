@@ -156,12 +156,14 @@ void testHoveredDashHighlight(SDL_Renderer* renderer) {
                       false},
              RailDash{Rect{1, 10, kRailWidthPx, kRailPitchPx}, 2, 5, 0, false,
                       false}}) {
-        const SDL_FColor base = railDashColor(theme, dash, false);
-        const SDL_FColor hovered = railDashColor(theme, dash, true);
+        const SDL_FColor base = railDashColor(theme, dash, 0.0f);
+        const SDL_FColor half = railDashColor(theme, dash, 0.5f);
+        const SDL_FColor hovered = railDashColor(theme, dash, 1.0f);
         CHECK(base.r == hovered.r);
         CHECK(base.g == hovered.g);
         CHECK(base.b == hovered.b);
-        CHECK(hovered.a > base.a);
+        CHECK(half.a > base.a);
+        CHECK(hovered.a > half.a);
         CHECK(hovered.a <= 1.0f);
         // Unhovered dashes keep their exact three-state ordering.
         CHECK(base.a > 0.0f && base.a < 1.0f);
@@ -169,14 +171,15 @@ void testHoveredDashHighlight(SDL_Renderer* renderer) {
     // The strongest base state (a failure) still brightens to full opacity.
     const RailDash failed{Rect{1, 10, kRailWidthPx, kRailPitchPx}, 0, 5, 1,
                           true, false};
-    CHECK(railDashColor(theme, failed, true).a == 1.0f);
+    CHECK(railDashColor(theme, failed, 1.0f).a == 1.0f);
 
-    // The overlay renders the hovered index through the normal paint path:
-    // a structural smoke run, no pixel assertions (headless boundary).
+    // The overlay renders animated hover progress through the normal paint
+    // path: a structural smoke run, no pixel assertions (headless boundary).
     const std::vector<RailCommand> commands = {{0, 1, true}, {50, 0, true}};
     MarkerRailOverlay overlay =
         layoutMarkerRail(Rect{0, 40, kRailWidthPx, 400}, 50, commands);
     overlay.hoveredDash = 1;
+    overlay.dashes[1].hoverT = 1.0f;
     CHECK(overlay.visible());
 
     QuadBatch batch;
@@ -185,11 +188,14 @@ void testHoveredDashHighlight(SDL_Renderer* renderer) {
     batch.flush();
     CHECK(std::string_view(SDL_GetError()).empty());
 
-    // Out-of-range and cleared indices paint the plain frame cleanly too.
+    // Partial hover progress (mid-animation), cleared indices and stale
+    // indices all paint cleanly too.
     overlay.hoveredDash = -1;
+    overlay.dashes[1].hoverT = 0.35f;
     batch.begin(renderer, atlas, 4, AtlasRect{0, 0, 4, 4});
     painter.paint(batch, overlay);
     overlay.hoveredDash = 99;
+    overlay.dashes[1].hoverT = 0.0f;
     painter.paint(batch, overlay);
     batch.flush();
     CHECK(std::string_view(SDL_GetError()).empty());

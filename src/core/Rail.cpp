@@ -1,6 +1,7 @@
 #include "core/Rail.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <string>
 #include <utility>
@@ -227,6 +228,77 @@ bool railVisible(bool altScreen, int historyLines, int viewportRows,
                  int commandCount, int paneCols, bool railShow) {
     return !altScreen && historyLines > viewportRows && commandCount >= 2 &&
            paneCols >= kRailMinPaneCols && railShow;
+}
+
+float railDashWidth(float hoverT) {
+    const float t = std::clamp(hoverT, 0.0f, 1.0f);
+    return static_cast<float>(kRailMarkWidthPx) +
+           static_cast<float>(kRailMarkHoverWidthPx - kRailMarkWidthPx) * t;
+}
+
+bool RailHoverAnimation::advance(uint64_t nowMs, int hovered) {
+    if (!hasLast_) {
+        lastMs_ = nowMs;
+        hasLast_ = true;
+    }
+    const float dt = nowMs > lastMs_ ? static_cast<float>(nowMs - lastMs_)
+                                     : 0.0f;
+    lastMs_ = nowMs;
+
+    bool targetChanged = false;
+    if (hovered != hovered_) {
+        hovered_ = hovered;
+        targetChanged = true;
+        for (auto& [index, entry] : entries_) {
+            entry.target = index == hovered_;
+        }
+        if (hovered_ >= 0) {
+            Entry& entry = entries_[hovered_];
+            entry.target = true;
+        }
+    }
+    if (dt <= 0.0f) return targetChanged;
+
+    const float step = 1.0f - std::exp(-dt / kRailHoverTauMs);
+    bool changed = targetChanged;
+    for (auto it = entries_.begin(); it != entries_.end();) {
+        Entry& entry = it->second;
+        const float target = entry.target ? 1.0f : 0.0f;
+        const float before = entry.value;
+        if (entry.value != target) {
+            entry.value += (target - entry.value) * step;
+            if (std::abs(target - entry.value) <= kRailHoverSnap) {
+                entry.value = target;
+            }
+            if (entry.value != before) changed = true;
+        }
+        if (!entry.target && entry.value == 0.0f) {
+            it = entries_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    return changed;
+}
+
+float RailHoverAnimation::value(int commandIndex) const {
+    const auto it = entries_.find(commandIndex);
+    return it == entries_.end() ? 0.0f : it->second.value;
+}
+
+bool RailHoverAnimation::animating() const {
+    for (const auto& [index, entry] : entries_) {
+        (void)index;
+        if (entry.value != (entry.target ? 1.0f : 0.0f)) return true;
+    }
+    return false;
+}
+
+void RailHoverAnimation::reset() {
+    entries_.clear();
+    hovered_ = -1;
+    lastMs_ = 0;
+    hasLast_ = false;
 }
 
 int railActiveIndex(std::span<const RailCommand> commands, int currentRow) {

@@ -339,6 +339,10 @@ struct App::Impl {
     // moves to another command; -1 means "no manual scroll".
     int railManualScrollPx_ = -1;
     int railManualAnchorRow_ = -1;
+    // Smooth hover growth of the rail marks. Kept here (not in the
+    // frame-local overlay) so easing survives across frames; reset with the
+    // pane/window UI state and whenever the rail disappears.
+    RailHoverAnimation railHoverAnim_;
     // Divider hover/drag. The split id is stable while the tree exists; any
     // layout/tree change cancels the drag.
     int dividerDragSplitId_ = 0;
@@ -691,6 +695,9 @@ struct App::Impl {
                                  bool allowAutoscroll);
     void stopSelectionAutoscroll();
     void tickSelectionAutoscroll(uint64_t nowMs);
+    // Advances the rail's smooth hover growth against the loop clock; marks
+    // the frame dirty while a mark is still moving.
+    void tickRailHover(uint64_t nowMs);
     // Re-anchors an absolute selection after scrollback eviction and drops it
     // when the alternate screen or a replaced engine makes it meaningless.
     void syncSelectionWithEngine();
@@ -1202,6 +1209,7 @@ int App::Impl::run(std::string_view initialCommand) {
         // pins the moving end to the edge. The 16 ms loop tick only decides
         // when a scheduled autoscroll is due.
         tickSelectionAutoscroll(nowMs);
+        tickRailHover(nowMs);
         // Output can invalidate the search highlights faster than the
         // throttle allows. Refresh here (not only in renderFrame) so the
         // loop's own tick guarantees a deferred refresh happens even when
@@ -1881,6 +1889,7 @@ void App::Impl::clearWindowUiState() {
     cancelWindowMove();
     cancelDividerDrag();
     resetClickState();
+    railHoverAnim_.reset();
     // Key releases may never arrive while the window is hidden/focus is lost;
     // stale entries would swallow a later, legitimate release of the same key.
     searchConsumedKeys_.clear();
@@ -1916,6 +1925,7 @@ void App::Impl::resetPaneUiState() {
     input_.resetClickState();
     input_.clearScrollbarHover();
     input_.clearRailHover();
+    railHoverAnim_.reset();
     railManualScrollPx_ = -1;
     railManualAnchorRow_ = -1;
     resetCursorBlink();
@@ -2653,6 +2663,18 @@ void App::Impl::updateSelectionEndpoint(float x, float y, GridRegion region,
         }
     } else {
         selectionAutoscrollNextMs_ = 0;
+    }
+}
+
+void App::Impl::tickRailHover(uint64_t nowMs) {
+    // A hidden or animating window has no rail to grow; drop in-flight
+    // progress so a later show starts from the uniform resting width.
+    if (wc_.visibility() != Visibility::Visible) {
+        railHoverAnim_.reset();
+        return;
+    }
+    if (railHoverAnim_.advance(nowMs, input_.railHoveredCommand())) {
+        dirty_ = true;
     }
 }
 
@@ -5604,12 +5626,15 @@ void App::Impl::renderFrame() {
             const int hoveredCommand = input_.railHoveredCommand();
             railOverlay.hoveredDash = -1;
             for (std::size_t i = 0; i < railOverlay.dashes.size(); ++i) {
-                if (railOverlay.dashes[i].index == hoveredCommand) {
+                RailDash& dash = railOverlay.dashes[i];
+                if (dash.index == hoveredCommand) {
                     railOverlay.hoveredDash = static_cast<int>(i);
-                    break;
                 }
+                dash.hoverT = railHoverAnim_.value(dash.index);
             }
             markerRail = &railOverlay;
+        } else {
+            railHoverAnim_.reset();
         }
 
         // Hover preview: derived from the same hovered index, so every path

@@ -11,6 +11,8 @@
 // line.
 #pragma once
 
+#include <cstdint>
+#include <map>
 #include <span>
 #include <string>
 #include <string_view>
@@ -43,12 +45,22 @@ inline constexpr int kRailPitchPx = 10;
 // a list rather than hugging the frame's edges.
 inline constexpr int kRailInsetPx = 6;
 
-// Horizontal mark widths: the active command (scaleX 1) spans the whole
-// lane; a hovered command is 90%; an idle command is 60%. A failed command
-// always spans the full width so scanning for red needs no hover.
-inline constexpr int kRailMarkWidthPx = 20;
-inline constexpr int kRailMarkHoverWidthPx = 18;
-inline constexpr int kRailMarkIdleWidthPx = 12;
+// Horizontal mark widths: every command shares the same resting width;
+// hovering one expands it into the whole lane. Failure, running and current
+// state change only the colour, never the length, so the ladder reads as a
+// uniform list until the pointer picks a row.
+inline constexpr int kRailMarkWidthPx = 12;
+inline constexpr int kRailMarkHoverWidthPx = 20;
+
+// Hover growth eases exponentially towards its target. The time constant is
+// short enough to feel responsive while still smoothing the transition;
+// values snap to the target once within kRailHoverSnap so the animation can
+// settle (and App can stop repainting).
+inline constexpr float kRailHoverTauMs = 38.0f;
+inline constexpr float kRailHoverSnap = 0.01f;
+
+// The width in window points for a dash's hover progress in [0, 1].
+float railDashWidth(float hoverT);
 
 // The visible ladder window is capped so a command-dense session does not
 // become a full-height ruler. Beyond this the rail scrolls internally
@@ -105,6 +117,9 @@ struct RailDash {
     int exitCode = 0;   // meaningful only when done
     bool done = false;  // false = still running
     bool current = false;  // the command at/above the viewport top
+    // Hover growth in [0, 1] from RailHoverAnimation. App writes it every
+    // frame; the painter turns it into width and a matching alpha lift.
+    float hoverT = 0.0f;
 };
 
 // Frame-layer description of the rail. App fills it from the engine state;
@@ -123,9 +138,9 @@ struct MarkerRailOverlay {
     // Scrollable depth the jump offsets clamp against (railJumpOffset).
     // Only the input side reads it; the painter ignores it.
     int historyLines = 0;
-    // Index into `dashes` of the hovered dash, or -1. Only the painter reads
-    // it; hit-testing lives in InputRouter, which reports the command index
-    // back through App.
+    // Index into `dashes` of the hovered dash, or -1. App resolves it from
+    // InputRouter's command index for the hover preview; the painter reads
+    // each dash's animated hoverT instead of this slot.
     int hoveredDash = -1;
 
     bool visible() const {
@@ -178,6 +193,39 @@ int railActiveAnchor(std::span<const RailCommand> commands, int currentRow);
 MarkerRailOverlay layoutMarkerRail(Rect track, int currentRow,
                                    std::span<const RailCommand> commands,
                                    int scrollPx = -1);
+
+// ---------------------------------------------------------------------------
+// Hover growth animation
+// ---------------------------------------------------------------------------
+
+// Animates the hover growth of individual dashes, keyed by full command
+// index (the identity InputRouter::railHoveredCommand() reports). The
+// hovered command eases towards 1 while every other command eases towards 0,
+// so moving between rows grows the new mark while the old one shrinks.
+// Time comes from the caller and the step is frame-rate independent and
+// reversal-safe; headless tests drive it with exact timestamps.
+class RailHoverAnimation {
+public:
+    // Advances to `nowMs` with `hovered` as the command under the pointer
+    // (-1 for none). Returns true while any value changed (including the
+    // first frame of a retarget); callers keep repainting while true.
+    bool advance(uint64_t nowMs, int hovered);
+    // Current growth in [0, 1] for one command index; unknown indices are 0.
+    float value(int commandIndex) const;
+    // True while any stored value is still moving towards its target.
+    bool animating() const;
+    void reset();
+
+private:
+    struct Entry {
+        float value = 0.0f;
+        bool target = false;
+    };
+    std::map<int, Entry> entries_;
+    int hovered_ = -1;
+    uint64_t lastMs_ = 0;
+    bool hasLast_ = false;
+};
 
 // ---------------------------------------------------------------------------
 // Hover preview: the tooltip panel one hovered dash floats up.
