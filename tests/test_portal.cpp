@@ -13,6 +13,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 #include "core/Hotkey.h"
 #include "core/UniqueFd.h"
@@ -198,6 +199,9 @@ public:
         preferredTrigger.clear();
         sessionClosed = false;
         wrongSession = false;
+        includeShortcutsKey = true;
+        boundShortcuts = {"toggle"};
+        boundTriggerDescription = "<Super>Return";
     }
 
     void pump() {
@@ -255,6 +259,9 @@ public:
     std::string shortcutId;
     std::string description;
     std::string preferredTrigger;
+    bool includeShortcutsKey = true;
+    std::vector<std::string> boundShortcuts{"toggle"};
+    std::string boundTriggerDescription = "<Super>Return";
 
 private:
     static DBusHandlerResult rootThunk(DBusConnection* connection,
@@ -431,10 +438,10 @@ private:
                 sendRequestReply(connection, pendingCreateReply_,
                                  pendingCreateReplyPath_);
                 clearPendingCreateReply();
-                emitResponse(connection, requestPath, bindResponse, {});
+                emitResponse(connection, requestPath, bindResponse, {}, true);
             } else {
                 sendRequestReply(connection, message, requestPath);
-                emitResponse(connection, requestPath, bindResponse, {});
+                emitResponse(connection, requestPath, bindResponse, {}, true);
             }
             return DBUS_HANDLER_RESULT_HANDLED;
         }
@@ -487,9 +494,54 @@ private:
         dbus_message_unref(error);
     }
 
+    void appendBoundShortcuts(DBusMessageIter* results) {
+        DBusMessageIter entry;
+        if (!dbus_message_iter_open_container(results, DBUS_TYPE_DICT_ENTRY,
+                                              nullptr, &entry)) {
+            return;
+        }
+        const char* key = "shortcuts";
+        bool ok = dbus_message_iter_append_basic(&entry, DBUS_TYPE_STRING, &key);
+        DBusMessageIter variant;
+        if (ok &&
+            dbus_message_iter_open_container(&entry, DBUS_TYPE_VARIANT,
+                                             "a(sa{sv})", &variant)) {
+            DBusMessageIter array;
+            if (dbus_message_iter_open_container(&variant, DBUS_TYPE_ARRAY,
+                                                 "(sa{sv})", &array)) {
+                for (const std::string& id : boundShortcuts) {
+                    DBusMessageIter shortcut;
+                    if (!dbus_message_iter_open_container(
+                            &array, DBUS_TYPE_STRUCT, nullptr, &shortcut)) {
+                        break;
+                    }
+                    const char* idArg = id.c_str();
+                    dbus_message_iter_append_basic(&shortcut, DBUS_TYPE_STRING,
+                                                   &idArg);
+                    DBusMessageIter properties;
+                    if (dbus_message_iter_open_container(
+                            &shortcut, DBUS_TYPE_ARRAY, "{sv}", &properties)) {
+                        if (!boundTriggerDescription.empty()) {
+                            appendVariantString(
+                                &properties, "trigger_description",
+                                boundTriggerDescription.c_str());
+                        }
+                        dbus_message_iter_close_container(&shortcut,
+                                                          &properties);
+                    }
+                    dbus_message_iter_close_container(&array, &shortcut);
+                }
+                dbus_message_iter_close_container(&variant, &array);
+            }
+            dbus_message_iter_close_container(&entry, &variant);
+        }
+        dbus_message_iter_close_container(results, &entry);
+    }
+
     void emitResponse(DBusConnection* connection,
                       const std::string& requestPath, dbus_uint32_t code,
-                      const std::string& session) {
+                      const std::string& session,
+                      bool bindResults = false) {
         DBusMessage* message = dbus_message_new_signal(
             requestPath.c_str(), "org.freedesktop.portal.Request",
             "Response");
@@ -508,6 +560,9 @@ private:
                     appendVariantString(&results, "session_handle",
                                         session.c_str());
                 }
+            }
+            if (code == 0 && bindResults && includeShortcutsKey) {
+                appendBoundShortcuts(&results);
             }
             dbus_message_iter_close_container(&args, &results);
         }
@@ -709,6 +764,113 @@ void testReregistrationClosesOldSession(FakePortal& fake) {
 
 }  // namespace
 
+void testBindResultValidation(FakePortal& fake) {
+    auto expectRejected = [&](const char* label, auto setup) {
+        fake.reset();
+        setup();
+        LinuxPortalHotkey portal;
+        int activations = 0;
+        HotkeySpec spec;
+        std::string err;
+        const bool parsed = parseHotkey("super+return", &spec, &err);
+        if (!parsed) {
+            std::fprintf(stderr, "%s: parseHotkey failed\n", label);
+            ++gFailures;
+            return;
+        }
+        if (!portal.registerHotkey(
+                spec, [&activations]() { ++activations; }, &err)) {
+            std::fprintf(stderr, "%s: registerHotkey failed: %s\n", label,
+                         err.c_str());
+            ++gFailures;
+            return;
+        }
+        if (!pumpUntil(portal, fake, [&fake]() { return fake.bindCalled; })) {
+            std::fprintf(stderr, "%s: BindShortcuts never arrived\n", label);
+            ++gFailures;
+            return;
+        }
+        if (!pumpUntil(portal, fake,
+                       [&fake]() { return fake.sessionClosed; })) {
+            std::fprintf(stderr, "%s: failed binding left session open\n",
+                         label);
+            ++gFailures;
+        }
+        pumpFor(portal, fake, 20);
+        CHECK(!portal.isRegistered());
+        fake.emitActivated();
+        pumpFor(portal, fake, 20);
+        CHECK(activations == 0);
+    };
+
+    expectRejected("empty shortcuts", [&fake]() {
+        fake.boundShortcuts.clear();
+    });
+    expectRejected("other shortcut id only", [&fake]() {
+        fake.boundShortcuts = {"other"};
+    });
+    expectRejected("no shortcuts key", [&fake]() {
+        fake.includeShortcutsKey = false;
+    });
+    expectRejected("toggle plus unexpected id", [&fake]() {
+        fake.boundShortcuts = {"toggle", "other"};
+    });
+
+    // A failed bind leaves the portal ready to retry on the next config reload.
+    fake.reset();
+    fake.boundShortcuts.clear();
+    LinuxPortalHotkey portal;
+    int activations = 0;
+    HotkeySpec spec;
+    std::string err;
+    CHECK(parseHotkey("super+return", &spec, &err));
+    CHECK(portal.registerHotkey(
+        spec, [&activations]() { ++activations; }, &err));
+    CHECK(pumpUntil(portal, fake, [&fake]() { return fake.bindCalled; }));
+    CHECK(pumpUntil(portal, fake, [&fake]() { return fake.sessionClosed; }));
+    pumpFor(portal, fake, 20);
+    CHECK(!portal.isRegistered());
+
+    fake.reset();
+    CHECK(portal.registerHotkey(
+        spec, [&activations]() { ++activations; }, &err));
+    CHECK(portal.isRegistered());
+    CHECK(pumpUntil(portal, fake, [&fake]() { return fake.bindCalled; }));
+    pumpFor(portal, fake, 20);
+    CHECK(portal.isRegistered());
+    fake.emitActivated();
+    CHECK(pumpUntil(portal, fake, [&activations]() {
+        return activations == 1;
+    }));
+    portal.unregister();
+    CHECK(pumpUntil(portal, fake, [&fake]() { return fake.sessionClosed; }));
+}
+
+void testBindResultWithReboundTrigger(FakePortal& fake) {
+    fake.reset();
+    fake.boundShortcuts = {"toggle"};
+    fake.boundTriggerDescription = "<Super>grave";
+
+    LinuxPortalHotkey portal;
+    int activations = 0;
+    HotkeySpec spec;
+    std::string err;
+    CHECK(parseHotkey("super+return", &spec, &err));
+    CHECK(portal.registerHotkey(
+        spec, [&activations]() { ++activations; }, &err));
+    CHECK(pumpUntil(portal, fake, [&fake]() { return fake.bindCalled; }));
+    pumpFor(portal, fake, 20);
+    CHECK(portal.isRegistered());
+
+    fake.emitActivated();
+    CHECK(pumpUntil(portal, fake, [&activations]() {
+        return activations == 1;
+    }));
+
+    portal.unregister();
+    CHECK(pumpUntil(portal, fake, [&fake]() { return fake.sessionClosed; }));
+}
+
 int main() {
     testTriggerFormatting();
 
@@ -722,6 +884,8 @@ int main() {
     testCreateErrorAndRecovery(fake);
     testReregistrationClosesOldSession(fake);
     testResponseBeforeReplyAndObjectPathSession(fake);
+    testBindResultValidation(fake);
+    testBindResultWithReboundTrigger(fake);
 
     if (gFailures) {
         std::fprintf(stderr, "%d test(s) failed\n", gFailures);

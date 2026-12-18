@@ -216,6 +216,60 @@ std::optional<std::string> readObjectPathArg(DBusMessageIter* args) {
     return std::string(path);
 }
 
+struct BoundShortcuts {
+    bool present = false;
+    bool hasToggle = false;
+    bool hasUnexpected = false;
+};
+
+BoundShortcuts readBoundShortcuts(DBusMessageIter* results) {
+    BoundShortcuts out;
+    if (dbus_message_iter_get_arg_type(results) != DBUS_TYPE_ARRAY) return out;
+    DBusMessageIter dict;
+    dbus_message_iter_recurse(results, &dict);
+    while (dbus_message_iter_get_arg_type(&dict) == DBUS_TYPE_DICT_ENTRY) {
+        DBusMessageIter entry;
+        dbus_message_iter_recurse(&dict, &entry);
+        const char* key = nullptr;
+        if (dbus_message_iter_get_arg_type(&entry) == DBUS_TYPE_STRING) {
+            dbus_message_iter_get_basic(&entry, &key);
+        }
+        if (key != nullptr && std::strcmp(key, "shortcuts") == 0 &&
+            dbus_message_iter_next(&entry) &&
+            dbus_message_iter_get_arg_type(&entry) == DBUS_TYPE_VARIANT) {
+            DBusMessageIter value;
+            dbus_message_iter_recurse(&entry, &value);
+            if (dbus_message_iter_get_arg_type(&value) == DBUS_TYPE_ARRAY) {
+                out.present = true;
+                DBusMessageIter shortcuts;
+                dbus_message_iter_recurse(&value, &shortcuts);
+                while (dbus_message_iter_get_arg_type(&shortcuts) ==
+                       DBUS_TYPE_STRUCT) {
+                    DBusMessageIter shortcut;
+                    dbus_message_iter_recurse(&shortcuts, &shortcut);
+                    const char* id = nullptr;
+                    if (dbus_message_iter_get_arg_type(&shortcut) ==
+                        DBUS_TYPE_STRING) {
+                        dbus_message_iter_get_basic(&shortcut, &id);
+                    }
+                    if (id != nullptr && std::strcmp(id, kShortcutId) == 0) {
+                        out.hasToggle = true;
+                    } else {
+                        out.hasUnexpected = true;
+                    }
+                    if (!dbus_message_iter_next(&shortcuts)) break;
+                }
+                if (dbus_message_iter_get_arg_type(&shortcuts) !=
+                    DBUS_TYPE_INVALID) {
+                    out.hasUnexpected = true;
+                }
+            }
+        }
+        if (!dbus_message_iter_next(&dict)) break;
+    }
+    return out;
+}
+
 #endif  // defined(POPTERM_HAVE_DBUS)
 
 }  // namespace
@@ -609,6 +663,27 @@ private:
         if (phase_ == Phase::BindingShortcuts) {
             if (response != 0) {
                 failResponse(response, "BindShortcuts");
+                return;
+            }
+            if (!dbus_message_iter_next(&args)) {
+                failAsync(
+                    "GlobalShortcuts portal returned no shortcut bindings");
+                return;
+            }
+            const BoundShortcuts bound = readBoundShortcuts(&args);
+            if (!bound.present) {
+                failAsync(
+                    "GlobalShortcuts portal returned no shortcut bindings");
+                return;
+            }
+            if (!bound.hasToggle) {
+                failAsync(
+                    "GlobalShortcuts portal did not bind the toggle shortcut");
+                return;
+            }
+            if (bound.hasUnexpected) {
+                failAsync(
+                    "GlobalShortcuts portal bound an unexpected shortcut");
                 return;
             }
             phase_ = Phase::Bound;
