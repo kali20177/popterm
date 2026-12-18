@@ -40,6 +40,26 @@ void copyTo(char* dst, size_t cap, const std::string& src) {
     dst[n] = '\0';
 }
 
+// ImGui lays glyphs out in window points and SDL multiplies every vertex by
+// the backing ratio. At fractional scales (125%, 150%) glyph quads therefore
+// land between backing pixels, and the atlas's linear filter smears thin
+// strokes. Snap glyph vertices (everything not sampling the atlas white
+// texel) to the backing pixel grid; solid shapes keep their exact layout.
+void snapGlyphVerticesToPixels(ImDrawData* data, float scaleX, float scaleY) {
+    if (!data) return;
+    const ImVec2 white = ImGui::GetFontTexUvWhitePixel();
+    for (ImDrawList* list : data->CmdLists) {
+        ImDrawVert* verts = list->VtxBuffer.Data;
+        const int count = list->VtxBuffer.Size;
+        for (int i = 0; i < count; ++i) {
+            ImDrawVert& v = verts[i];
+            if (v.uv.x == white.x && v.uv.y == white.y) continue;
+            v.pos.x = snapToPixelGrid(v.pos.x, scaleX);
+            v.pos.y = snapToPixelGrid(v.pos.y, scaleY);
+        }
+    }
+}
+
 // Rows whose value lives in a fixed ImGui text buffer and therefore goes
 // through seed()/writeBack().
 bool isTextWidget(SettingsWidget widget) {
@@ -1860,6 +1880,10 @@ SettingsWindow::FrameResult SettingsWindow::frame(
     ImGui::Render();
 
     impl_->syncRenderScale();
+    if (impl_->renderScaleValid) {
+        snapGlyphVerticesToPixels(ImGui::GetDrawData(), impl_->renderScaleX,
+                                  impl_->renderScaleY);
+    }
 
     // This renderer belongs to the settings window alone. Clearing to
     // transparent keeps the area outside the rounded card (and any strip a

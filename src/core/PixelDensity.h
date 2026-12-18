@@ -26,6 +26,15 @@ inline float pixelsPerPoint(int points, int pixels) {
                : 1.0f;
 }
 
+// Snap one logical coordinate to the nearest whole backing pixel. Glyph
+// quads are laid out in points but rasterized at backing-pixel density, so on
+// fractional display scales their corners land between pixels unless snapped
+// to the grid the atlas was baked for.
+inline float snapToPixelGrid(float logical, float scale) {
+    if (!(scale > 0.0f)) return logical;
+    return std::round(logical * scale) / scale;
+}
+
 // `current` is the density already applied to the font atlas; `measured` is
 // pixels-per-point from the window's backing store. A non-positive
 // measurement falls back to 1x, matching the previous behaviour. The value is

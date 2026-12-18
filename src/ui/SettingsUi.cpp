@@ -99,10 +99,11 @@ ImFont* addFace(const FaceSpec& face, float px, bool merge,
     config.FontNo = face.face;
     config.MergeMode = merge;
     config.PixelSnapH = true;
-    // Latin text benefits from 2x horizontal oversampling; CJK glyphs are
-    // dense enough that 1x keeps the atlas (three sizes) affordable.
-    config.OversampleH = merge ? 1 : 2;
-    config.OversampleV = merge ? 1 : 2;
+    // ImGui bakes the dynamic atlas at the display's pixel density; forcing
+    // 2x oversampling made every glyph texture twice the displayed size, and
+    // linear minification broke thin CJK strokes on fractional scales.
+    config.OversampleH = 1;
+    config.OversampleV = 1;
     return ImGui::GetIO().Fonts->AddFontFromFileTTF(face.path.c_str(), px,
                                                     &config, ranges);
 }

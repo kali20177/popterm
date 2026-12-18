@@ -105,6 +105,32 @@ void testPixelsPerPoint() {
     expectRatio(0, 0, 1.0f, "missing both");
 }
 
+void expectSnap(float logical, float scale, float expected, const char* what) {
+    const float got = snapToPixelGrid(logical, scale);
+    if (std::fabs(got - expected) > 1e-5f) {
+        std::fprintf(stderr,
+                     "%s: snapToPixelGrid(%.4f, %.4f) = %.6f, expected "
+                     "%.6f\n",
+                     what, static_cast<double>(logical),
+                     static_cast<double>(scale), static_cast<double>(got),
+                     static_cast<double>(expected));
+        ++gFailures;
+    }
+}
+
+void testSnapToPixelGrid() {
+    // 1.25x backing pixels are 0.8 pt wide: 10.2 pt = 12.75 px snaps to 13 px
+    // = 10.4 pt, while a coordinate already on the grid stays put.
+    expectSnap(10.2f, 1.25f, 10.4f, "125% rounds up");
+    expectSnap(10.4f, 1.25f, 10.4f, "125% already aligned");
+    expectSnap(10.3f, 1.5f, 10.0f, "150% rounds down");
+    expectSnap(-10.2f, 1.25f, -10.4f, "negative coordinate");
+    // Integer scales have a 1:1 grid; an invalid scale leaves the value alone.
+    expectSnap(5.0f, 1.0f, 5.0f, "100%");
+    expectSnap(7.3f, 0.0f, 7.3f, "zero scale fallback");
+    expectSnap(7.3f, NAN, 7.3f, "NaN scale fallback");
+}
+
 void testSummonSequenceRebuildsOnce() {
     // The ratios a 900x600 popup can report while it settles on a 125%
     // compositor. The atlas must be rebuilt once, at startup, not per frame.
@@ -137,6 +163,7 @@ int main() {
     testClampAndInvalid();
     testToleranceBoundary();
     testPixelsPerPoint();
+    testSnapToPixelGrid();
     testSummonSequenceRebuildsOnce();
 
     if (gFailures) {
