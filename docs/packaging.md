@@ -70,9 +70,10 @@ xattr -dr com.apple.quarantine /Applications/popterm.app
 
 ## Linux：`dist/popterm_<version>_<arch>.deb`
 
-`build-deb.sh` 本地构建默认按动态 SDL3/fmt 打包；GitHub Release 的 `.deb` 由
-`.github/workflows/release.yml` 从源码构建静态 SDL3/fmt，Ubuntu 22.04/24.04
-不需要预装 SDL3。
+`build-deb.sh` 本地构建默认按动态 SDL3/fmt 打包。GitHub Release 里 Ubuntu
+22.04/24.04 的 `.deb` 由 `.github/workflows/release.yml` 从源码构建静态
+SDL3/fmt，不需要预装 SDL3；Ubuntu 26.04 的包则链接发行版自带的 SDL3 3.4 和
+fmt，SDL3 带 Wayland 后端，原生 Wayland 会话直接走 Wayland，同时保留 X11。
 
 ```bash
 sudo apt install dpkg-dev cmake ninja-build pkg-config libfreetype-dev \
@@ -89,9 +90,11 @@ sudo apt install ./dist/popterm_0.0.1_arm64.deb
 它要求 Linux 和 `dpkg-deb`，缺工具会带着说明直接中止。
 
 `build-deb.sh` 的默认 `Depends` 是给动态构建用的，包含
-`libsdl3-0 (>= 3.4)` 和 `libfmt9 (>= 9.1)`。静态发布构建用 `ldd` + `dpkg -S`
-生成实际依赖，再通过 `POPTERM_DEB_DEPENDS` 覆盖，所以发布包不需要
-libsdl3-0/libfmt9。发行版换了运行时库包名时也用这个变量覆盖整条依赖。
+`libsdl3-0 (>= 3.4)` 和 `libfmt9 (>= 9.1)`。22.04/24.04 的静态发布构建用
+`ldd` + `dpkg -S` 生成实际依赖，再通过 `POPTERM_DEB_DEPENDS` 覆盖，所以这两个
+发布包不需要 libsdl3-0/libfmt9；26.04 的发布包同样从 `ldd` 生成依赖，会带上
+发行版的 `libsdl3-0`、`libfmt10` 等运行库。发行版换了运行时库包名时也用这个
+变量覆盖整条依赖。
 
 | 路径 | 用途 |
 |---|---|
@@ -123,8 +126,9 @@ systemd unit 启动的是静默常驻的实例，希望登录后先安静待命�
 `libx11-6`、`libwayland-client0`；`Recommends` 默认是
 `fonts-dejavu-core, fonts-noto-color-emoji`。
 Debian 12 和 Ubuntu 22.04 都没打包 SDL3，动态构建需要装 backport 或静态链接；
-发布工作流走静态链接。包名不一致时用 `POPTERM_DEB_DEPENDS`、
-`POPTERM_DEB_RECOMMENDS`、`POPTERM_DEB_MAINTAINER` 覆盖。默认维护者是占位值，
+发布工作流对这两个系统走静态链接，Ubuntu 26.04 直接用发行版 SDL3。包名不一致
+时用 `POPTERM_DEB_DEPENDS`、`POPTERM_DEB_RECOMMENDS`、`POPTERM_DEB_MAINTAINER`
+覆盖。默认维护者是占位值，
 分发前记得改。
 
 图标：脚本会安装 `packaging/linux/popterm.png` / `.svg` 或 `$POPTERM_ICON`
@@ -145,17 +149,19 @@ Debian 12 和 Ubuntu 22.04 都没打包 SDL3，动态构建需要装 backport �
 
 `.github/workflows/release.yml`：
 
-- `v*` tag：构建 macOS arm64 的 dmg 和 Ubuntu 22.04/24.04 的 deb；三个构建作业
-  都成功后才用 `gh release create` 发布。
+- `v*` tag：构建 macOS arm64 的 dmg 和 Ubuntu 22.04/24.04/26.04 的 deb；所有
+  构建作业都成功后才用 `gh release create` 发布。
 - `workflow_dispatch`：在选中的分支上跑同样的构建和打包，但不发 Release，用来
   在打 tag 前验证打包链路。
 
 资产名是 `popterm-<version>-macos-arm64.dmg`、
-`popterm_<version>_amd64_ubuntu22.04.deb` 和
-`popterm_<version>_amd64_ubuntu24.04.deb`。安装说明模板是
+`popterm_<version>_amd64_ubuntu22.04.deb`、
+`popterm_<version>_amd64_ubuntu24.04.deb` 和
+`popterm_<version>_amd64_ubuntu26.04.deb`。安装说明模板是
 `packaging/RELEASE_NOTES.md`。发布物没有 Developer ID 签名和公证，macOS 首次
-运行需要 Gatekeeper 放行；Linux 包静态链接 SDL3/fmt，但仍是 X11 构建，
-Wayland 会话走 XWayland。
+运行需要 Gatekeeper 放行；Ubuntu 22.04/24.04 包静态链接 SDL3/fmt，按 X11
+构建，Wayland 会话走 XWayland；Ubuntu 26.04 包链接发行版 SDL3/fmt，启用
+Wayland 后端并保留 X11。
 
 ## apt 仓库草图
 

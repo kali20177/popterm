@@ -116,12 +116,27 @@ jobs:
             cxx: g++-12
             extra_packages: gcc-12 g++-12
             suffix: ubuntu22.04
+            static_deps: true
+            wayland: false
           - name: Ubuntu 24.04
             os: ubuntu-24.04
             cc: gcc
             cxx: g++
             extra_packages: gcc g++
             suffix: ubuntu24.04
+            static_deps: true
+            wayland: false
+          # Ubuntu 26.04 ships SDL3 3.4 with the Wayland backend, so this
+          # package links the distribution SDL3/fmt instead of building them
+          # statically. It runs natively on Wayland while keeping X11 support.
+          - name: Ubuntu 26.04 (Wayland)
+            os: ubuntu-26.04
+            cc: gcc
+            cxx: g++
+            extra_packages: gcc g++ libsdl3-dev libfmt-dev
+            suffix: ubuntu26.04
+            static_deps: false
+            wayland: true
     env:
       CC: ${{ matrix.cc }}
       CXX: ${{ matrix.cxx }}
@@ -164,6 +179,7 @@ jobs:
           echo "$RUNNER_TEMP/cmake/bin" >> "$GITHUB_PATH"
 
       - name: Build static SDL3
+        if: matrix.static_deps
         run: |
           curl -fsSL -o "$RUNNER_TEMP/SDL3.tar.gz" \
             "https://github.com/libsdl-org/SDL/releases/download/release-${SDL3_VERSION}/SDL3-${SDL3_VERSION}.tar.gz"
@@ -180,6 +196,7 @@ jobs:
           sudo ldconfig
 
       - name: Build static fmt
+        if: matrix.static_deps
         run: |
           curl -fsSL -o "$RUNNER_TEMP/fmt.tar.gz" \
             "https://github.com/fmtlib/fmt/archive/refs/tags/${FMT_VERSION}.tar.gz"
@@ -210,6 +227,7 @@ jobs:
         run: cmake --build --preset release
 
       - name: Verify static SDL3 and fmt
+        if: matrix.static_deps
         run: |
           build/popterm --version | grep -F "$VERSION"
           if ldd build/popterm | grep -E 'libSDL3|libfmt'; then
@@ -222,6 +240,33 @@ jobs:
             readelf -d build/popterm
             exit 1
           fi
+
+      - name: Verify Wayland-enabled SDL3
+        if: matrix.wayland
+        run: |
+          build/popterm --version | grep -F "$VERSION"
+          if ! ldd build/popterm | grep -q 'libSDL3\.so'; then
+            echo "::error::expected the Ubuntu 26.04 package to link system SDL3"
+            exit 1
+          fi
+          cat >"$RUNNER_TEMP/sdl-drivers.c" <<'EOF'
+          #include <SDL3/SDL.h>
+          #include <stdio.h>
+
+          int main(void) {
+              int count = SDL_GetNumVideoDrivers();
+              for (int i = 0; i < count; ++i) {
+                  puts(SDL_GetVideoDriver(i));
+              }
+              return 0;
+          }
+          EOF
+          cc "$RUNNER_TEMP/sdl-drivers.c" \
+            $(pkg-config --cflags --libs sdl3) -o "$RUNNER_TEMP/sdl-drivers"
+          drivers=$("$RUNNER_TEMP/sdl-drivers")
+          printf '%s\n' "$drivers"
+          printf '%s\n' "$drivers" | grep -qx wayland
+          printf '%s\n' "$drivers" | grep -qx x11
 
       - name: Test
         run: ctest --preset release
