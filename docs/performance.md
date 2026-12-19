@@ -471,6 +471,86 @@ Private Dirty 一直是约 4-5MB，并没有整份常用汉字图集驻留。本
 可测试的单一来源里，同时没有让打开耗时或内存回退：日志里的
 `bench: settings-ui init` 本轮为 5.4ms，上次基线 5.6ms（单次波动约 5-7ms）。
 
+## Linux 渲染后端对比（OpenGL / Vulkan）
+
+测于 2026-12-20，与上一节同一台 Ubuntu 26.04.1 机器（SDL 3.4.2、Mesa 26.2.4、
+AMD Radeon 860M、GNOME Wayland 125%）。评估期间机器上还有并行构建和基准任务，
+同一配置重复运行的绝对值有波动；下面只看方法和数量级。用同一 Release 二进制
+通过 `SDL_RENDER_DRIVER=opengl` / `vulkan` 强制后端，X11 另外设置
+`SDL_VIDEO_DRIVER=x11`；配置都是 `/tmp/popterm-bench-linux.toml`（来自
+`examples/config.toml`，去掉 macOS 字体路径，`--fast-prompt` 时 shell 换成
+`/bin/sh`）。启动测量命令与上一节相同，例如：
+
+```bash
+SDL_RENDER_DRIVER=vulkan tools/bench-startup.sh \
+    --config /tmp/popterm-bench-linux.toml --fast-prompt --warmup 1 --runs 5
+
+SDL_VIDEO_DRIVER=x11 SDL_RENDER_DRIVER=opengl tools/bench-startup.sh \
+    --config /tmp/popterm-bench-linux.toml --fast-prompt --warmup 1 --runs 5
+
+SDL_RENDER_DRIVER=opengl ./build/popterm_bench_wake \
+    --config /tmp/popterm-bench-linux.toml --fast-prompt --warmup 2 --runs 20
+
+SDL_VIDEO_DRIVER=x11 SDL_RENDER_DRIVER=vulkan ./build/popterm_bench_wake \
+    --config /tmp/popterm-bench-linux.toml --fast-prompt --warmup 2 --runs 10
+```
+
+### 启动耗时
+
+单位 ms。Wayland 两行是两次各 5 次（丢弃 1 次预热）测量得到的中位数范围，X11
+两行是单轮 5 次的中位数：
+
+| 配置 | `sdl-init` | `window+gfx` | `process -> first frame` | `show -> fully visible` |
+|---|---:|---:|---:|---:|
+| Wayland OpenGL | 73-78 | 28-29 | 129-131 | 225-232 |
+| Wayland Vulkan | 72-80 | 35-38 | 129-141 | 412-422 |
+| X11 OpenGL | 10.5 | 69.4 | 109.2 | 229.6 |
+| X11 Vulkan | 11.9 | 50.2 | 93.5 | 228.4 |
+
+X11 下 Vulkan 的 `window+gfx`（窗口与 renderer 创建）比 OpenGL 少约 19ms，
+`process -> first frame` 少约 16ms；Wayland 下没有这层收益，`window+gfx` 反而
+略慢。Wayland Vulkan 的 `show -> fully visible` 明显变慢是因为默认 `auto` 中心
+缩放动画收尾时偶尔出现呈现阻塞；显式 `fade`、`slide`、`wipe`、`crt` 约
+225-235ms，`scale` 多数约 220-235ms，偶尔单次到 600ms 级。限制见
+[limitations.md](limitations.md)。
+
+### 唤醒与常驻内存
+
+唤醒中位数（ms，`popterm_bench_wake`）：
+
+| 指标 | X11 OpenGL | X11 Vulkan |
+|---|---:|---:|
+| `client --show end-to-end` | 200.9 | 198.8 |
+| `client --show internal show->frame` | 118.7 | 115.5 |
+| `raw IPC show end-to-end` | 147.5 | 146.3 |
+| `raw IPC show internal show->frame` | 119.0 | 118.0 |
+| `raw IPC show command ack` | 146.8 | 145.6 |
+
+两种后端在 X11 上的唤醒耗时差别在波动范围内。Wayland OpenGL 沿用上一节的
+20 次基线（内部 `show->frame` 中位约 6.8ms，raw IPC 端到端约 19.9ms）；
+Wayland Vulkan 的 `popterm_bench_wake` 在隐藏后立即 `show` 时会因合成器断开连接
+中断，所以没有完整的 20 次唤醒数据。
+
+内存（MiB，`/proc/<pid>/status` 的 `VmRSS` 和 `/proc/<pid>/smaps_rollup` 的
+`Pss` / `Anonymous`，口径与 `popterm_bench_wake` 相同）。隐藏启动是常驻进程
+保持隐藏时的值；“连续 8 次显隐”是同一进程反复 `--show`（等 0.9s）和 `--hide`
+（等 0.6s）后再采样：
+
+| 场景 | OpenGL RSS / PSS / Anonymous | Vulkan RSS / PSS / Anonymous |
+|---|---|---|
+| Wayland 隐藏启动 | 135.1 / 45.5 / 33.0 | 123.1 / 37.8 / 25.4 |
+| Wayland 连续 8 次显隐后 | 144.8 / 46.6 / 35.5 | 165.4 / 75.8 / 66.1 |
+| X11 隐藏启动 | 111.2 / 39.9 / 28.0 | 98.8 / 31.8 / 20.2 |
+| X11 连续 8 次显隐后 | 120.4 / 41.0 / 30.4 | 112.6 / 42.4 / 32.6 |
+| X11 `bench_wake` 10 次测量之后 | 120.3 / 43.4 / 30.5 | 132.4 / 64.2 / 52.5 |
+
+隐藏启动时 Vulkan 的 RSS 低约 12MB（PSS 低约 7-8MB，Anonymous 低约 8MB）；但
+Vulkan 在每次显隐后会继续增长（Wayland 每循环约 +5MB，X11 约 +1.5MB），而
+OpenGL 首次显示后基本持平。最后一行是 `popterm_bench_wake` 跑完客户端和原始
+IPC 两种唤醒（共 24 个显隐循环）后的常驻值，因此 Vulkan 反而明显高于 OpenGL。
+基于这些结果和 [limitations.md](limitations.md) 记录的显隐竞态，默认继续用
+OpenGL。
+
 ## macOS 冷启动基线
 
 测于 Darwin 27.2.0 arm64（Apple Silicon）、AppleClang C++23、CMake Release
