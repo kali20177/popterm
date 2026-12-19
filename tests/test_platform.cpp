@@ -434,6 +434,34 @@ void testBackendAlwaysOnTopSupport() {
     CHECK(backendSupportsAlwaysOnTop(decideStartup("", "", "")));
 }
 
+void testPrimarySelectionSupport() {
+    // macOS has no primary selection regardless of any driver/probe values.
+    CHECK(!primarySelectionSupported(true, VideoDriverKind::X11, true, true));
+    CHECK(!primarySelectionSupported(true, VideoDriverKind::Wayland, true,
+                                     true));
+
+    // X11 and XWayland always provide one.
+    CHECK(primarySelectionSupported(false, VideoDriverKind::X11, false,
+                                    false));
+    CHECK(primarySelectionSupported(false, VideoDriverKind::X11, true, true));
+
+    // Native Wayland needs a successful probe and the compositor global.
+    CHECK(primarySelectionSupported(false, VideoDriverKind::Wayland, true,
+                                    true));
+    CHECK(!primarySelectionSupported(false, VideoDriverKind::Wayland, true,
+                                     false));
+    CHECK(!primarySelectionSupported(false, VideoDriverKind::Wayland, false,
+                                     true));
+    CHECK(!primarySelectionSupported(false, VideoDriverKind::Wayland, false,
+                                     false));
+
+    // Headless/other/unknown drivers have no OS primary selection.
+    CHECK(!primarySelectionSupported(false, VideoDriverKind::Other, true,
+                                     true));
+    CHECK(!primarySelectionSupported(false, VideoDriverKind::Unknown, true,
+                                     true));
+}
+
 void testGuidanceMessages() {
     const std::string wayland =
         startupGuidanceMessage(decideStartup("wayland", "", ""));
@@ -515,6 +543,7 @@ int main() {
 #endif
     testWaylandActivationHelpers();
     testBackendAlwaysOnTopSupport();
+    testPrimarySelectionSupport();
     testGuidanceMessages();
     testStartupHintIsSafeToCall();
 #if defined(__linux__)

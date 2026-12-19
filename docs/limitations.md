@@ -27,6 +27,11 @@
   X11/XWayland 窗口持有键盘焦点时可靠，焦点在原生 Wayland 窗口上时抓不到按键，
   建议优先使用 GlobalShortcuts portal 或桌面快捷键加 IPC。兜底方案见
   [Wayland（Linux）](usage.md#wayland-linux)；layer-shell 还没实现。
+- 纯 Wayland 的主选区依赖合成器宣告 `zwp_primary_selection_device_manager_v1`。
+  协议缺失时 SDL 自己的主选区接口只把文本保存在进程内并仍返回成功，所以 popterm
+  改为直接让主选区读写回退到普通剪贴板（中键粘贴、`[term] copy_on_select` 和
+  OSC 52 的 `p`/`q` 共用这条路径），不会把进程内副本当成系统主选区。X11/XWayland
+  始终有主选区；macOS 没有主选区，主选区目标直接映射到普通剪贴板。
 - 托盘按构建和平台可选。macOS 始终带 NSStatusItem（bundle 是 `LSUIElement`，
   菜单栏是它唯一的入口）。Linux 上只有 `pkg-config` 找到 `dbus-1` 时才编译
   StatusNotifierItem 后端；libdbus-1 从不是必需依赖。没有它的构建会在第一次要

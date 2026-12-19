@@ -63,6 +63,17 @@ bool isX11Backend(const StartupDecision& decision);
 // Plain Wayland's xdg-shell cannot; X11 and XWayland can.
 bool backendSupportsAlwaysOnTop(const StartupDecision& decision);
 
+// True when the active backend has a real primary selection (the X11 middle
+// click buffer). macOS has none; X11 and XWayland always do; native Wayland
+// requires the compositor to advertise zwp_primary_selection_device_manager_v1
+// (`waylandQueryOk` is false when wayland-client is missing or the registry
+// roundtrip failed). Other/unknown drivers have none. SDL's own primary API
+// keeps an in-process string when the platform has no protocol, so callers
+// must use this predicate instead of trusting its return value.
+bool primarySelectionSupported(bool macOS, VideoDriverKind driver,
+                               bool waylandQueryOk,
+                               bool waylandProtocolPresent);
+
 // The one actionable line logged at startup for the selected guidance. Returns
 // an empty string for StartupGuidance::None.
 std::string startupGuidanceMessage(const StartupDecision& decision);

@@ -87,6 +87,22 @@ bool backendSupportsAlwaysOnTop(const StartupDecision& decision) {
     return !decision.waylandSession;
 }
 
+bool primarySelectionSupported(bool macOS, VideoDriverKind driver,
+                               bool waylandQueryOk,
+                               bool waylandProtocolPresent) {
+    if (macOS) return false;
+    switch (driver) {
+        case VideoDriverKind::X11:
+            return true;
+        case VideoDriverKind::Wayland:
+            return waylandQueryOk && waylandProtocolPresent;
+        case VideoDriverKind::Unknown:
+        case VideoDriverKind::Other:
+            return false;
+    }
+    return false;
+}
+
 std::string startupGuidanceMessage(const StartupDecision& decision) {
     switch (decision.guidance) {
         case StartupGuidance::WaylandFallback:

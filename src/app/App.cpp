@@ -22,6 +22,7 @@
 #include "app/Activation.h"
 #include "app/AppInput.h"
 #include "app/AttentionPolicy.h"
+#include "app/Clipboard.h"
 #include "app/Config.h"
 #include "app/ConfigSchema.h"
 #include "app/InputRouter.h"
@@ -45,6 +46,7 @@
 #include "core/UrlDetect.h"
 #include "platform/IPlatform.h"
 #include "platform/PlatformStartup.h"
+#include "platform/PrimarySelection.h"
 #include "render/PaintMath.h"
 #include "render/Renderer.h"
 #include "term/ChildReaper.h"
@@ -79,41 +81,6 @@ constexpr uint64_t kResizeSnapRetryMs = 50;
 // flood the notification center. The excess is dropped and counted in a
 // debug line; the content itself is never logged.
 constexpr uint64_t kNotificationIntervalMs = 500;
-
-// OSC 52 hooks: the terminal engine stays SDL-free, so these two functions are
-// the only place a program's clipboard request reaches the platform. SDL calls
-// must run on the main thread, which is where feed() runs.
-void writeSystemClipboard(VTermEngine::ClipboardTarget target,
-                          std::string_view text) {
-    const std::string value(text);
-    // macOS has no primary selection; the Linux primary falls back to the
-    // clipboard when SDL cannot serve it.
-    if (target == VTermEngine::ClipboardTarget::Primary && !kIsMacOS &&
-        SDL_SetPrimarySelectionText(value.c_str())) {
-        return;
-    }
-    if (!SDL_SetClipboardText(value.c_str())) {
-        logWarn("clipboard write failed: {}", SDL_GetError());
-    }
-}
-
-std::string readSystemClipboard(VTermEngine::ClipboardTarget target) {
-    char* text = nullptr;
-    if (target == VTermEngine::ClipboardTarget::Primary && !kIsMacOS) {
-        text = SDL_GetPrimarySelectionText();
-    }
-    // Also the fallback when the platform has no primary selection.
-    if (!text) text = SDL_GetClipboardText();
-    if (!text) {
-        // A read can fail when no selection owner exists (middle-click paste
-        // is a normal way to discover that); callers treat it as empty.
-        logDebug("clipboard read failed: {}", SDL_GetError());
-        return {};
-    }
-    std::string value(text);
-    SDL_free(text);
-    return value;
-}
 
 struct Rgb {
     uint8_t r = 0;
@@ -252,6 +219,12 @@ struct App::Impl {
     // pending portal session); a failed or cancelled one can retry on reload.
     std::optional<std::string> attemptedHotkey_;
     SingleInstance single_{};
+    // Clipboard policy (OSC 52, middle-click paste and copy_on_select). The
+    // backend probes primary-selection support lazily once SDL's window exists:
+    // prewarmed sessions install hooks before SDL_Init/window creation.
+    SystemClipboard clipboard_;
+    bool primarySelectionProbed_ = false;
+    bool primarySelectionAvailable_ = false;
 
     // Tabs. Each tab owns a pane tree; the focused pane owns the visible
     // grid, keyboard focus and IME.
@@ -497,9 +470,11 @@ struct App::Impl {
     // cleanup()); this destructor exists for early returns and for callers
     // that destroy the App without run() completing. cleanup() is guarded,
     // so the backstop call after run() is a true no-op.
+    Impl();
     ~Impl() { cleanup(); }
 
     int run(std::string_view initialCommand, std::string_view activationToken);
+    ClipboardBackend makeClipboardBackend();
 
     // Single teardown path, idempotent by construction: the first call tears
     // everything down in the order below and latches cleaned_; later calls
@@ -813,6 +788,65 @@ struct App::Impl {
     void paintCrtPlaceholder(int w, int h, const CrtFrame& crt);
 };
 
+App::Impl::Impl() : clipboard_(makeClipboardBackend()) {}
+
+ClipboardBackend App::Impl::makeClipboardBackend() {
+    ClipboardBackend backend;
+    backend.setClipboard = [](std::string_view text) {
+        const std::string value(text);
+        if (!SDL_SetClipboardText(value.c_str())) {
+            logWarn("clipboard write failed: {}", SDL_GetError());
+            return false;
+        }
+        return true;
+    };
+    backend.getClipboard = [] {
+        char* text = SDL_GetClipboardText();
+        if (!text) {
+            // A read can fail when no selection owner exists (middle-click
+            // paste is a normal way to discover that); callers treat it as
+            // empty.
+            logDebug("clipboard read failed: {}", SDL_GetError());
+            return std::string{};
+        }
+        std::string value(text);
+        SDL_free(text);
+        return value;
+    };
+    backend.setPrimary = [](std::string_view text) {
+        const std::string value(text);
+        if (!SDL_SetPrimarySelectionText(value.c_str())) {
+            logDebug("primary selection write failed: {}", SDL_GetError());
+            return false;
+        }
+        return true;
+    };
+    backend.getPrimary = [] {
+        char* text = SDL_GetPrimarySelectionText();
+        if (!text) {
+            logDebug("primary selection read failed: {}", SDL_GetError());
+            return std::string{};
+        }
+        std::string value(text);
+        SDL_free(text);
+        return value;
+    };
+    backend.primaryAvailable = [this] {
+        if (!window_) return false;
+        if (!primarySelectionProbed_) {
+            primarySelectionProbed_ = true;
+            primarySelectionAvailable_ =
+                platformPrimarySelectionAvailable(window_);
+            logInfo("clipboard: primary selection {}",
+                    primarySelectionAvailable_
+                        ? "available"
+                        : "unavailable (primary targets use the clipboard)");
+        }
+        return primarySelectionAvailable_;
+    };
+    return backend;
+}
+
 int App::Impl::run(std::string_view initialCommand,
                    std::string_view activationToken) {
     // Must run before SDL_Init: POPTERM_XWAYLAND=1 forces
@@ -923,6 +957,10 @@ int App::Impl::run(std::string_view initialCommand,
         logError("SDL_CreateWindow failed: {}", SDL_GetError());
         return fail();
     }
+    // Resolve clipboard primary support as soon as SDL's window exists: it
+    // needs the Wayland wl_display pointer, and the prewarmed shell's output
+    // (which can contain OSC 52) may be fed before the first event.
+    (void)clipboard_.primaryAvailable();
     checkSdl(SDL_TextInputActive(window_) || SDL_StartTextInput(window_),
              warnedTextInput_, "SDL_StartTextInput");
 
@@ -1522,8 +1560,8 @@ std::unique_ptr<TerminalSession> App::Impl::newSession(int cols, int rows,
     options.cursorBlink = cfg_.cursorBlink;
     options.optionKeyMode =
         resolveOptionKeyMode(kIsMacOS, cfg_.macOptionAsMeta);
-    options.clipboardWrite = &writeSystemClipboard;
-    options.clipboardRead = &readSystemClipboard;
+    options.clipboardWrite = clipboard_.writer();
+    options.clipboardRead = clipboard_.reader();
     options.osc52Mode = cfg_.osc52;
 
     logDebug("session {}: spawning shell '{}' at {}x{}", id,
@@ -3404,7 +3442,7 @@ void App::Impl::copySelection() {
     const std::string text = selectionText();
     if (text.empty()) return;
     logDebug("clipboard: copied {} byte(s)", text.size());
-    writeSystemClipboard(VTermEngine::ClipboardTarget::Clipboard, text);
+    clipboard_.write(VTermEngine::ClipboardTarget::Clipboard, text);
     dirty_ = true;
 }
 
@@ -3413,12 +3451,13 @@ void App::Impl::copySelectionOnSelect() {
     const std::string text = selectionText();
     if (text.empty()) return;
     logDebug("clipboard: copied {} byte(s) on select", text.size());
-    writeSystemClipboard(VTermEngine::ClipboardTarget::Clipboard, text);
+    clipboard_.write(VTermEngine::ClipboardTarget::Clipboard, text);
     // X11/Wayland also publish the selection as the primary, so middle-click
-    // paste works immediately. On macOS Primary maps to the clipboard, which
-    // the line above already wrote.
-    if (!kIsMacOS) {
-        writeSystemClipboard(VTermEngine::ClipboardTarget::Primary, text);
+    // paste works immediately. Without a real primary (macOS or a compositor
+    // lacking zwp_primary_selection_device_manager_v1) the clipboard write
+    // above is already the complete fallback.
+    if (clipboard_.primaryAvailable()) {
+        clipboard_.write(VTermEngine::ClipboardTarget::Primary, text);
     }
     dirty_ = true;
 }
@@ -3428,7 +3467,7 @@ void App::Impl::pasteClipboard() {
 }
 
 void App::Impl::pasteFrom(VTermEngine::ClipboardTarget target) {
-    const std::string text = readSystemClipboard(target);
+    const std::string text = clipboard_.read(target);
     if (text.empty()) return;
     logDebug("clipboard: pasting {} byte(s)", text.size());
     engine().scrollToBottom();
@@ -5162,8 +5201,8 @@ void App::Impl::applyConfig(Config next) {
                                                 cfg_.cursorBlink);
             // A reload must not lose the OSC 52 wiring; the hook reset is
             // cheap and keeps re-initialised engines consistent.
-            session->engine().setClipboardHooks(&writeSystemClipboard,
-                                                &readSystemClipboard);
+            session->engine().setClipboardHooks(clipboard_.writer(),
+                                                clipboard_.reader());
             session->engine().setOsc52Mode(cfg_.osc52);
         }
     }

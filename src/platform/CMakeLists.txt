@@ -92,7 +92,8 @@ elseif(UNIX)
     if(WAYLAND_CLIENT_FOUND)
         target_sources(popterm_platform_os PRIVATE
             linux/WaylandWindowMove.cpp
-            linux/WaylandActivation.cpp)
+            linux/WaylandActivation.cpp
+            linux/WaylandPrimarySelection.cpp)
         target_link_libraries(popterm_platform_os
             PRIVATE PkgConfig::WAYLAND_CLIENT)
         target_compile_definitions(popterm_platform_os

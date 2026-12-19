@@ -128,6 +128,9 @@ target_link_libraries(popterm_window_tests PRIVATE
 popterm_add_test(popterm_session_tests test_session.cpp)
 target_link_libraries(popterm_session_tests PRIVATE popterm_app)
 
+popterm_add_test(popterm_clipboard_tests test_clipboard.cpp)
+target_link_libraries(popterm_clipboard_tests PRIVATE popterm_app)
+
 popterm_add_test(popterm_ipc_tests test_ipc.cpp)
 target_link_libraries(popterm_ipc_tests PRIVATE popterm_app)
 

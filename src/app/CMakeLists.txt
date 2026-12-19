@@ -27,6 +27,7 @@ target_link_libraries(popterm_config PUBLIC popterm_core)
 add_library(popterm_app STATIC
     Activation.cpp
     App.cpp
+    Clipboard.cpp
     InputRouter.cpp
     PresentationController.cpp
     SingleInstance.cpp

@@ -32,6 +32,7 @@
 #include "core/Types.h"
 #include "core/WindowHitTest.h"
 #include "platform/IPlatform.h"
+#include "platform/PrimarySelection.h"
 #include "platform/ProcessCwd.h"
 #include "platform/macos/MacTray.h"
 
@@ -730,6 +731,11 @@ std::unique_ptr<IPlatform> createPlatform() {
     queryNotificationAuthorization();
 
     return std::make_unique<MacPlatform>();
+}
+
+bool platformPrimarySelectionAvailable(SDL_Window* /*window*/) {
+    // AppKit has only the clipboard, never an X11-style primary selection.
+    return false;
 }
 
 }  // namespace pt

@@ -82,8 +82,8 @@ IPC 的 reload 命令会让常驻实例重新读取文件；没有文件监听�
 | `[term] cursor_style` | `block` / `underline` / `bar` | 默认光标；应用发的 DECSCUSR 优先 |
 | `[term] cursor_blink` | `true` / `false` | 光标闪烁 |
 | `[term] bell` | `visual` / `audible` / `off` | BEL 怎么处理：`visual` 在应用未聚焦时显示应用内提醒边框；`audible` 用系统提示音（macOS、X11/XWayland），没有可用声音路径时退回提醒边框并记一次警告；`off` 静默，见 [limitations.md](limitations.md) |
-| `[term] osc52` | `off` / `write` / `read-write` | 程序通过 OSC 52 访问剪贴板的策略（默认 `write`）：`off` 拒绝写入，`write` 只允许写，`read-write` 还允许读 |
-| `[term] copy_on_select` | `true` / `false` | 鼠标松开即把选区写入剪贴板（默认 `false`）；Linux 同时写主选区 |
+| `[term] osc52` | `off` / `write` / `read-write` | 程序通过 OSC 52 访问剪贴板的策略（默认 `write`）：`off` 拒绝写入，`write` 只允许写，`read-write` 还允许读；主选区目标依赖合成器的 primary selection 协议，缺失时回退普通剪贴板（见 [usage.md](usage.md#剪贴板与链接)） |
+| `[term] copy_on_select` | `true` / `false` | 鼠标松开即把选区写入剪贴板（默认 `false`）；Linux 同时写主选区，主选区协议不可用时只写普通剪贴板 |
 | `[term] notifications` | `true` / `false` | 应用未聚焦（终端和设置窗口都没有焦点）时显示 OSC 9 / OSC 777 桌面通知（默认 `true`）；没有通知能力、没有权限、守护进程不可达或发送失败时退回应用内提醒边框并尝试平台闪窗；关闭后完全静默 |
 | `[input] mac_option_as_meta` | `true` / `false` | 仅 macOS：`true` 时 Option 是 Meta 键，`Option+字母` 发 ESC 前缀；默认 `false`，保留键盘布局合成的字符（见下文「macOS 的 Option 键」） |
 | `[misc] padding` | 0..10000 | 终端网格四周的内边距，单位 pt（默认 8） |

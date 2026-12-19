@@ -31,12 +31,14 @@
 
 #include "platform/IPlatform.h"
 #include "platform/PlatformStartup.h"
+#include "platform/PrimarySelection.h"
 #include "platform/ProcessCwd.h"
 #include "platform/linux/LinuxGlobalShortcuts.h"
 #include "platform/linux/LinuxNotifications.h"
 #include "platform/linux/LinuxTray.h"
 #if defined(POPTERM_HAVE_WAYLAND)
 #include "platform/linux/WaylandActivation.h"
+#include "platform/linux/WaylandPrimarySelection.h"
 #include "platform/linux/WaylandWindowMove.h"
 #endif
 
@@ -621,6 +623,24 @@ std::unique_ptr<IPlatform> createPlatform() {
 
     return std::make_unique<LinuxPlatform>(std::move(hotkey), std::move(poll),
                                            audibleBell, startup);
+}
+
+bool platformPrimarySelectionAvailable(SDL_Window* window) {
+    const char* driver = SDL_GetCurrentVideoDriver();
+    const VideoDriverKind kind =
+        classifyVideoDriver(driver ? driver : "");
+    if (kind == VideoDriverKind::X11) {
+        return primarySelectionSupported(false, kind, false, false);
+    }
+#if defined(POPTERM_HAVE_WAYLAND)
+    if (kind == VideoDriverKind::Wayland) {
+        const bool available = waylandPrimarySelectionAvailable(window);
+        return primarySelectionSupported(false, kind, true, available);
+    }
+#else
+    (void)window;
+#endif
+    return primarySelectionSupported(false, kind, false, false);
 }
 
 }  // namespace pt
