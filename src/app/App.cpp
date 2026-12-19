@@ -918,8 +918,9 @@ ClipboardBackend App::Impl::makeClipboardBackend() {
 
 int App::Impl::run(std::string_view initialCommand,
                    std::string_view activationToken) {
-    // Must run before SDL_Init: POPTERM_XWAYLAND=1 forces
-    // SDL_HINT_VIDEO_DRIVER=x11. No-op on non-Linux platforms.
+    // Must run before SDL_Init: POPTERM_XWAYLAND=1 requests
+    // SDL_HINT_VIDEO_DRIVER=x11,wayland (XWayland first, then Wayland).
+    // No-op on non-Linux platforms.
     applyPlatformStartupHints();
     // Explicit app metadata (Wayland app_id popterm, version, name) so the
     // toplevel groups with popterm.desktop instead of the executable default.

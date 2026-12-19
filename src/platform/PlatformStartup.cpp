@@ -48,9 +48,10 @@ StartupDecision decideStartup(std::string_view sdlVideoDriver,
 
     if (decision.driver == VideoDriverKind::Unknown &&
         decision.xwaylandRequested) {
-        // applyPlatformStartupHints() forces the x11 driver before SDL_Init.
-        // Until SDL reports a driver, keep the X11 capability report instead
-        // of prematurely downgrading it to the Wayland one.
+        // applyPlatformStartupHints() requests x11 before wayland before
+        // SDL_Init. Until SDL reports the driver actually selected, keep the
+        // X11 capability report instead of prematurely downgrading it to the
+        // Wayland one.
         decision.waylandSession = false;
         decision.guidance = StartupGuidance::XWaylandActive;
     } else {
