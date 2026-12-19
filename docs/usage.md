@@ -38,6 +38,12 @@
 | `POPTERM_XWAYLAND` | 仅 Linux：设为 `1` 先请求 X11（XWayland）驱动，XWayland 不可用时退回 Wayland，见 [Wayland](#wayland-linux) |
 | `POPTERM_BENCH` | 设为 `1` 打印各阶段耗时，见 [performance.md](performance.md) |
 
+Linux 上默认沿用 SDL 的 OpenGL 渲染器；启动日志的 `renderer:` 行会打印实际选中
+的后端，设置窗口打开时也会打印 `settings: renderer`。SDL 自带的
+`SDL_RENDER_DRIVER` 环境变量可用于排查时强制后端（例如
+`SDL_RENDER_DRIVER=vulkan` 或 `opengl`）；Vulkan 当前不默认启用，原因和限制见
+[limitations.md](limitations.md)。
+
 日志写到 stderr，格式是 `12:34:56 [ERROR] [pid 1234 tid 5678] 内容`，每行带
 进程 ID 和线程 ID。级别标签固定用大写方括号，Maple Mono 这类字体开启连字后会把
 `[DEBUG]`、`[INFO]`、`[WARN]`、`[ERROR]` 显示成胶囊形。标签在终端里按级别着色

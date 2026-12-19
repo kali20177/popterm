@@ -137,6 +137,21 @@
   升级后行为会变；想要过去那种始终置顶，写 `always_on_top = true`。纯 Wayland
   的 xdg-shell 没有置顶请求，这个键在纯 Wayland 下被忽略，popterm 也不会调用
   SDL 的置顶接口假装成功；X11、XWayland 和 macOS 照常生效。
+- Linux 的 SDL 渲染器默认仍是 OpenGL，本轮没有把 Vulkan 设为默认。实测 SDL
+  3.4.2、Mesa 26.2.4、AMD Radeon 860M、GNOME Wayland 125% 下，Vulkan 的离屏回读
+  和 OpenGL 逐像素一致：文字、CJK、emoji、组合字素、光标、选区、搜索高亮、链接、
+  图片、分隔条、标签栏、菜单、标记条与提示、整窗透明度与圆角遮罩，以及分数缩放
+  下的格线/字形吸附都能正确绘制；设置窗口内容也一致（圆角边缘个别像素有 1 个
+  色阶的抗锯齿差），现有渲染器测试在真实 Wayland/X11 的 Vulkan 下通过。但生命
+  周期和内存不达标：Wayland 下隐藏窗口后立即再显示会触发 SDL/Mesa 的 Wayland
+  交换链竞态，合成器以 `xdg_wm_base` error 4
+  （`wl_surface already has a buffer committed`）断开连接；
+  每次 `--show`/`--hide` 循环后 Vulkan 的常驻内存都会增长（Wayland 约 +5MB RSS
+  和匿名页，X11 约 +1.5MB；OpenGL 首次显示后不增长），而且 Wayland 上默认的
+  `auto` 中心缩放动画收尾时偶尔出现 160-240ms 的呈现阻塞。因此保留 SDL
+  默认的 OpenGL 后端，只在排查时用 `SDL_RENDER_DRIVER=vulkan` 手动验证；等
+  SDL/Mesa 修复显隐生命周期问题、重新跑通多轮显隐和唤醒基准后再评估切换。
+  启动/唤醒/内存对照见 [performance.md](performance.md)。
 - 整窗透明优先走合成器的逐窗口 alpha（`SDL_SetWindowOpacity`），文字会跟着背景
   一起淡。合成器没有逐窗口 alpha 协议（GNOME 50.1 Wayland 没有
   `wp_alpha_modifier_v1`）时，渲染器在已经透明的窗口缓冲上把整帧的 RGB 和 alpha

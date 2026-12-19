@@ -496,6 +496,9 @@ struct SettingsWindow::Impl {
             window = nullptr;
             return false;
         }
+        if (const char* name = SDL_GetRendererName(renderer)) {
+            logInfo("settings: renderer {}", name);
+        }
         if (!SDL_SetRenderVSync(renderer, 1)) {
             logWarn("settings: SDL_SetRenderVSync failed: {}", SDL_GetError());
         }
