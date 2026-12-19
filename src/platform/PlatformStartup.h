@@ -99,6 +99,44 @@ bool waylandActivationTargetReady(bool hasWlSurface, bool hasXdgSurface,
 // available. On every other platform this is a no-op.
 void applyPlatformStartupHints();
 
+// Scoped libdecor plugin isolation for the SDL_Init call on Linux.
+//
+// SDL 3.4.2 initializes libdecor's plugin during SDL_Init even when the
+// documented SDL_HINT_VIDEO_WAYLAND_ALLOW_LIBDECOR / PREFER_LIBDECOR hints
+// disable decorations beforehand. On a GNOME Wayland session that dlopens
+// libdecor-gtk and the GTK/cairo/pango stack, adding tens of milliseconds to
+// startup and ~26 MiB RSS to the hidden resident even though popterm's
+// windows are borderless. libdecor exposes LIBDECOR_PLUGIN_DIR as its only
+// switch, so this scope points it at a path that cannot be a plugin
+// directory while SDL_Init runs, then restores the original value. libdecor
+// prints the no-plugin result on stderr; the scope captures stderr for the
+// same interval, drops those known lines and forwards everything else.
+//
+// The scope only wraps SDL_Init: plugin discovery happens inside it on SDL
+// 3.4.2, and no shell child is spawned while it is active (prewarm spawns
+// before SDL_Init; later tabs spawn after it), so the temporary value never
+// reaches a shell. It is a no-op on non-Linux builds. Recheck this boundary
+// when upgrading SDL or libdecor; see docs/limitations.md.
+class PlatformStartupScope {
+public:
+    PlatformStartupScope();
+    ~PlatformStartupScope();
+    PlatformStartupScope(const PlatformStartupScope&) = delete;
+    PlatformStartupScope& operator=(const PlatformStartupScope&) = delete;
+
+    // True when LIBDECOR_PLUGIN_DIR was overridden for this scope.
+    bool applied() const noexcept { return applied_; }
+
+private:
+#if defined(__linux__)
+    bool applied_ = false;
+    bool hadPluginDir_ = false;
+    std::string savedPluginDir_;
+    int savedStderr_ = -1;
+    int captureFd_ = -1;
+#endif
+};
+
 // Sets SDL's application metadata (name, version, desktop app id) before
 // SDL_Init, so the Wayland xdg_toplevel app_id and activation tokens match
 // popterm.desktop. Returns false and logs one warning on failure.

@@ -131,29 +131,49 @@ tools/bench-startup.sh --config /tmp/popterm-bench-linux.toml --warmup 1 --runs 
 | 阶段 | min (ms) | median (ms) | max (ms) |
 |---|---:|---:|---:|
 | process -> run | 0.2 | 0.2 | 0.3 |
-| config.load | 0.1 | 0.2 | 0.2 |
-| config.paths | 0.0 | 0.0 | 0.0 |
+| config.load | 0.1 | 0.1 | 0.2 |
+| config.paths | 0.0 | 0.0 | 0.1 |
 | config.lang | 0.0 | 0.0 | 0.0 |
 | config.keys | 0.0 | 0.0 | 0.0 |
-| pty | 3.3 | 3.6 | 4.5 |
-| spawn at (绝对值) | 0.1 | 0.2 | 0.2 |
-| sdl-init | 70.1 | 73.3 | 81.4 |
-| window+gfx | 28.7 | 29.1 | 37.5 |
-| font+atlas | 4.9 | 6.6 | 8.9 |
+| pty | 3.3 | 4.1 | 6.0 |
+| spawn at (绝对值) | 0.1 | 0.2 | 0.3 |
+| sdl-init | 5.8 | 7.3 | 9.0 |
+| window+gfx | 31.9 | 33.9 | 41.6 |
+| font+atlas | 5.1 | 5.2 | 6.9 |
 | engine | 0.1 | 0.1 | 0.2 |
-| ipc+hotkey | 1.2 | 1.4 | 2.1 |
-| tray setup（首帧之后） | 3.5 | 5.0 | 10.4 |
-| shell prompt | 112.5 | 114.7 | 120.8 |
-| **process -> first frame** | **126.5** | **129.1** | **136.8** |
-| first frame (App::run) | 126.2 | 128.9 | 136.6 |
-| show -> first frame | 10.9 | 12.4 | 15.0 |
-| show -> fully visible | 224.3 | 226.8 | 233.5 |
+| ipc+hotkey | 1.2 | 1.2 | 3.5 |
+| tray setup（首帧之后） | 3.0 | 3.8 | 7.3 |
+| shell prompt | 47.9 | 54.2 | 62.3 |
+| **process -> first frame** | **55.7** | **61.7** | **70.8** |
+| first frame (App::run) | 55.4 | 61.4 | 70.5 |
+| show -> first frame | 6.2 | 6.9 | 8.3 |
+| show -> fully visible | 223.3 | 230.8 | 233.2 |
 
-默认配置（本机 `/bin/zsh`）的中位数是：`process -> first frame` 124.6ms
-（123.7-128.8ms）、`shell prompt` 112.9ms、`show -> first frame` 10.2ms、
-`show -> fully visible` 232.8ms。Linux 上冷启动的大头是 `sdl-init`（约 73ms）
-和窗口/渲染器创建（约 29ms）；popterm 自身的配置、PTY、字体与字形图集合计约
-12ms。
+默认配置（本机 `/bin/zsh`）的中位数是：`process -> first frame` 68.1ms
+（65.7-69.5ms）、`shell prompt` 59.2ms、`show -> first frame` 14.6ms、
+`show -> fully visible` 241.2ms。Linux 上冷启动现在的大头是窗口与渲染器创建
+（约 34ms），`sdl-init` 约 7ms；popterm 自身的配置、PTY、字体与字形图集合计约
+9ms，之后首帧还要等 shell 提示符（`--fast-prompt` 的 `/bin/sh` 约 54ms）。
+
+### 跳过 libdecor-gtk
+
+改动前，这台机器上的 SDL 3.4.2 在 `SDL_Init` 阶段就会加载 `libdecor-gtk` 和它
+拉起的 GTK/cairo/pango 依赖栈；窗口本身是无边框的，这些库只增加启动时间与常驻
+内存。兼容边界和原因见 [limitations.md](limitations.md)。同一台机器、同一会话
+里改动前后各跑 5 次（丢弃 1 次预热）的对照：
+
+| 指标 | 改动前 | 改动后 |
+|---|---:|---:|
+| 快速提示符 `sdl-init` 中位 | 76.9ms | 7.3ms |
+| 快速提示符 `process -> first frame` 中位 | 125.9ms | 61.7ms |
+| 默认配置 `process -> first frame` 中位 | 125.7ms | 68.1ms |
+| 隐藏常驻 RSS | 134.9MiB | 109.8MiB |
+| 隐藏常驻 PSS | 42.6MiB | 36.4MiB |
+| 隐藏常驻 Anonymous | 32.8MiB | 27.6MiB |
+
+改动后的启动日志和 `/proc/<pid>/maps` 里不再出现 `libdecor-gtk`、`libgtk-3`、
+`libcairo`、`libpango` 等映射，stderr 也没有多出 libdecor 的提示行。本文
+Linux 基线的快速提示符表、内存表和唤醒表都是改动后的数字。
 
 ### 唤醒与常驻内存
 
@@ -192,24 +212,24 @@ tools/bench-startup.sh --config /tmp/popterm-bench-linux.toml --warmup 1 --runs 
 
 | 唤醒指标 (ms) | min | median | max |
 |---|---:|---:|---:|
-| 命令行客户端端到端（`client --show end-to-end`） | 65.36 | 91.59 | 110.86 |
-| 命令行客户端内部 show 到首帧（`client --show internal show->frame`） | 5.92 | 7.12 | 8.23 |
-| 命令行客户端处理前开销（`client --show pre-handler overhead`） | 57.90 | 84.39 | 104.66 |
-| 原始 IPC 端到端（`raw IPC show end-to-end`） | 7.25 | 17.42 | 56.15 |
-| 原始 IPC 内部 show 到首帧（`raw IPC show internal show->frame`） | 5.47 | 7.39 | 35.47 |
-| 原始 IPC 处理前开销（`raw IPC show pre-handler overhead`） | 0.25 | 10.96 | 49.12 |
-| 原始 IPC 命令应答（`raw IPC show command ack`） | 6.71 | 16.78 | 55.62 |
+| 命令行客户端端到端（`client --show end-to-end`） | 60.83 | 85.58 | 109.43 |
+| 命令行客户端内部 show 到首帧（`client --show internal show->frame`） | 3.78 | 4.53 | 7.49 |
+| 命令行客户端处理前开销（`client --show pre-handler overhead`） | 55.99 | 79.94 | 103.24 |
+| 原始 IPC 端到端（`raw IPC show end-to-end`） | 5.16 | 15.24 | 47.62 |
+| 原始 IPC 内部 show 到首帧（`raw IPC show internal show->frame`） | 2.94 | 4.87 | 9.36 |
+| 原始 IPC 处理前开销（`raw IPC show pre-handler overhead`） | 0.26 | 10.18 | 43.16 |
+| 原始 IPC 命令应答（`raw IPC show command ack`） | 4.58 | 14.41 | 47.08 |
 
 | 内存检查点 (MiB) | RSS | PSS | Anonymous | Private Dirty |
 |---|---:|---:|---:|---:|
-| 隐藏启动（`hidden startup`） | 135.3 | 45.6 | 33.1 | 33.3 |
-| show/hide 之后隐藏（`hidden after show/hide`） | 144.7 | 49.0 | 35.6 | 35.8 |
-| 设置面板打开（`settings open`） | 169.4 | 73.8 | 59.5 | 59.7 |
-| 关闭设置后隐藏（`hidden after settings close`） | 149.3 | 53.6 | 39.4 | 39.6 |
+| 隐藏启动（`hidden startup`） | 109.8 | 36.4 | 27.6 | 27.6 |
+| show/hide 之后隐藏（`hidden after show/hide`） | 119.0 | 41.9 | 30.2 | 30.2 |
+| 设置面板打开（`settings open`） | 143.8 | 66.6 | 54.0 | 54.0 |
+| 关闭设置后隐藏（`hidden after settings close`） | 123.8 | 46.3 | 33.9 | 33.9 |
 
-这里的“唤醒到首帧”必须分清口径：常驻进程内部 `show -> first frame` 只有约 7ms，
-而用户触发 `popterm --show` 的端到端中位约 92ms，差距来自客户端进程启动、兼容性
-握手、隐藏态轮询唤醒和等待 `ok` 应答。Linux Wayland 的 RSS 含 Wayland/GTK/Mesa
+这里的“唤醒到首帧”必须分清口径：常驻进程内部 `show -> first frame` 只有约 5ms，
+而用户触发 `popterm --show` 的端到端中位约 86ms，差距来自客户端进程启动、兼容性
+握手、隐藏态轮询唤醒和等待 `ok` 应答。Linux Wayland 的 RSS 含 Wayland/Mesa
 共享库与驱动堆，PSS 更低；不要把它和 macOS 的 `footprint` 物理占用直接比较。
 设置面板打开的额外内存也要相对同一进程的隐藏启动或 show/hide 后状态看，不能和
 macOS 的绝对值混用。

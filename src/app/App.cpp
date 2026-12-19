@@ -1012,13 +1012,32 @@ int App::Impl::run(std::string_view initialCommand,
     // "both" stops composition so Option+letter arrives as Meta.
     setMacOptionAsAltHint(cfg_.macOptionAsMeta);
 #endif
-    if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS)) {
-        logError("SDL_Init failed: {}", SDL_GetError());
+    bool sdlInitOk = false;
+    std::string sdlInitError;
+    bool libdecorScopeApplied = false;
+    {
+        // Linux/Wayland: keep SDL_Init from loading libdecor's GTK plugin.
+        // The override and stderr filter end as soon as SDL_Init returns.
+        PlatformStartupScope startupScope;
+        libdecorScopeApplied = startupScope.applied();
+        sdlInitOk = SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS);
+        if (!sdlInitOk) {
+            const char* error = SDL_GetError();
+            sdlInitError = error ? error : "";
+        }
+    }
+    if (!sdlInitOk) {
+        logError("SDL_Init failed: {}", sdlInitError);
         return 1;
     }
     sdlInitialized_ = true;
     if (const char* driver = SDL_GetCurrentVideoDriver()) {
         logInfo("video: driver {}", driver);
+        if (libdecorScopeApplied &&
+            classifyVideoDriver(driver) == VideoDriverKind::Wayland) {
+            logDebug("startup: skipped libdecor plugin discovery during "
+                     "SDL_Init (LIBDECOR_PLUGIN_DIR restored)");
+        }
     }
     benchStage("sdl-init");
 

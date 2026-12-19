@@ -75,6 +75,7 @@ sixel 解码器，只产出 RGBA8888；SDL 侧只使用现有的 `SDL_CreateText
 1. 先改本文件的版本下限和 `docs/building.md` 的安装说明，再改代码；同步更新 `cmake/Dependencies.cmake` 的 `find_package` / `pkg_check_modules` 版本约束（配置期实际执行的是它），X11 的硬依赖检查在 `src/platform/CMakeLists.txt`。
 2. 在 macOS（Homebrew）和 Linux（发行版包）各跑一次完整 ctest + 实机启动。
 3. 如果用到新的 SDL3 API，确认最低版本仍然满足；否则同步提高本文件、`docs/building.md` 和 CI 镜像版本。
+4. 升级 SDL3 后，Linux Wayland 启动还要按 [limitations.md](limitations.md) 的 libdecor 兼容边界复测：启动日志和 `/proc/<pid>/maps` 不应出现 `libdecor-gtk`/GTK，stderr 不应多出 libdecor 插件提示。
 
 ## 可选平台依赖（Wayland 降级、Linux 托盘）
 
