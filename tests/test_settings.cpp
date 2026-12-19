@@ -73,6 +73,15 @@ public:
         CHECK(!result.close);
     }
 
+    void textInput(const char* utf8) {
+        SDL_Event event{};
+        event.type = SDL_EVENT_TEXT_INPUT;
+        event.text.windowID = windowId_;
+        event.text.text = utf8;
+        settings_.processEvent(event);
+        settle();
+    }
+
     void settle() {
         frame();
         frame();
@@ -85,6 +94,67 @@ private:
     Uint32 windowId_;
     Config draft_ = defaultConfig();
 };
+
+std::vector<std::uint32_t> decodeUtf8(std::string_view text) {
+    std::vector<std::uint32_t> out;
+    std::size_t i = 0;
+    while (i < text.size()) {
+        const unsigned char lead = static_cast<unsigned char>(text[i]);
+        std::uint32_t cp = 0;
+        std::size_t extra = 0;
+        if (lead < 0x80) {
+            cp = lead;
+        } else if ((lead & 0xE0) == 0xC0) {
+            cp = lead & 0x1Fu;
+            extra = 1;
+        } else if ((lead & 0xF0) == 0xE0) {
+            cp = lead & 0x0Fu;
+            extra = 2;
+        } else if ((lead & 0xF8) == 0xF0) {
+            cp = lead & 0x07u;
+            extra = 3;
+        } else {
+            ++i;
+            continue;
+        }
+        bool valid = i + extra < text.size();
+        for (std::size_t j = 1; valid && j <= extra; ++j) {
+            const unsigned char cont =
+                static_cast<unsigned char>(text[i + j]);
+            if ((cont & 0xC0) != 0x80) {
+                valid = false;
+                break;
+            }
+            cp = (cp << 6) | (cont & 0x3Fu);
+        }
+        if (!valid) {
+            ++i;
+            continue;
+        }
+        i += extra + 1;
+        out.push_back(cp);
+    }
+    return out;
+}
+
+std::string encodeUtf8(std::uint32_t cp) {
+    std::string out;
+    if (cp < 0x80) {
+        out.push_back(static_cast<char>(cp));
+    } else if (cp < 0x800) {
+        out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    } else {
+        out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
+        out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    }
+    return out;
+}
+
+bool isWhitespace(std::uint32_t cp) {
+    return cp <= 0x20 || cp == 0x7F;
+}
 
 constexpr float kHeaderX = 400.0f;
 constexpr float kHeaderY = 30.0f;
