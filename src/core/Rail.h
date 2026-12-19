@@ -91,6 +91,11 @@ struct RailCommand {
 // are dropped.
 std::vector<RailCommand> pairRailCommands(std::span<const CommandMark> marks);
 
+// Same pairing into caller-owned storage, so a per-frame rebuild reuses the
+// vector capacity instead of allocating a new command list.
+void pairRailCommandsInto(std::span<const CommandMark> marks,
+                          std::vector<RailCommand>& out);
+
 // Visibility predicate: the rail shows only outside the alternate screen
 // (marks are recorded there but the rail hides), only when the scrollable
 // history exceeds one viewport (below that a rail adds nothing worth a
@@ -193,6 +198,12 @@ int railActiveAnchor(std::span<const RailCommand> commands, int currentRow);
 MarkerRailOverlay layoutMarkerRail(Rect track, int currentRow,
                                    std::span<const RailCommand> commands,
                                    int scrollPx = -1);
+
+// Same layout into caller-owned storage. `dashes` keeps its vector capacity
+// across calls; all other fields are reset first.
+void layoutMarkerRailInto(MarkerRailOverlay& out, Rect track, int currentRow,
+                          std::span<const RailCommand> commands,
+                          int scrollPx = -1);
 
 // ---------------------------------------------------------------------------
 // Hover growth animation

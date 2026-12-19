@@ -51,6 +51,12 @@ struct PresentationFrame {
                                  // settings before hiding
 };
 
+// Whether the frame's terminal scene can contribute any visible pixel. False
+// on frames that are fully transparent, clipped away, slid off the logical
+// window, or covered by the opaque content cover / CRT placeholder; the app
+// then draws only the background and skips building the terminal layer.
+bool presentationContentVisible(const PresentationFrame& frame);
+
 class PresentationController {
 public:
     // Start from Hidden. Screen bounds and content size are kept, so a reuse

@@ -301,6 +301,28 @@ void testSearchHighlightRows() {
     CHECK(visibleSearchHighlights(span, 0, 10, 0, 0, spanRows).empty());
 }
 
+// Rebuilding highlights into the same vector keeps its capacity across frames.
+void testSearchHighlightReuse() {
+    const SearchMatch wrapped[] = {
+        {.row = 5, .startCol = 2, .endRow = 7, .endCol = 3},
+    };
+    const std::span<const SearchMatch> span(wrapped);
+    const int spanRows = searchMatchSpanRows(span);
+    std::vector<SearchHighlight> out;
+    visibleSearchHighlightsInto(span, 6, 4, 10, 0, spanRows, out);
+    CHECK(out.size() == 2);
+    const SearchHighlight* data = out.data();
+    const size_t capacity = out.capacity();
+    visibleSearchHighlightsInto(span, 6, 4, 10, 0, spanRows, out);
+    CHECK(out.size() == 2);
+    CHECK(out.data() == data);
+    CHECK(out.capacity() == capacity);
+
+    visibleSearchHighlightsInto({}, 0, 10, 10, 0, 1, out);
+    CHECK(out.empty());
+    CHECK(out.capacity() == capacity);
+}
+
 // Absolute-row selection: normalisation, one-cell word/line hits, clamping
 // into the grid, scrollback eviction and display-row translation. These are
 // the pure decisions App only wires pointer/keyboard events into.
@@ -466,6 +488,7 @@ int main() {
     testInputHelpers();
     testSearchHelpers();
     testSearchHighlightRows();
+    testSearchHighlightReuse();
     testSelectionModel();
     testAttentionPulse();
 

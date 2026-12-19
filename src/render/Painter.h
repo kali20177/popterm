@@ -7,6 +7,7 @@
 // the frame into at most two (grid before the images, overlays after).
 #pragma once
 
+#include <cstddef>
 #include <span>
 #include <vector>
 
@@ -81,6 +82,10 @@ struct FrameScene {
     // the whole window, so it stays visible on borderless windows where a
     // taskbar/title-bar flash may be ignored.
     float attention = 0.0f;
+    // True while the whole scene is transparent, clipped away, or covered by
+    // the animation background/placeholder. Renderer then paints only the
+    // base background and skips the terminal grids, chrome and images.
+    bool contentHidden = false;
 };
 
 SDL_FColor toFColor(uint32_t rgb);
@@ -92,6 +97,13 @@ SDL_FColor halfBlend(const SDL_FColor& fg, const SDL_FColor& bg);
 // are opaque and only their RGB is blended.
 SDL_FColor mixColor(const SDL_FColor& a, const SDL_FColor& b, float t);
 
+// One flush-sized piece of batch geometry. Cached terminal layers keep the
+// chunks as drawn so replaying them skips both cell scanning and allocations.
+struct QuadGeometry {
+    std::vector<SDL_Vertex> vertices;
+    std::vector<int> indices;
+};
+
 // The single vertex/index sink for a frame. Painters only describe geometry;
 // the batch owns the SDL_Vertex layout, the white-texel sampling and the
 // flush, so no painter duplicates the quad/index bookkeeping.
@@ -101,6 +113,12 @@ public:
     // and clears any previous frame.
     void begin(SDL_Renderer* renderer, SDL_Texture* atlasTexture, int atlasSize,
                const AtlasRect& white);
+
+    // Captures every flush into `chunks` instead of discarding the geometry.
+    // Existing chunks supply buffer capacity in order, so repeated builds
+    // reuse their vector storage. Must be paired with finishRecording().
+    void beginRecording(std::vector<QuadGeometry>& chunks);
+    void finishRecording();
 
     // The glyph atlas re-packs itself when full; its new white texel must be
     // picked up by the solid quads drawn after the re-pack.
@@ -135,6 +153,8 @@ private:
     SDL_Texture* atlasTexture_ = nullptr;
     int atlasSize_ = 0;
     AtlasRect white_{};
+    std::vector<QuadGeometry>* recording_ = nullptr;
+    size_t recordingNext_ = 0;
 };
 
 }  // namespace pt

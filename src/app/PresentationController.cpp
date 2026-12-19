@@ -3,7 +3,15 @@
 #include <algorithm>
 #include <utility>
 
+#include "render/PaintMath.h"
+
 namespace pt {
+
+bool presentationContentVisible(const PresentationFrame& frame) {
+    const float crtCover = frame.crt.active ? frame.crt.cover : 0.0f;
+    return sceneContentVisible(frame.opacity, frame.reveal, frame.slideX,
+                               frame.slideY, frame.contentCover, crtCover);
+}
 
 void PresentationController::reset(const WindowSpec& spec) {
     spec_ = spec;

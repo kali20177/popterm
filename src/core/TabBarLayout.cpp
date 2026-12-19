@@ -76,8 +76,28 @@ TabBarOverlay layoutTabBar(int windowW, int barHeight, int cellWidth,
                            bool hoveredPlus, bool hoveredGear,
                            int scrollOffset) {
     TabBarOverlay bar;
+    layoutTabBarInto(bar, windowW, barHeight, cellWidth, cellHeight, tabs,
+                     hoveredTabId, hoveredCloseId, hoveredPlus, hoveredGear,
+                     scrollOffset);
+    return bar;
+}
+
+void layoutTabBarInto(TabBarOverlay& bar, int windowW, int barHeight,
+                      int cellWidth, int cellHeight,
+                      const std::vector<TabInfo>& tabs, int hoveredTabId,
+                      int hoveredCloseId, bool hoveredPlus, bool hoveredGear,
+                      int scrollOffset) {
     bar.height = barHeight;
-    if (barHeight <= 0) return bar;
+    bar.items.clear();
+    bar.plusRect = Rect{};
+    bar.gearRect = Rect{};
+    bar.plusHovered = false;
+    bar.gearHovered = false;
+    bar.viewLeft = 0;
+    bar.viewRight = 0;
+    bar.contentWidth = 0;
+    bar.scrollOffset = 0;
+    if (barHeight <= 0) return;
     (void)cellHeight;  // reserved for taller icon metrics
     windowW = std::max(0, windowW);
 
@@ -127,14 +147,15 @@ TabBarOverlay layoutTabBar(int windowW, int barHeight, int cellWidth,
     const int tabTop = std::min(4, std::max(0, barHeight - 1));
     const int tabH = std::max(1, barHeight - tabTop);
 
-    auto makeItem = [&](const TabInfo& info, int x, int w) {
-        TabBarItem item;
+    auto fillItem = [&](TabBarItem& item, const TabInfo& info, int x, int w) {
         item.id = info.id;
         item.title = info.title;
         item.rect = Rect{x, tabTop, w, tabH};
         item.active = info.active;
         item.hovered = info.id == hoveredTabId || info.id == hoveredCloseId;
         item.closeHovered = info.id == hoveredCloseId;
+        item.closeRect = Rect{};
+        item.showClose = false;
 
         const int closeSize = std::min(kCloseSize, tabH);
         const bool canClose = w >= kTabPadX * 2 + kCloseSize &&
@@ -171,7 +192,6 @@ TabBarOverlay layoutTabBar(int windowW, int barHeight, int cellWidth,
         }
         item.textRect =
             Rect{textLeft, tabTop, std::max(0, textRight - textLeft), tabH};
-        return item;
     };
 
     const auto desiredWidth = [&](const TabInfo& info) {
@@ -206,17 +226,19 @@ TabBarOverlay layoutTabBar(int windowW, int barHeight, int cellWidth,
         const int budget =
             n > 0 ? std::max(0, (available - tabGap * (n - 1)) / n) : 0;
 
+        bar.items.resize(tabs.size());
         int x = tabsLeft;
-        for (const TabInfo& info : tabs) {
+        for (size_t i = 0; i < tabs.size(); ++i) {
+            const TabInfo& info = tabs[i];
             int w = desiredWidth(info);
             w = budget > 0 ? std::min(w, budget) : 0;
-            bar.items.push_back(makeItem(info, x, w));
+            fillItem(bar.items[i], info, x, w);
             x += w + tabGap;
         }
         bar.contentWidth =
             n > 0 ? std::max(0, x - tabGap - tabsLeft) : 0;
         bar.scrollOffset = 0;
-        return bar;
+        return;
     }
 
     // Overflow: the row keeps its preferred widths in content coordinates and
@@ -244,17 +266,17 @@ TabBarOverlay layoutTabBar(int windowW, int barHeight, int cellWidth,
     const int maxScroll = std::max(0, contentWidth - viewportWidth);
     const int scroll = std::clamp(scrollOffset, 0, maxScroll);
 
+    bar.items.resize(tabs.size());
     int contentX = 0;
     for (int i = 0; i < n; ++i) {
         const int w = widths[static_cast<size_t>(i)];
-        bar.items.push_back(
-            makeItem(tabs[static_cast<size_t>(i)],
-                     tabsLeft + contentX - scroll, w));
+        fillItem(bar.items[static_cast<size_t>(i)],
+                 tabs[static_cast<size_t>(i)],
+                 tabsLeft + contentX - scroll, w);
         contentX += w + kTabGap;
     }
     bar.contentWidth = contentWidth;
     bar.scrollOffset = scroll;
-    return bar;
 }
 
 int tabBarScrollToTab(const TabBarOverlay& bar, int tabId, int currentScroll) {

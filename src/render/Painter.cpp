@@ -42,6 +42,17 @@ void QuadBatch::begin(SDL_Renderer* renderer, SDL_Texture* atlasTexture,
     }
 }
 
+void QuadBatch::beginRecording(std::vector<QuadGeometry>& chunks) {
+    recording_ = &chunks;
+    recordingNext_ = 0;
+}
+
+void QuadBatch::finishRecording() {
+    if (recording_) recording_->resize(recordingNext_);
+    recording_ = nullptr;
+    recordingNext_ = 0;
+}
+
 void QuadBatch::setWhite(const AtlasRect& white, int atlasSize) {
     white_ = white;
     atlasSize_ = atlasSize;
@@ -140,11 +151,24 @@ void QuadBatch::flush() {
     SDL_RenderGeometry(renderer_, atlasTexture_, vertices_.data(),
                        static_cast<int>(vertices_.size()), indices_.data(),
                        static_cast<int>(indices_.size()));
-    vertices_.clear();
-    indices_.clear();
+    if (recording_) {
+        if (recordingNext_ >= recording_->size()) recording_->emplace_back();
+        QuadGeometry& chunk = (*recording_)[recordingNext_++];
+        chunk.vertices.swap(vertices_);
+        chunk.indices.swap(indices_);
+        // The batch now owns the chunk's previous buffers; clear only, so
+        // the next chunk of this build reuses that capacity too.
+        vertices_.clear();
+        indices_.clear();
+    } else {
+        vertices_.clear();
+        indices_.clear();
+    }
 }
 
 void QuadBatch::clear() {
+    recording_ = nullptr;
+    recordingNext_ = 0;
     vertices_.clear();
     indices_.clear();
     renderer_ = nullptr;

@@ -65,6 +65,7 @@ struct TextPainter::Impl {
     float pixelScaleX = 0.0f;
     float pixelScaleY = 0.0f;
     AtlasRect white;
+    uint64_t atlasRevision = 0;
     std::unordered_map<uint64_t, CachedGlyph> cache;
     // Shaped / layered clusters keyed by clusterKey(cps, style, span). Always
     // cleared together with `cache`: a re-pack moves every atlas rect.
@@ -81,6 +82,7 @@ struct TextPainter::Impl {
         cache.clear();
         clusterCache.clear();
         white = AtlasRect{};
+        ++atlasRevision;
     }
 
     void detachAtlas() {
@@ -88,6 +90,7 @@ struct TextPainter::Impl {
         cache.clear();
         clusterCache.clear();
         white = AtlasRect{};
+        ++atlasRevision;
     }
 
     bool insertWhiteTexel() {
@@ -104,6 +107,7 @@ struct TextPainter::Impl {
         clusterCache.clear();
         white = AtlasRect{};
         insertWhiteTexel();
+        ++atlasRevision;
     }
 
     // Shared cache + pack path for codepoint and glyph-index rasterisation.
@@ -396,6 +400,7 @@ Result<void> TextPainter::setFont(SDL_Texture* atlasTexture, int atlasSize,
         d.cache.clear();
         d.clusterCache.clear();
         d.atlas.reset();
+        ++d.atlasRevision;
         return fail(fontResult.error().message, fontResult.error().code);
     }
 
@@ -403,6 +408,7 @@ Result<void> TextPainter::setFont(SDL_Texture* atlasTexture, int atlasSize,
     d.clusterCache.clear();
     d.atlas.reset();
     d.insertWhiteTexel();
+    ++d.atlasRevision;
     return {};
 }
 
@@ -435,6 +441,10 @@ void TextPainter::setPixelScale(float scaleX, float scaleY) {
 const AtlasRect& TextPainter::white() const {
     static const AtlasRect kEmpty{};
     return impl_ ? impl_->white : kEmpty;
+}
+
+uint64_t TextPainter::atlasGeneration() const {
+    return impl_ ? impl_->atlasRevision : 0;
 }
 
 void TextPainter::addGlyph(QuadBatch& batch, float left, float baseline,

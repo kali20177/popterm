@@ -47,6 +47,10 @@ public:
 
     // Where solid quads sample the atlas. Changes when the atlas re-packs.
     const AtlasRect& white() const;
+    // Monotonic counter incremented whenever the atlas texture, its white
+    // texel or any cached glyph rectangle becomes invalid (font change,
+    // detach, atlas re-pack). Cached geometry keys on this value.
+    uint64_t atlasGeneration() const;
 
     // Places a rasterised glyph so its baseline sits at `baseline` (logical
     // pixels). style bits: 1 = bold, 2 = italic. When `clipLeft` is set, the

@@ -474,6 +474,23 @@ struct App::Impl {
     // reveal/cover fields for the render-level animation styles.
     PresentationFrame presentationFrame_{};
 
+    // Reused per-frame overlays and pane list. The builders clear and refill
+    // these in place so animation frames keep container capacity instead of
+    // reallocating, and FrameScene points into them for the draw call.
+    PreeditOverlay preeditScratch_;
+    MenuOverlay menuScratch_;
+    TabBarOverlay tabBarScratch_;
+    std::vector<TabInfo> tabInfoScratch_;
+    SearchOverlay searchScratch_;
+    std::vector<SearchHighlight> searchHighlightsScratch_;
+    LinkHighlight linkScratch_;
+    ScrollbarOverlay scrollbarScratch_;
+    MarkerRailOverlay railScratch_;
+    mutable std::vector<RailCommand> railCommandScratch_;
+    RailTooltip railTooltipScratch_;
+    std::vector<PaneScene> paneScratch_;
+    PaneBorderRects focusBorderScratch_;
+
     // Backstop only. run() owns deterministic release (see the comment on
     // cleanup()); this destructor exists for early returns and for callers
     // that destroy the App without run() completing. cleanup() is guarded,
@@ -577,7 +594,7 @@ struct App::Impl {
     void resizePanes();
     int frameWidth() const;
     int tabBarHeight() const;
-    TabBarOverlay buildTabBar(int windowWidth);
+    void buildTabBar(int windowWidth, TabBarOverlay& out);
     void clearTabBarHover();
     // Scrolls the tab row just enough to show `tabId` (active tab after a
     // switch, a new tab, or a close that moved the selection).
@@ -675,14 +692,14 @@ struct App::Impl {
     // The active session's rail overlay, empty when the rail is hidden. Both
     // the frame and the pointer scene build through this one path so the
     // painter and the router agree on the geometry.
-    MarkerRailOverlay buildMarkerRail() const;
+    void buildMarkerRail(MarkerRailOverlay& out) const;
     // The hover preview for the rail's hovered dash, anchored at the last
     // pointer position (the preview follows the mouse), empty (hidden) when
     // no dash is hovered or no pointer position is known. Frame-local like
     // the rail itself: the command text is re-extracted from the marks every
     // frame, so engine mutations can never leave a stale preview behind.
-    RailTooltip buildRailTooltip(const MarkerRailOverlay& rail, int windowW,
-                                 int windowH) const;
+    void buildRailTooltip(const MarkerRailOverlay& rail, int windowW,
+                          int windowH, RailTooltip& out) const;
     void runActions(const InputActions& actions);
     void noteShowRequest();
     void noteShellPrompt();
@@ -772,7 +789,7 @@ struct App::Impl {
     void searchStep(int delta);
     void searchBackspace();
     void searchAppend(std::string_view text);
-    std::vector<SearchHighlight> buildSearchHighlights() const;
+    void buildSearchHighlights(std::vector<SearchHighlight>& out) const;
     void copySelection();
     // copy_on_select: write the clipboard (and the Linux primary) after a
     // mouse selection is released. No-op when the key is off.
@@ -2230,17 +2247,17 @@ int App::Impl::tabBarHeight() const {
                            cfg_.tabBarHeightPx);
 }
 
-TabBarOverlay App::Impl::buildTabBar(int windowWidth) {
-    TabBarOverlay bar;
+void App::Impl::buildTabBar(int windowWidth, TabBarOverlay& bar) {
     bar.height = tabBarHeight();
     if (bar.height <= 0) {
+        layoutTabBarInto(bar, windowWidth, 0, 1, 1, {}, 0, 0, false, false);
         tabBarScroll_ = 0;
         tabBarMaxScroll_ = 0;
-        return bar;
+        return;
     }
 
-    std::vector<TabInfo> infos;
-    infos.reserve(tabs_.size());
+    tabInfoScratch_.clear();
+    tabInfoScratch_.reserve(tabs_.size());
     for (size_t i = 0; i < tabs_.size(); ++i) {
         const Tab& tab = *tabs_[i];
         const TerminalSession* session = tab.focusedSession();
@@ -2256,19 +2273,18 @@ TabBarOverlay App::Impl::buildTabBar(int windowWidth) {
             info.title = "popterm";
         }
         info.active = i == active_;
-        infos.push_back(std::move(info));
+        tabInfoScratch_.push_back(std::move(info));
     }
-    bar = layoutTabBar(windowWidth, bar.height,
-                       std::max(1, renderer_.cellWidth()),
-                       std::max(1, renderer_.cellHeight()), infos,
-                       input_.hoveredTabId(), input_.hoveredCloseId(),
-                       input_.hoverPlus(), input_.hoverGear(), tabBarScroll_);
+    layoutTabBarInto(bar, windowWidth, bar.height,
+                     std::max(1, renderer_.cellWidth()),
+                     std::max(1, renderer_.cellHeight()), tabInfoScratch_,
+                     input_.hoveredTabId(), input_.hoveredCloseId(),
+                     input_.hoverPlus(), input_.hoverGear(), tabBarScroll_);
     // Persist the clamped offset so a resize, a tab close, or a scroll at the
     // end of the row can never leave a stale value behind.
     tabBarScroll_ = bar.scrollOffset;
     const int viewportWidth = std::max(0, bar.viewRight - bar.viewLeft);
     tabBarMaxScroll_ = std::max(0, bar.contentWidth - viewportWidth);
-    return bar;
 }
 
 void App::Impl::revealTabInBar(int tabId) {
@@ -2277,7 +2293,8 @@ void App::Impl::revealTabInBar(int tabId) {
         tabBarMaxScroll_ = 0;
         return;
     }
-    const TabBarOverlay bar = buildTabBar(frameWidth());
+    TabBarOverlay bar;
+    buildTabBar(frameWidth(), bar);
     tabBarScroll_ = tabBarScrollToTab(bar, tabId, tabBarScroll_);
     dirty_ = true;
 }
@@ -3433,16 +3450,18 @@ void App::Impl::searchAppend(std::string_view text) {
 // crosses a soft wrap contributes one highlight per visible row; the helper
 // also clips a match whose start row is above the viewport and sorts by row,
 // which GridPainter relies on.
-std::vector<SearchHighlight> App::Impl::buildSearchHighlights() const {
-    if (!searchOpen_ || searchMatches_.empty()) return {};
+void App::Impl::buildSearchHighlights(
+    std::vector<SearchHighlight>& out) const {
+    out.clear();
+    if (!searchOpen_ || searchMatches_.empty()) return;
     const TerminalSession* tab = activeSession();
-    if (!tab) return {};
+    if (!tab) return;
 
     const VTermEngine& term = tab->engine();
     const int firstAbsolute = term.historyLines() - term.scrollOffset();
-    return visibleSearchHighlights(searchMatches_, firstAbsolute, term.rows(),
-                                   term.cols(), searchCurrent_,
-                                   searchMaxSpanRows_);
+    visibleSearchHighlightsInto(searchMatches_, firstAbsolute, term.rows(),
+                                term.cols(), searchCurrent_,
+                                searchMaxSpanRows_, out);
 }
 
 void App::Impl::selectAt(int x, int y, int clicks) {
@@ -3811,7 +3830,8 @@ void App::Impl::handleMouseMotion(const SDL_Event& event) {
     const float x = event.motion.x;
     const float y = event.motion.y;
     const uint16_t mods = static_cast<uint16_t>(SDL_GetModState());
-    const TabBarOverlay bar = buildTabBar(frameWidth());
+    TabBarOverlay bar;
+    buildTabBar(frameWidth(), bar);
     Tab* tab = activeTabModel();
 
     if (dividerDragActive_) {
@@ -3943,7 +3963,8 @@ void App::Impl::handleMouseButton(const SDL_Event& event) {
     // the press/release before routing it.
     updateHoverLink(x, y);
 
-    const TabBarOverlay bar = buildTabBar(frameWidth());
+    TabBarOverlay bar;
+    buildTabBar(frameWidth(), bar);
     Tab* tab = activeTabModel();
 
     // A divider drag owns the pointer until its release.
@@ -4029,7 +4050,8 @@ void App::Impl::handleMouseButton(const SDL_Event& event) {
 void App::Impl::handleMouseWheel(const SDL_Event& event) {
     const float x = event.wheel.mouse_x;
     const float y = event.wheel.mouse_y;
-    const TabBarOverlay bar = buildTabBar(frameWidth());
+    TabBarOverlay bar;
+    buildTabBar(frameWidth(), bar);
     // The divider is chrome; a wheel notch over it does nothing and must not
     // scroll the pane underneath. The menu owns the wheel while it is open.
     if (!input_.menuOpen() && dividerUnderPointer(x, y) != nullptr) return;
@@ -4194,22 +4216,30 @@ MenuMetrics App::Impl::menuMetrics() const {
     return metrics;
 }
 
-MarkerRailOverlay App::Impl::buildMarkerRail() const {
-    MarkerRailOverlay overlay;
+void App::Impl::buildMarkerRail(MarkerRailOverlay& overlay) const {
+    overlay.track = Rect{};
+    overlay.frame = Rect{};
+    overlay.dashes.clear();
+    overlay.contentHeight = 0;
+    overlay.scrollPx = 0;
+    overlay.maxScrollPx = 0;
+    overlay.activeAnchorRow = 0;
+    overlay.historyLines = 0;
+    overlay.hoveredDash = -1;
     const Tab* tab = activeTabModel();
-    if (!tab || wc_.isAnimating()) return overlay;
+    if (!tab || wc_.isAnimating()) return;
     const TerminalSession* session = tab->focusedSession();
     const PaneSlot* slot = paneSlot(*tab, tab->focused);
-    if (!session || !slot) return overlay;
+    if (!session || !slot) return;
     const VTermEngine& term = session->engine();
     // The marks span is valid only until the next engine mutation: consume
-    // it into frame-local storage immediately.
-    const std::vector<RailCommand> commands =
-        pairRailCommands(term.commandMarks());
+    // it into reusable scratch storage immediately.
+    pairRailCommandsInto(term.commandMarks(), railCommandScratch_);
+    const std::vector<RailCommand>& commands = railCommandScratch_;
     if (!railVisible(term.modes().altScreen, term.historyLines(), term.rows(),
                      static_cast<int>(commands.size()), slot->cols,
                      cfg_.railShow)) {
-        return overlay;
+        return;
     }
     const int currentRow = term.historyLines() - term.scrollOffset();
     const int activeAnchor = railActiveAnchor(commands, currentRow);
@@ -4218,22 +4248,27 @@ MarkerRailOverlay App::Impl::buildMarkerRail() const {
     // active-centring layout.
     const int scroll =
         railManualAnchorRow_ == activeAnchor ? railManualScrollPx_ : -1;
-    overlay = layoutMarkerRail(paneGeometry(*slot).railRect(kRailWidthPx),
-                               currentRow, commands, scroll);
+    layoutMarkerRailInto(overlay, paneGeometry(*slot).railRect(kRailWidthPx),
+                         currentRow, commands, scroll);
     overlay.historyLines = term.historyLines();
-    return overlay;
 }
 
-RailTooltip App::Impl::buildRailTooltip(const MarkerRailOverlay& rail,
-                                        int windowW, int windowH) const {
-    RailTooltip tooltip;
-    if (!rail.visible()) return tooltip;
+void App::Impl::buildRailTooltip(const MarkerRailOverlay& rail, int windowW,
+                                 int windowH, RailTooltip& tooltip) const {
+    tooltip.rect = Rect{};
+    tooltip.lines.clear();
+    tooltip.outputBegin = 0;
+    tooltip.outputEnd = 0;
+    tooltip.statusIndex = -1;
+    tooltip.statusDone = false;
+    tooltip.statusExit = 0;
+    if (!rail.visible()) return;
     const int hovered = rail.hoveredDash;
     if (hovered < 0 || hovered >= static_cast<int>(rail.dashes.size())) {
-        return tooltip;
+        return;
     }
     const TerminalSession* tab = activeSession();
-    if (!tab) return tooltip;
+    if (!tab) return;
     const VTermEngine& term = tab->engine();
     const RailDash& dash = rail.dashes[static_cast<size_t>(hovered)];
 
@@ -4241,18 +4276,26 @@ RailTooltip App::Impl::buildRailTooltip(const MarkerRailOverlay& rail,
     // extraction (content gone, integration gaps, an empty input) leaves
     // that line out. The output tail follows as up to three dimmer lines,
     // then the finished command's status.
-    std::vector<std::string> lines = foldCommandText(
+    std::vector<std::string> commandLines = foldCommandText(
         term.commandInputText(dash.anchorRow), kRailTooltipMaxCols,
         kRailTooltipMaxCommandLines);
-    tooltip.outputBegin = static_cast<int>(lines.size());
+    tooltip.outputBegin = static_cast<int>(commandLines.size());
+    for (std::string& line : commandLines) {
+        tooltip.lines.push_back(std::move(line));
+    }
     const std::string outputTail = tailCommandLines(
         term.commandOutputText(dash.anchorRow), kRailTooltipMaxOutputLines);
     std::vector<std::string> outputLines =
         foldCommandText(outputTail, kRailTooltipMaxCols,
                         kRailTooltipMaxOutputLines);
-    lines.insert(lines.end(), outputLines.begin(), outputLines.end());
-    tooltip.outputEnd = static_cast<int>(lines.size());
-    if (dash.done) lines.push_back(railStatusText(dash.exitCode, uiLanguage_));
+    tooltip.outputEnd = static_cast<int>(tooltip.lines.size()) +
+                        static_cast<int>(outputLines.size());
+    for (std::string& line : outputLines) {
+        tooltip.lines.push_back(std::move(line));
+    }
+    if (dash.done) {
+        tooltip.lines.push_back(railStatusText(dash.exitCode, uiLanguage_));
+    }
 
     // Panel size from the same cell metrics the painter lays the text out
     // with; the widest line caps at the fold budget (a wide grapheme can
@@ -4260,16 +4303,15 @@ RailTooltip App::Impl::buildRailTooltip(const MarkerRailOverlay& rail,
     const int cellW = std::max(1, renderer_.cellWidth());
     const int cellH = std::max(1, renderer_.cellHeight());
     int widest = 0;
-    for (const std::string& line : lines) {
+    for (const std::string& line : tooltip.lines) {
         widest = std::max(widest, tabTextWidth(line, cellW));
     }
     widest = std::min(widest, kRailTooltipMaxCols * cellW);
     const int lineH = cellH + kRailTooltipLineGapPx;
     const int panelH = 2 * kRailTooltipPaddingPx +
-                       static_cast<int>(lines.size()) * lineH -
+                       static_cast<int>(tooltip.lines.size()) * lineH -
                        kRailTooltipLineGapPx;
 
-    tooltip.lines = std::move(lines);
     if (dash.done) {
         tooltip.statusIndex = static_cast<int>(tooltip.lines.size()) - 1;
     }
@@ -4281,7 +4323,6 @@ RailTooltip App::Impl::buildRailTooltip(const MarkerRailOverlay& rail,
     // left over the terminal (the rail is the right-edge chrome).
     tooltip.rect = railTooltipRect(dash.rect, panelW, panelH, windowW,
                                    windowH);
-    return tooltip;
 }
 
 PointerScene App::Impl::pointerScene(const TabBarOverlay& bar, int paneId,
@@ -4326,7 +4367,7 @@ PointerScene App::Impl::pointerScene(const TabBarOverlay& bar, int paneId,
         // hit-test the dashes the user sees. Hidden when the build says so;
         // the router then leaves every interaction untouched.
         if (paneFocused) {
-            railScratch = buildMarkerRail();
+            buildMarkerRail(railScratch);
             if (railScratch.visible()) scene.rail = &railScratch;
         }
     }
@@ -5912,25 +5953,38 @@ void App::Impl::renderFrame() {
     TerminalSession* active = activeSession();
     VTermEngine* term = active ? &active->engine() : nullptr;
 
-    if (term) {
+    // A frame whose content is fully transparent, clipped away, slid off the
+    // logical window or covered by the opaque background/placeholder only
+    // needs the base background: skip building the pane list and every chrome
+    // overlay, so the first animation frame does not scan the terminal grid.
+    if (term && !presentationContentVisible(presentationFrame_)) {
+        FrameScene hiddenScene;
+        hiddenScene.windowW = w;
+        hiddenScene.windowH = h;
+        hiddenScene.contentHidden = true;
+        renderer_.draw(hiddenScene);
+    } else if (term) {
         // Selection is stored in absolute rows; clip it to this frame's
         // viewport once and hand the painter display coordinates. A selection
         // that spans several screens paints only its visible part.
         const std::optional<SelRange> selRange = displaySelection();
 
-        PreeditOverlay preeditOverlay;
+        PreeditOverlay& preeditOverlay = preeditScratch_;
+        preeditOverlay.text.clear();
+        preeditOverlay.x = 0;
+        preeditOverlay.y = 0;
         const PreeditOverlay* preedit = nullptr;
         if (textInput_.preeditActive() && !textInput_.preedit().empty()) {
             const CursorState cur = term->cursor();
             if (cur.visible) {
-                preeditOverlay.text = std::string(textInput_.preedit());
+                preeditOverlay.text.assign(textInput_.preedit());
                 preeditOverlay.x = cur.x;
                 preeditOverlay.y = cur.y;
                 preedit = &preeditOverlay;
             }
         }
 
-        MenuOverlay menuOverlay;
+        MenuOverlay& menuOverlay = menuScratch_;
         const MenuOverlay* menu = nullptr;
         if (input_.menuOpen()) {
             // Fit the panel to the current labels/font before drawing; the
@@ -5946,7 +6000,9 @@ void App::Impl::renderFrame() {
             menuOverlay.itemHeight = geometry.itemHeight;
             menuOverlay.hovered = input_.menuHover();
             const MenuState state = menuState();
-            menuOverlay.labels = state.labels;
+            for (size_t i = 0; i < menuOverlay.labels.size(); ++i) {
+                menuOverlay.labels[i] = state.labels[i];
+            }
             for (size_t i = 0; i < menuOverlay.enabled.size(); ++i) {
                 menuOverlay.enabled[i] = menuItemEnabled(
                     state.enabledMask, static_cast<int>(i));
@@ -5954,30 +6010,32 @@ void App::Impl::renderFrame() {
             menu = &menuOverlay;
         }
 
-        const TabBarOverlay tabBar = buildTabBar(w);
+        TabBarOverlay& tabBar = tabBarScratch_;
+        buildTabBar(w, tabBar);
 
         // Search layer: the bar is only shown while the field is open. Match
         // rows are absolute and translated here, once per frame, so the
         // painter only sees display coordinates.
-        SearchOverlay searchOverlay;
+        SearchOverlay& searchOverlay = searchScratch_;
         const SearchOverlay* search = nullptr;
-        std::vector<SearchHighlight> searchHighlights;
+        searchHighlightsScratch_.clear();
         if (searchOpen_) {
             searchOverlay.rect = focusedGeometry().searchBarRect(kSearchBarCells);
-            searchOverlay.query = searchQuery_;
-            searchOverlay.hint = tr(uiLanguage_, "Search", "搜索");
+            searchOverlay.query.assign(searchQuery_);
+            searchOverlay.hint.assign(tr(uiLanguage_, "Search", "搜索"));
             searchOverlay.current = searchCurrent_;
             searchOverlay.total =
                 static_cast<int>(searchMatches_.size());
             searchOverlay.focused = focused_;
             search = &searchOverlay;
-            searchHighlights = buildSearchHighlights();
+            buildSearchHighlights(searchHighlightsScratch_);
         }
 
         // Hover decoration. The row is a display row and every path that moves
         // the viewport clears it; the range check is a final guard for a frame
         // racing a resize.
-        LinkHighlight linkOverlay;
+        LinkHighlight& linkOverlay = linkScratch_;
+        linkOverlay = LinkHighlight{};
         const LinkHighlight* link = nullptr;
         Tab* linkTab = activeTabModel();
         const TerminalSession* linkSession =
@@ -5995,7 +6053,8 @@ void App::Impl::renderFrame() {
         // Scrollbar overlay. It is drawn last over the grid and the search
         // panel, and hidden while the window animates or the alternate screen
         // has no scrollback view.
-        ScrollbarOverlay scrollbarOverlay;
+        ScrollbarOverlay& scrollbarOverlay = scrollbarScratch_;
+        scrollbarOverlay = ScrollbarOverlay{};
         const ScrollbarOverlay* scrollbar = nullptr;
         if (!term->modes().altScreen && term->historyLines() > 0 &&
             !wc_.isAnimating()) {
@@ -6015,10 +6074,11 @@ void App::Impl::renderFrame() {
         // scrollbar, built from the active session's OSC 133 marks through
         // the same buildMarkerRail() the pointer events hit-test. The marks
         // span is valid only until the next engine mutation, so it is
-        // consumed into frame-local storage immediately. The router stores
+        // consumed into reusable scratch storage immediately. The router stores
         // the hovered command's full-list index; resolve it to the visible
         // row so the painter can highlight it.
-        MarkerRailOverlay railOverlay = buildMarkerRail();
+        MarkerRailOverlay& railOverlay = railScratch_;
+        buildMarkerRail(railOverlay);
         const MarkerRailOverlay* markerRail = nullptr;
         if (railOverlay.visible()) {
             const int hoveredCommand = input_.railHoveredCommand();
@@ -6039,10 +6099,10 @@ void App::Impl::renderFrame() {
         // that clears the rail hover (mouse leave, context menu, click-state
         // reset, a jump) clears the tooltip with it, and a new dash under
         // the pointer switches the content on the next frame.
-        RailTooltip railTooltipOverlay;
+        RailTooltip& railTooltipOverlay = railTooltipScratch_;
         const RailTooltip* railTooltip = nullptr;
         if (markerRail != nullptr) {
-            railTooltipOverlay = buildRailTooltip(railOverlay, w, h);
+            buildRailTooltip(railOverlay, w, h, railTooltipOverlay);
             if (railTooltipOverlay.visible()) railTooltip = &railTooltipOverlay;
         }
 
@@ -6050,8 +6110,8 @@ void App::Impl::renderFrame() {
         // read the same scene, so a new layer cannot shift another layer's
         // inputs. Each pane carries its own grid; the focused pane also owns
         // the selection, preedit, link and search highlights.
-        std::vector<PaneScene> panes;
-        PaneBorderRects focusBorderRects;
+        std::vector<PaneScene>& panes = paneScratch_;
+        panes.clear();
         const PaneBorderRects* focusBorder = nullptr;
         std::span<const PaneDivider> dividers;
         if (Tab* tab = activeTabModel()) {
@@ -6072,8 +6132,8 @@ void App::Impl::renderFrame() {
                 if (paneFocused) {
                     pane.selection = selRange ? &*selRange : nullptr;
                     pane.preedit = preedit;
-                    pane.searchHighlights =
-                        std::span<const SearchHighlight>(searchHighlights);
+                    pane.searchHighlights = std::span<const SearchHighlight>(
+                        searchHighlightsScratch_);
                 }
                 // The hover link may belong to an unfocused pane.
                 if (hoverLinkPane_ == slot.paneId) pane.link = link;
@@ -6088,8 +6148,8 @@ void App::Impl::renderFrame() {
             dividers = std::span<const PaneDivider>(tab->layout.dividers);
             if (tab->layout.panes.size() >= 2 && focused_) {
                 if (const PaneSlot* slot = paneSlot(*tab, tab->focused)) {
-                    focusBorderRects = paneBorderRects(slot->rect);
-                    focusBorder = &focusBorderRects;
+                    focusBorderScratch_ = paneBorderRects(slot->rect);
+                    focusBorder = &focusBorderScratch_;
                 }
             }
         }

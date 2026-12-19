@@ -449,6 +449,30 @@ void testEllipsisRoomGeometry() {
     CHECK(tiny.items[0].textRect.w >= 8);
 }
 
+// Animation frames rebuild the strip in place: the overlay must keep its item
+// vector capacity and item buffers instead of reallocating every frame.
+void testLayoutIntoReusesStorage() {
+    const std::vector<TabInfo> tabs = makeTabs(6);
+    TabBarOverlay bar;
+    layoutTabBarInto(bar, 900, 30, 8, 18, tabs, 0, 0, false, false);
+    CHECK(bar.items.size() == tabs.size());
+    const TabBarItem* firstData = bar.items.data();
+    const size_t capacity = bar.items.capacity();
+    CHECK(capacity >= tabs.size());
+    const std::string firstTitle = bar.items[0].title;
+
+    layoutTabBarInto(bar, 900, 30, 8, 18, tabs, 1, 1, true, false);
+    CHECK(bar.items.size() == tabs.size());
+    CHECK(bar.items.data() == firstData);
+    CHECK(bar.items.capacity() == capacity);
+    CHECK(bar.items[0].title == firstTitle);
+
+    // A hidden strip still clears the visible rows but keeps the storage.
+    layoutTabBarInto(bar, 900, 0, 8, 18, tabs, 0, 0, false, false);
+    CHECK(bar.items.empty());
+    CHECK(bar.items.capacity() == capacity);
+}
+
 }  // namespace
 
 int main() {
@@ -466,6 +490,7 @@ int main() {
     testNarrowWindowsKeepIconsApart();
     testManyTabsStayClickable();
     testEllipsisRoomGeometry();
+    testLayoutIntoReusesStorage();
     if (gFailures != 0) {
         std::fprintf(stderr, "%d tabbar check(s) failed\n", gFailures);
         return 1;

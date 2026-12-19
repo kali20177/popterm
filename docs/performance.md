@@ -177,6 +177,11 @@ tools/bench-startup.sh --config /tmp/popterm-bench-linux.toml --warmup 1 --runs 
 - **常驻进程内部阶段（`internal show->frame`）**：日志里的
   `bench: show -> first frame`，从常驻进程收到 show 请求到一次完成的
   `SDL_RenderPresent`；不含客户端启动、握手和主循环等待。
+- **动画 CPU（`animation CPU`，仅 Linux）**：发送 show 前和日志出现
+  `bench: show -> fully visible` 后，各读取常驻进程所有线程
+  `/proc/<pid>/task/*/schedstat` 的运行时间（纳秒）求和再作差。它统计常驻进程的
+  CPU 时间，不含客户端、shell 和等待合成器的睡眠时间。调度变化会改变揭示期间
+  实际渲染的帧数，比较动画渲染成本时用 `taskset -c 15` 固定核心并取多轮中位数。
 - **处理前开销（`pre-handler overhead`）**：端到端减去内部阶段。它覆盖客户端启动、
   握手、隐藏态主循环等待，以及常驻进程写出日志到基准进程读到的管道延迟；最后一
   小段属于测量工具本身，不是 popterm 的延迟。
@@ -213,6 +218,53 @@ tools/bench-startup.sh --config /tmp/popterm-bench-linux.toml --warmup 1 --runs 
 共享库与驱动堆，PSS 更低；不要把它和 macOS 的 `footprint` 物理占用直接比较。
 设置面板打开的额外内存也要相对同一进程的隐藏启动或 show/hide 后状态看，不能和
 macOS 的绝对值混用。
+
+### 首帧与动画渲染复用（本轮改动）
+
+测于同一台机器、同一 Wayland 会话和 release preset，2026-12-20；改动前是提交
+`e150be8`，改动后是本轮工作树。默认窗口仍是上面的 1000x620；大网格只把那两个
+键改成 `width = 1500`、`height = 900`（当前 125% 缩放下约 187x52 个单元格）：
+
+```bash
+sed -e 's/^width = 1000/width = 1500/' -e 's/^height = 620/height = 900/' \
+    /tmp/popterm-bench-linux.toml > /tmp/popterm-bench-linux-large.toml
+
+# 冷启动：10 次测量，丢弃 1 次预热；两份二进制用同一个构建目录测
+tools/bench-startup.sh --binary <binary> --config <config> --fast-prompt \
+    --warmup 1 --runs 10
+
+# 唤醒与动画 CPU：固定一个核，20 次测量，丢弃 2 次预热
+taskset -c 15 ./build/popterm_bench_wake --binary <binary> --config <config> \
+    --fast-prompt --warmup 2 --runs 20
+```
+
+渲染相关的冷启动阶段（`--fast-prompt`，中位毫秒）：
+
+| 指标 | 默认窗口改动前 | 默认窗口改动后 | 大网格改动前 | 大网格改动后 |
+|---|---:|---:|---:|---:|
+| show -> first frame | 10.7 | 10.2 | 9.9 | 10.3 |
+| show -> fully visible | 231.3 | 227.9 | 229.8 | 230.2 |
+
+`process -> first frame` 由 `sdl-init` 与 `/bin/sh` 提示符主导，同一台机器上
+±5ms 以上的跑间波动盖过了这里的差异，所以只列绘制路径附近的阶段。`show -> fully
+visible` 主要由配置的 220ms 动画时长决定，不是渲染成本。首帧完全被背景遮挡或
+整体不可见时只画背景；揭示帧开始复用终端图层的绘制命令，窗口缩放改变像素比例时
+按当前比例重新对齐几何，比例不变时直接复用已经对齐好的绘制数据。
+
+固定核心后的唤醒与动画 CPU（中位毫秒）：
+
+| 指标 | 默认窗口改动前 | 默认窗口改动后 | 大网格改动前 | 大网格改动后 |
+|---|---:|---:|---:|---:|
+| client 内部 show 到首帧 | 8.09 | 8.10 | 9.69 | 9.48 |
+| raw IPC 内部 show 到首帧 | 7.69 | 7.63 | 8.83 | 8.29 |
+| client 动画 CPU | 14.00 | 12.52 | 14.29 | 10.69 |
+| client 端到端 | 93.35 | 91.67 | 91.23 | 92.58 |
+| raw IPC 端到端 | 22.64 | 17.61 | 19.89 | 17.32 |
+
+唤醒墙钟指标在不同轮次会上下浮动约 1-2ms，重跑时方向不一致；内部 show 到首帧
+没有一致回归。动画 CPU 的下降是稳定的：同一配置重复几组结果，默认窗口约从
+14-15.7ms 降到 12.5-13.3ms，大网格约从 13-15.5ms 降到 9.7-12.9ms。220ms 的动画
+墙钟不变，但渲染 CPU 明显下降。
 
 ## macOS 冷启动基线
 

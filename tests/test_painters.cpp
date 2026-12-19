@@ -495,6 +495,26 @@ void testWindowOpacityPlan() {
     CHECK(windowOpacityPlan(false, -0.2f).opacity == 0.0f);
 }
 
+void testSceneContentVisible() {
+    // Fully visible resting frame.
+    CHECK(sceneContentVisible(1.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f));
+
+    // Each animation extreme hides every scene layer: transparent fade frame,
+    // zero-width wipe clip, a slide exactly one window away, opaque content
+    // cover and opaque CRT placeholder.
+    CHECK(!sceneContentVisible(0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f));
+    CHECK(!sceneContentVisible(1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f));
+    CHECK(!sceneContentVisible(1.0f, 1.0f, 1.0f, 0.0f, 0.0f, 0.0f));
+    CHECK(!sceneContentVisible(1.0f, 1.0f, -1.0f, 0.0f, 0.0f, 0.0f));
+    CHECK(!sceneContentVisible(1.0f, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f));
+    CHECK(!sceneContentVisible(1.0f, 1.0f, 0.0f, -1.0f, 0.0f, 0.0f));
+    CHECK(!sceneContentVisible(1.0f, 1.0f, 0.0f, 0.0f, 1.0f, 0.0f));
+    CHECK(!sceneContentVisible(1.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f));
+
+    // The first reveal frame past any extreme contributes pixels again.
+    CHECK(sceneContentVisible(0.01f, 0.01f, 0.99f, -0.99f, 0.99f, 0.99f));
+}
+
 }  // namespace
 
 int main() {
@@ -519,6 +539,7 @@ int main() {
     testClipIntersection();
     testSlideViewportUsesLogicalCoordinates();
     testWindowOpacityPlan();
+    testSceneContentVisible();
     if (gFailures != 0) {
         std::fprintf(stderr, "%d painter check(s) failed\n", gFailures);
         return 1;

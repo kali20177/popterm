@@ -53,6 +53,144 @@ struct Renderer::Impl {
     bool warnedWindowEffects = false;
     std::array<SDL_Texture*, 4> cornerMasks{};
     int cornerMaskRadius = 0;
+    uint64_t themeRevision = 0;
+
+    // One pane's cached grid. The scale-independent paint plan survives a
+    // window-size animation; the snapped geometry chunks are reused until the
+    // backing scale or atlas generation changes.
+    struct CachedPane {
+        bool planValid = false;
+        const ScreenView* screen = nullptr;
+        uint64_t damageGeneration = 0;
+        int screenCols = 0;
+        int screenRows = 0;
+        Rect rect{};
+        int cols = 0;
+        int rows = 0;
+        bool windowFocused = false;
+        bool paneFocused = false;
+        bool cursorVisible = true;
+        bool hasSelection = false;
+        SelRange selection{};
+        bool hasPreedit = false;
+        PreeditOverlay preedit{};
+        bool hasLink = false;
+        LinkHighlight link{};
+        std::vector<SearchHighlight> searchHighlights;
+        int cellW = 0;
+        int cellH = 0;
+        uint64_t themeRevision = 0;
+        GridPaintPlan plan;
+        bool chunksValid = false;
+        float chunksScaleX = 0.0f;
+        float chunksScaleY = 0.0f;
+        uint64_t chunksAtlasGeneration = 0;
+        std::vector<QuadGeometry> chunks;
+
+        bool planMatches(const PaneScene& pane, bool windowFocusedIn, int cw,
+                         int ch, uint64_t themeRev) const {
+            if (!planValid || screen != pane.screen) return false;
+            if (damageGeneration != pane.screen->damageGeneration()) return false;
+            if (screenCols != pane.screen->cols() ||
+                screenRows != pane.screen->rows()) {
+                return false;
+            }
+            if (rect != pane.rect || cols != pane.cols || rows != pane.rows ||
+                cellW != cw || cellH != ch) {
+                return false;
+            }
+            if (windowFocused != windowFocusedIn ||
+                paneFocused != pane.focused ||
+                cursorVisible != pane.cursorVisible ||
+                themeRevision != themeRev) {
+                return false;
+            }
+            const bool selectionNow = pane.selection != nullptr;
+            if (hasSelection != selectionNow) return false;
+            if (pane.selection &&
+                (selection.startX != pane.selection->startX ||
+                 selection.startY != pane.selection->startY ||
+                 selection.endX != pane.selection->endX ||
+                 selection.endY != pane.selection->endY)) {
+                return false;
+            }
+            const bool preeditNow = pane.preedit != nullptr;
+            if (hasPreedit != preeditNow) return false;
+            if (pane.preedit &&
+                (preedit.x != pane.preedit->x ||
+                 preedit.y != pane.preedit->y ||
+                 preedit.text != pane.preedit->text)) {
+                return false;
+            }
+            const bool linkNow = pane.link != nullptr;
+            if (hasLink != linkNow) return false;
+            if (pane.link &&
+                (link.row != pane.link->row ||
+                 link.startCol != pane.link->startCol ||
+                 link.endCol != pane.link->endCol)) {
+                return false;
+            }
+            if (searchHighlights.size() != pane.searchHighlights.size()) {
+                return false;
+            }
+            for (size_t i = 0; i < searchHighlights.size(); ++i) {
+                const SearchHighlight& a = searchHighlights[i];
+                const SearchHighlight& b = pane.searchHighlights[i];
+                if (a.row != b.row || a.startCol != b.startCol ||
+                    a.endCol != b.endCol || a.current != b.current) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        void capturePlan(const PaneScene& pane, bool windowFocusedIn, int cw,
+                         int ch, uint64_t themeRev) {
+            planValid = false;
+            chunksValid = false;
+            screen = pane.screen;
+            damageGeneration = pane.screen->damageGeneration();
+            screenCols = pane.screen->cols();
+            screenRows = pane.screen->rows();
+            rect = pane.rect;
+            cols = pane.cols;
+            rows = pane.rows;
+            windowFocused = windowFocusedIn;
+            paneFocused = pane.focused;
+            cursorVisible = pane.cursorVisible;
+            hasSelection = pane.selection != nullptr;
+            if (pane.selection) selection = *pane.selection;
+            hasPreedit = pane.preedit != nullptr;
+            if (pane.preedit) {
+                preedit.x = pane.preedit->x;
+                preedit.y = pane.preedit->y;
+                preedit.text = pane.preedit->text;
+            } else {
+                preedit.text.clear();
+            }
+            hasLink = pane.link != nullptr;
+            if (pane.link) link = *pane.link;
+            searchHighlights.assign(pane.searchHighlights.begin(),
+                                    pane.searchHighlights.end());
+            cellW = cw;
+            cellH = ch;
+            themeRevision = themeRev;
+        }
+
+        bool chunksMatch(const PixelSnap& snap, uint64_t atlasGen) const {
+            return chunksValid && chunksScaleX == snap.scaleX &&
+                   chunksScaleY == snap.scaleY &&
+                   chunksAtlasGeneration == atlasGen;
+        }
+
+        void captureChunks(const PixelSnap& snap, uint64_t atlasGen) {
+            chunksValid = false;
+            chunksScaleX = snap.scaleX;
+            chunksScaleY = snap.scaleY;
+            chunksAtlasGeneration = atlasGen;
+        }
+    };
+    std::vector<CachedPane> paneCache;
 
     // Declaration order matters: the painters hold references to text and
     // theme, both declared before them and never replaced (theme is assigned
@@ -72,6 +210,7 @@ struct Renderer::Impl {
 
     void shutdown() {
         // Textures must die before the SDL_Renderer does.
+        paneCache.clear();
         images.shutdown();
         destroyCornerMasks();
         // The atlas only wraps the texture; drop its reference first.
@@ -86,6 +225,7 @@ struct Renderer::Impl {
         multiplyAlpha = SDL_BLENDMODE_INVALID;
         multiplySupported = false;
         warnedWindowEffects = false;
+        themeRevision = 0;
     }
 
     void destroyCornerMasks() {
@@ -182,6 +322,7 @@ Result<void> Renderer::init(SDL_Renderer* renderer, const FontSpec& font,
 
     impl_->renderer = renderer;
     impl_->theme = theme;
+    ++impl_->themeRevision;
 
     const int size = effectiveAtlasSize(font);
 
@@ -230,6 +371,7 @@ Result<void> Renderer::setFont(const FontSpec& font) {
     }
 
     Impl& d = *impl_;
+    d.paneCache.clear();
     const int size = effectiveAtlasSize(font);
 
     if (!d.atlasTexture || size != d.atlasSize) {
@@ -251,7 +393,10 @@ Result<void> Renderer::setFont(const FontSpec& font) {
 void Renderer::setTheme(const Theme& theme) {
     // Painters hold a reference to this member, so assigning in place is what
     // makes a theme change visible to them.
-    if (impl_) impl_->theme = theme;
+    if (impl_) {
+        impl_->theme = theme;
+        ++impl_->themeRevision;
+    }
 }
 
 int Renderer::cellWidth() const { return impl_ ? impl_->text.cellWidth() : 0; }
@@ -268,6 +413,11 @@ void Renderer::draw(const FrameScene& scene) {
     const int cw = d.text.cellWidth();
     const int ch = d.text.cellHeight();
     if (cw <= 0 || ch <= 0) return;
+
+    // Base background is the only layer a fully covered or invisible frame
+    // needs; the terminal grid, images and all chrome stay unbuilt.
+    d.grid.paintBase(d.renderer, scene);
+    if (scene.contentHidden) return;
 
     d.batch.begin(d.renderer, d.atlasTexture, d.atlasSize, d.text.white());
 
@@ -288,12 +438,15 @@ void Renderer::draw(const FrameScene& scene) {
     // then dividers and the focused pane's border, then the UI overlays. Each
     // pane flushes its own batch before the clip changes; images are separate
     // SDL draw calls and must see the same clip.
-    d.grid.paintBase(d.renderer, scene);
 
     // Glyph snapping is scoped to the terminal grid: overlays keep their
     // logical layout and the default (unscaled) path is unchanged.
     d.text.setPixelScale(snap.scaleX, snap.scaleY);
-    for (const PaneScene& pane : scene.panes) {
+    if (d.paneCache.size() < scene.panes.size()) {
+        d.paneCache.resize(scene.panes.size());
+    }
+    for (size_t paneIndex = 0; paneIndex < scene.panes.size(); ++paneIndex) {
+        const PaneScene& pane = scene.panes[paneIndex];
         if (!pane.screen) continue;
         const int cols = pane.screen->cols();
         const int rows = pane.screen->rows();
@@ -333,10 +486,40 @@ void Renderer::draw(const FrameScene& scene) {
         }
         const SDL_Rect clip{visible.x, visible.y, clipW, clipH};
         SDL_SetRenderClipRect(d.renderer, &clip);
-        d.grid.paint(d.batch, pane, grid, scene.focused, snap);
-        if (!pane.graphics.empty()) d.batch.flush();
-        d.images.paint(d.renderer, pane, grid);
-        d.batch.flush();
+
+        Impl::CachedPane& cached = d.paneCache[paneIndex];
+        if (!cached.planMatches(pane, scene.focused, cw, ch,
+                                d.themeRevision)) {
+            cached.capturePlan(pane, scene.focused, cw, ch,
+                               d.themeRevision);
+            d.grid.buildPlan(pane, scene.focused, cached.plan);
+            cached.planValid = true;
+        }
+        const uint64_t atlasGen = d.text.atlasGeneration();
+        if (cached.chunksMatch(snap, atlasGen)) {
+            for (const QuadGeometry& chunk : cached.chunks) {
+                if (chunk.vertices.empty()) continue;
+                SDL_RenderGeometry(
+                    d.renderer, d.atlasTexture, chunk.vertices.data(),
+                    static_cast<int>(chunk.vertices.size()),
+                    chunk.indices.data(),
+                    static_cast<int>(chunk.indices.size()));
+            }
+            d.images.paint(d.renderer, pane, grid);
+            d.batch.flush();
+        } else {
+            cached.captureChunks(snap, atlasGen);
+            d.batch.beginRecording(cached.chunks);
+            d.grid.paintPlan(d.batch, cached.plan, grid, snap);
+            if (!pane.graphics.empty()) d.batch.flush();
+            d.images.paint(d.renderer, pane, grid);
+            d.batch.flush();
+            d.batch.finishRecording();
+            // A glyph lookup during this build may have repacked the atlas,
+            // moving the texel rectangles the recorded quads sample. Keep the
+            // geometry for the frame already submitted, but rebuild next time.
+            if (d.text.atlasGeneration() == atlasGen) cached.chunksValid = true;
+        }
         if (hasBaseClip) {
             SDL_SetRenderClipRect(d.renderer, &baseClip);
         } else {

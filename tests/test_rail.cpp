@@ -740,6 +740,40 @@ void testRailTooltipRectPlacement() {
     CHECK(railTooltipRect(dash, 120, 0, 800, 600) == Rect{});
 }
 
+// Per-frame rebuilds reuse the command vector and dash vector capacity instead
+// of allocating fresh containers for every animation frame.
+void testReuseStorage() {
+    const std::vector<CommandMark> marks = {
+        mark(5, MarkEvent::PromptStart),   mark(7, MarkEvent::CommandStart),
+        mark(9, MarkEvent::CommandDone),   mark(12, MarkEvent::PromptStart),
+        mark(14, MarkEvent::CommandStart), mark(20, MarkEvent::CommandDone, 3),
+    };
+    std::vector<RailCommand> commands;
+    pairRailCommandsInto(marks, commands);
+    CHECK(commands.size() == 2);
+    const RailCommand* commandData = commands.data();
+    const size_t commandCapacity = commands.capacity();
+    pairRailCommandsInto(marks, commands);
+    CHECK(commands.size() == 2);
+    CHECK(commands.data() == commandData);
+    CHECK(commands.capacity() == commandCapacity);
+
+    const Rect track{0, 0, kRailWidthPx, 200};
+    MarkerRailOverlay rail;
+    layoutMarkerRailInto(rail, track, 14, commands);
+    CHECK(!rail.dashes.empty());
+    const RailDash* dashData = rail.dashes.data();
+    const size_t dashCapacity = rail.dashes.capacity();
+    layoutMarkerRailInto(rail, track, 14, commands);
+    CHECK(rail.dashes.data() == dashData);
+    CHECK(rail.dashes.capacity() == dashCapacity);
+
+    // Clearing for a hidden rail keeps the dash storage too.
+    layoutMarkerRailInto(rail, Rect{}, 0, {});
+    CHECK(rail.dashes.empty());
+    CHECK(rail.dashes.capacity() == dashCapacity);
+}
+
 }  // namespace
 
 int main() {
@@ -770,6 +804,7 @@ int main() {
     testFoldEllipsizesTail();
     testTailCommandLines();
     testRailTooltipRectPlacement();
+    testReuseStorage();
 
     if (gFailures) {
         std::fprintf(stderr, "%d test(s) failed\n", gFailures);
