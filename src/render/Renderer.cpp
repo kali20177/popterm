@@ -347,7 +347,7 @@ bool Renderer::Impl::paintFrame(const FrameScene& scene,
 
     // Release textures for panes/tabs that are no longer visible before the
     // per-pane reconcile below runs.
-    d.images.beginFrame(scene.panes);
+    images.beginFrame(scene.panes);
 
     // Order is output: base fill, then every pane clipped to its own grid,
     // then dividers and the focused pane's border, then the UI overlays. Each
