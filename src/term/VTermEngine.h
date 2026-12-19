@@ -42,6 +42,12 @@ public:
     // marked dirty and the damage generation advances.
     void clearScrollback();
 
+    // Drops spare capacity from shadow containers and temporary parser
+    // buffers without discarding live screen, scrollback, marks, links or
+    // graphics. Call while the application is hidden/idle; a later visible
+    // frame may rebuild caches, so this never runs on the wake path.
+    void releaseIdleMemory();
+
     // Cursor style used until the application sends DECSCUSR. shape is
     // 1 = block, 2 = underline, 3 = bar. Call before init() to seed the
     // initial state; calling it later applies immediately (config reload).

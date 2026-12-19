@@ -3,6 +3,8 @@
 
 #include <cmath>
 
+#include "core/Memory.h"
+
 namespace pt {
 namespace {
 
@@ -151,6 +153,11 @@ void QuadBatch::clear() {
     atlasTexture_ = nullptr;
     atlasSize_ = 0;
     white_ = AtlasRect{};
+}
+
+void QuadBatch::releaseCapacity() {
+    pt::releaseCapacity(vertices_);
+    pt::releaseCapacity(indices_);
 }
 
 }  // namespace pt

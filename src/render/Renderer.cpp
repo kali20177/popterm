@@ -323,6 +323,12 @@ void Renderer::setTheme(const Theme& theme) {
     if (impl_) impl_->theme = theme;
 }
 
+void Renderer::releaseIdleMemory() {
+    if (!impl_) return;
+    impl_->batch.releaseCapacity();
+    impl_->text.releaseIdleMemory();
+}
+
 int Renderer::cellWidth() const { return impl_ ? impl_->text.cellWidth() : 0; }
 
 int Renderer::cellHeight() const {

@@ -102,6 +102,7 @@ struct Options {
     int timeoutSec = 10;
     std::string keepLogs;
     bool fastPrompt = false;
+    bool heavyOutput = false;
 };
 
 void printUsage() {
@@ -115,6 +116,9 @@ void printUsage() {
         "  --config <path>   config copied into the sandbox\n"
         "                    (default: examples/config.toml)\n"
         "  --fast-prompt     rewrite the copied config to shell = \"/bin/sh\"\n"
+        "  --heavy-output    run a benchmark shell that emits heavy output on\n"
+        "                    request, then sample hidden peak/reclaim and\n"
+        "                    clearing scrollback through a config reload\n"
         "  --runs <n>        measured wake cycles per mode (default: 10)\n"
         "  --warmup <n>      discarded cycles per mode (default: 2)\n"
         "  --timeout <sec>   per-wait timeout (default: 10)\n"
@@ -122,9 +126,13 @@ void printUsage() {
         "  -h, --help        show this help\n"
         "\n"
         "The resident process is sampled at hidden startup, after show/hide,\n"
-        "while settings are open, and after settings close. On Linux the\n"
-        "memory columns come from /proc/<pid>/status and smaps_rollup; the\n"
-        "resident pid is sampled, not its shell child.\n");
+        "while settings are open, after the first settings close and after\n"
+        "three repeated open/close cycles, and after a 2 s hidden idle dwell\n"
+        "(the deep idle reclaim revisit). With --heavy-output it also samples\n"
+        "a hidden heavy-output peak, the post-burst reclaim, and clearing\n"
+        "scrollback via config reload. On Linux the memory columns come from\n"
+        "/proc/<pid>/status and smaps_rollup; the resident pid is sampled, not\n"
+        "its shell child.\n");
 }
 
 Result<int> parseIntOption(const char* text, int minValue, int maxValue) {
@@ -157,7 +165,8 @@ std::string defaultBinaryPath(const char* argv0) {
     return direct.string();
 }
 
-std::string rewriteFastPrompt(const std::string& text) {
+std::string rewriteShell(const std::string& text,
+                         const std::string& shell) {
     std::istringstream in(text);
     std::ostringstream out;
     std::string line;
@@ -167,7 +176,7 @@ std::string rewriteFastPrompt(const std::string& text) {
         const std::string trimmed = trim(line);
         if (!trimmed.empty() && trimmed.front() == '[') {
             if (inTerm && !done) {
-                out << "shell = \"/bin/sh\"\n";
+                out << "shell = \"" << shell << "\"\n";
                 done = true;
             }
             inTerm = trimmed == "[term]";
@@ -175,7 +184,7 @@ std::string rewriteFastPrompt(const std::string& text) {
             const size_t equals = trimmed.find('=');
             if (equals != std::string::npos &&
                 trim(trimmed.substr(0, equals)) == "shell") {
-                out << "shell = \"/bin/sh\"\n";
+                out << "shell = \"" << shell << "\"\n";
                 done = true;
                 continue;
             }
@@ -184,7 +193,44 @@ std::string rewriteFastPrompt(const std::string& text) {
     }
     if (!done) {
         if (!inTerm) out << "\n[term]\n";
-        out << "shell = \"/bin/sh\"\n";
+        out << "shell = \"" << shell << "\"\n";
+    }
+    return out.str();
+}
+
+std::string rewriteFastPrompt(const std::string& text) {
+    return rewriteShell(text, "/bin/sh");
+}
+
+std::string rewriteTermKey(const std::string& text, const std::string& key,
+                           const std::string& value) {
+    std::istringstream in(text);
+    std::ostringstream out;
+    std::string line;
+    bool inTerm = false;
+    bool done = false;
+    while (std::getline(in, line)) {
+        const std::string trimmed = trim(line);
+        if (!trimmed.empty() && trimmed.front() == '[') {
+            if (inTerm && !done) {
+                out << key << " = " << value << '\n';
+                done = true;
+            }
+            inTerm = trimmed == "[term]";
+        } else if (inTerm && !done) {
+            const size_t equals = trimmed.find('=');
+            if (equals != std::string::npos &&
+                trim(trimmed.substr(0, equals)) == key) {
+                out << key << " = " << value << '\n';
+                done = true;
+                continue;
+            }
+        }
+        out << line << '\n';
+    }
+    if (!done) {
+        if (!inTerm) out << "\n[term]\n";
+        out << key << " = " << value << '\n';
     }
     return out.str();
 }
@@ -423,17 +469,48 @@ private:
         workDir_ = created;
         configCopy_ = workDir_ + "/config.toml";
 
+        std::string benchShell;
+        if (opt_.heavyOutput) {
+            benchShell = workDir_ + "/bench-shell.sh";
+            std::ofstream script(benchShell,
+                                 std::ios::binary | std::ios::trunc);
+            script << "#!/bin/sh\n"
+                      "printf 'ready\\n'\n"
+                      "dir='"
+                   << workDir_
+                   << "'\n"
+                      "while :; do\n"
+                      "  if [ -f \"$dir/emit\" ]; then\n"
+                      "    rm -f \"$dir/emit\"\n"
+                      "    awk 'BEGIN { for (i = 0; i < 12000; ++i) "
+                      "printf \"bench-output-%05d %075d\\n\", i, i }'\n"
+                      "    : > \"$dir/emitted\"\n"
+                      "  fi\n"
+                      "  sleep 0.02\n"
+                      "done\n";
+            script.close();
+            if (!script || ::chmod(benchShell.c_str(), 0700) != 0) {
+                return pt::fail("cannot create benchmark shell script: " +
+                                benchShell);
+            }
+        }
+
         std::ifstream input(opt_.config, std::ios::binary);
         if (!input) return pt::fail("cannot read " + opt_.config);
         std::ostringstream contents;
         contents << input.rdbuf();
         std::string text = contents.str();
-        if (opt_.fastPrompt) text = rewriteFastPrompt(text);
+        if (opt_.heavyOutput) {
+            text = rewriteShell(text, benchShell);
+        } else if (opt_.fastPrompt) {
+            text = rewriteFastPrompt(text);
+        }
         std::ofstream output(configCopy_, std::ios::binary | std::ios::trunc);
         if (!output || !(output << text)) {
             return pt::fail("cannot write " + configCopy_);
         }
         output.close();
+        configText_ = text;
 
         if (!waylandLocalDisplay_.empty()) {
             const std::string link = workDir_ + "/" + waylandLocalDisplay_;
@@ -464,7 +541,10 @@ private:
 
         std::printf("popterm wake benchmark\n");
         std::printf("binary: %s\n", opt_.binary.c_str());
-        if (opt_.fastPrompt) {
+        if (opt_.heavyOutput) {
+            std::printf("config: %s (copied, heavy-output benchmark shell)\n",
+                        opt_.config.c_str());
+        } else if (opt_.fastPrompt) {
             std::printf("config: %s (copied, shell = /bin/sh)\n",
                         opt_.config.c_str());
         } else {
@@ -912,35 +992,119 @@ private:
         return {};
     }
 
-    Result<void> openAndSampleSettings() {
-        size_t mark = events_.size();
-        auto openedCommand = socketCommand("settings");
-        if (!openedCommand) {
-            return std::unexpected(std::move(openedCommand.error()));
+    Result<void> sampleHeavyOutput() {
+        const std::string emitPath = workDir_ + "/emit";
+        const std::string emittedPath = workDir_ + "/emitted";
+        (void)::unlink(emittedPath.c_str());
+        {
+            std::ofstream emit(emitPath, std::ios::binary | std::ios::trunc);
+            if (!emit) return pt::fail("cannot create " + emitPath);
         }
-        auto opened = waitForLine(
+
+        MemValues peak;
+        const auto mergeMax = [](std::optional<double>& dst,
+                                 const std::optional<double>& src) {
+            if (src && (!dst || *src > *dst)) dst = *src;
+        };
+        const int64_t deadline = nowNs() + 15LL * 1000000000LL;
+        int64_t postEmitDeadline = 0;
+        bool emitted = false;
+        while (nowNs() < deadline) {
+            const MemValues sample = readMemory(daemonPid_);
+            mergeMax(peak.rss, sample.rss);
+            mergeMax(peak.pss, sample.pss);
+            mergeMax(peak.anonymous, sample.anonymous);
+            mergeMax(peak.privateDirty, sample.privateDirty);
+            if (!emitted && ::access(emittedPath.c_str(), F_OK) == 0) {
+                emitted = true;
+                postEmitDeadline = nowNs() + 400000000LL;
+            }
+            if (emitted && nowNs() >= postEmitDeadline) break;
+            ::usleep(20 * 1000);
+        }
+        if (!emitted) {
+            return pt::fail("benchmark shell did not finish heavy output");
+        }
+        memoryRows_.push_back(MemRow{"hidden heavy output peak", peak});
+
+        // Let the hidden activity debounce and allocator trim finish.
+        ::usleep(900 * 1000);
+        memoryRows_.push_back(
+            MemRow{"hidden after heavy output", readMemory(daemonPid_)});
+
+        // Clear the scrollback through the ordinary config reload path.
+        {
+            std::ofstream config(configCopy_,
+                                 std::ios::binary | std::ios::trunc);
+            config << rewriteTermKey(configText_, "scrollback_bytes", "0");
+            if (!config) return pt::fail("cannot rewrite " + configCopy_);
+        }
+        const size_t mark = events_.size();
+        if (auto reloaded = socketCommand("reload"); !reloaded) {
+            return std::unexpected(std::move(reloaded.error()));
+        }
+        auto applied = waitForLine(
             mark,
             [](const std::string& line) {
-                return line.find("settings window opened") !=
-                       std::string::npos;
+                return line.find("config reloaded from ") != std::string::npos;
             },
-            "settings window opened");
-        if (!opened) return std::unexpected(std::move(opened.error()));
-        if (auto pumped = pumpLogFor(350000000LL); !pumped) return pumped;
+            "config reload");
+        if (!applied) return std::unexpected(std::move(applied.error()));
+        ::usleep(900 * 1000);
         memoryRows_.push_back(
-            MemRow{"settings open", readMemory(daemonPid_)});
+            MemRow{"hidden after scrollback cleared", readMemory(daemonPid_)});
+        return {};
+    }
 
-        mark = events_.size();
-        auto hideCommand = socketCommand("hide");
-        if (!hideCommand) {
-            return std::unexpected(std::move(hideCommand.error()));
+    Result<void> openAndSampleSettings() {
+        // Three open/close cycles keep the first-open sample while also
+        // catching capacity that would accumulate across repeated panels.
+        constexpr int kSettingsCycles = 3;
+        for (int cycle = 0; cycle < kSettingsCycles; ++cycle) {
+            size_t mark = events_.size();
+            auto openedCommand = socketCommand("settings");
+            if (!openedCommand) {
+                return std::unexpected(std::move(openedCommand.error()));
+            }
+            auto opened = waitForLine(
+                mark,
+                [](const std::string& line) {
+                    return line.find("settings window opened") !=
+                           std::string::npos;
+                },
+                "settings window opened");
+            if (!opened) return std::unexpected(std::move(opened.error()));
+            if (auto pumped = pumpLogFor(350000000LL); !pumped) return pumped;
+            if (cycle == 0) {
+                memoryRows_.push_back(
+                    MemRow{"settings open", readMemory(daemonPid_)});
+            }
+
+            mark = events_.size();
+            auto hideCommand = socketCommand("hide");
+            if (!hideCommand) {
+                return std::unexpected(std::move(hideCommand.error()));
+            }
+            auto hidden = waitForLine(mark, lineIsHidden,
+                                      "window: hidden (settings close)");
+            if (!hidden) return std::unexpected(std::move(hidden.error()));
+            if (auto pumped = pumpLogFor(100000000LL); !pumped) return pumped;
+            if (cycle == 0) {
+                memoryRows_.push_back(MemRow{
+                    "hidden after settings close", readMemory(daemonPid_)});
+            }
         }
-        auto hidden = waitForLine(mark, lineIsHidden,
-                                  "window: hidden (settings close)");
-        if (!hidden) return std::unexpected(std::move(hidden.error()));
-        if (auto pumped = pumpLogFor(100000000LL); !pumped) return pumped;
+        memoryRows_.push_back(MemRow{
+            "hidden after 3 settings cycles", readMemory(daemonPid_)});
+
+        // The hidden idle revisit releases wake-sensitive frame caches after
+        // the deep-idle delay; wait past it without waking the popup.
+        if (auto pumped = pumpLogFor(2100000000LL); !pumped) return pumped;
         memoryRows_.push_back(
-            MemRow{"hidden after settings close", readMemory(daemonPid_)});
+            MemRow{"hidden after 2s idle", readMemory(daemonPid_)});
+        if (opt_.heavyOutput) {
+            if (auto heavy = sampleHeavyOutput(); !heavy) return heavy;
+        }
         printResults();
         return {};
     }
@@ -1043,6 +1207,7 @@ private:
     Options opt_;
     std::string workDir_;
     std::string configCopy_;
+    std::string configText_;
     std::string socketPath_;
     std::string keepLogPath_;
     std::string hostXdgRuntimeDir_;
@@ -1100,6 +1265,8 @@ int main(int argc, char** argv) {
             options.keepLogs = next("--keep-logs");
         } else if (arg == "--fast-prompt") {
             options.fastPrompt = true;
+        } else if (arg == "--heavy-output") {
+            options.heavyOutput = true;
         } else if (arg == "--help" || arg == "-h") {
             printUsage();
             return 0;

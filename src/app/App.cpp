@@ -41,6 +41,7 @@
 #include "core/Hotkey.h"
 #include "core/Locale.h"
 #include "core/Log.h"
+#include "core/Memory.h"
 #include "core/PaneTree.h"
 #include "core/PixelDensity.h"
 #include "core/Rail.h"
@@ -124,6 +125,17 @@ int64_t steadyNs() {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(
                std::chrono::steady_clock::now().time_since_epoch())
         .count();
+}
+
+// One-shot SDL timer callback for the hidden/idle reclaim deadline. Pushing a
+// user event wakes SDL_WaitEventTimeout without touching App state from the
+// timer thread; the loop re-checks the policy on its own thread.
+Uint32 SDLCALL pushMemoryReclaimEvent(void* userdata, SDL_TimerID, Uint32) {
+    const auto type = static_cast<Uint32>(reinterpret_cast<uintptr_t>(userdata));
+    SDL_Event event{};
+    event.type = type;
+    (void)SDL_PushEvent(&event);
+    return 0;
 }
 
 // Loads the config for App. Config::load only fails when the path exists but
@@ -442,6 +454,14 @@ struct App::Impl {
     Config settingsSnapshot_{};
     Config settingsDraft_{};
 
+    // Hidden/idle memory reclaim. The policy coalesces hidden activity and
+    // arms one one-shot SDL timer only while hidden; the show/first-frame path
+    // never calls releaseHeapPages().
+    IdleReclaimer memoryReclaimer_{};
+    SDL_TimerID memoryReclaimTimer_ = 0;
+    uint64_t memoryReclaimTimerDueMs_ = 0;
+    Uint32 memoryReclaimEventType_ = 0;
+
     // IME composition, SDL text-input on/off transitions, the stale-event
     // barrier and the cached SDL_SetTextInputArea() rectangle. The preedit is
     // drawn at the cursor and only the committed SDL_EVENT_TEXT_INPUT reaches
@@ -639,6 +659,15 @@ struct App::Impl {
     // Retries tokens held for a delayed Wayland toplevel. Called once per loop
     // turn after the window controller tick.
     void tickPendingActivation();
+    // Idle/hidden memory reclaim. Only due while the popup is Hidden with no
+    // pending show and settings closed.
+    void tickMemoryReclaim(uint64_t nowMs);
+    void reclaimIdleMemory(bool deep);
+    void syncMemoryReclaimTimer(uint64_t nowMs);
+    void cancelMemoryReclaimTimer();
+    // Reports hidden-path activity (output, cleared scrollback/closed panel)
+    // so the reclaim trims after the burst goes quiet.
+    void noteMemoryActivity();
     // Logs the one-per-process best-effort Wayland focus notice when there is
     // no token to hand to xdg_activation_v1.
     void noteBestEffortWaylandFocus();
@@ -1344,6 +1373,7 @@ int App::Impl::run(std::string_view initialCommand,
                     noteShellPrompt();
                 }
                 session->feed(data);
+                noteMemoryActivity();
                 const int tabIndex = tabIndexForChannel(channel);
                 if (tabIndex >= 0 && static_cast<size_t>(tabIndex) == active_) {
                     dirty_ = true;
@@ -1502,6 +1532,12 @@ int App::Impl::run(std::string_view initialCommand,
             }
         }
 
+        // Hidden idle turns only: reclaim after settings close, scrollback
+        // clear, hidden output bursts or a long hidden stretch. The policy is
+        // never due while visible/animating/pending-show/settings-open, so the
+        // show and first-frame path pays nothing.
+        tickMemoryReclaim(nowMs);
+
         if (benchEnabled_ && showRequestNs_ != 0 &&
             wc_.visibility() == Visibility::Visible) {
             logInfo("bench: show -> fully visible {:.1f} ms",
@@ -1522,6 +1558,7 @@ void App::Impl::cleanup() {
     // it returns here instead of relying on each stage being idempotent.
     if (cleaned_) return;
     cleaned_ = true;
+    cancelMemoryReclaimTimer();
     logDebug("cleanup: {} tab(s)", tabs_.size());
 
     // Stop the descriptor waiter before its sources or SDL go away.
@@ -2144,8 +2181,10 @@ void App::Impl::clearWindowUiState() {
     // Key releases may never arrive while the window is hidden/focus is lost;
     // stale entries would swallow a later, legitimate release of the same key.
     searchConsumedKeys_.clear();
+    releaseCapacity(searchConsumedKeys_);
     // A chord's composed text event may also be lost with the window.
     pendingTextKeys_.clear();
+    releaseCapacity(pendingTextKeys_);
 }
 
 void App::Impl::hideWindow() {
@@ -3352,13 +3391,16 @@ void App::Impl::openSearch() {
     // The search field owns text now; a chord's pending composed character
     // must not be mistaken for the first query keystroke.
     pendingTextKeys_.clear();
+    releaseCapacity(pendingTextKeys_);
     searchOpen_ = true;
     // Cancel any terminal composition and restart text input for the search
     // context; the area cache is invalidated so the search bar rect is sent.
     resetTextInputContext();
     logDebug("search: opened");
     searchQuery_.clear();
+    releaseCapacity(searchQuery_);
     searchMatches_.clear();
+    releaseCapacity(searchMatches_);
     searchMaxSpanRows_ = 1;
     searchCurrent_ = -1;
     searchDirty_ = false;
@@ -3372,8 +3414,11 @@ void App::Impl::closeSearch(bool resetInput) {
     searchOpen_ = false;
     logDebug("search: closed");
     pendingTextKeys_.clear();
+    releaseCapacity(pendingTextKeys_);
     searchQuery_.clear();
+    releaseCapacity(searchQuery_);
     searchMatches_.clear();
+    releaseCapacity(searchMatches_);
     searchMaxSpanRows_ = 1;
     searchCurrent_ = -1;
     searchDirty_ = false;
@@ -3695,6 +3740,7 @@ void App::Impl::clearScreen() {
     // Drop the local scrollback first: the shell's Ctrl+L redraw then paints
     // the live screen, and the next frame shows it.
     target->engine().clearScrollback();
+    noteMemoryActivity();
     clearSelection();
     // The rail's hovered mark may have been anchored in the history that just
     // went away.
@@ -4818,6 +4864,15 @@ void App::Impl::handleEvent(const SDL_Event& event) {
         running_ = false;
         return;
     }
+    if (memoryReclaimEventType_ != 0 &&
+        event.type == memoryReclaimEventType_) {
+        // The one-shot timer fired; the loop's own tick re-evaluates the
+        // policy after the whole event batch, so a show in the same batch
+        // still cancels the reclaim.
+        memoryReclaimTimer_ = 0;
+        memoryReclaimTimerDueMs_ = 0;
+        return;
+    }
 
     // Display added/removed/moved/usable-bounds events carry no window and
     // resolve to eventWindow == nullptr, but they still change the usable
@@ -5262,6 +5317,13 @@ void App::Impl::closeSettings(bool focusTerminal) {
     // open lazily builds fresh ones; the SDL3 backend supports init/shutdown
     // cycling.
     settings_.shutdown();
+    // The panel's copies of the config are no longer live; drop their string
+    // buffers so repeated open/close does not accumulate peak capacity.
+    Config emptySnapshot;
+    Config emptyDraft;
+    std::swap(settingsSnapshot_, emptySnapshot);
+    std::swap(settingsDraft_, emptyDraft);
+    noteMemoryActivity();
     // Arm the stale-event barrier and reconcile text input with the popup's
     // current focus; hide paths pass false and must not restart input.
     if (focusTerminal) {
@@ -5498,6 +5560,7 @@ void App::Impl::applyConfig(Config next) {
         }
     }
     warnIfAudibleUnavailable();
+    noteMemoryActivity();
     dirty_ = true;
 }
 
@@ -5572,6 +5635,79 @@ void App::Impl::tickPendingActivation() {
         pendingPopupActivationToken_.clear();
     } else if (wc_.isVisible()) {
         applyPending(pendingPopupActivationToken_, window_);
+    }
+}
+
+void App::Impl::tickMemoryReclaim(uint64_t nowMs) {
+    const bool hidden = wc_.visibility() == Visibility::Hidden &&
+                        !settingsOpen_ && !wc_.isPendingShow();
+    memoryReclaimer_.setHidden(hidden, nowMs);
+    if (memoryReclaimer_.due(nowMs)) {
+        reclaimIdleMemory(memoryReclaimer_.deepDue(nowMs));
+        memoryReclaimer_.noteReclaimed(nowMs);
+    }
+    syncMemoryReclaimTimer(nowMs);
+}
+
+void App::Impl::reclaimIdleMemory(bool deep) {
+    for (const std::unique_ptr<Tab>& tab : tabs_) {
+        for (const auto& [paneId, session] : tab->sessions) {
+            (void)paneId;
+            session->engine().releaseIdleMemory();
+        }
+    }
+    // Batch/atlas-adjacent buffers are reallocated by the next frame, so they
+    // wait for the deep-idle revisit: a quick hide/show keeps its frame
+    // capacity and the wake path never pays for re-growing it.
+    if (deep && rendererReady_) renderer_.releaseIdleMemory();
+    releaseHeapPages();
+    logDebug("memory: idle reclaim ({} tab(s), deep={})", tabs_.size(),
+             deep ? "yes" : "no");
+}
+
+void App::Impl::syncMemoryReclaimTimer(uint64_t nowMs) {
+    const std::optional<uint64_t> deadline =
+        memoryReclaimer_.nextDeadlineMs();
+    if (!deadline) {
+        cancelMemoryReclaimTimer();
+        return;
+    }
+    if (memoryReclaimTimer_ != 0 && memoryReclaimTimerDueMs_ == *deadline) {
+        return;
+    }
+    cancelMemoryReclaimTimer();
+    if (memoryReclaimEventType_ == 0) {
+        memoryReclaimEventType_ = SDL_RegisterEvents(1);
+        if (memoryReclaimEventType_ == 0) {
+            logWarn("memory: SDL_RegisterEvents failed: {}", SDL_GetError());
+            return;
+        }
+    }
+    const uint64_t delayMs = *deadline > nowMs ? *deadline - nowMs : 0;
+    const Uint32 interval = static_cast<Uint32>(
+        std::clamp<uint64_t>(delayMs, 1, 0x7FFFFFFFull));
+    memoryReclaimTimer_ = SDL_AddTimer(
+        interval, &pushMemoryReclaimEvent,
+        reinterpret_cast<void*>(
+            static_cast<uintptr_t>(memoryReclaimEventType_)));
+    if (memoryReclaimTimer_ == 0) {
+        logWarn("memory: SDL_AddTimer failed: {}", SDL_GetError());
+        return;
+    }
+    memoryReclaimTimerDueMs_ = *deadline;
+}
+
+void App::Impl::cancelMemoryReclaimTimer() {
+    if (memoryReclaimTimer_ != 0) {
+        (void)SDL_RemoveTimer(memoryReclaimTimer_);
+        memoryReclaimTimer_ = 0;
+    }
+    memoryReclaimTimerDueMs_ = 0;
+}
+
+void App::Impl::noteMemoryActivity() {
+    if (wc_.visibility() == Visibility::Hidden) {
+        memoryReclaimer_.noteActivity(SDL_GetTicks());
     }
 }
 

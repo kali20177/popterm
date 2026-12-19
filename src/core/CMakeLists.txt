@@ -14,6 +14,7 @@ add_library(popterm_core STATIC
     Locale.cpp
     Log.cpp
     MappedFile.cpp
+        Memory.cpp
     PaneTree.cpp
     ProcessName.cpp
     Rail.cpp

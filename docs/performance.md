@@ -213,6 +213,10 @@ Private Dirty 从 35.0 降到 24.9 MiB。首次普通输入（ASCII、当前语�
 ```bash
 ./build/popterm_bench_wake --config /tmp/popterm-bench-linux.toml \
     --fast-prompt --warmup 2 --runs 20
+
+# 额外测量隐藏态大量输出、隐藏空闲回收和清空回滚
+./build/popterm_bench_wake --config /tmp/popterm-bench-linux.toml \
+    --heavy-output --warmup 1 --runs 5
 ```
 
 口径（括号里是本工具输出的英文指标名）：
@@ -237,7 +241,11 @@ Private Dirty 从 35.0 降到 24.9 MiB。首次普通输入（ASCII、当前语�
   取 `/proc/<pid>/status` 的 `VmRSS`；PSS（共享页按进程比例分摊后的常驻内存）、
   Anonymous（匿名页）、Private Dirty（进程私有脏页）取
   `/proc/<pid>/smaps_rollup`。检查点是隐藏启动稳定后、完整 show/hide 之后、
-  设置面板打开期间，以及关闭设置再次隐藏之后。
+  设置面板打开期间、首次关闭设置再次隐藏之后、三轮设置打开/关闭循环之后，以及
+  隐藏满 2s（深度空闲回收）之后。`--heavy-output` 换用一个基准 shell：只在控制
+  文件出现时向隐藏终端输出 12000 行（约 19MB 单元格文本，超过 8MB 回滚预算），
+  采样轮询记录隐藏期峰值，等输出停止后的延迟回收生效后再采样，最后通过普通
+  `reload` 把 `scrollback_bytes` 设为 0 清空回滚并采样。
 
 本机 20 次（丢弃 2 次预热），驱动 `wayland`、渲染器为 `opengl`：
 
@@ -266,6 +274,34 @@ Private Dirty 从 35.0 降到 24.9 MiB。首次普通输入（ASCII、当前语�
 驱动堆，PSS 更低；不要把它和 macOS 的 `footprint` 物理占用直接比较。设置面板
 打开的额外内存也要相对同一进程的隐藏启动或 show/hide 后状态看，不能和 macOS 的
 绝对值混用。
+
+### 空闲与关闭路径的内存回收
+
+| 隐藏启动（`hidden startup`） | 135.4 | 44.4 | 32.9 | 33.1 |
+| show/hide 之后隐藏（`hidden after show/hide`） | 144.0 | 48.0 | 34.5 | 34.8 |
+| 设置面板打开（`settings open`） | 169.6 | 73.6 | 59.2 | 59.4 |
+| 关闭设置后隐藏（`hidden after settings close`） | 145.5 | 49.5 | 35.1 | 35.4 |
+| 三轮设置打开/关闭后隐藏（`hidden after 3 settings cycles`） | 145.7 | 49.7 | 35.4 | 35.6 |
+| 隐藏满 2s（`hidden after 2s idle`） | 145.7 | 49.7 | 35.3 | 35.5 |
+| 隐藏期大量输出峰值（`hidden heavy output peak`） | 154.9 | 57.4 | 44.7 | 44.9 |
+| 大量输出停止后隐藏（`hidden after heavy output`） | 154.6 | 57.5 | 44.4 | 44.6 |
+| 清空回滚后隐藏（`hidden after scrollback cleared`） | 144.8 | 49.7 | 35.4 | 35.7 |
+
+最后三行来自上面的 `--heavy-output` 运行；其余行来自 `--fast-prompt` 运行。
+关闭设置后隐藏这一行改动前是 149.3 RSS / 53.6 PSS / 39.4 Anonymous /
+39.6 Private Dirty：设置面板的 ImGui 图集在关闭时本来就销毁，但字体目录、文本
+缓冲和搜索/按键缓存等峰值容量以及空闲堆页仍留在进程里；空闲回收把关闭设置后的
+隐藏态拉回到接近 show/hide 之后的水平，三轮打开/关闭没有继续累积。大量输出后
+活着的 8MB 回滚会继续驻留，所以“输出停止后隐藏”只比峰值低一点；清空回滚后
+RSS/Anonymous 回落到约 144.8/35.4，收回了可归还的高水位。
+
+空闲回收只在窗口隐藏、设置关闭且没有等待中的 show 时执行：进入隐藏的下一个
+隐藏回合先回收一次，隐藏输出等活动停止 250ms 后再回收一次，隐藏满 2s 做一次
+深度回收，实际回收之间至少隔 500ms，show 和首次呈现路径不调用。深度回收释放
+绘制批量缓冲和字形缓存桶余量，但保留已经加载的字形图集和字体，所以下一帧不用
+重新栅格化可见字形。定时是一次性 SDL timer 事件，不引入周期性唤醒。Linux/glibc
+用 `malloc_trim(0)` 归还空闲堆页，macOS 用 `malloc_zone_pressure_relief`，其他
+平台是安全空实现；两者都只作用于调用进程自身，不触碰 PTY 子进程或 helper。
 
 ### 字形图集与常驻内存
 

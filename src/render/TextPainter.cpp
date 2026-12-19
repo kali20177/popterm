@@ -11,6 +11,7 @@
 #include <utility>
 #include <vector>
 
+#include "core/Memory.h"
 #include "core/PixelDensity.h"
 #include "core/Types.h"
 #include "render/FontProvider.h"
@@ -465,6 +466,20 @@ std::size_t TextPainter::glyphCacheSize() const {
 
 std::size_t TextPainter::clusterCacheSize() const {
     return impl_ ? impl_->clusterCache.size() : 0;
+}
+
+void TextPainter::releaseIdleMemory() {
+    if (!impl_) return;
+    Impl& d = *impl_;
+    // Keep cached glyphs/clusters (visible text would otherwise re-rasterise
+    // on show); only drop bucket slack and idle scratch capacity.
+    d.cache.rehash(d.cache.size());
+    d.clusterCache.rehash(d.clusterCache.size());
+    if (d.shapeScratch.empty()) {
+        releaseCapacity(d.shapeScratch);
+    } else {
+        shrinkCapacity(d.shapeScratch);
+    }
 }
 
 int TextPainter::cellWidth() const {

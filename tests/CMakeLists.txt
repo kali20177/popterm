@@ -68,6 +68,9 @@ target_link_libraries(popterm_pixel_density_tests PRIVATE popterm_core)
 popterm_add_test(popterm_mappedfile_tests test_mappedfile.cpp)
 target_link_libraries(popterm_mappedfile_tests PRIVATE popterm_core)
 
+popterm_add_test(popterm_memory_tests test_memory.cpp)
+target_link_libraries(popterm_memory_tests PRIVATE popterm_core)
+
 # --- configuration layer ---------------------------------------------------
 popterm_add_test(popterm_config_tests test_config.cpp)
 target_link_libraries(popterm_config_tests PRIVATE popterm_config)
@@ -87,6 +90,9 @@ target_link_libraries(popterm_term_tests PRIVATE popterm_term)
 
 popterm_add_test(popterm_graphics_tests test_graphics.cpp)
 target_link_libraries(popterm_graphics_tests PRIVATE popterm_term)
+
+popterm_add_test(popterm_reclaim_tests test_reclaim.cpp)
+target_link_libraries(popterm_reclaim_tests PRIVATE popterm_term)
 
 popterm_add_test(popterm_pty_tests test_pty.cpp)
 target_link_libraries(popterm_pty_tests PRIVATE popterm_term)

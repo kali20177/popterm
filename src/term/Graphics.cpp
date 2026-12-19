@@ -11,6 +11,7 @@
 #include <utility>
 
 #include "core/Log.h"
+#include "core/Memory.h"
 
 namespace pt {
 namespace {
@@ -577,6 +578,7 @@ void GraphicsParser::feedApc(std::string_view payload, bool initial,
         // several complete APCs; kittyPending_ carries that state instead of
         // apcBuffer_, so it is not reset here.)
         apcBuffer_.clear();
+        releaseCapacity(apcBuffer_);
         apcDiscard_ = false;
     }
     if (apcDiscard_) {
@@ -586,6 +588,7 @@ void GraphicsParser::feedApc(std::string_view payload, bool initial,
     const size_t limit = limits_.maxSourceBytes / 3u * 4u + 64u;
     if (payload.size() > limit || apcBuffer_.size() > limit - payload.size()) {
         apcBuffer_.clear();
+        releaseCapacity(apcBuffer_);
         apcDiscard_ = !final;
         warnOnce(&warnedTooLarge_,
                  "graphics: kitty APC exceeds the payload cap; ignored");
@@ -594,8 +597,8 @@ void GraphicsParser::feedApc(std::string_view payload, bool initial,
     if (!payload.empty()) apcBuffer_.append(payload.data(), payload.size());
     if (!final) return;
 
-    const std::string sequence = std::move(apcBuffer_);
-    apcBuffer_.clear();
+    std::string sequence;
+    sequence.swap(apcBuffer_);
     handleKittyApc(sequence);
 }
 
@@ -603,7 +606,9 @@ void GraphicsParser::feedDcs(std::string_view command,
                              const GraphicStringFragment& data) {
     if (data.initial) {
         dcsBuffer_.clear();
+        releaseCapacity(dcsBuffer_);
         dcsCommand_.clear();
+        releaseCapacity(dcsCommand_);
         if (!command.empty()) {
             dcsCommand_.assign(command.data(), command.size());
         }
@@ -617,6 +622,7 @@ void GraphicsParser::feedDcs(std::string_view command,
     const size_t limit = limits_.maxSourceBytes + 64u;
     if (bytes.size() > limit || dcsBuffer_.size() > limit - bytes.size()) {
         dcsBuffer_.clear();
+        releaseCapacity(dcsBuffer_);
         dcsOverflow_ = !data.final;
         warnOnce(&warnedTooLarge_,
                  "graphics: DCS payload exceeds the payload cap; ignored");
@@ -627,7 +633,9 @@ void GraphicsParser::feedDcs(std::string_view command,
 
     handleSixel(dcsCommand_, dcsBuffer_);
     dcsBuffer_.clear();
+    releaseCapacity(dcsBuffer_);
     dcsCommand_.clear();
+    releaseCapacity(dcsCommand_);
 }
 
 void GraphicsParser::clearPlacements() {
@@ -648,10 +656,14 @@ void GraphicsParser::clearPlacements() {
     }
     kittyPending_ = false;
     kittyPayload_.clear();
+    releaseCapacity(kittyPayload_);
     apcBuffer_.clear();
+    releaseCapacity(apcBuffer_);
     apcDiscard_ = false;
     dcsBuffer_.clear();
+    releaseCapacity(dcsBuffer_);
     dcsCommand_.clear();
+    releaseCapacity(dcsCommand_);
     dcsOverflow_ = false;
     if (changed) bump();
 }
@@ -677,19 +689,25 @@ void GraphicsParser::releaseUnreferencedImages() {
 void GraphicsParser::clearImages() {
     const bool changed = !images_.empty() || !placements_.empty();
     placements_.clear();
+    releaseCapacity(placements_);
     if (budget_ && !images_.empty()) {
         budget_->remove(imageBytes_, images_.size());
         budget_->detach(this);
     }
     images_.clear();
+    releaseCapacity(images_);
     imageUse_.clear();
     imageBytes_ = 0;
     kittyPending_ = false;
     kittyPayload_.clear();
+    releaseCapacity(kittyPayload_);
     apcBuffer_.clear();
+    releaseCapacity(apcBuffer_);
     apcDiscard_ = false;
     dcsBuffer_.clear();
+    releaseCapacity(dcsBuffer_);
     dcsCommand_.clear();
+    releaseCapacity(dcsCommand_);
     dcsOverflow_ = false;
     if (changed) bump();
 }
@@ -700,6 +718,19 @@ void GraphicsParser::reset() {
     nextSerial_ = 1;
     cursorCol_ = 0;
     cursorRow_ = 0;
+}
+
+void GraphicsParser::releaseIdleMemory() {
+    if (apcBuffer_.empty()) releaseCapacity(apcBuffer_);
+    if (dcsBuffer_.empty()) releaseCapacity(dcsBuffer_);
+    if (dcsCommand_.empty()) releaseCapacity(dcsCommand_);
+    if (kittyPayload_.empty()) releaseCapacity(kittyPayload_);
+    if (images_.empty()) {
+        releaseCapacity(images_);
+    } else {
+        images_.rehash(images_.size());
+    }
+    shrinkCapacity(placements_);
 }
 
 const GraphicImage* GraphicsParser::image(uint32_t id) const {
@@ -818,6 +849,7 @@ void GraphicsParser::handleKittyApc(std::string_view sequence) {
     if (!parseKittyControl(control, &parsed)) {
         kittyPending_ = false;
         kittyPayload_.clear();
+        releaseCapacity(kittyPayload_);
         warnOnce(&warnedMalformed_, "graphics: malformed kitty control data");
         return;
     }
@@ -828,6 +860,7 @@ void GraphicsParser::handleKittyApc(std::string_view sequence) {
             kittyPayload_.size() > limit - data.size()) {
             kittyPending_ = false;
             kittyPayload_.clear();
+            releaseCapacity(kittyPayload_);
             warnOnce(&warnedTooLarge_,
                      "graphics: kitty transmission exceeds the payload cap");
             return;
@@ -838,8 +871,8 @@ void GraphicsParser::handleKittyApc(std::string_view sequence) {
         if (parsed.more == 1) return;
 
         const KittyControl controlData = kittyControl_;
-        std::string payload = std::move(kittyPayload_);
-        kittyPayload_.clear();
+        std::string payload;
+        payload.swap(kittyPayload_);
         kittyPending_ = false;
         finishKittyTransmission(controlData, payload);
         return;
@@ -849,6 +882,7 @@ void GraphicsParser::handleKittyApc(std::string_view sequence) {
         kittyPending_ = true;
         kittyControl_ = parsed;
         kittyPayload_.clear();
+        releaseCapacity(kittyPayload_);
         if (!data.empty()) {
             kittyPayload_.assign(data.data(), data.size());
         }
