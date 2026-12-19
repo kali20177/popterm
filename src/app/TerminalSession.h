@@ -91,11 +91,18 @@ public:
 
     void feed(std::string_view bytes);
 
+    // Result of one drainPendingOutput() call: how many bytes were fed, and
+    // whether this call was the transition from no output to gotOutput().
+    struct DrainResult {
+        size_t bytes = 0;
+        bool firstOutput = false;
+    };
+
     // Reads bytes already buffered in the PTY master and feeds them to the
     // engine without going through IoThread. Only safe while the I/O thread
     // is not polling this session; the prewarmed first shell uses it to parse
     // output produced at the provisional grid before the real grid resize.
-    size_t drainPendingOutput();
+    DrainResult drainPendingOutput();
 
     // Retries input queued by a write() that hit EAGAIN. Returns true when
     // nothing is pending. Called once per UI loop turn; an empty queue is one

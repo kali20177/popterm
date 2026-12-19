@@ -32,7 +32,7 @@
 #     symlinked into that runtime directory so SDL still reaches the compositor.
 #   * The result prints the SDL video driver used by each run. When the
 #     session is Wayland, SDL is required to select the wayland driver; an X11
-#     fallback is an error unless POPTERM_XWAYLAND or SDL_VIDEODRIVER was set
+#     fallback is an error unless POPTERM_XWAYLAND or SDL_VIDEO_DRIVER was set
 #     explicitly.
 #   * Run 1 usually pays cold page-cache / code-signature costs. Use
 #     `--warmup 1` to report steady-state numbers instead.
@@ -83,14 +83,19 @@ Usage: tools/bench-startup.sh [options]
 Notes:
   * Each run gets its own TMPDIR (and XDG_RUNTIME_DIR on Linux), so the
     single-instance socket never collides with a real running popterm or a
-    previous run.
+    previous run. In a Wayland session the real Wayland socket is symlinked
+    into that runtime directory so SDL still reaches the compositor.
+  * Each run reports the SDL video driver it used. In a Wayland session an X11
+    fallback fails the run unless POPTERM_XWAYLAND or SDL_VIDEO_DRIVER was set
+    explicitly.
   * Run 1 usually pays cold page-cache / code-signature costs. Use
     --warmup 1 to report steady-state numbers instead.
   * `first frame` is measured from App::run(). `process -> first frame`
     starts at the top of main(), so it also includes argument parsing and
     child-reaper startup (but not the dynamic loader before main()).
   * Exit status is non-zero if a measured run never logged the first frame,
-    or if --budget-ms was given and the budget was exceeded.
+    if a Wayland session silently fell back to X11, or if --budget-ms was
+    given and the budget was exceeded.
 EOF
 }
 
@@ -194,7 +199,7 @@ binary=$(cd -- "$(dirname -- "$binary")" && pwd)/$(basename "$binary")
 host_xdg_runtime_dir=${XDG_RUNTIME_DIR:-}
 host_wayland_display=${WAYLAND_DISPLAY:-}
 host_session_type=${XDG_SESSION_TYPE:-}
-host_sdl_video_driver=${SDL_VIDEODRIVER:-}
+host_sdl_video_driver=${SDL_VIDEO_DRIVER:-${SDL_VIDEODRIVER:-}}
 host_xwayland=${POPTERM_XWAYLAND:-}
 
 is_truthy() {
@@ -224,7 +229,7 @@ elif [ -n "$host_xdg_runtime_dir" ] && [ -S "$host_xdg_runtime_dir/wayland-0" ];
 fi
 
 # Enforce Wayland only in a Wayland session and only when the caller did not
-# explicitly ask for another driver (POPTERM_XWAYLAND=1 or SDL_VIDEODRIVER).
+# explicitly ask for another driver (POPTERM_XWAYLAND=1 or SDL_VIDEO_DRIVER).
 enforce_wayland=0
 if [ "$host_wayland_session" -eq 1 ] && ! is_truthy "$host_xwayland" &&
     [ -z "$host_sdl_video_driver" ]; then
@@ -232,7 +237,7 @@ if [ "$host_wayland_session" -eq 1 ] && ! is_truthy "$host_xwayland" &&
 fi
 
 if [ "$enforce_wayland" -eq 1 ] && [ ! -S "$wayland_source" ]; then
-    die "Wayland session detected but no Wayland socket was found (WAYLAND_DISPLAY='${host_wayland_display}', XDG_RUNTIME_DIR='${host_xdg_runtime_dir}'); refusing to run where SDL could silently fall back to X11. Set POPTERM_XWAYLAND=1 or SDL_VIDEODRIVER to measure another driver on purpose."
+    die "Wayland session detected but no Wayland socket was found (WAYLAND_DISPLAY='${host_wayland_display}', XDG_RUNTIME_DIR='${host_xdg_runtime_dir}'); refusing to run where SDL could silently fall back to X11. Set POPTERM_XWAYLAND=1 or SDL_VIDEO_DRIVER to measure another driver on purpose."
 fi
 
 # Fixed local socket name inside each run's private runtime directory.

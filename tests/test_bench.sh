@@ -53,7 +53,7 @@ prewarm = true
 shell = "$fastshell"
 CFG
 
-SDL_VIDEODRIVER=dummy XDG_RUNTIME_DIR="$work/rt" TMPDIR="$work/rt" \
+SDL_VIDEO_DRIVER=dummy XDG_RUNTIME_DIR="$work/rt" TMPDIR="$work/rt" \
     POPTERM_BENCH=1 POPTERM_LOG_FILE=none \
     "$binary" --config "$config" --log-level 2 --show \
     >"$work/daemon.log" 2>&1 &
@@ -69,7 +69,7 @@ for _ in $(seq 1 300); do
     sleep 0.02
 done
 
-SDL_VIDEODRIVER=dummy XDG_RUNTIME_DIR="$work/rt" TMPDIR="$work/rt" \
+SDL_VIDEO_DRIVER=dummy XDG_RUNTIME_DIR="$work/rt" TMPDIR="$work/rt" \
     POPTERM_LOG_FILE=none "$binary" --quit >/dev/null 2>&1 || true
 for _ in $(seq 1 100); do
     if ! kill -0 "$daemon_pid" 2>/dev/null; then
@@ -84,8 +84,11 @@ wait "$daemon_pid" 2>/dev/null || true
 daemon_pid=""
 
 if ! grep -q "video: driver dummy" "$work/daemon.log"; then
-    printf '%s\n' 'test_bench: skipped: SDL dummy video driver unavailable'
-    exit 77
+    if grep -q "SDL_Init failed" "$work/daemon.log"; then
+        printf '%s\n' 'test_bench: skipped: SDL dummy video driver unavailable'
+        exit 77
+    fi
+    fail "popterm did not select the dummy video driver"
 fi
 
 grep -q "bench: shell prompt [0-9]" "$work/daemon.log" ||
@@ -95,7 +98,7 @@ grep -q "bench: first frame after" "$work/daemon.log" ||
 
 # The shell script's startup table must show the driver and a numeric prompt
 # row in the same fast-prompt profile.
-out=$(SDL_VIDEODRIVER=dummy "$repo_root/tools/bench-startup.sh" \
+out=$(SDL_VIDEO_DRIVER=dummy "$repo_root/tools/bench-startup.sh" \
     --binary "$binary" --config "$config" --fast-prompt \
     --runs 1 --warmup 0 --timeout 5 2>&1) ||
     fail "bench-startup.sh failed: $out"
@@ -105,5 +108,31 @@ printf '%s\n' "$out" | grep -q "^video driver: dummy$" ||
     fail "bench-startup.sh did not summarize the dummy driver: $out"
 printf '%s\n' "$out" | grep -Eq '^shell prompt[[:space:]]+[0-9]' ||
     fail "bench-startup.sh reported no shell prompt timing: $out"
+if [ -n "${WAYLAND_DISPLAY:-}" ] &&
+    [ -S "${XDG_RUNTIME_DIR:-}/$WAYLAND_DISPLAY" ]; then
+    printf '%s\n' "$out" | grep -q "wayland: socket " ||
+        fail "bench-startup.sh did not report the linked Wayland socket: $out"
+fi
+
+# A Wayland session with no socket must refuse to run instead of silently
+# falling back to X11, unless the caller explicitly chose another driver.
+if env -u SDL_VIDEO_DRIVER -u SDL_VIDEODRIVER -u POPTERM_XWAYLAND \
+    XDG_SESSION_TYPE=wayland WAYLAND_DISPLAY=wayland-missing \
+    XDG_RUNTIME_DIR="$work/no-wayland-rt" \
+    "$repo_root/tools/bench-startup.sh" --binary "$binary" --config "$config" \
+    --runs 1 --timeout 5 >"$work/wayland-refuse.log" 2>&1; then
+    fail "bench-startup.sh ran a Wayland session without a Wayland socket"
+fi
+grep -q "no Wayland socket was found" "$work/wayland-refuse.log" ||
+    fail "bench-startup.sh did not explain the missing Wayland socket"
+
+out=$(env -u POPTERM_XWAYLAND SDL_VIDEO_DRIVER=dummy \
+    XDG_SESSION_TYPE=wayland WAYLAND_DISPLAY=wayland-missing \
+    XDG_RUNTIME_DIR="$work/no-wayland-rt" \
+    "$repo_root/tools/bench-startup.sh" --binary "$binary" --config "$config" \
+    --fast-prompt --runs 1 --warmup 0 --timeout 5 2>&1) ||
+    fail "explicit SDL_VIDEO_DRIVER override failed: $out"
+printf '%s\n' "$out" | grep -q "(driver: dummy)" ||
+    fail "explicit SDL_VIDEO_DRIVER override did not report dummy: $out"
 
 printf '%s\n' "benchmark checks passed"

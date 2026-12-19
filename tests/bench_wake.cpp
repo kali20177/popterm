@@ -27,6 +27,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <expected>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -39,6 +40,9 @@
 #include <utility>
 #include <vector>
 
+#include "core/Result.h"
+#include "core/UniqueFd.h"
+
 #ifndef POPTERM_BENCH_SOURCE_DIR
 #define POPTERM_BENCH_SOURCE_DIR "."
 #endif
@@ -46,6 +50,9 @@
 namespace {
 
 using Clock = std::chrono::steady_clock;
+using pt::Error;
+using pt::Result;
+using pt::UniqueFd;
 
 int64_t nowNs() {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -120,30 +127,18 @@ void printUsage() {
         "resident pid is sampled, not its shell child.\n");
 }
 
-bool parsePositiveInt(const char* text, int* out) {
-    if (!text || *text == '\0') return false;
+Result<int> parseIntOption(const char* text, int minValue, int maxValue) {
+    if (!text || *text == '\0') return pt::fail("expected an integer");
     char* end = nullptr;
     errno = 0;
     const long value = std::strtol(text, &end, 10);
-    if (errno != 0 || end == text || *end != '\0' || value <= 0 ||
-        value > 1000000) {
-        return false;
+    if (errno != 0 || end == text || *end != '\0' || value < minValue ||
+        value > maxValue) {
+        return pt::fail(std::string("expected an integer between ") +
+                        std::to_string(minValue) + " and " +
+                        std::to_string(maxValue));
     }
-    *out = static_cast<int>(value);
-    return true;
-}
-
-bool parseNonNegativeInt(const char* text, int* out) {
-    if (!text || *text == '\0') return false;
-    char* end = nullptr;
-    errno = 0;
-    const long value = std::strtol(text, &end, 10);
-    if (errno != 0 || end == text || *end != '\0' || value < 0 ||
-        value > 1000000) {
-        return false;
-    }
-    *out = static_cast<int>(value);
-    return true;
+    return static_cast<int>(value);
 }
 
 std::string defaultBinaryPath(const char* argv0) {
@@ -234,9 +229,9 @@ struct MemValues {
     std::optional<double> privateDirty;
 };
 
-bool readProcKb(const std::string& path, const char* key, double* outMiB) {
+std::optional<double> readProcKb(const std::string& path, const char* key) {
     std::ifstream in(path);
-    if (!in) return false;
+    if (!in) return std::nullopt;
     const size_t keyLength = std::strlen(key);
     std::string line;
     while (std::getline(in, line)) {
@@ -249,44 +244,25 @@ bool readProcKb(const std::string& path, const char* key, double* outMiB) {
         char* end = nullptr;
         const double value = std::strtod(start, &end);
         if (end == start) continue;
-        *outMiB = value / 1024.0;
-        return true;
+        return value / 1024.0;
     }
-    return false;
+    return std::nullopt;
 }
 
 MemValues readMemory(pid_t pid) {
     MemValues values;
 #if defined(__linux__)
     const std::string base = "/proc/" + std::to_string(pid);
-    double rss = 0.0;
-    if (readProcKb(base + "/status", "VmRSS:", &rss)) values.rss = rss;
-    double anonStatus = 0.0;
-    const bool hasAnonStatus =
-        readProcKb(base + "/status", "RssAnon:", &anonStatus);
-    double pss = 0.0;
-    if (readProcKb(base + "/smaps_rollup", "Pss:", &pss)) values.pss = pss;
-    double anon = 0.0;
-    if (readProcKb(base + "/smaps_rollup", "Anonymous:", &anon)) {
-        values.anonymous = anon;
-    } else if (hasAnonStatus) {
-        values.anonymous = anonStatus;
-    }
-    double dirty = 0.0;
-    if (readProcKb(base + "/smaps_rollup", "Private_Dirty:", &dirty)) {
-        values.privateDirty = dirty;
-    }
+    values.rss = readProcKb(base + "/status", "VmRSS:");
+    const std::optional<double> anonStatus =
+        readProcKb(base + "/status", "RssAnon:");
+    values.pss = readProcKb(base + "/smaps_rollup", "Pss:");
+    values.anonymous = readProcKb(base + "/smaps_rollup", "Anonymous:");
+    if (!values.anonymous) values.anonymous = anonStatus;
+    values.privateDirty =
+        readProcKb(base + "/smaps_rollup", "Private_Dirty:");
 #else
-    const std::string command =
-        "ps -o rss= -p " + std::to_string(static_cast<long long>(pid));
-    FILE* pipe = ::popen(command.c_str(), "r");
-    if (pipe != nullptr) {
-        long rssKb = 0;
-        if (std::fscanf(pipe, "%ld", &rssKb) == 1) {
-            values.rss = static_cast<double>(rssKb) / 1024.0;
-        }
-        ::pclose(pipe);
-    }
+    (void)pid;
 #endif
     return values;
 }
@@ -323,6 +299,22 @@ void printStatsRow(const char* label, const Stats& stats) {
                 stats.median, stats.max);
 }
 
+std::string formatMem(const std::optional<double>& value) {
+    if (!value) return "-";
+    char buffer[32];
+    std::snprintf(buffer, sizeof(buffer), "%.1f", *value);
+    return buffer;
+}
+
+struct WakeSample {
+    double externalMs = 0.0;
+    double internalMs = 0.0;
+    double overheadMs = 0.0;
+    double ackMs = 0.0;
+};
+
+enum class WakeMode { ClientShow, RawIpcShow };
+
 class Benchmark {
 public:
     explicit Benchmark(Options options) : opt_(std::move(options)) {}
@@ -331,50 +323,49 @@ public:
     Benchmark(const Benchmark&) = delete;
     Benchmark& operator=(const Benchmark&) = delete;
 
-    const std::string& error() const { return error_; }
-
-    bool run() {
-        if (!prepare()) return false;
-        if (!startDaemon()) return false;
-        if (!waitForStartup()) return false;
+    Result<void> run() {
+        if (auto prepared = prepare(); !prepared) return prepared;
+        if (auto started = startDaemon(); !started) return started;
+        if (auto ready = waitForStartup(); !ready) return ready;
         std::printf("video driver: %s\n", driver_.c_str());
-        if (!renderer_.empty()) std::printf("renderer: %s\n", renderer_.c_str());
+        if (!renderer_.empty()) {
+            std::printf("renderer: %s\n", renderer_.c_str());
+        }
         std::printf("\n");
 
-        if (!sampleMemory("hidden startup")) return false;
+        memoryRows_.push_back(MemRow{"hidden startup", readMemory(daemonPid_)});
+        if (auto client = measureMode(WakeMode::ClientShow, "client --show");
+            !client) {
+            return client;
+        }
+        if (auto raw = measureMode(WakeMode::RawIpcShow, "raw IPC show");
+            !raw) {
+            return raw;
+        }
 
-        if (!measureMode(/*clientMode=*/true, "client --show")) return false;
-        if (!measureMode(/*clientMode=*/false, "raw IPC show")) return false;
-
-        if (!sleepDrain(150)) return false;
-        if (!sampleMemory("hidden after show/hide")) return false;
-
-        if (!openAndSampleSettings()) return false;
-        return true;
+        if (auto pumped = pumpLogFor(150000000LL); !pumped) return pumped;
+        memoryRows_.push_back(
+            MemRow{"hidden after show/hide", readMemory(daemonPid_)});
+        return openAndSampleSettings();
     }
 
-    void printDiagnostics() const {
-        std::fprintf(stderr, "bench-wake: %s\n", error_.c_str());
-        const size_t first =
-            events_.size() > 20 ? events_.size() - 20 : 0;
+    void printDiagnostics(const Error& error) const {
+        std::fprintf(stderr, "bench-wake: %s\n", error.message.c_str());
+        const size_t first = events_.size() > 20 ? events_.size() - 20 : 0;
         for (size_t i = first; i < events_.size(); ++i) {
             std::fprintf(stderr, "%s\n", events_[i].text.c_str());
         }
     }
 
 private:
-    bool fail(std::string message) {
-        if (error_.empty()) error_ = std::move(message);
-        return false;
-    }
-
-    bool prepare() {
+    Result<void> prepare() {
         // Match the host's Wayland setup before replacing XDG_RUNTIME_DIR for
         // the isolated instance.
         hostXdgRuntimeDir_ = envValue("XDG_RUNTIME_DIR");
         const std::string hostDisplay = envValue("WAYLAND_DISPLAY");
         const std::string sessionType = envValue("XDG_SESSION_TYPE");
-        const std::string explicitVideo = envValue("SDL_VIDEODRIVER");
+        std::string explicitVideo = envValue("SDL_VIDEO_DRIVER");
+        if (explicitVideo.empty()) explicitVideo = envValue("SDL_VIDEODRIVER");
         const std::string explicitXwayland = envValue("POPTERM_XWAYLAND");
 
         const bool hostWayland =
@@ -397,12 +388,12 @@ private:
             waylandSource_ = waylandSource;
             waylandLocalDisplay_ = "wayland-bench";
         } else if (enforceWayland_) {
-            return fail(
+            return pt::fail(
                 "Wayland session detected but no Wayland socket was found "
                 "(WAYLAND_DISPLAY='" +
                 hostDisplay + "', XDG_RUNTIME_DIR='" + hostXdgRuntimeDir_ +
                 "'); refusing to run where SDL could silently fall back to "
-                "X11. Set POPTERM_XWAYLAND=1 or SDL_VIDEODRIVER to measure "
+                "X11. Set POPTERM_XWAYLAND=1 or SDL_VIDEO_DRIVER to measure "
                 "another driver on purpose.");
         }
         hostWayland_ = hostWayland;
@@ -410,14 +401,14 @@ private:
         std::error_code configEc;
         if (!std::filesystem::is_regular_file(opt_.config, configEc) ||
             configEc) {
-            return fail("config file not found: " + opt_.config);
+            return pt::fail("config file not found: " + opt_.config);
         }
         if (::access(opt_.binary.c_str(), X_OK) != 0) {
-            return fail("not executable: " + opt_.binary);
+            return pt::fail("not executable: " + opt_.binary);
         }
 
-        const std::string tmpBase =
-            envValue("TMPDIR").empty() ? "/tmp" : envValue("TMPDIR");
+        const std::string tmpEnv = envValue("TMPDIR");
+        const std::string tmpBase = tmpEnv.empty() ? "/tmp" : tmpEnv;
         std::string templ = tmpBase;
         if (!templ.empty() && templ.back() != '/') templ.push_back('/');
         templ += "popterm-bench-wake.XXXXXX";
@@ -425,28 +416,32 @@ private:
         buffer.push_back('\0');
         char* created = ::mkdtemp(buffer.data());
         if (created == nullptr) {
-            return fail("mkdtemp failed: " + std::string(std::strerror(errno)));
+            const int e = errno;
+            return pt::fail("mkdtemp failed: " + std::string(std::strerror(e)),
+                            e);
         }
         workDir_ = created;
         configCopy_ = workDir_ + "/config.toml";
 
         std::ifstream input(opt_.config, std::ios::binary);
-        if (!input) return fail("cannot read " + opt_.config);
+        if (!input) return pt::fail("cannot read " + opt_.config);
         std::ostringstream contents;
         contents << input.rdbuf();
         std::string text = contents.str();
         if (opt_.fastPrompt) text = rewriteFastPrompt(text);
         std::ofstream output(configCopy_, std::ios::binary | std::ios::trunc);
         if (!output || !(output << text)) {
-            return fail("cannot write " + configCopy_);
+            return pt::fail("cannot write " + configCopy_);
         }
         output.close();
 
         if (!waylandLocalDisplay_.empty()) {
             const std::string link = workDir_ + "/" + waylandLocalDisplay_;
             if (::symlink(waylandSource_.c_str(), link.c_str()) != 0) {
-                return fail("cannot link Wayland socket into " + workDir_ +
-                            ": " + std::strerror(errno));
+                const int e = errno;
+                return pt::fail("cannot link Wayland socket into " + workDir_ +
+                                    ": " + std::strerror(e),
+                                e);
             }
         }
         socketPath_ = workDir_ + "/popterm-" +
@@ -457,13 +452,13 @@ private:
             std::error_code ec;
             std::filesystem::create_directories(opt_.keepLogs, ec);
             if (ec) {
-                return fail("cannot create --keep-logs directory: " +
-                            opt_.keepLogs);
+                return pt::fail("cannot create --keep-logs directory: " +
+                                opt_.keepLogs);
             }
             keepLogPath_ = opt_.keepLogs + "/popterm.log";
             logCopy_.open(keepLogPath_, std::ios::trunc);
             if (!logCopy_) {
-                return fail("cannot write " + keepLogPath_);
+                return pt::fail("cannot write " + keepLogPath_);
             }
         }
 
@@ -490,7 +485,7 @@ private:
         }
         std::printf("runs:   %d measured + %d warmup\n\n", opt_.runs,
                     opt_.warmup);
-        return true;
+        return {};
     }
 
     static bool isSocket(const std::string& path) {
@@ -499,27 +494,33 @@ private:
         return ::stat(path.c_str(), &st) == 0 && S_ISSOCK(st.st_mode);
     }
 
-    bool startDaemon() {
+    Result<void> startDaemon() {
         int pipeFds[2] = {-1, -1};
         if (::pipe(pipeFds) != 0) {
-            return fail("pipe failed: " + std::string(std::strerror(errno)));
+            const int e = errno;
+            return pt::fail("pipe failed: " + std::string(std::strerror(e)), e);
         }
+        UniqueFd readEnd(pipeFds[0]);
+        UniqueFd writeEnd(pipeFds[1]);
         const pid_t pid = ::fork();
         if (pid < 0) {
-            ::close(pipeFds[0]);
-            ::close(pipeFds[1]);
-            return fail("fork failed: " + std::string(std::strerror(errno)));
+            const int e = errno;
+            return pt::fail("fork failed: " + std::string(std::strerror(e)), e);
         }
         if (pid == 0) {
-            ::close(pipeFds[0]);
-            (void)::dup2(pipeFds[1], STDERR_FILENO);
-            if (pipeFds[1] != STDERR_FILENO) ::close(pipeFds[1]);
-            const int devnull = ::open("/dev/null", O_RDWR);
-            if (devnull >= 0) {
-                (void)::dup2(devnull, STDIN_FILENO);
-                (void)::dup2(devnull, STDOUT_FILENO);
-                if (devnull > STDERR_FILENO) ::close(devnull);
+            readEnd.reset();
+            const int pipeWrite = writeEnd.release();
+            if (::dup2(pipeWrite, STDERR_FILENO) < 0) ::_exit(127);
+            if (pipeWrite != STDERR_FILENO) {
+                UniqueFd closer(pipeWrite);
+                (void)closer;
             }
+            UniqueFd devnull(::open("/dev/null", O_RDWR));
+            if (devnull) {
+                (void)::dup2(devnull.get(), STDIN_FILENO);
+                (void)::dup2(devnull.get(), STDOUT_FILENO);
+            }
+            devnull.reset();
             (void)::setenv("TMPDIR", workDir_.c_str(), 1);
             (void)::setenv("XDG_RUNTIME_DIR", workDir_.c_str(), 1);
             if (!waylandLocalDisplay_.empty()) {
@@ -533,45 +534,47 @@ private:
             (void)::setenv("POPTERM_BENCH", "1", 1);
             (void)::setenv("POPTERM_LOG_FILE", "none", 1);
             ::execl(opt_.binary.c_str(), opt_.binary.c_str(), "--config",
-                    configCopy_.c_str(), "--log-level", "3",
+                    configCopy_.c_str(), "--log-level", "2",
                     static_cast<char*>(nullptr));
             std::perror("exec popterm");
             ::_exit(127);
         }
 
-        ::close(pipeFds[1]);
-        logFd_ = pipeFds[0];
-        const int flags = ::fcntl(logFd_, F_GETFL, 0);
+        writeEnd.reset();
+        logFd_ = std::move(readEnd);
+        const int flags = ::fcntl(logFd_.get(), F_GETFL, 0);
         if (flags >= 0) {
-            (void)::fcntl(logFd_, F_SETFL, flags | O_NONBLOCK);
+            (void)::fcntl(logFd_.get(), F_SETFL, flags | O_NONBLOCK);
         }
-        const int fdFlags = ::fcntl(logFd_, F_GETFD, 0);
+        const int fdFlags = ::fcntl(logFd_.get(), F_GETFD, 0);
         if (fdFlags >= 0) {
-            (void)::fcntl(logFd_, F_SETFD, fdFlags | FD_CLOEXEC);
+            (void)::fcntl(logFd_.get(), F_SETFD, fdFlags | FD_CLOEXEC);
         }
         daemonPid_ = pid;
-        return true;
+        return {};
     }
 
-    bool pollLog(int timeoutMs) {
-        if (logFd_ < 0) return false;
+    Result<void> pollLog(int timeoutMs) {
+        if (!logFd_) return pt::fail("daemon log is closed");
         struct pollfd pfd {
-            logFd_, POLLIN, 0
+            logFd_.get(), POLLIN, 0
         };
         const int ready = ::poll(&pfd, 1, timeoutMs);
         if (ready < 0) {
-            if (errno == EINTR) return true;
-            return fail("poll on daemon log failed: " +
-                        std::string(std::strerror(errno)));
+            if (errno == EINTR) return {};
+            const int e = errno;
+            return pt::fail("poll on daemon log failed: " +
+                                std::string(std::strerror(e)),
+                            e);
         }
         if (ready > 0) readAvailable();
-        return true;
+        return {};
     }
 
     void readAvailable() {
         char buffer[8192];
         for (;;) {
-            const ssize_t n = ::read(logFd_, buffer, sizeof(buffer));
+            const ssize_t n = ::read(logFd_.get(), buffer, sizeof(buffer));
             if (n > 0) {
                 partial_.append(buffer, static_cast<size_t>(n));
                 size_t newline = 0;
@@ -595,6 +598,7 @@ private:
             }
             if (errno == EINTR) continue;
             if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+            logEof_ = true;
             break;
         }
     }
@@ -616,29 +620,29 @@ private:
         events_.push_back(LogEvent{std::move(line), seen});
     }
 
-    bool waitLine(size_t mark,
-                  const std::function<bool(const std::string&)>& predicate,
-                  const char* what, LogEvent* out) {
+    Result<LogEvent> waitForLine(
+        size_t mark, const std::function<bool(const std::string&)>& predicate,
+        const char* what) {
         const int64_t deadline =
             nowNs() + static_cast<int64_t>(opt_.timeoutSec) * 1000000000LL;
         for (;;) {
             for (size_t i = mark; i < events_.size(); ++i) {
-                if (predicate(events_[i].text)) {
-                    if (out) *out = events_[i];
-                    return true;
-                }
+                if (predicate(events_[i].text)) return events_[i];
             }
             if (logEof_) {
-                return fail(std::string("daemon log closed while waiting for ") +
-                            what);
+                return pt::fail(std::string(
+                                    "daemon log closed while waiting for ") +
+                                what);
             }
             const int64_t remaining = deadline - nowNs();
             if (remaining <= 0) {
-                return fail(std::string("timed out waiting for ") + what);
+                return pt::fail(std::string("timed out waiting for ") + what);
             }
             const int waitMs = static_cast<int>(
                 std::min<int64_t>((remaining + 999999) / 1000000, 1000));
-            if (!pollLog(waitMs)) return false;
+            if (auto pumped = pollLog(waitMs); !pumped) {
+                return std::unexpected(std::move(pumped.error()));
+            }
         }
     }
 
@@ -651,92 +655,94 @@ private:
     }
 
     static bool lineIsHidden(const std::string& line) {
-        return line.find("] window: hidden") != std::string::npos;
+        return line.find("bench: window hidden") != std::string::npos;
     }
 
-    bool waitForStartup() {
-        if (!waitLine(0,
-                      [](const std::string& line) {
-                          return line.find("ipc: listening on ") !=
-                                 std::string::npos;
-                      },
-                      "ipc listener", nullptr)) {
-            return false;
-        }
-        if (!waitLine(0,
-                      [](const std::string& line) {
-                          return line.find("bench: shell prompt ") !=
-                                 std::string::npos;
-                      },
-                      "shell prompt", nullptr)) {
-            return false;
-        }
+    Result<void> waitForStartup() {
+        auto listener = waitForLine(
+            0,
+            [](const std::string& line) {
+                return line.find("ipc: listening on ") != std::string::npos;
+            },
+            "ipc listener");
+        if (!listener) return std::unexpected(std::move(listener.error()));
+        auto prompt = waitForLine(
+            0,
+            [](const std::string& line) {
+                return line.find("bench: shell prompt ") != std::string::npos;
+            },
+            "shell prompt");
+        if (!prompt) return std::unexpected(std::move(prompt.error()));
         if (driver_.empty()) {
-            return fail("daemon did not log its SDL video driver");
+            return pt::fail("daemon did not log its SDL video driver");
         }
         if (enforceWayland_ && driver_ != "wayland") {
-            return fail("Wayland session selected SDL driver '" + driver_ +
-                        "' (silent X11 fallback refused)");
+            return pt::fail("Wayland session selected SDL driver '" + driver_ +
+                            "' (silent X11 fallback refused)");
         }
         // Let the first idle turn finish its deferred work (tray setup).
-        return sleepDrain(300);
+        return pumpLogFor(300000000LL);
     }
 
-    bool sleepDrain(int64_t durationNs) {
-        if (durationNs <= 0) return true;
+    Result<void> pumpLogFor(int64_t durationNs) {
+        if (durationNs <= 0) return {};
         const int64_t deadline = nowNs() + durationNs;
         for (;;) {
             const int64_t remaining = deadline - nowNs();
-            if (remaining <= 0) return true;
+            if (remaining <= 0) return {};
             const int waitMs = static_cast<int>(
                 std::min<int64_t>((remaining + 999999) / 1000000, 1000));
-            if (!pollLog(waitMs)) return false;
+            if (auto pumped = pollLog(waitMs); !pumped) return pumped;
         }
     }
 
-    bool socketCommand(const std::string& command, int64_t* ackNs) {
+    Result<int64_t> socketCommand(const std::string& command) {
         sockaddr_un addr {};
         if (!fillSockAddr(socketPath_, &addr)) {
-            return fail("invalid socket path: " + socketPath_);
+            return pt::fail("invalid socket path: " + socketPath_);
         }
-        const int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
-        if (fd < 0) {
-            return fail("socket failed: " + std::string(std::strerror(errno)));
+        UniqueFd fd(::socket(AF_UNIX, SOCK_STREAM, 0));
+        if (!fd) {
+            const int e = errno;
+            return pt::fail("socket failed: " + std::string(std::strerror(e)),
+                            e);
         }
-        if (::connect(fd, reinterpret_cast<const sockaddr*>(&addr),
+        if (::connect(fd.get(), reinterpret_cast<const sockaddr*>(&addr),
                       sizeof(addr)) != 0) {
             const int e = errno;
-            ::close(fd);
-            return fail("connect failed: " + std::string(std::strerror(e)));
+            return pt::fail("connect failed: " + std::string(std::strerror(e)),
+                            e);
         }
         const std::string line = command + "\n";
-        if (!sendAll(fd, line)) {
+        if (!sendAll(fd.get(), line)) {
             const int e = errno;
-            ::close(fd);
-            return fail("send failed: " + std::string(std::strerror(e)));
+            return pt::fail("send failed: " + std::string(std::strerror(e)), e);
         }
         struct pollfd pfd {
-            fd, POLLIN, 0
+            fd.get(), POLLIN, 0
         };
         const int ready = ::poll(&pfd, 1, opt_.timeoutSec * 1000);
         if (ready <= 0) {
-            ::close(fd);
-            return fail("command '" + command + "' timed out waiting for ack");
+            if (ready < 0) {
+                const int e = errno;
+                return pt::fail("poll on ipc reply failed: " +
+                                    std::string(std::strerror(e)),
+                                e);
+            }
+            return pt::fail("command '" + command +
+                            "' timed out waiting for its ok reply");
         }
         char reply[16] = {};
-        const ssize_t n = ::recv(fd, reply, sizeof(reply), 0);
+        const ssize_t n = ::recv(fd.get(), reply, sizeof(reply), 0);
         if (n <= 0 ||
             !std::string_view(reply, static_cast<size_t>(n)).starts_with(
                 "ok")) {
-            ::close(fd);
-            return fail("command '" + command + "' was not acknowledged");
+            return pt::fail("command '" + command + "' was not acknowledged");
         }
-        if (ackNs) *ackNs = nowNs();
-        ::close(fd);
-        return true;
+        return nowNs();
     }
 
-    bool reapClient(pid_t pid, int timeoutMs, std::string* err) {
+    Result<void> reapClient(pid_t pid, int timeoutMs) {
         const int64_t deadline =
             nowNs() + static_cast<int64_t>(timeoutMs) * 1000000;
         for (;;) {
@@ -744,66 +750,62 @@ private:
             const pid_t done = ::waitpid(pid, &status, WNOHANG);
             if (done == pid) {
                 if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
-                    *err = "popterm --show exited with status " +
-                           std::to_string(WIFEXITED(status)
-                                              ? WEXITSTATUS(status)
-                                              : -1);
-                    return false;
+                    return pt::fail(
+                        "popterm --show exited with status " +
+                        std::to_string(WIFEXITED(status) ? WEXITSTATUS(status)
+                                                         : -1));
                 }
-                return true;
+                return {};
             }
             if (done < 0 && errno != EINTR) {
                 const int e = errno;
                 if (e != ECHILD) {
                     (void)::kill(pid, SIGKILL);
-                    int status = 0;
-                    (void)::waitpid(pid, &status, 0);
+                    int reapedStatus = 0;
+                    (void)::waitpid(pid, &reapedStatus, 0);
                 }
-                *err = "waitpid(popterm --show): " +
-                       std::string(std::strerror(e));
-                return false;
+                return pt::fail("waitpid(popterm --show): " +
+                                    std::string(std::strerror(e)),
+                                e);
             }
             if (nowNs() >= deadline) {
                 (void)::kill(pid, SIGKILL);
-                int status = 0;
-                (void)::waitpid(pid, &status, 0);
-                *err = "timed out waiting for popterm --show to exit";
-                return false;
+                int reapedStatus = 0;
+                (void)::waitpid(pid, &reapedStatus, 0);
+                return pt::fail("timed out waiting for popterm --show to exit");
             }
             const int64_t remaining = deadline - nowNs();
             const int waitMs = static_cast<int>(
                 std::min<int64_t>((remaining + 999999) / 1000000, 20));
-            if (!pollLog(waitMs)) {
-                *err = error_;
-                return false;
+            if (auto pumped = pollLog(waitMs); !pumped) {
+                (void)::kill(pid, SIGKILL);
+                int reapedStatus = 0;
+                (void)::waitpid(pid, &reapedStatus, 0);
+                return pumped;
             }
         }
     }
 
-    struct WakeSample {
-        double externalMs = 0.0;
-        double internalMs = 0.0;
-        double overheadMs = 0.0;
-        double ackMs = 0.0;
-    };
-
-    bool wakeOnce(bool clientMode, WakeSample* sample) {
+    Result<WakeSample> wakeOnce(WakeMode mode) {
         // Randomize against the hidden loop's poll phase so one phase is not
         // over-represented in the baseline.
         const uint64_t jitterMs = rng_() % 56;
-        if (!sleepDrain(static_cast<int64_t>(jitterMs) * 1000000)) {
-            return false;
+        if (auto pumped = pumpLogFor(static_cast<int64_t>(jitterMs) * 1000000);
+            !pumped) {
+            return std::unexpected(std::move(pumped.error()));
         }
 
         const size_t mark = events_.size();
         const int64_t start = nowNs();
-        int64_t ackNs = 0;
+        WakeSample sample;
         LogEvent frameEvent;
-        if (clientMode) {
+        if (mode == WakeMode::ClientShow) {
             const pid_t child = ::fork();
             if (child < 0) {
-                return fail("fork failed: " +
-                            std::string(std::strerror(errno)));
+                const int e = errno;
+                return pt::fail("fork failed: " +
+                                    std::string(std::strerror(e)),
+                                e);
             }
             if (child == 0) {
                 (void)::setenv("TMPDIR", workDir_.c_str(), 1);
@@ -822,67 +824,77 @@ private:
                 std::perror("exec popterm --show");
                 ::_exit(127);
             }
-            if (!waitLine(mark, lineIsShowFrame, "show -> first frame",
-                          &frameEvent)) {
-                ::kill(child, SIGKILL);
+            auto frame = waitForLine(mark, lineIsShowFrame,
+                                     "show -> first frame");
+            if (!frame) {
+                (void)::kill(child, SIGKILL);
                 int status = 0;
                 (void)::waitpid(child, &status, 0);
-                return false;
+                return std::unexpected(std::move(frame.error()));
             }
-            sample->externalMs = nsToMs(frameEvent.seenNs - start);
-            std::string reapError;
-            if (!reapClient(child, 2000, &reapError)) {
-                return fail(reapError);
+            frameEvent = *frame;
+            sample.externalMs = nsToMs(frameEvent.seenNs - start);
+            if (auto reaped = reapClient(child, 2000); !reaped) {
+                return std::unexpected(std::move(reaped.error()));
             }
         } else {
-            if (!socketCommand("show", &ackNs)) return false;
-            if (!waitLine(mark, lineIsShowFrame, "show -> first frame",
-                          &frameEvent)) {
-                return false;
-            }
-            sample->externalMs = nsToMs(frameEvent.seenNs - start);
-            sample->ackMs = nsToMs(ackNs - start);
+            auto acked = socketCommand("show");
+            if (!acked) return std::unexpected(std::move(acked.error()));
+            auto frame = waitForLine(mark, lineIsShowFrame,
+                                     "show -> first frame");
+            if (!frame) return std::unexpected(std::move(frame.error()));
+            frameEvent = *frame;
+            sample.externalMs = nsToMs(frameEvent.seenNs - start);
+            sample.ackMs = nsToMs(*acked - start);
         }
 
         constexpr std::string_view kMarker = "show -> first frame ";
         const size_t marker = frameEvent.text.find(kMarker);
-        const char* number =
-            frameEvent.text.c_str() + marker + kMarker.size();
-        char* end = nullptr;
-        sample->internalMs = std::strtod(number, &end);
-        if (end == number) {
-            return fail("cannot parse internal show -> first frame timing");
+        if (marker == std::string::npos) {
+            return pt::fail("show -> first frame line has no timing value");
         }
-        sample->overheadMs = sample->externalMs - sample->internalMs;
+        const char* number = frameEvent.text.c_str() + marker + kMarker.size();
+        char* end = nullptr;
+        sample.internalMs = std::strtod(number, &end);
+        if (end == number) {
+            return pt::fail("cannot parse internal show -> first frame timing");
+        }
+        sample.overheadMs = sample.externalMs - sample.internalMs;
 
-        if (!waitLine(mark, lineIsFullyVisible, "show -> fully visible",
-                      nullptr)) {
-            return false;
+        if (auto visible =
+                waitForLine(mark, lineIsFullyVisible, "show -> fully visible");
+            !visible) {
+            return std::unexpected(std::move(visible.error()));
         }
         const size_t hideMark = events_.size();
-        if (!socketCommand("hide", nullptr)) return false;
-        if (!waitLine(hideMark, lineIsHidden, "window: hidden", nullptr)) {
-            return false;
+        if (auto hiddenCommand = socketCommand("hide"); !hiddenCommand) {
+            return std::unexpected(std::move(hiddenCommand.error()));
         }
-        return true;
+        if (auto hidden =
+                waitForLine(hideMark, lineIsHidden, "window: hidden");
+            !hidden) {
+            return std::unexpected(std::move(hidden.error()));
+        }
+        return sample;
     }
 
-    bool measureMode(bool clientMode, const char* label) {
+    Result<void> measureMode(WakeMode mode, const char* label) {
         struct Samples {
             std::vector<double> external;
             std::vector<double> internal;
             std::vector<double> overhead;
             std::vector<double> ack;
         } samples;
+        const bool recordAck = mode == WakeMode::RawIpcShow;
         const int total = opt_.warmup + opt_.runs;
         for (int i = 0; i < total; ++i) {
-            WakeSample sample;
-            if (!wakeOnce(clientMode, &sample)) return false;
+            auto sample = wakeOnce(mode);
+            if (!sample) return std::unexpected(std::move(sample.error()));
             if (i < opt_.warmup) continue;
-            samples.external.push_back(sample.externalMs);
-            samples.internal.push_back(sample.internalMs);
-            samples.overhead.push_back(sample.overheadMs);
-            if (!clientMode) samples.ack.push_back(sample.ackMs);
+            samples.external.push_back(sample->externalMs);
+            samples.internal.push_back(sample->internalMs);
+            samples.overhead.push_back(sample->overheadMs);
+            if (recordAck) samples.ack.push_back(sample->ackMs);
         }
         const std::string prefix = std::string(label) + " ";
         wakeRows_.push_back(
@@ -893,44 +905,47 @@ private:
         wakeRows_.push_back(
             WakeRow{prefix + "pre-handler overhead",
                     computeStats(samples.overhead)});
-        if (!clientMode) {
+        if (recordAck) {
             wakeRows_.push_back(
                 WakeRow{prefix + "command ack", computeStats(samples.ack)});
         }
-        return true;
+        return {};
     }
 
-    bool sampleMemory(const char* label) {
-        memoryRows_.push_back(MemRow{label, readMemory(daemonPid_)});
-        return true;
-    }
-
-    bool openAndSampleSettings() {
+    Result<void> openAndSampleSettings() {
         size_t mark = events_.size();
-        if (!socketCommand("settings", nullptr)) return false;
-        if (!waitLine(mark,
-                      [](const std::string& line) {
-                          return line.find("settings window opened") !=
-                                 std::string::npos;
-                      },
-                      "settings window opened", nullptr)) {
-            return false;
+        auto openedCommand = socketCommand("settings");
+        if (!openedCommand) {
+            return std::unexpected(std::move(openedCommand.error()));
         }
-        if (!sleepDrain(350000000LL)) return false;
-        if (!sampleMemory("settings open")) return false;
+        auto opened = waitForLine(
+            mark,
+            [](const std::string& line) {
+                return line.find("settings window opened") !=
+                       std::string::npos;
+            },
+            "settings window opened");
+        if (!opened) return std::unexpected(std::move(opened.error()));
+        if (auto pumped = pumpLogFor(350000000LL); !pumped) return pumped;
+        memoryRows_.push_back(
+            MemRow{"settings open", readMemory(daemonPid_)});
 
         mark = events_.size();
-        if (!socketCommand("hide", nullptr)) return false;
-        if (!waitLine(mark, lineIsHidden, "window: hidden (settings close)",
-                      nullptr)) {
-            return false;
+        auto hideCommand = socketCommand("hide");
+        if (!hideCommand) {
+            return std::unexpected(std::move(hideCommand.error()));
         }
-        if (!sleepDrain(100000000LL)) return false;
-        if (!sampleMemory("hidden after settings close")) return false;
-        return printResults();
+        auto hidden = waitForLine(mark, lineIsHidden,
+                                  "window: hidden (settings close)");
+        if (!hidden) return std::unexpected(std::move(hidden.error()));
+        if (auto pumped = pumpLogFor(100000000LL); !pumped) return pumped;
+        memoryRows_.push_back(
+            MemRow{"hidden after settings close", readMemory(daemonPid_)});
+        printResults();
+        return {};
     }
 
-    bool printResults() {
+    void printResults() const {
         std::printf(
             "wake (ms; end-to-end = client action to daemon log line, "
             "internal = daemon show -> present)\n");
@@ -961,7 +976,6 @@ private:
                         dirty.c_str());
         }
         std::printf("\n");
-        return true;
     }
 
     struct WakeRow {
@@ -974,61 +988,47 @@ private:
         MemValues values;
     };
 
-    static std::string formatMem(const std::optional<double>& value) {
-        if (!value) return "-";
-        char buffer[32];
-        std::snprintf(buffer, sizeof(buffer), "%.1f", *value);
-        return buffer;
+    bool waitForDaemonExit(int timeoutMs) {
+        const int64_t deadline =
+            nowNs() + static_cast<int64_t>(timeoutMs) * 1000000;
+        for (;;) {
+            int status = 0;
+            const pid_t r = ::waitpid(daemonPid_, &status, WNOHANG);
+            if (r == daemonPid_ || (r < 0 && errno == ECHILD)) return true;
+            if (r < 0 && errno == EINTR) continue;
+            if (r < 0) return true;
+            if (nowNs() >= deadline) return false;
+            ::usleep(10 * 1000);
+        }
+    }
+
+    void sendQuitBestEffort() {
+        if (socketPath_.empty()) return;
+        sockaddr_un addr {};
+        if (!fillSockAddr(socketPath_, &addr)) return;
+        UniqueFd fd(::socket(AF_UNIX, SOCK_STREAM, 0));
+        if (!fd) return;
+        if (::connect(fd.get(), reinterpret_cast<const sockaddr*>(&addr),
+                      sizeof(addr)) == 0) {
+            (void)sendAll(fd.get(), "quit\n");
+        }
     }
 
     void cleanup() {
         if (logCopy_.is_open()) logCopy_.close();
         if (daemonPid_ > 0) {
-            // Ask the resident to quit through the normal IPC command, then
-            // fall back to signals if it is stuck during shutdown.
-            const int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
-            if (fd >= 0) {
-                sockaddr_un addr {};
-                if (fillSockAddr(socketPath_, &addr) &&
-                    ::connect(fd, reinterpret_cast<const sockaddr*>(&addr),
-                              sizeof(addr)) == 0) {
-                    (void)sendAll(fd, "quit\n");
-                }
-                ::close(fd);
-            }
-            bool gone = false;
-            for (int i = 0; i < 100; ++i) {
-                int status = 0;
-                const pid_t r = ::waitpid(daemonPid_, &status, WNOHANG);
-                if (r == daemonPid_ || (r < 0 && errno == ECHILD)) {
-                    gone = true;
-                    break;
-                }
-                ::usleep(10 * 1000);
-            }
-            if (!gone) {
+            sendQuitBestEffort();
+            if (!waitForDaemonExit(1000)) {
                 (void)::kill(daemonPid_, SIGTERM);
-                for (int i = 0; i < 20; ++i) {
+                if (!waitForDaemonExit(200)) {
+                    (void)::kill(daemonPid_, SIGKILL);
                     int status = 0;
-                    const pid_t r = ::waitpid(daemonPid_, &status, WNOHANG);
-                    if (r == daemonPid_ || (r < 0 && errno == ECHILD)) {
-                        gone = true;
-                        break;
-                    }
-                    ::usleep(10 * 1000);
+                    (void)::waitpid(daemonPid_, &status, 0);
                 }
-            }
-            if (!gone) {
-                (void)::kill(daemonPid_, SIGKILL);
-                int status = 0;
-                (void)::waitpid(daemonPid_, &status, 0);
             }
             daemonPid_ = -1;
         }
-        if (logFd_ >= 0) {
-            ::close(logFd_);
-            logFd_ = -1;
-        }
+        logFd_.reset();
         if (!workDir_.empty()) {
             std::error_code ec;
             std::filesystem::remove_all(workDir_, ec);
@@ -1041,7 +1041,6 @@ private:
     }
 
     Options opt_;
-    std::string error_;
     std::string workDir_;
     std::string configCopy_;
     std::string socketPath_;
@@ -1052,7 +1051,7 @@ private:
     bool hostWayland_ = false;
     bool enforceWayland_ = false;
     pid_t daemonPid_ = -1;
-    int logFd_ = -1;
+    UniqueFd logFd_;
     bool logEof_ = false;
     std::string partial_;
     std::deque<LogEvent> events_;
@@ -1078,30 +1077,25 @@ int main(int argc, char** argv) {
             }
             return argv[++i];
         };
+        auto requireInt = [&](const char* flag, int minValue) -> int {
+            auto value = parseIntOption(next(flag), minValue, 1000000);
+            if (!value) {
+                std::fprintf(stderr, "bench-wake: %s: %s\n", flag,
+                             value.error().message.c_str());
+                std::exit(2);
+            }
+            return *value;
+        };
         if (arg == "--binary") {
             options.binary = next("--binary");
         } else if (arg == "--config") {
             options.config = next("--config");
         } else if (arg == "--runs") {
-            if (!parsePositiveInt(next("--runs"), &options.runs)) {
-                std::fprintf(stderr,
-                             "bench-wake: --runs must be a positive integer\n");
-                return 2;
-            }
+            options.runs = requireInt("--runs", 1);
         } else if (arg == "--warmup") {
-            if (!parseNonNegativeInt(next("--warmup"), &options.warmup)) {
-                std::fprintf(
-                    stderr,
-                    "bench-wake: --warmup must be a non-negative integer\n");
-                return 2;
-            }
+            options.warmup = requireInt("--warmup", 0);
         } else if (arg == "--timeout") {
-            if (!parsePositiveInt(next("--timeout"), &options.timeoutSec)) {
-                std::fprintf(
-                    stderr,
-                    "bench-wake: --timeout must be a positive integer\n");
-                return 2;
-            }
+            options.timeoutSec = requireInt("--timeout", 1);
         } else if (arg == "--keep-logs") {
             options.keepLogs = next("--keep-logs");
         } else if (arg == "--fast-prompt") {
@@ -1129,8 +1123,9 @@ int main(int argc, char** argv) {
     }
 
     Benchmark benchmark(std::move(options));
-    if (!benchmark.run()) {
-        benchmark.printDiagnostics();
+    auto result = benchmark.run();
+    if (!result) {
+        benchmark.printDiagnostics(result.error());
         return 1;
     }
     return 0;

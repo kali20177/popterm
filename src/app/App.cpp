@@ -1095,8 +1095,7 @@ int App::Impl::run(std::string_view initialCommand,
     if (!tabs_.empty()) {
         for (const auto& [paneId, session] : tabs_[0]->sessions) {
             (void)paneId;
-            const bool hadOutput = session->gotOutput();
-            if (session->drainPendingOutput() > 0 && !hadOutput) {
+            if (session->drainPendingOutput().firstOutput) {
                 noteShellPrompt();
             }
         }
@@ -1388,6 +1387,9 @@ int App::Impl::run(std::string_view initialCommand,
         if (!activeTabPtr) wc_.cancelPendingShow();
         presentationFrame_ = wc_.tick(nowMs,
                                       activeTabPtr && activeTabPtr->gotOutput());
+        if (benchEnabled_ && presentationFrame_.becameHidden) {
+            logInfo("bench: window hidden");
+        }
         // The resize snap waits for the drag to settle; during a transition
         // the platform is already changing the size, so check again shortly.
         if (resizeSnapDeadlineMs_) {

@@ -110,8 +110,8 @@ void TerminalSession::feed(std::string_view bytes) {
     if (engine_) engine_->feed(bytes);
 }
 
-size_t TerminalSession::drainPendingOutput() {
-    if (!engine_ || pty_.fd() < 0) return 0;
+TerminalSession::DrainResult TerminalSession::drainPendingOutput() {
+    if (!engine_ || pty_.fd() < 0) return {};
     size_t total = 0;
     std::array<char, 64 * 1024> buffer{};
     for (;;) {
@@ -126,8 +126,13 @@ size_t TerminalSession::drainPendingOutput() {
         if (n < 0 && errno == EINTR) continue;
         break;
     }
-    if (total > 0) gotOutput_ = true;
-    return total;
+    DrainResult result;
+    result.bytes = total;
+    if (total > 0) {
+        result.firstOutput = !gotOutput_;
+        gotOutput_ = true;
+    }
+    return result;
 }
 
 void TerminalSession::writeInput(std::string_view bytes) {

@@ -192,17 +192,23 @@ void testDrainPendingOutputBeforeResize() {
     std::unique_ptr<TerminalSession> session = std::move(*created);
 
     size_t drained = 0;
+    bool firstOutput = false;
     const auto deadline = std::chrono::steady_clock::now() +
                           std::chrono::seconds(2);
     while (drained == 0 &&
            std::chrono::steady_clock::now() < deadline) {
-        drained = session->drainPendingOutput();
+        const TerminalSession::DrainResult result =
+            session->drainPendingOutput();
+        drained = result.bytes;
+        if (drained > 0) firstOutput = result.firstOutput;
         if (drained == 0) {
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
         }
     }
     CHECK(drained > 0);
+    CHECK(firstOutput);
     CHECK(session->gotOutput());
+    CHECK(!session->drainPendingOutput().firstOutput);
 
     CHECK(session->resize(8, 3));
     const Cell first = session->engine().cell(0, 0);
