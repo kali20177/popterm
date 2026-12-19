@@ -278,6 +278,10 @@ struct App::Impl {
     // Pure Wayland cannot keep xdg-shell toplevels always on top; skip the
     // SDL call there instead of treating its silent no-op as success.
     bool alwaysOnTopSupported_ = false;
+    // The platform applies its own window chrome (macOS NSWindow layer rounds
+    // the corners and draws the shadow). Elsewhere the renderer masks the
+    // configured corner radius itself.
+    bool nativeWindowChrome_ = false;
     // Anchor for the tab-bar drag: the window origin and global mouse position
     // taken when the threshold was crossed.
     struct WindowDragAnchor {
@@ -958,6 +962,7 @@ int App::Impl::run(std::string_view initialCommand) {
     platform_->attachWindow(window_);
     const PlatformCapabilities caps = platform_->capabilities();
     alwaysOnTopSupported_ = caps.alwaysOnTop;
+    nativeWindowChrome_ = caps.windowChrome;
     logInfo("platform: hotkey={} screenBounds={} activateApp={} pollEvents={} "
             "windowChrome={} audibleBell={} tray={} notifications={} "
             "nativePlacement={} alwaysOnTop={} compositorMove={} layerShell={} "
@@ -5745,6 +5750,20 @@ void App::Impl::renderFrame() {
         checkSdl(SDL_RenderFillRect(sdlRenderer_, &full), warnedDrawColor_,
                  "SDL_RenderFillRect");
     }
+
+    // The window buffer is already transparent (SDL_WINDOW_TRANSPARENT), but
+    // some compositors expose no per-window alpha protocol (GNOME Wayland
+    // lacks wp_alpha_modifier_v1), and Linux has no native window chrome. Run
+    // the final in-place blend pass so the configured opacity and corner
+    // radius still take effect there. Crt already folds the configured opacity
+    // into its placeholder layers while that animation owns the frame.
+    const bool rendererAlpha =
+        !wc_.capabilities().windowAlpha && !crtActive;
+    const float frameOpacity =
+        rendererAlpha ? presentationFrame_.opacity : 1.0f;
+    const int frameRadius =
+        nativeWindowChrome_ ? 0 : cfg_.window.cornerRadiusPx;
+    (void)renderer_.applyWindowEffects(w, h, frameOpacity, frameRadius);
 
     // Clear the repaint request before presenting. Work queued in the rest of
     // this turn may set dirty_ again (a live settings apply re-renders the

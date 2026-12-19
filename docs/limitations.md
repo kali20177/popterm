@@ -100,7 +100,11 @@
   升级后行为会变；想要过去那种始终置顶，写 `always_on_top = true`。纯 Wayland
   的 xdg-shell 没有置顶请求，这个键在纯 Wayland 下被忽略，popterm 也不会调用
   SDL 的置顶接口假装成功；X11、XWayland 和 macOS 照常生效。
-- 整窗透明走合成器的逐窗口 alpha，文字会跟着背景一起淡。只让背景透明没有实现。
+- 整窗透明优先走合成器的逐窗口 alpha（`SDL_SetWindowOpacity`），文字会跟着背景
+  一起淡。合成器没有逐窗口 alpha 协议（GNOME 50.1 Wayland 没有
+  `wp_alpha_modifier_v1`）时，渲染器在已经透明的窗口缓冲上把整帧的 RGB 和 alpha
+  都乘上 `opacity`；这要求合成器能合成透明窗口，SDL 软件渲染器不支持自定义混合
+  模式时仍不生效。只让背景透明没有实现。
 - 动画风格有平台限制。`slide` 的内容偏移和 `wipe` 的裁剪在渲染层完成。`wipe` 把
   窗口清成透明，通过裁剪露出桌面，所以需要透明窗口：macOS 支持，X11 需要合成器，
   Wayland 取决于合成器的 alpha 支持。没有透明时未揭示的那条是黑的，但擦除照常
@@ -217,8 +221,9 @@
   向右/向下分屏、关闭窗格、清屏、放大/恢复窗格、设置），按有无选区、tab、
   可分屏空间和会话状态禁用；动作与键盘路径共用（`copySelection` /
   `pasteClipboard` 等），但鼠标点击在这个环境里没有做端到端注入。
-- 窗口圆角与投影仅 macOS 支持（`NSWindow` 图层）；Linux 上两者归合成器管，
-  `corner_radius` 和 `shadow` 被忽略。
+- 窗口圆角：macOS 用 `NSWindow` 图层裁剪，Linux 由渲染器遮罩四个角（需要合成器
+  能合成透明窗口，SDL 软件渲染器不生效）。圆角只改变绘制形状，窗口的命中区域仍
+  按矩形处理。投影仅 macOS 支持，Linux 上 `shadow` 被忽略。
 - 快捷键的解析和匹配由 `popterm_hotkey_tests` 覆盖；从系统按键事件到动作的端到端
   路径仍需要 GUI 注入。
 - Nerd Font 图标来自用户和系统字体目录里自动发现的 `*NerdFont*Mono*Regular*`

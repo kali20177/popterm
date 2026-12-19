@@ -1,5 +1,6 @@
-// Painting arithmetic with no SDL dependency: label fitting and menu-row
-// clipping. Shared by the painters and their headless tests.
+// Painting arithmetic with no SDL dependency: label fitting, menu-row clipping
+// and corner-mask coverage. Shared by the painters, Renderer and headless
+// tests.
 #include "render/PaintMath.h"
 
 #include <algorithm>
@@ -72,6 +73,42 @@ int visibleMenuRows(int panelHeight, int itemHeight, int padding, int rowCount) 
         ++rows;
     }
     return rows;
+}
+
+int effectiveCornerRadius(int windowW, int windowH, int radiusPx) {
+    if (windowW <= 0 || windowH <= 0 || radiusPx <= 0) return 0;
+    return std::min(radiusPx, std::min(windowW, windowH) / 2);
+}
+
+uint8_t cornerMaskCoverage(int corner, int size, int x, int y) {
+    if (corner < 0 || corner > 3 || size <= 0 || x < 0 || x >= size || y < 0 ||
+        y >= size) {
+        return 0;
+    }
+
+    // The quarter-circle is centered on the inner corner of the tile. Mirror
+    // the pixel into the top-left tile and sample four subpixels per axis so
+    // the curved edge gets fractional alpha instead of a hard staircase.
+    const int px = corner == 1 || corner == 3 ? size - 1 - x : x;
+    const int py = corner == 2 || corner == 3 ? size - 1 - y : y;
+    const double radius = static_cast<double>(size);
+    const double centerX = radius;
+    const double centerY = radius;
+    constexpr int kSamples = 4;
+    int covered = 0;
+    for (int sy = 0; sy < kSamples; ++sy) {
+        for (int sx = 0; sx < kSamples; ++sx) {
+            const double sxPos =
+                static_cast<double>(px) + (sx + 0.5) / kSamples;
+            const double syPos =
+                static_cast<double>(py) + (sy + 0.5) / kSamples;
+            const double dx = centerX - sxPos;
+            const double dy = centerY - syPos;
+            if (dx * dx + dy * dy <= radius * radius) ++covered;
+        }
+    }
+    constexpr int kTotal = kSamples * kSamples;
+    return static_cast<uint8_t>((covered * 255 + kTotal / 2) / kTotal);
 }
 
 }  // namespace pt

@@ -341,6 +341,50 @@ void testSearchBarGeometry() {
     CHECK(tiny.searchBarRect(0).w == tiny.cellW);
 }
 
+void testCornerRadiusClamp() {
+    CHECK(effectiveCornerRadius(400, 300, 30) == 30);
+    CHECK(effectiveCornerRadius(400, 300, 0) == 0);
+    CHECK(effectiveCornerRadius(400, 300, -5) == 0);
+    CHECK(effectiveCornerRadius(20, 100, 64) == 10);
+    CHECK(effectiveCornerRadius(100, 20, 64) == 10);
+    CHECK(effectiveCornerRadius(0, 100, 10) == 0);
+    CHECK(effectiveCornerRadius(100, 0, 10) == 0);
+}
+
+void testCornerMaskCoverage() {
+    constexpr int r = 10;
+    // The outer pixel of the tile is empty, while the inner corner pixel is
+    // fully inside the rounded shape.
+    CHECK(cornerMaskCoverage(0, r, 0, 0) == 0);
+    CHECK(cornerMaskCoverage(0, r, r - 1, r - 1) == 255);
+    // Top-left coverage is symmetric across the diagonal.
+    for (int y = 0; y < r; ++y) {
+        for (int x = 0; x < r; ++x) {
+            CHECK(cornerMaskCoverage(0, r, x, y) ==
+                  cornerMaskCoverage(0, r, y, x));
+        }
+    }
+    // The other corners mirror the top-left tile.
+    for (int y = 0; y < r; ++y) {
+        for (int x = 0; x < r; ++x) {
+            const uint8_t tl = cornerMaskCoverage(0, r, x, y);
+            CHECK(cornerMaskCoverage(1, r, r - 1 - x, y) == tl);
+            CHECK(cornerMaskCoverage(2, r, x, r - 1 - y) == tl);
+            CHECK(cornerMaskCoverage(3, r, r - 1 - x, r - 1 - y) == tl);
+        }
+    }
+    // The straight inner edges are fully covered; only the outer arc fades.
+    CHECK(cornerMaskCoverage(0, r, r - 1, 0) == 255);
+    CHECK(cornerMaskCoverage(0, r, 0, r - 1) == 255);
+    CHECK(cornerMaskCoverage(0, r, 0, 0) == 0);
+    // Invalid inputs paint nothing.
+    CHECK(cornerMaskCoverage(-1, r, 0, 0) == 0);
+    CHECK(cornerMaskCoverage(4, r, 0, 0) == 0);
+    CHECK(cornerMaskCoverage(0, 0, 0, 0) == 0);
+    CHECK(cornerMaskCoverage(0, r, -1, 0) == 0);
+    CHECK(cornerMaskCoverage(0, r, 0, r) == 0);
+}
+
 }  // namespace
 
 int main() {
@@ -358,6 +402,8 @@ int main() {
     testMenuRowsNineItems();
     testMenuStateShape();
     testSearchBarGeometry();
+    testCornerRadiusClamp();
+    testCornerMaskCoverage();
     if (gFailures != 0) {
         std::fprintf(stderr, "%d painter check(s) failed\n", gFailures);
         return 1;

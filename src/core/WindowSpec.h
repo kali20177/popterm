@@ -23,7 +23,7 @@ struct WindowSpec {
     // unless hide_on_focus_loss is set). Opt back into quake-style pinning.
     bool alwaysOnTop = false;
     float opacity = 1.0f;
-    int cornerRadiusPx = 0;   // macOS only; 0 = square corners
+    int cornerRadiusPx = 0;   // macOS layer or Linux renderer mask; 0 = square
     bool shadow = false;      // macOS only
     AnimationSpec animation{};
 };

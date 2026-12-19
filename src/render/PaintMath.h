@@ -1,8 +1,9 @@
 // Pure painting arithmetic shared by the painters and their headless tests.
 //
-// No SDL and no window: these are UTF-8 and pixel-budget rules only. Keeping
-// them here means label truncation and menu-row clipping can be asserted
-// without a renderer, while the painters consume the exact same functions.
+// No SDL and no window: these are UTF-8, pixel-budget and corner-mask rules
+// only. Keeping them here means label truncation, menu-row clipping and the
+// rounded-window mask can be asserted without a renderer, while the painters
+// and Renderer consume the exact same functions.
 #pragma once
 
 #include <cstddef>
@@ -66,5 +67,14 @@ GlyphClip clipGlyphLeft(float left, float advance, float clipLeft);
 // Row i starts at `padding + i * itemHeight` below the panel top; a row that a
 // height-clamped panel cuts off is not drawn at all.
 int visibleMenuRows(int panelHeight, int itemHeight, int padding, int rowCount);
+
+// Window corner radius clamped to fit the shorter side of the window.
+// Non-positive radii or degenerate window sizes disable the mask.
+int effectiveCornerRadius(int windowW, int windowH, int radiusPx);
+
+// 4x4-supersampled coverage (0..255) for pixel (x, y) of a square corner mask
+// of side `size`. Corners are 0=top-left, 1=top-right, 2=bottom-left,
+// 3=bottom-right; the tile holds the quarter circle at the outer corner.
+uint8_t cornerMaskCoverage(int corner, int size, int x, int y);
 
 }  // namespace pt

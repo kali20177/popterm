@@ -41,8 +41,9 @@ animate = true
 animation = "auto"
 duration_ms = 220
 ease = "outcubic"
-# macOS only: rounded corners make the window transparent outside the radius.
-# Linux compositors handle rounding and shadows themselves.
+# Rounded corners: macOS clips the native window layer, Linux masks the four
+# corners in the renderer (both need a compositing transparent window).
+# Shadow is macOS only.
 corner_radius = 10
 shadow = true
 

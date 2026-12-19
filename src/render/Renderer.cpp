@@ -3,16 +3,22 @@
 #include <SDL3/SDL.h>
 
 #include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "core/GridGeometry.h"
+#include "core/Log.h"
 #include "core/Types.h"
 #include "render/FontSpec.h"
 #include "render/GridPainter.h"
 #include "render/ImagePainter.h"
 #include "render/MarkerRailPainter.h"
 #include "render/MenuPainter.h"
+#include "render/PaintMath.h"
 #include "render/RailTooltipPainter.h"
 #include "render/SearchPainter.h"
 #include "render/ScrollbarPainter.h"
@@ -39,6 +45,13 @@ struct Renderer::Impl {
     SDL_Texture* atlasTexture = nullptr;
     int atlasSize = 0;
     Theme theme{};
+    // Custom ADD blend: dstRGB = dstRGB * srcA, dstA = dstA * srcA. Used with
+    // a solid rect for frame opacity and with coverage tiles for corner masks.
+    SDL_BlendMode multiplyAlpha = SDL_BLENDMODE_INVALID;
+    bool multiplySupported = false;
+    bool warnedWindowEffects = false;
+    std::array<SDL_Texture*, 4> cornerMasks{};
+    int cornerMaskRadius = 0;
 
     // Declaration order matters: the painters hold references to text and
     // theme, both declared before them and never replaced (theme is assigned
@@ -59,6 +72,7 @@ struct Renderer::Impl {
     void shutdown() {
         // Textures must die before the SDL_Renderer does.
         images.shutdown();
+        destroyCornerMasks();
         // The atlas only wraps the texture; drop its reference first.
         text.shutdown();
         if (atlasTexture) {
@@ -68,6 +82,67 @@ struct Renderer::Impl {
         atlasSize = 0;
         batch.clear();
         renderer = nullptr;
+        multiplyAlpha = SDL_BLENDMODE_INVALID;
+        multiplySupported = false;
+        warnedWindowEffects = false;
+    }
+
+    void destroyCornerMasks() {
+        for (SDL_Texture*& mask : cornerMasks) {
+            if (mask) {
+                SDL_DestroyTexture(mask);
+                mask = nullptr;
+            }
+        }
+        cornerMaskRadius = 0;
+    }
+
+    bool ensureCornerMasks(int radius) {
+        if (radius <= 0) {
+            destroyCornerMasks();
+            return true;
+        }
+        if (cornerMaskRadius == radius) return true;
+        destroyCornerMasks();
+        const auto side = static_cast<size_t>(radius);
+        std::vector<unsigned char> pixels(side * side * 4);
+        for (int corner = 0; corner < 4; ++corner) {
+            for (int y = 0; y < radius; ++y) {
+                for (int x = 0; x < radius; ++x) {
+                    const size_t i =
+                        (static_cast<size_t>(y) * side +
+                         static_cast<size_t>(x)) * 4;
+                    pixels[i + 0] = 255;
+                    pixels[i + 1] = 255;
+                    pixels[i + 2] = 255;
+                    pixels[i + 3] =
+                        cornerMaskCoverage(corner, radius, x, y);
+                }
+            }
+            SDL_Texture* tex = SDL_CreateTexture(
+                renderer, SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_STATIC,
+                radius, radius);
+            if (!tex ||
+                !SDL_UpdateTexture(tex, nullptr, pixels.data(),
+                                   radius * 4) ||
+                !SDL_SetTextureBlendMode(tex, multiplyAlpha) ||
+                !SDL_SetTextureScaleMode(tex, SDL_SCALEMODE_LINEAR)) {
+                if (tex) SDL_DestroyTexture(tex);
+                destroyCornerMasks();
+                return false;
+            }
+            cornerMasks[static_cast<size_t>(corner)] = tex;
+        }
+        cornerMaskRadius = radius;
+        return true;
+    }
+
+    void warnWindowEffects(const char* what) {
+        if (warnedWindowEffects) return;
+        warnedWindowEffects = true;
+        const char* error = SDL_GetError();
+        logWarn("renderer: {} (SDL: {})", what,
+                error && *error ? error : "unknown error");
     }
 
     bool createAtlasTexture(int size, std::string* err) {
@@ -120,7 +195,27 @@ Result<void> Renderer::init(SDL_Renderer* renderer, const FontSpec& font,
         return fail(textResult.error().message, textResult.error().code);
     }
 
+    // Probe the custom blend once. OpenGL/GLES support it; the software
+    // renderer rejects it and sets an error, so clear that after the probe to
+    // keep it from leaking into callers' SDL_GetError checks.
+    Impl& d = *impl_;
+    d.multiplyAlpha = SDL_ComposeCustomBlendMode(
+        SDL_BLENDFACTOR_ZERO, SDL_BLENDFACTOR_SRC_ALPHA,
+        SDL_BLENDOPERATION_ADD, SDL_BLENDFACTOR_ZERO,
+        SDL_BLENDFACTOR_SRC_ALPHA, SDL_BLENDOPERATION_ADD);
+    const bool drawBlendOk =
+        SDL_SetRenderDrawBlendMode(renderer, d.multiplyAlpha);
+    bool textureBlendOk = false;
+    if (drawBlendOk) {
+        SDL_Texture* probe = SDL_CreateTexture(
+            renderer, SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_STATIC, 1, 1);
+        textureBlendOk =
+            probe && SDL_SetTextureBlendMode(probe, d.multiplyAlpha);
+        if (probe) SDL_DestroyTexture(probe);
+    }
+    SDL_ClearError();
     SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_BLEND);
+    d.multiplySupported = drawBlendOk && textureBlendOk;
     return {};
 }
 
@@ -249,6 +344,74 @@ void Renderer::draw(const FrameScene& scene) {
     if (scene.railTooltip) d.railTooltip.paint(d.batch, *scene.railTooltip);
 
     d.batch.flush();
+}
+
+bool Renderer::applyWindowEffects(int w, int h, float opacity,
+                                  int cornerRadius) {
+    if (!impl_ || !impl_->renderer) return false;
+    if (w <= 0 || h <= 0) return true;
+    Impl& d = *impl_;
+    const int alphaByte = static_cast<int>(
+        std::lround(std::clamp(opacity, 0.0f, 1.0f) * 255.0f));
+    const int radius = effectiveCornerRadius(w, h, cornerRadius);
+    const bool needAlpha = alphaByte < 255;
+    const bool needCorners = radius > 0;
+    if (!needAlpha && !needCorners) {
+        if (d.cornerMaskRadius != 0) d.destroyCornerMasks();
+        return true;
+    }
+    if (!d.multiplySupported) {
+        if (!d.warnedWindowEffects) {
+            d.warnedWindowEffects = true;
+            const char* name = SDL_GetRendererName(d.renderer);
+            logWarn("renderer: window opacity and rounded corners are "
+                    "unavailable: {} lacks custom blend support",
+                    name ? name : "this SDL renderer");
+        }
+        return false;
+    }
+
+    if (needAlpha) {
+        if (!SDL_SetRenderDrawBlendMode(d.renderer, d.multiplyAlpha)) {
+            d.warnWindowEffects("window opacity blend setup failed");
+            return false;
+        }
+        const SDL_FRect full{0.0f, 0.0f, static_cast<float>(w),
+                             static_cast<float>(h)};
+        const bool ok =
+            SDL_SetRenderDrawColor(d.renderer, 255, 255, 255,
+                                   static_cast<Uint8>(alphaByte)) &&
+            SDL_RenderFillRect(d.renderer, &full);
+        SDL_SetRenderDrawBlendMode(d.renderer, SDL_BLENDMODE_BLEND);
+        if (!ok) {
+            d.warnWindowEffects("window opacity blend failed");
+            return false;
+        }
+    }
+
+    if (needCorners) {
+        if (!d.ensureCornerMasks(radius)) {
+            d.warnWindowEffects("corner mask texture setup failed");
+            return false;
+        }
+        const float r = static_cast<float>(radius);
+        const SDL_FRect rects[4] = {
+            {0.0f, 0.0f, r, r},
+            {static_cast<float>(w) - r, 0.0f, r, r},
+            {0.0f, static_cast<float>(h) - r, r, r},
+            {static_cast<float>(w) - r, static_cast<float>(h) - r, r, r},
+        };
+        for (int corner = 0; corner < 4; ++corner) {
+            if (!SDL_RenderTexture(
+                    d.renderer,
+                    d.cornerMasks[static_cast<size_t>(corner)], nullptr,
+                    &rects[corner])) {
+                d.warnWindowEffects("corner mask draw failed");
+                return false;
+            }
+        }
+    }
+    return true;
 }
 
 }  // namespace pt

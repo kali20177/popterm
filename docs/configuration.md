@@ -24,7 +24,7 @@ IPC 的 reload 命令会让常驻实例重新读取文件；没有文件监听�
 | `duration_ms` | int | 0 表示瞬间 |
 | `ease` | `linear`、`outcubic`、`outquint`、`inoutcubic`、`outback` | 缓动曲线 |
 | `margin` | int | 距屏幕边缘的距离（下拉用） |
-| `opacity` | 0..1 | 窗口透明度；设置面板的滑块只覆盖 0.30..1.00 |
+| `opacity` | 0..1 | 窗口透明度；设置面板的滑块只覆盖 0.30..1.00；拿不到逐窗口 alpha 时由渲染器合成，见 [limitations.md](limitations.md) |
 
 `placement` 决定窗口停在哪，`animation` 决定它怎么到那儿。`auto` 保持历来的
 按落点动作，所以不改配置的话观感与从前一致。
@@ -49,7 +49,9 @@ IPC 的 reload 命令会让常驻实例重新读取文件；没有文件监听�
 黑色。
 
 拿不到逐窗口透明度时，`auto`、`fade`、`scale`、`slide` 的淡入会退化成用主题
-背景色盖住内容，窗口矩形直接整块出现。启动日志会记下当前风格和两项窗口能力。
+背景色盖住内容，窗口矩形直接整块出现；静止窗口的 `opacity` 仍由渲染器在透明
+窗口缓冲上合成。启动日志会记下当前风格和两项窗口能力，平台回退见
+[limitations.md](limitations.md)。
 
 新增一种落点要改两处：`src/core/Transition.h` 里的枚举值，以及目标和隐藏状态
 的 switch。`src/app/PresentationController.cpp` 的状态机和 SDL 适配层不用动。
@@ -67,7 +69,7 @@ IPC 的 reload 命令会让常驻实例重新读取文件；没有文件监听�
 | `[window] always_on_top` | `true` / `false` | 让窗口压在其他应用上面（默认 `false`；被唤出时仍会到前台；纯 Wayland 的 xdg-shell 不支持，这个键会被忽略） |
 | `[window] width`、`height` | int | 初始窗口大小，单位 pt；首次绘制时网格会重新吸附 |
 | `[window] screen_padding` | int | 窗口四周保留多少可用屏幕空间 |
-| `[window] corner_radius` | 0..64 | 圆角（macOS；需要透明窗口） |
+| `[window] corner_radius` | 0..64 | 圆角（macOS 原生窗口层；Linux 由渲染器遮罩四角；需要透明窗口，超出短边一半按一半算） |
 | `[window] shadow` | `true` / `false` | 投影（macOS） |
 | `[term] shell` | 命令或 `""` | 要拉起的 shell；空则用 `$SHELL` |
 | `[term] scrollback_bytes` | int | 历史预算，默认 8 MiB；0 关闭滚动历史 |

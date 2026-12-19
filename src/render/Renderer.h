@@ -1,7 +1,8 @@
 // Terminal renderer: FreeType glyphs -> A8 atlas -> SDL_RenderGeometry batches.
 //
-// No window-sized offscreen textures: draw straight to the window and let the
-// compositor handle shadow/rounded corners.
+// No window-sized offscreen textures: draw straight to the window. A final
+// in-place blend pass supplies whole-frame opacity and rounded-corner masking
+// on platforms/compositors that cannot apply them natively.
 //
 // Renderer owns the SDL resources (renderer, atlas texture, theme, batch) and
 // composes the painters in paint order; the painters own their layer's logic.
@@ -42,6 +43,15 @@ public:
     // kitty/sixel images -> tab bar -> context menu -> rail hover tooltip ->
     // batch flush.
     void draw(const FrameScene& scene);
+
+    // Applies items of window chrome that no platform layer handled after the
+    // frame was drawn into the current target: a whole-frame opacity multiply
+    // when the compositor has no window-alpha protocol (e.g. GNOME Wayland
+    // lacks wp_alpha_modifier_v1), and a rounded-corner alpha mask when there
+    // is no native window chrome (Linux). Coordinates are logical window
+    // points. Returns false without modifying the frame when the SDL renderer
+    // lacks custom blend modes (the software renderer).
+    bool applyWindowEffects(int w, int h, float opacity, int cornerRadius);
 
 private:
     struct Impl;
