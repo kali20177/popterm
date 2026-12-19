@@ -217,7 +217,7 @@ tools/bench-startup.sh --config /tmp/instant-prompt.toml --warmup 1 --runs 5
 | 候选 | 成本 | 决定 |
 |---|---:|---|
 | `applyWindowChrome`（圆角、投影） | 0.4ms | 保持尽早：否则首帧的圆角和投影明显不对 |
-| `SDL_StartTextInput` | 0.2ms | 保持尽早：启动时并没有输入法在途，但也没到 1-2ms 的门槛 |
+| `SDL_StartTextInput` | 0.2ms | 现在不在隐藏启动时调用，改由 IME 状态机在首次可见并聚焦时启动（原测量说明它本就不是启动瓶颈） |
 | 第一次 `updateTextInputArea` | < 0.01ms | 保持：一次比较，最多一次 SDL 调用 |
 | `registerHotkey` | 0.1ms | 保持尽早：进入循环前必需 |
 | `single_.listen` | 0.1ms | 保持尽早：IPC 必须在进入循环前就绪 |

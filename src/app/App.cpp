@@ -29,6 +29,7 @@
 #include "app/MenuSpec.h"
 #include "app/SingleInstance.h"
 #include "app/TerminalSession.h"
+#include "app/TextInput.h"
 #include "app/ThemeSelection.h"
 #include "app/WindowController.h"
 #include "core/Attention.h"
@@ -423,15 +424,11 @@ struct App::Impl {
     Config settingsSnapshot_{};
     Config settingsDraft_{};
 
-    // IME composition. The preedit is drawn at the cursor and only the
-    // committed SDL_EVENT_TEXT_INPUT reaches the PTY.
-    std::string preedit_;
-    bool preeditActive_ = false;
-    // Last SDL_SetTextInputArea() rect, in window points. -1 = unset.
-    int inputAreaX_ = -1;
-    int inputAreaY_ = -1;
-    int inputAreaW_ = -1;
-    int inputAreaH_ = -1;
+    // IME composition, SDL text-input on/off transitions, the stale-event
+    // barrier and the cached SDL_SetTextInputArea() rectangle. The preedit is
+    // drawn at the cursor and only the committed SDL_EVENT_TEXT_INPUT reaches
+    // the PTY.
+    TextInputState textInput_;
 
     // POPTERM_BENCH=1 timing probes.
     bool benchEnabled_ = false;
@@ -458,7 +455,6 @@ struct App::Impl {
     bool warnedBlend_ = false;
     bool warnedPresent_ = false;
     bool warnedDrawColor_ = false;
-    bool warnedTextInput_ = false;
     bool warnedClip_ = false;
     bool warnedViewport_ = false;
 
@@ -475,6 +471,17 @@ struct App::Impl {
 
     int run(std::string_view initialCommand, std::string_view activationToken);
     ClipboardBackend makeClipboardBackend();
+    TextInputState::Backend makeTextInputBackend();
+    // Text input is enabled only while the visible terminal popup owns the
+    // keyboard (not while hidden, unfocused, in settings, or with no tab).
+    bool textInputDesired() const;
+    void syncTextInput();
+    // Context switch while the popup stays active (pane/tab/search/settings):
+    // cancels the old IME context and restarts input when still appropriate.
+    void resetTextInputContext();
+    // Hide/focus-loss/cleanup path: stops input and arms the stale barrier
+    // without restarting.
+    void suspendTextInput();
 
     // Single teardown path, idempotent by construction: the first call tears
     // everything down in the order below and latches cleaned_; later calls
@@ -632,8 +639,6 @@ struct App::Impl {
     void handleTextEditing(const SDL_Event& event);
     void clearPreedit();
     void updateTextInputArea();
-    // Re-enables SDL text input for the terminal once nothing else owns it.
-    void startTextInput();
     void closeContextMenu();
     MenuMetrics menuMetrics() const;
     // Localized rows and enablement for the context menu. Derived from the
@@ -734,7 +739,9 @@ struct App::Impl {
     // routing lives in handleEvent/handleKeyDown; these only mutate state and
     // ask the engine for matches/reveals.
     void openSearch();
-    void closeSearch();
+    // resetInput=false lets callers that already perform a broader context
+    // reset avoid a second Stop/Start toggle.
+    void closeSearch(bool resetInput = true);
     void refreshSearch();
     // preserveCurrent: keep highlighting the match nearest the previous one
     // (periodic output refresh) instead of selecting/revealing the first hit.
@@ -788,7 +795,51 @@ struct App::Impl {
     void paintCrtPlaceholder(int w, int h, const CrtFrame& crt);
 };
 
-App::Impl::Impl() : clipboard_(makeClipboardBackend()) {}
+App::Impl::Impl()
+    : clipboard_(makeClipboardBackend()), textInput_(makeTextInputBackend()) {}
+
+TextInputState::Backend App::Impl::makeTextInputBackend() {
+    TextInputState::Backend backend;
+    backend.isActive = [this] {
+        return window_ && SDL_TextInputActive(window_);
+    };
+    backend.start = [this] { return window_ && SDL_StartTextInput(window_); };
+    backend.stop = [this] { return window_ && SDL_StopTextInput(window_); };
+    backend.setArea = [this](const TextInputRect* rect) {
+        if (!window_) return;
+        if (rect) {
+            const SDL_Rect area{rect->x, rect->y, rect->w, rect->h};
+            SDL_SetTextInputArea(window_, &area, 0);
+        } else {
+            SDL_SetTextInputArea(window_, nullptr, 0);
+        }
+    };
+    backend.warn = [](std::string_view message) { logWarn("{}", message); };
+    backend.failureMessage = [] {
+        const std::string error = SDL_GetError();
+        const char* driver = SDL_GetCurrentVideoDriver();
+        const bool wayland =
+            classifyVideoDriver(driver ? driver : "") ==
+            VideoDriverKind::Wayland;
+        return textInputFailureMessage(wayland, error);
+    };
+    return backend;
+}
+
+bool App::Impl::textInputDesired() const {
+    return window_ && focused_ && wc_.isVisible() && !settingsOpen_ &&
+           !tabs_.empty();
+}
+
+void App::Impl::syncTextInput() { textInput_.sync(textInputDesired()); }
+
+void App::Impl::resetTextInputContext() {
+    textInput_.resetContext(textInputDesired(), SDL_GetTicksNS());
+}
+
+void App::Impl::suspendTextInput() {
+    textInput_.resetContext(false, SDL_GetTicksNS());
+}
 
 ClipboardBackend App::Impl::makeClipboardBackend() {
     ClipboardBackend backend;
@@ -961,8 +1012,6 @@ int App::Impl::run(std::string_view initialCommand,
     // needs the Wayland wl_display pointer, and the prewarmed shell's output
     // (which can contain OSC 52) may be fed before the first event.
     (void)clipboard_.primaryAvailable();
-    checkSdl(SDL_TextInputActive(window_) || SDL_StartTextInput(window_),
-             warnedTextInput_, "SDL_StartTextInput");
 
     sdlRenderer_ = SDL_CreateRenderer(window_, nullptr);
     if (!sdlRenderer_) {
@@ -1117,6 +1166,7 @@ int App::Impl::run(std::string_view initialCommand,
         }
         resetCursorBlink();
         dirty_ = true;
+        syncTextInput();
         std::string token = std::move(pendingPopupActivationToken_);
         pendingPopupActivationToken_.clear();
         if (settingsOpen_) return;
@@ -1134,10 +1184,8 @@ int App::Impl::run(std::string_view initialCommand,
         // during the hide animation must not leave a live search, link or
         // selection drag behind.
         clearWindowUiState();
-        clearPreedit();
         closeContextMenu();
         closeSettings(false);
-        SDL_ClearComposition(window_);
     };
 
     switch (coldStartActivationTarget(initialCommand)) {
@@ -1438,6 +1486,7 @@ void App::Impl::cleanup() {
     }
     hoverCursor_ = HoverCursor::Default;
 
+    if (window_) suspendTextInput();
     if (sdlRenderer_) {
         SDL_DestroyRenderer(sdlRenderer_);
         sdlRenderer_ = nullptr;
@@ -1613,8 +1662,8 @@ void App::Impl::addTab() {
     clearSelection();
     clearHoverLink();
     closeContextMenu();
-    closeSearch();
-    clearPreedit();
+    closeSearch(false);
+    resetTextInputContext();
     clearTabBarHover();
     resetClickState();
     resetCursorBlink();
@@ -1663,7 +1712,8 @@ void App::Impl::closeTab(size_t index) {
     syncFocusedGrid();
     // The resize floor follows the surviving active tab.
     if (!tabs_.empty()) updateWindowMinimum();
-    resetPaneUiState();
+    // Closing a background tab does not change the active IME context.
+    if (wasActive) resetPaneUiState();
     clearTabBarHover();
     dirty_ = true;
     logInfo("tab {} closed ({} remaining)", id, tabs_.size());
@@ -1969,7 +2019,8 @@ void App::Impl::clearWindowUiState() {
     // keep swallowing keys or own the next pointer event after a hide. The
     // selection text itself is kept; only the live drag and its auto-scroll
     // timer are cancelled.
-    closeSearch();
+    closeSearch(false);
+    suspendTextInput();
     clearTabBarHover();
     clearHoverLink();
     input_.cancelSelectionDrag();
@@ -2006,9 +2057,8 @@ void App::Impl::resetPaneUiState() {
     clearSelection();
     clearHoverLink();
     closeContextMenu();
-    closeSearch();
-    clearPreedit();
-    inputAreaX_ = inputAreaY_ = inputAreaW_ = inputAreaH_ = -1;
+    closeSearch(false);
+    resetTextInputContext();
     input_.clearTabBarPress();
     cancelDividerDrag();
     input_.resetClickState();
@@ -2417,7 +2467,7 @@ void App::Impl::refreshPixelDensity() {
         closeContextMenu();
         clearTabBarHover();
         resetClickState();
-        inputAreaX_ = inputAreaY_ = inputAreaW_ = inputAreaH_ = -1;
+        textInput_.invalidateArea();
         int contentW = 0;
         int contentH = 0;
         contentSize(&contentW, &contentH);
@@ -2515,7 +2565,7 @@ void App::Impl::applyFontZoom(int nextZoomPx) {
     clearTabBarHover();
     resetClickState();
     input_.clearTabBarPress();
-    inputAreaX_ = inputAreaY_ = inputAreaW_ = inputAreaH_ = -1;
+    textInput_.invalidateArea();
     tabBarScroll_ = 0;
     tabBarMaxScroll_ = 0;
     if (!tabs_.empty()) revealTabInBar(tabs_[active_]->id);
@@ -2635,7 +2685,7 @@ void App::Impl::onWindowResized(int eventW, int eventH) {
     clearHoverLink();
     resetClickState();
     input_.clearTabBarPress();
-    inputAreaX_ = inputAreaY_ = inputAreaW_ = inputAreaH_ = -1;
+    textInput_.invalidateArea();
     // The viewport width changed; clamp through a rebuild and keep the active
     // tab in sight instead of leaving the row scrolled into empty space.
     tabBarScroll_ = 0;
@@ -3145,11 +3195,13 @@ void App::Impl::openSearch() {
     if (tabs_.empty()) return;
     closeContextMenu();
     clearSelection();
-    clearPreedit();
     // The search field owns text now; a chord's pending composed character
     // must not be mistaken for the first query keystroke.
     pendingTextKeys_.clear();
     searchOpen_ = true;
+    // Cancel any terminal composition and restart text input for the search
+    // context; the area cache is invalidated so the search bar rect is sent.
+    resetTextInputContext();
     logDebug("search: opened");
     searchQuery_.clear();
     searchMatches_.clear();
@@ -3161,7 +3213,7 @@ void App::Impl::openSearch() {
     dirty_ = true;
 }
 
-void App::Impl::closeSearch() {
+void App::Impl::closeSearch(bool resetInput) {
     if (!searchOpen_) return;
     searchOpen_ = false;
     logDebug("search: closed");
@@ -3173,6 +3225,11 @@ void App::Impl::closeSearch() {
     searchDirty_ = false;
     searchRefreshEarliestMs_ = 0;
     searchClickConsumed_ = false;
+    if (resetInput) {
+        // The terminal owns text input again: cancel the search composition
+        // and re-enable input for the cursor rect.
+        resetTextInputContext();
+    }
     // Keys go back to the terminal: handleKeyDown stops passing searchOpen_.
     dirty_ = true;
 }
@@ -3927,15 +3984,13 @@ void App::Impl::handleMouseWheel(const SDL_Event& event) {
 }
 
 void App::Impl::handleTextEditing(const SDL_Event& event) {
-    preedit_ = event.edit.text ? event.edit.text : "";
-    preeditActive_ = !preedit_.empty();
-    dirty_ = true;
+    const std::string_view text = event.edit.text ? event.edit.text : "";
+    if (textInput_.setPreedit(text)) dirty_ = true;
 }
 
 void App::Impl::clearPreedit() {
-    if (!preeditActive_ && preedit_.empty()) return;
-    preedit_.clear();
-    preeditActive_ = false;
+    if (!textInput_.preeditActive()) return;
+    textInput_.clearPreedit();
     dirty_ = true;
 }
 
@@ -3943,6 +3998,9 @@ void App::Impl::clearPreedit() {
 // rectangle is in window points, the same space the renderer uses.
 void App::Impl::updateTextInputArea() {
     if (!window_) return;
+    // SDL text input is a window-level flag, not a per-focus state; keep it
+    // reconciled with the popup's current visibility/focus each loop turn.
+    textInput_.sync(textInputDesired());
     const TerminalSession* tab = activeSession();
     const bool hasCursor = tab != nullptr;
     const CursorState cur =
@@ -3951,57 +4009,22 @@ void App::Impl::updateTextInputArea() {
         hasCursor && wc_.isVisible() && focused_ &&
         (searchOpen_ || cur.visible);
 
-    int x = 0;
-    int y = 0;
-    int w = 0;
-    int h = 0;
+    TextInputRect rect{};
     if (show) {
         if (searchOpen_) {
             // Keep the IME candidate window next to the search field while it
             // owns the keyboard.
             const Rect panel = focusedGeometry().searchBarRect(kSearchBarCells);
-            x = panel.x;
-            y = panel.y;
-            w = panel.w;
-            h = panel.h;
+            rect = TextInputRect{panel.x, panel.y, panel.w, panel.h};
         } else {
             const GridGeometry geom = focusedGeometry();
             const int col = std::clamp(cur.x, 0, std::max(0, geom.cols - 1));
             const int row = std::clamp(cur.y, 0, std::max(0, geom.rows - 1));
             const Rect cell = geom.cellRect(col, row);
-            x = cell.x;
-            y = cell.y;
-            w = cell.w;
-            h = cell.h;
+            rect = TextInputRect{cell.x, cell.y, cell.w, cell.h};
         }
     }
-
-    if (x == inputAreaX_ && y == inputAreaY_ && w == inputAreaW_ &&
-        h == inputAreaH_) {
-        return;
-    }
-    inputAreaX_ = x;
-    inputAreaY_ = y;
-    inputAreaW_ = w;
-    inputAreaH_ = h;
-
-    if (show) {
-        const SDL_Rect rect{x, y, w, h};
-        SDL_SetTextInputArea(window_, &rect, 0);
-    } else {
-        SDL_SetTextInputArea(window_, nullptr, 0);
-    }
-}
-
-// SDL text input is a window-level flag, not a per-focus state. ImGui's SDL3
-// backend switches it off whenever its active text field is deactivated, so
-// anything that hands the keyboard back to the terminal has to re-enable it.
-void App::Impl::startTextInput() {
-    if (!window_ || !focused_) return;
-    if (SDL_TextInputActive(window_)) return;
-    if (!SDL_StartTextInput(window_)) {
-        logWarn("SDL_StartTextInput failed: {}", SDL_GetError());
-    }
+    textInput_.updateArea(show ? &rect : nullptr);
 }
 
 // Context-menu contents for this frame. Every row's label, action and
@@ -4690,11 +4713,24 @@ void App::Impl::handleEvent(const SDL_Event& event) {
             case SDL_EVENT_WINDOW_RESIZED:
                 onWindowResized(event.window.data1, event.window.data2);
                 break;
+            case SDL_EVENT_WINDOW_FOCUS_GAINED:
+                focused_ = true;
+                wc_.focusGained();
+                // No tab owns text input; syncTextInput() would not start it.
+                syncTextInput();
+                dirty_ = true;
+                break;
             case SDL_EVENT_WINDOW_FOCUS_LOST:
+                focused_ = false;
+                closeContextMenu();
+                clearHoverLink();
                 // A tab-bar drag can start even with no live session (the
                 // strip still owns the gear/plus); do not let it stick.
                 cancelWindowMove();
                 cancelDividerDrag();
+                resetTextInputContext();
+                if (cfg_.hideOnFocusLoss) focusHidePending_ = true;
+                dirty_ = true;
                 break;
             case SDL_EVENT_WINDOW_SHOWN:
             case SDL_EVENT_WINDOW_EXPOSED:
@@ -4742,10 +4778,16 @@ void App::Impl::handleEvent(const SDL_Event& event) {
         }
 
         case SDL_EVENT_TEXT_INPUT: {
+            if (!textInput_.acceptsTextEvent(event.text.timestamp)) {
+                // Queued before the last context reset (pane/tab/search/hide):
+                // must not land in the new context.
+                logDebug("ime: dropped stale commit");
+                break;
+            }
             // An IME commit is real user text even when a chord was pressed
             // just before it; capture the flag before clearing the preedit.
-            const bool imeCommit = preeditActive_;
-            clearPreedit();
+            const bool imeCommit = textInput_.preeditActive();
+            textInput_.clearPreedit();
             if (searchOpen_) {
                 // The search field owns committed text; the PTY never sees it.
                 pendingTextKeys_.clear();
@@ -4773,6 +4815,10 @@ void App::Impl::handleEvent(const SDL_Event& event) {
         }
 
         case SDL_EVENT_TEXT_EDITING:
+            if (!textInput_.acceptsTextEvent(event.edit.timestamp)) {
+                logDebug("ime: dropped stale preedit");
+                break;
+            }
             // The search bar shows committed text only; swallowing preedit
             // here keeps the terminal's IME overlay from appearing while the
             // search field owns the keyboard. Composition still commits
@@ -4798,26 +4844,26 @@ void App::Impl::handleEvent(const SDL_Event& event) {
             break;
 
         case SDL_EVENT_WINDOW_FOCUS_GAINED:
-        case SDL_EVENT_WINDOW_FOCUS_LOST:
-            focused_ = event.type == SDL_EVENT_WINDOW_FOCUS_GAINED;
-            engine().focusEvent(focused_);
-            if (focused_) {
-                attentionActive_ = false;
-                startTextInput();
-            } else {
-                clearPreedit();
-                closeContextMenu();
-                clearHoverLink();
-                cancelWindowMove();
-                SDL_ClearComposition(window_);
-                SDL_StopTextInput(window_);
-                SDL_SetTextInputArea(window_, nullptr, 0);
-                inputAreaX_ = inputAreaY_ = inputAreaW_ = inputAreaH_ = -1;
-            }
+            focused_ = true;
+            engine().focusEvent(true);
+            attentionActive_ = false;
+            wc_.focusGained();
+            syncTextInput();
             dirty_ = true;
-            if (focused_) {
-                wc_.focusGained();
-            } else if (cfg_.hideOnFocusLoss) {
+            break;
+
+        case SDL_EVENT_WINDOW_FOCUS_LOST:
+            focused_ = false;
+            engine().focusEvent(false);
+            closeContextMenu();
+            clearHoverLink();
+            cancelWindowMove();
+            // Stop (zwp_text_input_v3.disable+commit on Wayland), drop local
+            // preedit, arm the stale-event barrier and clear the candidate
+            // area; no restart while unfocused.
+            resetTextInputContext();
+            dirty_ = true;
+            if (cfg_.hideOnFocusLoss) {
                 // Decided after the event batch drains: focus may be moving to
                 // the settings window rather than leaving the app.
                 focusHidePending_ = true;
@@ -4997,12 +5043,14 @@ void App::Impl::openSettings(std::string_view activationToken) {
     input_.clearTabBarPress();
     cancelDividerDrag();
     logInfo("settings window opened");
-    clearPreedit();
     clearTabBarHover();
     clearHoverLink();
     resetClickState();
     closeContextMenu();
-    closeSearch();
+    closeSearch(false);
+    // Cancel the terminal's composition and stop its text input while the
+    // settings window owns the keyboard; closeSettings() restores it.
+    resetTextInputContext();
     noteShowRequest();
     // Keep the popup on screen behind the settings window: font, theme and
     // padding changes are previewed there. show() also cancels a queued
@@ -5052,6 +5100,13 @@ void App::Impl::closeSettings(bool focusTerminal) {
     // open lazily builds fresh ones; the SDL3 backend supports init/shutdown
     // cycling.
     settings_.shutdown();
+    // Arm the stale-event barrier and reconcile text input with the popup's
+    // current focus; hide paths pass false and must not restart input.
+    if (focusTerminal) {
+        resetTextInputContext();
+    } else {
+        suspendTextInput();
+    }
     dirty_ = true;
     // Closing the settings window normally hands the keyboard back to the
     // popup, which is still on screen for live preview. Hide paths pass false
@@ -5222,7 +5277,7 @@ void App::Impl::applyConfig(Config next) {
     clearTabBarHover();
     resetClickState();
     input_.clearTabBarPress();
-    inputAreaX_ = inputAreaY_ = inputAreaW_ = inputAreaH_ = -1;
+    textInput_.invalidateArea();
 
     renderer_.setTheme(cfg_.theme);
 
@@ -5484,7 +5539,7 @@ void App::Impl::toggleWindowZoom() {
     clearHoverLink();
     resetClickState();
     input_.clearTabBarPress();
-    inputAreaX_ = inputAreaY_ = inputAreaW_ = inputAreaH_ = -1;
+    textInput_.invalidateArea();
     dirty_ = true;
     logInfo("window zoom {}", zoomed ? "on" : "off");
 }
@@ -5780,10 +5835,10 @@ void App::Impl::renderFrame() {
 
         PreeditOverlay preeditOverlay;
         const PreeditOverlay* preedit = nullptr;
-        if (preeditActive_ && !preedit_.empty()) {
+        if (textInput_.preeditActive() && !textInput_.preedit().empty()) {
             const CursorState cur = term->cursor();
             if (cur.visible) {
-                preeditOverlay.text = preedit_;
+                preeditOverlay.text = std::string(textInput_.preedit());
                 preeditOverlay.x = cur.x;
                 preeditOverlay.y = cur.y;
                 preedit = &preeditOverlay;

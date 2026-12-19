@@ -32,6 +32,7 @@ add_library(popterm_app STATIC
     PresentationController.cpp
     SingleInstance.cpp
     TerminalSession.cpp
+    TextInput.cpp
     WindowController.cpp
 )
 add_library(popterm::app ALIAS popterm_app)
