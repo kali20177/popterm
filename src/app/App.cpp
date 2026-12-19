@@ -127,6 +127,16 @@ int64_t steadyNs() {
 // fall back to defaults in that case, exactly as a missing file always did.
 // `context` is the log prefix ("config", "config reload"), so the wording is
 // unchanged from the old bool + std::string* call sites.
+bool isDisplayChangeEvent(Uint32 type) {
+    return type >= SDL_EVENT_DISPLAY_FIRST && type <= SDL_EVENT_DISPLAY_LAST;
+}
+
+bool isWindowDisplayChangeEvent(Uint32 type) {
+    return type == SDL_EVENT_WINDOW_DISPLAY_CHANGED ||
+           type == SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED ||
+           type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED;
+}
+
 Config loadConfigOrDefaults(const std::string& path, const char* context) {
     auto loaded = Config::load(path);
     if (!loaded) {
@@ -502,6 +512,10 @@ struct App::Impl {
     bool updatePixelDensity();
     void logRasterDensity() const;
     void refreshPixelDensity();
+    // Display add/remove/move/scale/bounds change: refresh the controller's
+    // usable area, zoom target and pin clamp before the raster density, which
+    // early-outs when the backing scale did not change.
+    void refreshDisplayState();
     // One zoom step (or a reset) from the font size currently in effect.
     void zoomFont(int deltaPx);
     void resetFontZoom();
@@ -1101,6 +1115,9 @@ int App::Impl::run(std::string_view initialCommand,
             caps.layerShell, caps.globalShortcutsPortal, caps.xdgActivation);
     warnIfAudibleUnavailable();
     wc_.setAlwaysOnTopSupported(alwaysOnTopSupported_);
+    // Settings is a transient child on Wayland; creating it must not call the
+    // rejected SDL_SetWindowPosition there.
+    settings_.setNativePlacementSupported(caps.nativePlacement);
     if (alwaysOnTopSupported_) {
         if (!SDL_SetWindowAlwaysOnTop(window_, cfg_.window.alwaysOnTop)) {
             logWarn("SDL_SetWindowAlwaysOnTop failed: {}", SDL_GetError());
@@ -2440,6 +2457,18 @@ void App::Impl::logRasterDensity() const {
             static_cast<double>(displayScale),
             static_cast<double>(backingRatio), pointsW, pointsH, pixelsW,
             pixelsH);
+}
+
+// Display geometry can change without the backing scale changing (same-DPI
+// monitors, an output removed, usable bounds moved by a bar/dock). The
+// controller must see the fresh bounds even when refreshPixelDensity() below
+// finds nothing to re-rasterise.
+void App::Impl::refreshDisplayState() {
+    if (!window_) return;
+    wc_.refreshScreenBounds();
+    wc_.refreshPinnedScreenBounds();
+    refreshPixelDensity();
+    dirty_ = true;
 }
 
 // A window dragged between displays with different backing scales changes its
@@ -4664,14 +4693,21 @@ void App::Impl::handleEvent(const SDL_Event& event) {
         return;
     }
 
+    // Display added/removed/moved/usable-bounds events carry no window and
+    // resolve to eventWindow == nullptr, but they still change the usable
+    // area the controller clamps and zooms against. Handle them before the
+    // null-window early return.
+    SDL_Window* eventWindow = SDL_GetWindowFromEvent(&event);
+    const bool displayEvent = isDisplayChangeEvent(event.type);
+    if (displayEvent) refreshDisplayState();
     // The settings window is a separate top-level window: its input belongs to
     // ImGui, and the terminal keeps receiving its own input behind it. A
     // window destroyed earlier in this batch (settings closes on Esc/×) can
     // still have events queued; SDL cannot resolve them to a window, and they
     // must not act on the terminal that is now in front.
-    SDL_Window* eventWindow = SDL_GetWindowFromEvent(&event);
     if (!eventWindow) {
-        // Global notifications we do not act on (display, theme, locale).
+        // Global notifications we do not act on (theme, locale, and display
+        // events already refreshed above).
         return;
     }
     if (settingsOpen_ && eventWindow == settings_.window()) {
@@ -4680,12 +4716,11 @@ void App::Impl::handleEvent(const SDL_Event& event) {
     }
 
     // Moving the window to a display with another backing scale changes the
-    // device pixel ratio; the font atlas has to follow it.
-    if (event.type == SDL_EVENT_WINDOW_DISPLAY_CHANGED ||
-        event.type == SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED ||
-        event.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED) {
+    // device pixel ratio, and switching displays can change the usable bounds
+    // even at the same scale; both need the controller and atlas refreshed.
+    if (isWindowDisplayChangeEvent(event.type)) {
         logDebug("display: display, scale or pixel size changed");
-        refreshPixelDensity();
+        refreshDisplayState();
     }
     if (event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) {
         logDebug("event: window close requested; hiding");
@@ -5441,6 +5476,11 @@ void App::Impl::beginWindowMove() {
             return;
         }
         logDebug("window move: compositor xdg_toplevel.move");
+        // The compositor owns the drag from here and some compositors end it
+        // without a pointer-up. Drop the move claim now so motion/hover routes
+        // normally without an extra click; the strip press stays swallowed
+        // until its release so a late mouse-up still cannot reach the shell.
+        input_.cancelWindowMove();
         clearTabBarHover();
         dirty_ = true;
         return;

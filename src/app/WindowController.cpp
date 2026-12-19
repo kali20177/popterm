@@ -150,7 +150,7 @@ void WindowController::setSpec(const WindowSpec& spec) {
     // Deliberately no capability latch reset: a failed raise/opacity call is
     // a property of the window and its platform, not of the specification, so
     // changing settings must not re-trigger the same warning every time.
-    syncScreenBounds();
+    refreshScreenBounds();
     apply(pc_.setSpec(spec, SDL_GetTicks()));
 }
 
@@ -171,7 +171,7 @@ void WindowController::setUserRectScreenProvider(
 }
 
 void WindowController::setContentSize(int w, int h) {
-    syncScreenBounds();
+    refreshScreenBounds();
     // The display holding a pin can change under a compositor-owned window
     // (Wayland moves across outputs); clamp against the current display.
     refreshPinnedScreenBounds();
@@ -204,7 +204,7 @@ bool WindowController::enforceMinimumContentSize(SDL_Window* window, int w,
 
 void WindowController::setUserRect(const Rect& rect) {
     if (!window_) return;
-    syncScreenBounds();
+    refreshScreenBounds();
     // A user resize/move can land on another display; resolve the pin's
     // display from the incoming rect before clamping its size against it.
     pc_.setPinnedScreenBounds(userRectScreen_ ? userRectScreen_(rect) : Rect{});
@@ -220,7 +220,7 @@ void WindowController::moveTo(int x, int y) {
 
 bool WindowController::toggleZoom() {
     if (!window_) return false;
-    syncScreenBounds();
+    refreshScreenBounds();
     if (pc_.zoomed()) {
         apply(pc_.clearZoom(SDL_GetTicks()));
         return false;
@@ -240,7 +240,7 @@ int WindowController::contentHeight() const { return pc_.contentHeight(); }
 
 bool WindowController::toggle(bool contentReady) {
     if (!window_) return false;
-    syncScreenBounds();
+    refreshScreenBounds();
     refreshPinnedScreenBounds();
     const Visibility before = pc_.visibility();
     apply(pc_.toggle(SDL_GetTicks(), contentReady));
@@ -257,21 +257,21 @@ bool WindowController::toggle(bool contentReady) {
 
 void WindowController::show() {
     if (!window_) return;
-    syncScreenBounds();
+    refreshScreenBounds();
     refreshPinnedScreenBounds();
     apply(pc_.show(SDL_GetTicks()));
 }
 
 void WindowController::requestShow(bool contentReady) {
     if (!window_) return;
-    syncScreenBounds();
+    refreshScreenBounds();
     refreshPinnedScreenBounds();
     apply(pc_.requestShow(SDL_GetTicks(), contentReady));
 }
 
 void WindowController::hide() {
     if (!window_) return;
-    syncScreenBounds();
+    refreshScreenBounds();
     apply(pc_.hide(SDL_GetTicks()));
 }
 
@@ -282,7 +282,7 @@ PresentationFrame WindowController::tick(uint64_t nowMs, bool contentReady) {
     // The provider walks the display list, so consult it only when the state
     // machine can use the area: a queued show may start, or an animation may
     // settle. An idle hidden window costs one branch per frame.
-    if (pc_.isAnimating() || pc_.isPendingShow()) syncScreenBounds();
+    if (pc_.isAnimating() || pc_.isPendingShow()) refreshScreenBounds();
     const PresentationFrame frame = pc_.tick(nowMs, contentReady);
     apply(frame);
     if (frame.hideDue) hideDue_ = true;
@@ -301,16 +301,18 @@ bool WindowController::takeHideDue() {
     return due;
 }
 
-void WindowController::syncScreenBounds() {
-    pc_.setScreenBounds(resolveScreen(screenBounds_));
+void WindowController::refreshScreenBounds() {
+    const Rect screen = resolveScreen(screenBounds_);
+    if (screen.w <= 0 || screen.h <= 0) return;
+    apply(pc_.setScreenBounds(screen));
 }
 
 void WindowController::refreshPinnedScreenBounds() {
     // Only the calls that may pull a pin back ask for its display: the display
     // list is an AppKit allocation, and an animated frame cannot change it.
-    pc_.setPinnedScreenBounds(userRectScreen_ && pc_.hasUserRect()
-                                  ? userRectScreen_(pc_.pinnedRect())
-                                  : Rect{});
+    apply(pc_.setPinnedScreenBounds(userRectScreen_ && pc_.hasUserRect()
+                                        ? userRectScreen_(pc_.pinnedRect())
+                                        : Rect{}));
 }
 
 void WindowController::apply(const PresentationFrame& frame) {

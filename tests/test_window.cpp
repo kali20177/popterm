@@ -394,6 +394,92 @@ void testUserRectClampsToMovedDisplay(SDL_Window* window,
     CHECK(h.wc.rect() == (Rect{2000, 100, 1248, 688}));
 }
 
+// A display switch at the same raster scale still refreshes the controller's
+// usable bounds and zoom target without waiting for a toggle; the adapter
+// pushes the new geometry immediately.
+void testRefreshDisplayUpdatesVisibleBoundsAndZoom(SDL_Window* window,
+                                                    const Capabilities& caps) {
+    constexpr Rect kDisplayA{0, 0, 1920, 1080};
+    constexpr Rect kDisplayB{1920, 0, 1280, 720};
+    Rect currentDisplay = kDisplayA;
+
+    Harness h(window, caps);
+    h.wc.setScreenBoundsProvider([&currentDisplay] { return currentDisplay; });
+    h.wc.setUserRectScreenProvider(
+        [&currentDisplay](const Rect&) { return currentDisplay; });
+    CHECK(h.init());
+    h.showAndSettle();
+    CHECK(h.wc.rect() == kTarget);
+
+    currentDisplay = kDisplayB;
+    h.wc.refreshScreenBounds();
+    CHECK(h.wc.rect() == (Rect{2080, 8, 960, 480}));
+    if (h.caps.size) {
+        int w = 0;
+        int hgt = 0;
+        CHECK(SDL_GetWindowSize(window, &w, &hgt));
+        CHECK(w == 960);
+        CHECK(hgt == 480);
+    }
+
+    CHECK(h.wc.toggleZoom());
+    CHECK(h.wc.zoomed());
+    CHECK(h.wc.rect() == kDisplayB);
+
+    // The display is removed/replaced while zoomed: the zoom follows the new
+    // usable area instead of staying at the old display's rect.
+    currentDisplay = kDisplayA;
+    h.wc.refreshScreenBounds();
+    CHECK(h.wc.zoomed());
+    CHECK(h.wc.rect() == kDisplayA);
+    if (h.caps.size) {
+        int w = 0;
+        int hgt = 0;
+        CHECK(SDL_GetWindowSize(window, &w, &hgt));
+        CHECK(w == kDisplayA.w);
+        CHECK(hgt == kDisplayA.h);
+    }
+    if (h.caps.position) {
+        int x = 0;
+        int y = 0;
+        CHECK(SDL_GetWindowPosition(window, &x, &y));
+        CHECK(x == kDisplayA.x);
+        CHECK(y == kDisplayA.y);
+    }
+}
+
+// A visible pinned window re-clamps its size when the pin's display resolves
+// to a smaller usable area, and the adapter pushes that size.
+void testRefreshPinnedBoundsClampsVisibleWindow(SDL_Window* window,
+                                                 const Capabilities& caps) {
+    constexpr Rect kDisplayA{0, 0, 1920, 1080};
+    constexpr Rect kDisplayB{0, 0, 1280, 720};
+    Rect currentDisplay = kDisplayA;
+
+    Harness h(window, caps);
+    h.wc.setScreenBoundsProvider([&currentDisplay] { return currentDisplay; });
+    h.wc.setUserRectScreenProvider(
+        [&currentDisplay](const Rect&) { return currentDisplay; });
+    CHECK(h.init());
+    h.showAndSettle();
+
+    h.wc.setUserRect(Rect{100, 200, 1700, 800});
+    CHECK(h.wc.rect() == (Rect{100, 200, 1700, 800}));
+
+    currentDisplay = kDisplayB;
+    h.wc.refreshScreenBounds();
+    h.wc.refreshPinnedScreenBounds();
+    // 1280x720 with 16 px padding; the absolute origin is kept.
+    CHECK(h.wc.rect() == (Rect{100, 200, 1248, 688}));
+    if (h.caps.size) {
+        int w = 0;
+        int hgt = 0;
+        CHECK(SDL_GetWindowSize(window, &w, &hgt));
+        CHECK(w == 1248);
+        CHECK(hgt == 688);
+    }
+}
+
 void testWindowDisplayUsableBounds(SDL_Window* window) {
     const SDL_DisplayID primary = SDL_GetPrimaryDisplay();
     SDL_Rect usable{};
@@ -622,6 +708,8 @@ int main() {
     testToggleZoomFillsScreenAndRestores(window, caps);
     testToggleZoomFollowsWindowDisplay(window, caps);
     testUserRectClampsToMovedDisplay(window, caps);
+    testRefreshDisplayUpdatesVisibleBoundsAndZoom(window, caps);
+    testRefreshPinnedBoundsClampsVisibleWindow(window, caps);
     testWindowDisplayUsableBounds(window);
     testMinimumContentSize(window, caps);
     testRequestShowDefersUntilContentReady(window, caps);

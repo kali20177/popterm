@@ -257,6 +257,7 @@ struct SettingsWindow::Impl {
     float renderScaleX = 1.0f;
     float renderScaleY = 1.0f;
     SettingsCapabilities capabilities;
+    bool nativePlacementSupported = true;
     // Esc is latched from processEvent() before ImGui sees the key, so an
     // active text field cannot swallow it. An open combo popup consumes the
     // first Esc itself, so the panel only closes on the next one.
@@ -379,7 +380,13 @@ struct SettingsWindow::Impl {
             return false;
         }
         SDL_SetWindowMinimumSize(window, minWindowW, minWindowH);
-        SDL_SetWindowPosition(window, x, y);
+        // Pure Wayland rejects SDL_SetWindowPosition for ordinary toplevels;
+        // the compositor places the transient child relative to the popup.
+        if (nativePlacementSupported &&
+            !SDL_SetWindowPosition(window, x, y)) {
+            logWarn("settings: SDL_SetWindowPosition failed: {}",
+                    SDL_GetError());
+        }
         // Resize bands for the frameless window. The header drag is an ImGui
         // item, so this never answers DRAGGABLE. Cocoa ignores RESIZE_* and
         // the platform chrome's AppKit overlay handles the edges instead.
@@ -1875,6 +1882,10 @@ void SettingsWindow::show() {
 
 void SettingsWindow::setCapabilities(const SettingsCapabilities& capabilities) {
     if (impl_) impl_->capabilities = capabilities;
+}
+
+void SettingsWindow::setNativePlacementSupported(bool supported) {
+    if (impl_) impl_->nativePlacementSupported = supported;
 }
 
 void SettingsWindow::setAlwaysOnTop(bool onTop) {

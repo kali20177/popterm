@@ -572,6 +572,59 @@ void testMoveWhileZoomedKeepsZoomFrame() {
     CHECK(f.rect == (Rect{100, 200, 500, 300}));
 }
 
+// Changing the display usable bounds retargets a visible window even when its
+// scale did not change, and a zoomed window follows the newly resolved display
+// instead of staying on the removed one. Repeating the same bounds must not
+// reset a zoomed window that was moved within its display.
+void testScreenBoundsChangeRetargetsVisibleAndZoom() {
+    PresentationController pc = fresh();
+    pc.requestShow(0, true);
+    pc.tick(100, true);
+    CHECK(pc.isVisible());
+    CHECK(pc.rect() == kTarget);
+
+    constexpr Rect kSecondDisplay{1920, 0, 1280, 720};
+    PresentationFrame f = pc.setScreenBounds(kSecondDisplay);
+    CHECK(f.apply);
+    CHECK(f.rect == (Rect{2080, 8, 960, 480}));
+    CHECK(pc.rect() == (Rect{2080, 8, 960, 480}));
+
+    // Zoom fills the new display, not the old one.
+    pc.setZoomRect(kSecondDisplay, 200);
+    CHECK(pc.zoomed());
+    constexpr Rect kThirdDisplay{0, 0, 1440, 900};
+    f = pc.setScreenBounds(kThirdDisplay);
+    CHECK(f.apply);
+    CHECK(pc.zoomed());
+    CHECK(f.rect == kThirdDisplay);
+    CHECK(pc.rect() == kThirdDisplay);
+
+    // A zoomed window moved within its display keeps its origin when the
+    // same bounds are pushed again.
+    f = pc.setUserOrigin(50, 60, 300);
+    CHECK(f.rect == (Rect{50, 60, kThirdDisplay.w, kThirdDisplay.h}));
+    f = pc.setScreenBounds(kThirdDisplay);
+    CHECK(!f.apply);
+    CHECK(pc.rect() == (Rect{50, 60, kThirdDisplay.w, kThirdDisplay.h}));
+}
+
+// A pinned visible window clamps its size against the pin's own display; when
+// that display resolves smaller (or is replaced), the new bounds take effect.
+void testPinnedBoundsChangeUpdatesVisibleClamp() {
+    PresentationController pc = fresh();
+    pc.requestShow(0, true);
+    pc.tick(100, true);
+    pc.setUserRect(Rect{100, 200, 1700, 800}, 150);
+    CHECK(pc.rect() == (Rect{100, 200, 1700, 800}));
+
+    // 1280x720 usable with 16 px padding => 1248x688 max.
+    PresentationFrame f =
+        pc.setPinnedScreenBounds(Rect{1920, 0, 1280, 720});
+    CHECK(f.apply);
+    CHECK(f.rect == (Rect{100, 200, 1248, 688}));
+    CHECK(pc.rect() == (Rect{100, 200, 1248, 688}));
+}
+
 // An explicit resize (edge drag) leaves zoom mode and becomes the new user
 // rect; clearZoom() then has nothing to restore.
 void testResizeLeavesZoomMode() {
@@ -1398,6 +1451,8 @@ int main() {
     testZoomFillsScreenAndRestores();
     testZoomSurvivesHideShow();
     testMoveWhileZoomedKeepsZoomFrame();
+    testScreenBoundsChangeRetargetsVisibleAndZoom();
+    testPinnedBoundsChangeUpdatesVisibleClamp();
     testResizeLeavesZoomMode();
     testDisabledAnimationSettlesImmediately();
     testZeroDurationSettlesImmediately();

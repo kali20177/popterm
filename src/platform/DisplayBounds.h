@@ -45,11 +45,29 @@ inline int bestDisplayIndex(const Rect& rect, std::span<const Rect> usable) {
 // primary display. Returns an empty rect when SDL reports no display.
 Rect displayUsableBoundsContaining(const Rect& rect);
 
+// Pick a usable display area when the display SDL associates with a window can
+// no longer be resolved. `preferred` is that cached display's area; `primary`
+// is the primary display's area; `displays` are every existing display's
+// usable area. Empty rects are skipped, and an empty result means SDL reports
+// no usable display at all.
+inline Rect resolveDisplayUsableBounds(const Rect& preferred,
+                                       const Rect& primary,
+                                       std::span<const Rect> displays) {
+    if (preferred.w > 0 && preferred.h > 0) return preferred;
+    if (primary.w > 0 && primary.h > 0) return primary;
+    for (const Rect& display : displays) {
+        if (display.w > 0 && display.h > 0) return display;
+    }
+    return Rect{};
+}
+
 // Usable area of the display that holds `window`, resolved through SDL's
 // window-to-display query (the window's last output on Wayland). This is the
 // reliable choice there because the compositor owns the real window position
 // and SDL_GetGlobalMouseState falls back to window-relative coordinates.
-// Falls back to the primary display when the window has no display yet.
+// Falls back to the primary display, then to any still-existing display when
+// the cached display has been removed, and to an empty rect only when SDL
+// reports no usable display at all.
 Rect windowDisplayUsableBounds(SDL_Window* window);
 
 }  // namespace pt

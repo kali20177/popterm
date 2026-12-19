@@ -32,7 +32,28 @@ Rect windowDisplayUsableBounds(SDL_Window* window) {
     SDL_DisplayID display =
         window != nullptr ? SDL_GetDisplayForWindow(window) : 0;
     if (display == 0) display = SDL_GetPrimaryDisplay();
-    return usableBoundsOf(display);
+    const Rect preferred = usableBoundsOf(display);
+    if (preferred.w > 0 && preferred.h > 0) return preferred;
+
+    // SDL can keep a removed output's ID as the window's display (a Wayland
+    // output that disappeared before SDL updated its cached ID), so the query
+    // above comes back empty even though other displays still exist. Fall
+    // back to the primary, then to any remaining display instead of letting
+    // the caller hit its hard-coded size fallback.
+    const Rect primary = usableBoundsOf(SDL_GetPrimaryDisplay());
+    if (primary.w > 0 && primary.h > 0) return primary;
+
+    int count = 0;
+    SDL_DisplayID* displays = SDL_GetDisplays(&count);
+    std::vector<Rect> usable;
+    if (displays && count > 0) {
+        usable.reserve(static_cast<std::size_t>(count));
+        for (int i = 0; i < count; ++i) {
+            usable.push_back(usableBoundsOf(displays[i]));
+        }
+    }
+    if (displays) SDL_free(displays);
+    return resolveDisplayUsableBounds(preferred, primary, usable);
 }
 
 Rect displayUsableBoundsContaining(const Rect& rect) {

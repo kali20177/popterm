@@ -16,6 +16,7 @@
 #include <SDL3/SDL.h>
 #endif
 
+#include "platform/DisplayBounds.h"
 #include "platform/IPlatform.h"
 #include "platform/PlatformStartup.h"
 #include "platform/ProcessCwd.h"
@@ -525,6 +526,32 @@ void testBestDisplayIndex() {
     CHECK(bestDisplayIndex(Rect{}, std::span<const Rect>{}) == -1);
 }
 
+// When SDL's cached display for a window no longer resolves (a Wayland output
+// removed while SDL kept its ID), the usable area falls back to the primary
+// display and then to any existing display instead of an empty rect.
+void testResolveDisplayUsableBounds() {
+    constexpr Rect kPreferred{0, 0, 1920, 1080};
+    constexpr Rect kPrimary{1920, 0, 1280, 720};
+    constexpr Rect kOther{3200, 0, 800, 600};
+    const Rect displays[] = {kPrimary, kOther};
+
+    CHECK(resolveDisplayUsableBounds(kPreferred, kPrimary, displays) ==
+          kPreferred);
+    // The cached display vanished: use the primary display.
+    CHECK(resolveDisplayUsableBounds(Rect{}, kPrimary, displays) == kPrimary);
+    // Primary also empty: use the first remaining display.
+    CHECK(resolveDisplayUsableBounds(Rect{}, Rect{}, displays) == kPrimary);
+    const Rect onlyOther[] = {kOther};
+    CHECK(resolveDisplayUsableBounds(Rect{0, 0, 0, 100}, Rect{0, 0, 100, 0},
+                                     onlyOther) == kOther);
+    // No display reports usable bounds: an empty rect is the only honest
+    // answer; the controller keeps its own fallback.
+    CHECK(resolveDisplayUsableBounds(Rect{}, Rect{},
+                                     std::span<const Rect>{}) == Rect{});
+    const Rect degenerate[] = {Rect{}, Rect{0, 0, -1, 10}};
+    CHECK(resolveDisplayUsableBounds(Rect{}, Rect{}, degenerate) == Rect{});
+}
+
 int main() {
     testCapabilitiesDefaultFalse();
     testCapabilitiesCanBeSet();
@@ -544,6 +571,7 @@ int main() {
     testWaylandActivationHelpers();
     testBackendAlwaysOnTopSupport();
     testPrimarySelectionSupport();
+    testResolveDisplayUsableBounds();
     testGuidanceMessages();
     testStartupHintIsSafeToCall();
 #if defined(__linux__)

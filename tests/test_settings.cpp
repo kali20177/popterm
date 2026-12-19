@@ -207,6 +207,63 @@ void testInitFollowsCurrentDisplayBounds() {
     settings.shutdown();
 }
 
+// Plain Wayland rejects SDL_SetWindowPosition for ordinary toplevels. With
+// native placement disabled the host window must never be moved to the
+// anchor's computed position; other platforms keep centring.
+void testCreateHostSkipsPositionWithoutNativePlacement() {
+    constexpr Rect kSecondDisplay{1920, 0, 800, 500};
+    SettingsWindow settings;
+    settings.setNativePlacementSupported(false);
+    const Config cfg = defaultConfig();
+    if (!settings.init(cfg, kSecondDisplay, kSecondDisplay, false)) {
+        CHECK(false);
+        return;
+    }
+    SDL_Window* window = settings.window();
+    CHECK(window != nullptr);
+    if (window) {
+        int w = 0;
+        int h = 0;
+        CHECK(SDL_GetWindowSize(window, &w, &h));
+        const int centredX = kSecondDisplay.x + (kSecondDisplay.w - w) / 2;
+        int x = 0;
+        int y = 0;
+        if (SDL_GetWindowPosition(window, &x, &y)) {
+            // The skipped call leaves SDL's default placement instead of the
+            // anchor's display.
+            CHECK(x < kSecondDisplay.x);
+            CHECK(x != centredX);
+        }
+    }
+    settings.shutdown();
+}
+
+void testCreateHostPositionsWithNativePlacement() {
+    constexpr Rect kSecondDisplay{1920, 0, 800, 500};
+    SettingsWindow settings;
+    settings.setNativePlacementSupported(true);
+    const Config cfg = defaultConfig();
+    if (!settings.init(cfg, kSecondDisplay, kSecondDisplay, false)) {
+        CHECK(false);
+        return;
+    }
+    SDL_Window* window = settings.window();
+    CHECK(window != nullptr);
+    if (window) {
+        int w = 0;
+        int h = 0;
+        CHECK(SDL_GetWindowSize(window, &w, &h));
+        const int expectedX = kSecondDisplay.x + (kSecondDisplay.w - w) / 2;
+        const int expectedY = kSecondDisplay.y + (kSecondDisplay.h - h) / 2;
+        int x = 0;
+        int y = 0;
+        CHECK(SDL_GetWindowPosition(window, &x, &y));
+        CHECK(x == expectedX);
+        CHECK(y == expectedY);
+    }
+    settings.shutdown();
+}
+
 void testUiFontReload() {
     SettingsWindow settings;
     Config cfg = defaultConfig();
@@ -408,6 +465,8 @@ int main() {
     testThresholdAndDisabledMode();
     testCompositorMoveResetsImGuiMouse();
     testInitFollowsCurrentDisplayBounds();
+    testCreateHostSkipsPositionWithoutNativePlacement();
+    testCreateHostPositionsWithNativePlacement();
     testUiFontReload();
     testCapabilityGating();
     testCapabilitiesBeforeInit();

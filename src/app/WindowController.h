@@ -38,6 +38,12 @@ public:
     // Usable area of the display that holds the given rect. A pinned window is
     // pulled back into its own display, not into the screen under the pointer.
     void setUserRectScreenProvider(std::function<Rect(const Rect&)> provider);
+    // Re-query the active display's usable area (display added/removed/moved
+    // or usable bounds changed) and apply any resulting visible geometry.
+    void refreshScreenBounds();
+    // Re-query the usable area of the pin's own display after a display
+    // change; updates a visible window's clamped geometry.
+    void refreshPinnedScreenBounds();
 
     // Content size derived from the renderer metrics.
     void setContentSize(int w, int h);
@@ -105,10 +111,6 @@ public:
     std::function<void()> onShown;
 
 private:
-    void syncScreenBounds();
-    // Push the usable area of the pin's own display; called by the entry
-    // points that may pull a pinned rect back on screen.
-    void refreshPinnedScreenBounds();
     void apply(const PresentationFrame& frame);
     void applyGeometry(const Rect& rect, float opacity);
 

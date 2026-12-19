@@ -985,6 +985,70 @@ void testWindowMoveLostReleaseRecovers() {
     CHECK(activate != nullptr && activate->tabId == second.id);
 }
 
+MarkerRailOverlay makeRail();
+
+// After the threshold the App hands the drag to the compositor and drops the
+// router's move claim. Motion must resume hover (tab, close cross, rail
+// tooltip) immediately without another click, while the late release still
+// belongs to the strip and never reaches the shell.
+void testCompositorMoveHandoffRestoresHover() {
+    const TabBarOverlay bar = makeBar(900);
+    const MarkerRailOverlay rail = makeRail();
+    PointerScene scene = makeScene(bar);
+    scene.windowMovable = true;
+    scene.rail = &rail;
+    const TabBarItem& second = bar.items[1];
+    const float px = static_cast<float>(second.rect.x + 2);
+    const float py = static_cast<float>(second.rect.y + 2);
+
+    InputRouter router;
+    InputActions actions = router.pointerDown(pressAt(px, py), scene);
+    CHECK(has(actions, InputActionType::Consume));
+    actions = router.pointerMove(moveTo(px + 8.0f, py), scene);
+    CHECK(has(actions, InputActionType::BeginWindowMove));
+    CHECK(router.windowMoveStarted());
+
+    // App's compositor handoff cancels the move claim, leaving the strip press
+    // swallowed until its release.
+    router.cancelWindowMove();
+    CHECK(!router.windowMoveStarted());
+
+    // Motion over another tab restores hover and is not swallowed.
+    const TabBarItem& first = bar.items[0];
+    actions = router.pointerMove(
+        moveTo(static_cast<float>(first.rect.x + 20),
+               static_cast<float>(first.rect.y + 2)),
+        scene);
+    CHECK(router.hoveredTabId() == first.id);
+    CHECK(!has(actions, InputActionType::Consume));
+    CHECK(has(actions, InputActionType::MarkDirty));
+
+    // The active tab's close cross becomes hoverable again.
+    CHECK(first.closeRect.w > 0);
+    actions = router.pointerMove(
+        moveTo(static_cast<float>(first.closeRect.x + 2),
+               static_cast<float>(first.closeRect.y + 2)),
+        scene);
+    CHECK(router.hoveredCloseId() == first.id);
+
+    // Rail hover (which drives the tooltip) updates too.
+    const RailDash& dash = rail.dashes[1];
+    actions = router.pointerMove(
+        moveTo(static_cast<float>(dash.rect.x + 1),
+               static_cast<float>(dash.rect.y + 1)),
+        scene);
+    CHECK(router.railHoveredCommand() == dash.index);
+    CHECK(!has(actions, InputActionType::ForwardMouseMove));
+
+    // The late release still belongs to the strip: consumed, no tab click and
+    // nothing forwarded to a mouse-reporting terminal.
+    actions = router.pointerUp(releaseAt(px + 8.0f, py), scene);
+    CHECK(has(actions, InputActionType::Consume));
+    CHECK(!has(actions, InputActionType::ActivateTab));
+    CHECK(!has(actions, InputActionType::ForwardMouseButton));
+    CHECK(!has(actions, InputActionType::SelectionFinish));
+}
+
 // Every strip control (tab, close cross, plus, gear) keeps working: the action
 // moves from press to release and reports the same id/kind.
 void testDeferredTabClickFiresOnRelease() {
@@ -2558,6 +2622,7 @@ int main() {
     testTabCrossRules();
     testWindowMoveThreshold();
     testWindowMoveLostReleaseRecovers();
+    testCompositorMoveHandoffRestoresHover();
     testDeferredTabClickFiresOnRelease();
     testTabBarDoubleClickZooms();
     testWindowMoveGate();

@@ -71,15 +71,18 @@ public:
     const WindowSpec& spec() const { return spec_; }
 
     // The active screen's usable area (menu bar / dock / taskbar excluded).
-    // Ignored while it is degenerate; a hidden window's resting rect follows
-    // the new area immediately.
-    void setScreenBounds(const Rect& screen);
+    // Ignored while it is degenerate. A hidden or visible window's resting
+    // rect follows the new area; a zoomed window zooms the new display. The
+    // returned frame carries apply=true when a visible window's geometry
+    // changed and the adapter must push it.
+    PresentationFrame setScreenBounds(const Rect& screen);
 
     // Usable area of the display the pin lives on, pushed by the adapter
     // together with the active screen. A pin is an absolute rect, so a summon
     // must pull it back into its own display, never into the screen under the
-    // pointer. An empty rect means "use the active screen".
-    void setPinnedScreenBounds(const Rect& screen);
+    // pointer. An empty rect means "use the active screen". Returns a frame
+    // with apply=true when a visible window's clamped geometry moved.
+    PresentationFrame setPinnedScreenBounds(const Rect& screen);
     // The absolute pinned rect, even while hidden. The adapter uses it to pick
     // the pin's display.
     Rect pinnedRect() const { return userRect_; }

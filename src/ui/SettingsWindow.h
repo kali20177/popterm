@@ -89,6 +89,10 @@ public:
     // SDL_SetWindowAlwaysOnTop entirely (plain Wayland).
     void setCapabilities(const SettingsCapabilities& capabilities);
     void setAlwaysOnTop(bool onTop);
+    // Whether the platform lets the app place its own toplevel (X11/macOS).
+    // Plain Wayland decides placement in the compositor, so creation skips
+    // the rejected SDL_SetWindowPosition call entirely.
+    void setNativePlacementSupported(bool supported);
 
     // Where a title-area drag goes once it crosses the 4 pt threshold.
     // Application positions the host window directly (X11/macOS); Compositor

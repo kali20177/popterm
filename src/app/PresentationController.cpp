@@ -72,19 +72,51 @@ PresentationFrame PresentationController::setSpec(const WindowSpec& spec,
     std::unreachable();
 }
 
-void PresentationController::setScreenBounds(const Rect& screen) {
-    if (screen.w <= 0 || screen.h <= 0) return;
+PresentationFrame PresentationController::setScreenBounds(const Rect& screen) {
+    if (screen.w <= 0 || screen.h <= 0) return frame(false);
+    if (screen == screen_) return frame(false);
     screen_ = screen;
-    if (state_ == Visibility::Hidden) {
-        // Nothing is in flight, so the resting rect can follow the new area
-        // immediately. A visible window picks the new area up on its next
-        // transition.
-        current_ = hiddenState(targetRect());
+    if (zoomed_) {
+        // A zoom fills the display the window currently lives on; if that
+        // display changed or vanished, the zoom follows the resolved area
+        // instead of keeping the old display's rect.
+        zoomRect_ = screen_;
     }
+    switch (state_) {
+        case Visibility::Hidden:
+            current_ = hiddenState(targetRect());
+            return frame(false);
+        case Visibility::Visible:
+            // A visible window cannot keep a frame clamped to the previous
+            // display (or zoomed to it): push the new target now.
+            current_ = TransitionEnds{targetRect(), spec_.opacity};
+            return frame(true);
+        case Visibility::Showing:
+        case Visibility::Hiding:
+            // Keep the in-flight transition's current sample; the target is
+            // recomputed from the new bounds on the next state change.
+            return frame(false);
+    }
+    std::unreachable();
 }
 
-void PresentationController::setPinnedScreenBounds(const Rect& screen) {
-    pinnedScreen_ = (screen.w > 0 && screen.h > 0) ? screen : Rect{};
+PresentationFrame PresentationController::setPinnedScreenBounds(
+    const Rect& screen) {
+    const Rect next = (screen.w > 0 && screen.h > 0) ? screen : Rect{};
+    if (next == pinnedScreen_) return frame(false);
+    pinnedScreen_ = next;
+    switch (state_) {
+        case Visibility::Hidden:
+            current_ = hiddenState(targetRect());
+            return frame(false);
+        case Visibility::Visible:
+            current_ = TransitionEnds{targetRect(), spec_.opacity};
+            return frame(true);
+        case Visibility::Showing:
+        case Visibility::Hiding:
+            return frame(false);
+    }
+    std::unreachable();
 }
 
 PresentationFrame PresentationController::setContentSize(int w, int h,
