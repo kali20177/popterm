@@ -787,8 +787,8 @@ private:
     }
 
     Result<WakeSample> wakeOnce(WakeMode mode) {
-        // Randomize against the hidden loop's poll phase so one phase is not
-        // over-represented in the baseline.
+        // Vary the delay before each wake to spread OS scheduling; kept from
+        // the polling-era baseline so results stay comparable.
         const uint64_t jitterMs = rng_() % 56;
         if (auto pumped = pumpLogFor(static_cast<int64_t>(jitterMs) * 1000000);
             !pumped) {

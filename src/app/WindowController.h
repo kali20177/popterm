@@ -8,6 +8,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <optional>
 
 #include "app/PresentationController.h"
 #include "core/Types.h"
@@ -95,6 +96,11 @@ public:
     // prompt-wait deadline). App uses this to keep the tray deferred until a
     // frame actually needs painting on a hidden start.
     bool isPendingShow() const { return pc_.isPendingShow(); }
+    // Earliest timed deadline inside the controller, or nullopt. Animations
+    // are frame-paced by isAnimating() instead.
+    std::optional<uint64_t> nextDeadlineMs() const {
+        return pc_.nextDeadlineMs();
+    }
 
     Rect rect() const { return pc_.rect(); }
     // The resting rect the popup will settle at, even while hidden or

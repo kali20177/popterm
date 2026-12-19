@@ -7,15 +7,20 @@
 #include <sys/un.h>
 #include <unistd.h>
 
+#include <algorithm>
+#include <chrono>
 #include <cerrno>
+#include <cstddef>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <string_view>
 #include <system_error>
 #include <utility>
+#include <vector>
 
 #include "core/Log.h"
 
@@ -158,6 +163,66 @@ constexpr size_t kMaxActivationTokenBytes = 4096;
 constexpr size_t kMaxCommandLineBytes = 16384;
 constexpr char kActivationSeparator = '\t';
 
+// Bounded client table: a local process that connects and never speaks must
+// not be able to pin unbounded memory or file descriptors in the resident.
+constexpr size_t kMaxPendingClients = 32;
+// An idle connection (no data, or a complete exchange with the peer still
+// open) is closed after this long. It is a one-shot deadline, not a polling
+// interval: the main loop is otherwise asleep.
+constexpr uint64_t kClientIdleTimeoutMs = 100;
+// A peer that sends commands faster than it reads replies is disconnected
+// once its queued response crosses this bound.
+constexpr size_t kMaxPendingOutputBytes = 256 * 1024;
+
+uint64_t steadyNowMs() {
+    return static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+}
+
+bool parseHelloLine(const std::string& line, std::string* version,
+                    int* protocol, std::string* configPath) {
+    if (version) version->clear();
+    if (protocol) *protocol = 0;
+    if (configPath) configPath->clear();
+
+    // "popterm <version> protocol <n>". An old daemon answered "ok" to every
+    // command, which has no version or protocol field and is rejected here.
+    std::istringstream in(line);
+    std::string tag;
+    std::string reportedVersion;
+    std::string protocolTag;
+    int reportedProtocol = 0;
+    if (!(in >> tag >> reportedVersion >> protocolTag >> reportedProtocol)) {
+        return false;
+    }
+    if (tag != "popterm" || protocolTag != "protocol" ||
+        reportedProtocol <= 0) {
+        return false;
+    }
+
+    if (version) *version = reportedVersion;
+    if (protocol) *protocol = reportedProtocol;
+
+    // Optional trailer from protocol 2 onwards: " config <path>". The path is
+    // the rest of the line, so it is read raw instead of as one more token.
+    // Unknown trailers are ignored; a daemon that predates them simply leaves
+    // configPath empty.
+    if (configPath) {
+        std::string configTag;
+        if (in >> configTag; configTag == "config") {
+            std::string daemonConfig;
+            std::getline(in, daemonConfig);
+            if (!daemonConfig.empty() && daemonConfig.front() == ' ') {
+                daemonConfig.erase(0, 1);
+            }
+            *configPath = std::move(daemonConfig);
+        }
+    }
+    return true;
+}
+
 bool usableActivationToken(std::string_view token) {
     if (token.empty() || token.size() > kMaxActivationTokenBytes) return false;
     for (char c : token) {
@@ -200,6 +265,15 @@ bool decodeHex(std::string_view encoded, std::string* out) {
 }
 
 }  // namespace
+
+struct SingleInstance::Client {
+    UniqueFd fd;
+    std::string input;
+    std::string output;
+    size_t outputSent = 0;
+    uint64_t deadlineMs = 0;
+    bool eof = false;
+};
 
 SingleInstance::SingleInstance() = default;
 
@@ -288,40 +362,7 @@ bool SingleInstance::queryProtocol(const std::string& path, std::string* version
     const bool gotLine = readLine(fd.get(), 4096, &line);
     if (!gotLine) return false;
 
-    // "popterm <version> protocol <n>". An old daemon answered "ok" to every
-    // command, which has no version or protocol field and is rejected here.
-    std::istringstream in(line);
-    std::string tag;
-    std::string reportedVersion;
-    std::string protocolTag;
-    int reportedProtocol = 0;
-    if (!(in >> tag >> reportedVersion >> protocolTag >> reportedProtocol)) {
-        return false;
-    }
-    if (tag != "popterm" || protocolTag != "protocol" ||
-        reportedProtocol <= 0) {
-        return false;
-    }
-
-    if (version) *version = reportedVersion;
-    if (protocol) *protocol = reportedProtocol;
-
-    // Optional trailer from protocol 2 onwards: " config <path>". The path is
-    // the rest of the line, so it is read raw instead of as one more token.
-    // Unknown trailers are ignored; a daemon that predates them simply leaves
-    // configPath empty.
-    if (configPath) {
-        std::string configTag;
-        if (in >> configTag; configTag == "config") {
-            std::string daemonConfig;
-            std::getline(in, daemonConfig);
-            if (!daemonConfig.empty() && daemonConfig.front() == ' ') {
-                daemonConfig.erase(0, 1);
-            }
-            *configPath = std::move(daemonConfig);
-        }
-    }
-    return true;
+    return parseHelloLine(line, version, protocol, configPath);
 }
 
 SendOutcome SingleInstance::sendCompatibleCommand(
@@ -331,14 +372,25 @@ SendOutcome SingleInstance::sendCompatibleCommand(
     if (protocol) *protocol = 0;
     if (configPath) configPath->clear();
 
-    // Nobody listening: an ordinary "not running" answer, never a send.
-    if (!probe(path)) return SendOutcome::NoInstance;
+    // One connection for the whole exchange: connect, ask hello, and when the
+    // protocol matches send the command on the same socket. The old flow
+    // opened three connections and waited a poll period for the hello reply
+    // and again for the ack; an absent listener is now the only connect.
+    UniqueFd fd = connectClient(path);
+    if (!fd) return SendOutcome::NoInstance;
+
+    if (!sendAll(fd.get(), "hello\n")) {
+        return SendOutcome::Incompatible;
+    }
+    setRecvTimeout(fd.get(), 500 * 1000);  // 500 ms
+    std::string line;
+    if (!readLine(fd.get(), 4096, &line)) return SendOutcome::Incompatible;
 
     std::string reportedVersion;
     int reportedProtocol = 0;
     std::string reportedConfigPath;
-    if (!queryProtocol(path, &reportedVersion, &reportedProtocol,
-                       &reportedConfigPath)) {
+    if (!parseHelloLine(line, &reportedVersion, &reportedProtocol,
+                        &reportedConfigPath)) {
         // A legacy daemon answers "ok" to every line instead of naming a
         // protocol; treat that as incompatible rather than delivering blindly.
         return SendOutcome::Incompatible;
@@ -349,6 +401,28 @@ SendOutcome SingleInstance::sendCompatibleCommand(
     if (configPath) *configPath = reportedConfigPath;
     if (reportedProtocol != kProtocolVersion) return SendOutcome::Incompatible;
 
+    std::string commandLine(command);
+    if (usableActivationToken(activationToken)) {
+        commandLine.push_back(kActivationSeparator);
+        appendHex(&commandLine, activationToken);
+    }
+    commandLine.push_back('\n');
+    if (sendAll(fd.get(), commandLine)) {
+        char reply[16];
+        ssize_t n = 0;
+        do {
+            n = ::recv(fd.get(), reply, sizeof(reply), 0);
+        } while (n < 0 && errno == EINTR);
+        if (n > 0 && std::string_view(reply, static_cast<size_t>(n))
+                         .starts_with("ok")) {
+            return SendOutcome::Sent;
+        }
+    }
+
+    // A protocol-compatible daemon built before same-connection commands
+    // closes the socket after answering hello. Fall back to a command-only
+    // connection so upgraded clients still reach an existing resident; this
+    // path is only taken on that error, not on the normal exchange.
     return sendCommand(path, command, activationToken) ? SendOutcome::Sent
                                                        : SendOutcome::Failed;
 }
@@ -490,6 +564,7 @@ int SingleInstance::fd() const { return fd_.get(); }
 
 void SingleInstance::close() {
     logDebug("ipc: closing socket");
+    clients_.clear();
     fd_.reset();
     if (!path_.empty()) {
         ::unlink(path_.c_str());
@@ -500,108 +575,186 @@ void SingleInstance::close() {
 void SingleInstance::poll(
     const std::function<void(std::string_view, std::string_view)>& cb) {
     if (!fd_) return;
+    const uint64_t now = steadyNowMs();
 
+    // Accept everything queued on the listener. Each client is bounded by the
+    // fixed table: excess connections are closed at once instead of growing a
+    // queue or stalling the event loop.
     for (;;) {
-        sockaddr_storage peer{};
-        socklen_t peerLen = sizeof(peer);
-        UniqueFd client(::accept(fd_.get(),
-                                 reinterpret_cast<sockaddr*>(&peer), &peerLen));
-        if (!client) {
+        UniqueFd accepted(::accept(fd_.get(), nullptr, nullptr));
+        if (!accepted) {
             if (errno == EINTR) continue;
             if (errno != EAGAIN && errno != EWOULDBLOCK &&
                 errno != ECONNABORTED) {
                 logWarn("ipc: accept(): {}", std::strerror(errno));
             }
+            break;
+        }
+        if (clients_.size() >= kMaxPendingClients) {
+            logDebug("ipc: client table full; rejecting connection");
+            continue;
+        }
+        suppressSigPipe(accepted.get());
+        (void)setCloexec(accepted.get());
+        const int flags = ::fcntl(accepted.get(), F_GETFL, 0);
+        if (flags < 0 ||
+            ::fcntl(accepted.get(), F_SETFL, flags | O_NONBLOCK) != 0) {
+            logWarn("ipc: fcntl(O_NONBLOCK): {}", std::strerror(errno));
+            continue;
+        }
+        Client client;
+        client.fd = std::move(accepted);
+        client.deadlineMs = now + kClientIdleTimeoutMs;
+        clients_.push_back(std::move(client));
+    }
+
+    auto processLine = [&](Client& client, std::string_view line) {
+        if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
+        if (line.empty()) return;
+        std::string_view command = line;
+        std::string activationToken;
+        bool malformed = false;
+        const size_t tab = line.find(kActivationSeparator);
+        if (tab != std::string_view::npos) {
+            command = line.substr(0, tab);
+            const std::string_view encoded = line.substr(tab + 1);
+            if (command.empty() || !decodeHex(encoded, &activationToken) ||
+                !usableActivationToken(activationToken)) {
+                malformed = true;
+            }
+        }
+        if (command == "hello" && !activationToken.empty()) {
+            malformed = true;
+        }
+        if (malformed) {
+            logWarn("ipc: rejected malformed command line");
             return;
         }
-
-        suppressSigPipe(client.get());
-        (void)setCloexec(client.get());
-        // On macOS/BSD an accepted socket inherits O_NONBLOCK from the
-        // non-blocking listener. The SO_RCVTIMEO below then has no effect and
-        // a client that connects just before sending its line (a hello, for
-        // example) is misread as an empty command. Blocking recv() makes the
-        // timeout the one bounded wait this loop promises.
-        const int clientFlags = ::fcntl(client.get(), F_GETFL, 0);
-        if (clientFlags >= 0) {
-            (void)::fcntl(client.get(), F_SETFL, clientFlags & ~O_NONBLOCK);
+        if (command == "hello") {
+            // Read-only handshake: it must never reach the app, so a probing
+            // client cannot trigger a command. The connection stays open for
+            // a following command on the same socket.
+            client.output += helloResponse(configPath_);
+            client.output.push_back('\n');
+            logDebug("ipc: hello handshake served");
+            return;
         }
-        timeval timeout{};
-        timeout.tv_sec = 0;
-        timeout.tv_usec = 100 * 1000;
-        (void)::setsockopt(client.get(), SOL_SOCKET, SO_RCVTIMEO, &timeout,
-                           sizeof(timeout));
+        if (cb) cb(command, activationToken);
+        client.output += "ok\n";
+    };
 
-        // Command lines are short, but an activation token is hex encoded
-        // after a tab. Read until newline or the bounded line cap; a partial
-        // line without a newline is still accepted as a command.
-        std::string data;
-        char buffer[4096];
-        for (;;) {
-            const ssize_t n = ::recv(client.get(), buffer, sizeof(buffer), 0);
-            if (n < 0) {
-                if (errno == EINTR) continue;
+    auto processBuffered = [&](Client& client, bool eof) {
+        size_t start = 0;
+        while (start < client.input.size()) {
+            const size_t newline = client.input.find('\n', start);
+            if (newline == std::string::npos) {
+                const size_t remaining = client.input.size() - start;
+                if (!eof && remaining < kMaxCommandLineBytes) break;
+                // A partial line at EOF or at the line cap is still accepted
+                // as a command, matching the previous blocking reader.
+                processLine(client,
+                            std::string_view(client.input).substr(start));
+                start = client.input.size();
                 break;
             }
-            if (n == 0) break;
-            data.append(buffer, static_cast<size_t>(n));
-            if (data.find('\n') != std::string::npos) break;
-            if (data.size() >= kMaxCommandLineBytes) break;
+            processLine(client, std::string_view(client.input)
+                                    .substr(start, newline - start));
+            start = newline + 1;
+            if (client.output.size() > kMaxPendingOutputBytes) break;
         }
-        bool sawCommand = false;
-        if (!data.empty()) {
-            std::string_view dataView(data);
-            size_t start = 0;
-            while (start < dataView.size()) {
-                const size_t newline = dataView.find('\n', start);
-                std::string_view line =
-                    newline == std::string_view::npos
-                        ? dataView.substr(start)
-                        : dataView.substr(start, newline - start);
-                if (!line.empty() && line.back() == '\r') {
-                    line.remove_suffix(1);
-                }
-                if (!line.empty()) {
-                    std::string_view command = line;
-                    std::string activationToken;
-                    bool malformed = false;
-                    const size_t tab = line.find(kActivationSeparator);
-                    if (tab != std::string_view::npos) {
-                        command = line.substr(0, tab);
-                        const std::string_view encoded = line.substr(tab + 1);
-                        if (command.empty() || !decodeHex(encoded, &activationToken) ||
-                            !usableActivationToken(activationToken)) {
-                            malformed = true;
-                        }
-                    }
-                    if (command == "hello" && !activationToken.empty()) {
-                        malformed = true;
-                    }
-                    if (malformed) {
-                        logWarn("ipc: rejected malformed command line");
-                    } else if (command == "hello") {
-                        // Read-only handshake: it must never reach the app, so
-                        // a probing client cannot trigger a command.
-                        const std::string reply =
-                            helloResponse(configPath_) + "\n";
-                        (void)sendAll(client.get(), reply);
-                        logDebug("ipc: hello handshake served");
-                    } else {
-                        if (cb) cb(command, activationToken);
-                        sawCommand = true;
-                    }
-                }
-                if (newline == std::string_view::npos) break;
-                start = newline + 1;
+        if (start > 0) client.input.erase(0, start);
+    };
+
+    char buffer[4096];
+    for (size_t i = 0; i < clients_.size();) {
+        Client& client = clients_[i];
+        bool closed = false;
+        bool readBudgetLeft = true;
+        constexpr size_t kMaxReadPerPoll = 64 * 1024;
+        size_t readTotal = 0;
+        while (!closed && !client.eof && readBudgetLeft) {
+            const ssize_t n =
+                ::recv(client.fd.get(), buffer, sizeof(buffer), 0);
+            if (n > 0) {
+                client.input.append(buffer, static_cast<size_t>(n));
+                readTotal += static_cast<size_t>(n);
+                client.deadlineMs = now + kClientIdleTimeoutMs;
+                if (readTotal >= kMaxReadPerPoll) readBudgetLeft = false;
+                continue;
             }
+            if (n == 0) {
+                client.eof = true;
+                break;
+            }
+            if (errno == EINTR) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+            closed = true;
+        }
+        if (!closed) processBuffered(client, client.eof);
+        if (!closed && client.output.size() > kMaxPendingOutputBytes) {
+            closed = true;
         }
 
-        // Only a real command gets the legacy acknowledgement. A pure
-        // handshake gets only its hello line, and a client that connects and
-        // sends nothing (recv timeout) must not receive a false "ok": that
-        // would look like a command was accepted and run.
-        if (sawCommand) (void)sendAll(client.get(), "ok\n");
+        // Flush responses in order. A partial write leaves the remainder
+        // queued and pollFds() reports the descriptor writable.
+        while (!closed && client.outputSent < client.output.size()) {
+            const std::string_view pending(
+                client.output.data() + client.outputSent,
+                client.output.size() - client.outputSent);
+#ifdef MSG_NOSIGNAL
+            const ssize_t n = ::send(client.fd.get(), pending.data(),
+                                     pending.size(), MSG_NOSIGNAL);
+#else
+            const ssize_t n =
+                ::send(client.fd.get(), pending.data(), pending.size(), 0);
+#endif
+            if (n > 0) {
+                client.outputSent += static_cast<size_t>(n);
+                client.deadlineMs = now + kClientIdleTimeoutMs;
+                continue;
+            }
+            if (n < 0 && errno == EINTR) continue;
+            if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
+            closed = true;
+        }
+        if (!closed && client.outputSent >= client.output.size()) {
+            client.output.clear();
+            client.outputSent = 0;
+        }
+
+        if (!closed && client.eof && client.output.empty()) closed = true;
+        if (!closed && now >= client.deadlineMs) closed = true;
+
+        if (closed) {
+            clients_.erase(clients_.begin() + static_cast<ptrdiff_t>(i));
+            continue;
+        }
+        ++i;
     }
+}
+
+void SingleInstance::pollFds(std::vector<PollFd>* out) const {
+    if (!out) return;
+    out->clear();
+    if (!fd_) return;
+    out->push_back(PollFd{fd_.get(), true, false});
+    for (const Client& client : clients_) {
+        const bool read = !client.eof;
+        const bool write = client.outputSent < client.output.size();
+        if (!read && !write) continue;
+        out->push_back(PollFd{client.fd.get(), read, write});
+    }
+}
+
+std::optional<int64_t> SingleInstance::nextTimeoutMs() const {
+    if (clients_.empty()) return std::nullopt;
+    uint64_t earliest = clients_.front().deadlineMs;
+    for (const Client& client : clients_) {
+        earliest = std::min(earliest, client.deadlineMs);
+    }
+    const uint64_t now = steadyNowMs();
+    if (earliest <= now) return 0;
+    return static_cast<int64_t>(earliest - now);
 }
 
 }  // namespace pt

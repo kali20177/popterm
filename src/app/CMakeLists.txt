@@ -28,6 +28,7 @@ add_library(popterm_app STATIC
     Activation.cpp
     App.cpp
     Clipboard.cpp
+    EventWake.cpp
     InputRouter.cpp
     PresentationController.cpp
     SingleInstance.cpp

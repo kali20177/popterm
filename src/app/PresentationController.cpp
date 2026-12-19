@@ -300,6 +300,16 @@ void PresentationController::cancelPendingShow() {
     pendingShowDeadlineMs_ = 0;
 }
 
+std::optional<uint64_t> PresentationController::nextDeadlineMs() const {
+    std::optional<uint64_t> earliest;
+    if (pendingShow_) earliest = pendingShowDeadlineMs_;
+    if (hideDeadlineSet_ &&
+        (!earliest || hideDeadlineMs_ < *earliest)) {
+        earliest = hideDeadlineMs_;
+    }
+    return earliest;
+}
+
 PresentationFrame PresentationController::tick(uint64_t nowMs,
                                                bool contentReady) {
     // A queued show starts as soon as the shell produced output or the wait

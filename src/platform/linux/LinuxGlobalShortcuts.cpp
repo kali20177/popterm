@@ -411,6 +411,25 @@ struct LinuxPortalHotkey::Impl {
         return out;
     }
 
+    std::vector<int> eventFds() const {
+        std::vector<int> fds;
+        if (connection_ == nullptr ||
+            !dbus_connection_get_is_connected(connection_)) {
+            return fds;
+        }
+        int fd = -1;
+        if (dbus_connection_get_unix_fd(connection_, &fd) && fd >= 0) {
+            fds.push_back(fd);
+        }
+        return fds;
+    }
+
+    std::optional<int64_t> nextTimeoutMs() const {
+        if (phase_ != Phase::WaitingRetry) return std::nullopt;
+        const int64_t remaining = nextRetryAtMs_ - nowMs();
+        return remaining > 0 ? remaining : 0;
+    }
+
     void poll() {
         if (phase_ == Phase::WaitingRetry) {
             // A kept connection can still drop while the retry timer waits;
@@ -1022,6 +1041,8 @@ private:
 
 struct LinuxPortalHotkey::Impl {
     PortalHotkeyStatus status() const { return {}; }
+    std::vector<int> eventFds() const { return {}; }
+    std::optional<int64_t> nextTimeoutMs() const { return std::nullopt; }
 };
 
 #endif  // defined(POPTERM_HAVE_DBUS)
@@ -1074,6 +1095,22 @@ PortalHotkeyStatus LinuxPortalHotkey::status() const {
 void LinuxPortalHotkey::poll() {
 #if defined(POPTERM_HAVE_DBUS)
     impl_->poll();
+#endif
+}
+
+std::vector<int> LinuxPortalHotkey::eventFds() const {
+#if defined(POPTERM_HAVE_DBUS)
+    return impl_->eventFds();
+#else
+    return {};
+#endif
+}
+
+std::optional<int64_t> LinuxPortalHotkey::nextTimeoutMs() const {
+#if defined(POPTERM_HAVE_DBUS)
+    return impl_->nextTimeoutMs();
+#else
+    return std::nullopt;
 #endif
 }
 
