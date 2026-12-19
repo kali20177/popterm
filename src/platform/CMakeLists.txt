@@ -82,9 +82,9 @@ elseif(UNIX)
     endif()
 
     # Optional Wayland client dependency: native xdg_toplevel.move for
-    # dragging the popup and settings windows, plus xdg-activation-v1 for
-    # portal activation tokens. Missing headers only disable these Wayland
-    # paths; all other behavior stays.
+    # dragging the popup and settings windows, xdg-activation-v1 for portal
+    # activation tokens, and primary-selection protocol detection. Missing
+    # headers only disable these Wayland paths; all other behavior stays.
     set(WAYLAND_CLIENT_FOUND FALSE)
     if(PKG_CONFIG_FOUND)
         pkg_check_modules(WAYLAND_CLIENT QUIET IMPORTED_TARGET wayland-client)
@@ -100,11 +100,12 @@ elseif(UNIX)
             PRIVATE POPTERM_HAVE_WAYLAND=1)
         message(STATUS
             "popterm: wayland-client ${WAYLAND_CLIENT_VERSION} found -> "
-            "Wayland window drag and activation enabled")
+            "Wayland window drag, activation and primary selection enabled")
     else()
         message(STATUS
-            "popterm: wayland-client not found -> Wayland window drag and "
-            "activation disabled (install libwayland-dev to enable them)")
+            "popterm: wayland-client not found -> Wayland window drag, "
+            "activation and primary selection disabled (install libwayland-dev "
+            "to enable them)")
     endif()
 
 else()

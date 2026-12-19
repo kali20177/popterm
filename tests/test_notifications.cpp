@@ -12,6 +12,7 @@
 #include <string>
 
 #include "core/AppIdentity.h"
+#include "core/Result.h"
 #include "core/UniqueFd.h"
 #include "platform/linux/LinuxNotifications.h"
 
@@ -44,12 +45,13 @@ struct NotifyCall {
     dbus_int32_t expireTimeout = 0;
 };
 
-bool readStringArg(DBusMessageIter* iter, std::string* out) {
-    if (dbus_message_iter_get_arg_type(iter) != DBUS_TYPE_STRING) return false;
+Result<std::string> readStringArg(DBusMessageIter* iter) {
+    if (dbus_message_iter_get_arg_type(iter) != DBUS_TYPE_STRING) {
+        return fail("expected string argument");
+    }
     const char* value = nullptr;
     dbus_message_iter_get_basic(iter, &value);
-    *out = value != nullptr ? value : "";
-    return true;
+    return std::string(value != nullptr ? value : "");
 }
 
 // Minimal notification daemon. It records the last Notify call and replies;
@@ -161,7 +163,13 @@ private:
 
         DBusMessageIter args;
         bool ok = dbus_message_iter_init(message, &args);
-        if (ok && !readStringArg(&args, &call.appName)) ok = false;
+        auto readString = [&args](std::string& field) {
+            auto value = readStringArg(&args);
+            if (!value) return false;
+            field = std::move(*value);
+            return true;
+        };
+        if (ok && !readString(call.appName)) ok = false;
         if (ok && (!dbus_message_iter_next(&args) ||
                    dbus_message_iter_get_arg_type(&args) !=
                        DBUS_TYPE_UINT32)) {
@@ -173,15 +181,15 @@ private:
             (void)replacesId;
         }
         if (ok && (!dbus_message_iter_next(&args) ||
-                   !readStringArg(&args, &call.appIcon))) {
+                   !readString(call.appIcon))) {
             ok = false;
         }
         if (ok && (!dbus_message_iter_next(&args) ||
-                   !readStringArg(&args, &call.summary))) {
+                   !readString(call.summary))) {
             ok = false;
         }
         if (ok && (!dbus_message_iter_next(&args) ||
-                   !readStringArg(&args, &call.body))) {
+                   !readString(call.body))) {
             ok = false;
         }
         if (ok && (!dbus_message_iter_next(&args) ||

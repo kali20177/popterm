@@ -84,27 +84,26 @@ sixel 解码器，只产出 RGBA8888；SDL 侧只使用现有的 `SDL_CreateText
 
 | 能力 | 需要的库 | 现状 |
 |---|---|---|
-| wlr-layer-shell 定位 | wayland-client + wlr-layer-shell 协议（`wayland-scanner` 生成头） | 未实现；`LinuxPlatform.cpp` 顶部保留 seam 注释 |
-| GlobalShortcuts portal | libdbus-1（`dbus-1`），开发包 `libdbus-1-dev` | 已实现：复用 `src/platform/CMakeLists.txt` 的 `pkg_check_modules(DBUS QUIET IMPORTED_TARGET dbus-1)` 探测；`LinuxGlobalShortcuts.cpp` 始终编入 `popterm_platform_os`，找到时定义 `POPTERM_HAVE_DBUS=1` 启用实现，Wayland 下 `capabilities().hotkey/globalShortcutsPortal=true`，通过私有会话总线连接走 `CreateSession -> BindShortcuts -> Activated`（先向 `org.freedesktop.host.portal.Registry` 登记 `popterm`，失败时沿用调用进程的应用 ID）；异步失败、用户取消或会话总线断开后按 3/6/12/24/30 秒退避自动重试，一轮最多 6 次，状态经 `HotkeyState`/`PortalHotkeyStatus` 和日志可查，`popterm --reload` 可立即重置重试；未找到时同一文件编译为无操作，两个能力位为 false，退回桌面快捷键或 XWayland。**不是必需依赖** |
-| Wayland 原生窗口拖动与 token 激活 | `wayland-client`（开发包 `libwayland-dev`）；运行时合成器需提供 `xdg_activation_v1` | 已实现：`src/platform/CMakeLists.txt` 用 `pkg_check_modules(WAYLAND_CLIENT QUIET IMPORTED_TARGET wayland-client)` 探测；找到时编译 `WaylandWindowMove.cpp` 和 `WaylandActivation.cpp`、链接 `PkgConfig::WAYLAND_CLIENT` 并定义 `POPTERM_HAVE_WAYLAND=1`。拖动监听 registry 和 seat capability，即使启动时还没有 seat 也保留监听；在 seat 和 pointer capability 出现时创建私有 `wl_pointer` 记录按下 serial，在拖动阈值后发 `xdg_toplevel.move`；拖动开始前实时读取当前 compositor move 能力，seat 移除后取消拖动，重新出现后恢复。激活部分从 SDL 的 Wayland display/registry 绑定 `xdg_activation_v1`（协议表内置，不依赖 `wayland-protocols` 头），只在目标窗口已有 `wl_surface`/`xdg_surface`/`xdg_toplevel` 后发送 token，延迟映射的子窗口会等待后续循环。未找到 `wayland-client` 时不编译这两个文件，`capabilities().compositorMove=false`、`capabilities().xdgActivation=false`，Wayland 下禁用拖动并退回尽力而为的 `SDL_RaiseWindow`；`xdgActivation` 在构建带该库但合成器缺少 `xdg_activation_v1` 全局对象时同样为 `false`。**不是必需依赖** |
-| Linux 托盘（StatusNotifierItem + DBusMenu） | libdbus-1（`dbus-1`），开发包 `libdbus-1-dev` | 已实现：`src/platform/CMakeLists.txt` 用 `pkg_check_modules(DBUS QUIET IMPORTED_TARGET dbus-1)` 探测；找到时链接 `PkgConfig::DBUS` 并定义 `POPTERM_HAVE_DBUS=1`，`LinuxTray.cpp` 编译 SNI 后端；未找到时同一文件编译为无操作后端，日志提示一次，`capabilities().tray=false`。**不是必需依赖**，不安装 DBus 开发包也能正常构建和运行 |
-| XWayland 兜底 | 无新增（SDL3 的 x11 后端 + 现有 Xlib） | 已实现：`POPTERM_XWAYLAND=1` 在 `SDL_Init` 前设置 `SDL_HINT_VIDEO_DRIVER="x11,wayland"`，优先选 X11（XWayland），XWayland 不可用时由 SDL 回退到 Wayland 驱动；实际驱动由启动日志和 `decideStartup()` 记录。XGrabKey 在 XWayland 下只在 X11 窗口有焦点时可靠，见 [limitations.md](limitations.md) |
+| wlr-layer-shell 定位 | wayland-client + wlr-layer-shell 协议（`wayland-scanner` 生成头） | 未实现 |
+| GlobalShortcuts portal | libdbus-1（`dbus-1`），开发包 `libdbus-1-dev` | 已实现：配置期可选探测 `dbus-1`；找到时启用 GlobalShortcuts portal 热键后端（Wayland 下上报相应能力，通过会话总线调用 `org.freedesktop.portal.GlobalShortcuts`），失败、取消或断连后按有界退避自动重试，详见 [usage.md](usage.md#waylandlinux) 和 [limitations.md](limitations.md)；未找到时退回桌面快捷键或 XWayland。**不是必需依赖** |
+| Wayland 原生窗口集成（拖动、token 激活、主选区） | `wayland-client`（开发包 `libwayland-dev`）；运行时合成器需提供 `xdg_activation_v1` | 已实现：配置期可选探测 `wayland-client`；找到时启用原生窗口拖动（`xdg_toplevel.move`）、token 激活（`xdg_activation_v1`）和主选区协议探测，并上报对应能力。未找到时这些路径不编译，`capabilities().compositorMove`、`xdgActivation` 为 false，Wayland 下禁用拖动并退回尽力而为的 `SDL_RaiseWindow`，主选区回退普通剪贴板。具体行为和限制见 [usage.md](usage.md#waylandlinux) 与 [limitations.md](limitations.md)。**不是必需依赖** |
+| Linux 托盘（StatusNotifierItem + DBusMenu） | libdbus-1（`dbus-1`），开发包 `libdbus-1-dev` | 已实现：配置期可选探测 `dbus-1`；找到时启用 SNI 托盘后端，未找到时后端退化为无操作、需要时记一次日志、`capabilities().tray=false`。**不是必需依赖**，不安装 DBus 开发包也能正常构建和运行 |
+| XWayland 兜底 | 无新增（SDL3 的 x11 后端 + 现有 Xlib） | 已实现：`POPTERM_XWAYLAND=1` 在 `SDL_Init` 前设置 `SDL_HINT_VIDEO_DRIVER="x11,wayland"`，优先选 X11（XWayland），XWayland 不可用时由 SDL 回退到 Wayland 驱动；实际驱动写入启动日志。XWayland 下的热键限制见 [limitations.md](limitations.md) |
 
 Linux 托盘实现使用会话总线上的
 `org.kde.StatusNotifierItem`（对象路径 `/StatusNotifierItem`）、
 `com.canonical.dbusmenu`（`/MenuBar`）和
 `org.kde.StatusNotifierWatcher`（`RegisterStatusNotifierItem`）。没有 SNI 宿主
 （例如未安装 AppIndicator 扩展的 GNOME）时注册失败只记一条 warning，托盘图标不显示，
-热键与 `popterm --toggle` 不受影响。当前未实现的部分见 `LinuxTray.cpp` 的
-`TODO(linux-tray)`（Attention/Overlay 图标 pixmap、`LayoutUpdated` 等
-DBusMenu 信号、watcher 重启后的重新注册）。
+热键与 `popterm --toggle` 不受影响。当前未实现的部分有 Attention/Overlay 图标
+pixmap、部分 DBusMenu 信号（如 `LayoutUpdated`）和 watcher 重启后的重新注册。
 
 打包提示：`packaging/linux/build-deb.sh` 的默认 `Depends` 不包含 dbus
 （未启用托盘、通知和 portal 热键的构建不需要它）。若构建机装了
 `libdbus-1-dev`、二进制因此链接了 `libdbus-1.so`，Debian 系发行版上应在
 `POPTERM_DEB_DEPENDS` 里补上 `libdbus-1-3`（或确认目标系统已安装）；不补会让
 托盘、桌面通知和 Wayland portal 热键在缺少该库的系统上不可用，不影响其他功能。
-Wayland 拖动同理：构建机找到 `wayland-client` 时二进制会链接
+Wayland 集成同理：构建机找到 `wayland-client` 时二进制会链接
 `libwayland-client.so`，本地动态 `.deb` 的默认 `Depends` 已包含
 `libwayland-client0`；发布工作流用 `ldd` 加 `dpkg -S` 自动推导实际库包。macOS
 构建不涉及这些依赖。

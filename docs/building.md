@@ -32,8 +32,8 @@ SDL3 3.4 和 fmt 10，装 `libsdl3-dev libfmt-dev` 即可。Debian 12 和 Ubuntu
 都没有打包 SDL3，需要自己构建或找个 backport；Ubuntu 22.04 的 fmt 只有 8.1，也低于
 9.1 的下限，同样需要从源码构建。CMake 先找 CMake 包，找不到再退回 pkg-config。
 可选安装 `libdbus-1-dev` 以启用 Linux 托盘、桌面通知和 Wayland 的
-GlobalShortcuts portal 热键；可选安装 `libwayland-dev` 以在原生 Wayland 下启用
-拖动窗口。缺少它们只关闭对应能力。
+GlobalShortcuts portal 热键；可选安装 `libwayland-dev` 以启用原生 Wayland
+窗口拖动、激活令牌和主选区探测。缺少它们只关闭对应能力。
 Ubuntu 22.04 自带的是 GCC 11，太旧，需要装 `g++-12` 并让 CMake 用它：
 
 ```bash

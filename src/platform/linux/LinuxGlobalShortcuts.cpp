@@ -1066,11 +1066,7 @@ HotkeyState LinuxPortalHotkey::state() const {
 }
 
 PortalHotkeyStatus LinuxPortalHotkey::status() const {
-#if defined(POPTERM_HAVE_DBUS)
     return impl_->status();
-#else
-    return impl_->status();
-#endif
 }
 
 void LinuxPortalHotkey::poll() {

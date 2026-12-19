@@ -106,12 +106,26 @@ struct ConfigEnumValue {
     const char* labelZh;
 };
 
+// Stable identity for keys that code gates on (settings panel capabilities).
+// Display names stay in the section/key strings.
+enum class ConfigKeyId {
+    None,
+    WindowPlacement,
+    WindowAlwaysOnTop,
+    WindowShadow,
+    WindowCornerRadius,
+    WindowOpacity,
+    TermBell,
+    TermNotifications,
+};
+
 struct ConfigKey {
     // ---------------------------------------------------------------------
     // Identity and type
     // ---------------------------------------------------------------------
     const char* section = "";
     const char* key = "";
+    ConfigKeyId id = ConfigKeyId::None;
     ConfigValueKind kind = ConfigValueKind::String;
     ConfigSpecial special = ConfigSpecial::None;
 

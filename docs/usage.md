@@ -457,10 +457,10 @@ Wayland 没有核心的全局热键协议，普通 toplevel 也不能自己决�
    「Add Keyboard Shortcuts（添加键盘快捷键）」确认框，里面预填配置里的首选触发键（Linux 默认
    `Ctrl+Alt+grave`），点 Add 后才生效；之后绑定由桌面保存，也可在系统设置里
    修改。portal 返回错误、用户取消确认框或者会话总线断开时，popterm 不会把热键
-   永久停在未注册状态：它会在 3、6、12、24、30 秒后自动重试，一轮最多尝试 6 次
-   （初次加 5 次重试），日志会写明重试次数和下次状态；重试用尽后日志会提示运行
-   `popterm --reload` 立即开始新一轮。portal 不可用或构建没带 libdbus-1 时，
-   日志会给出可操作的兜底提示。
+   永久停在未注册状态：它会按有界退避自动重试，日志会写明重试次数和下次状态；
+   重试用尽后 `popterm --reload` 可立即开始新一轮。重试规则见
+   [limitations.md](limitations.md)；portal 不可用或构建没带 libdbus-1 时，日志
+   会给出可操作的兜底提示。
 3. **桌面快捷键加 IPC**（始终可用）。在桌面的自定义快捷键里绑定
    `popterm --toggle`；GNOME 的位置是「设置 → 键盘 → 自定义快捷键」。从这类
    快捷键启动的客户端会把环境里的非空 `XDG_ACTIVATION_TOKEN` 随 IPC 命令交给
@@ -475,10 +475,9 @@ Wayland 没有核心的全局热键协议，普通 toplevel 也不能自己决�
    优先选 X11（XWayland）；XWayland 不可用时 SDL 会退回 Wayland 驱动并继续
    启动，启动日志里的实际驱动和提示会对应真实选中的驱动。走 x11 时恢复原生
    落点和 `XGrabKey` 热键，代价是输入法从 Wayland text-input-v3 退回 XIM。
-   注意 XWayland 下的 `XGrabKey` 只在某个 X11/XWayland 窗口持有键盘焦点时可靠，
-   焦点在原生 Wayland 窗口上时抓取收不到按键，所以更推荐优先用 GlobalShortcuts
-   portal 或桌面快捷键；详见 [limitations.md](limitations.md)。这个变量在
-   Linux 以外会被忽略，且只影响新启动的常驻实例；要替换正在跑的实例，用
+   XWayland 下 `XGrabKey` 的焦点限制见 [limitations.md](limitations.md)，所以
+   更推荐优先用 GlobalShortcuts portal 或桌面快捷键。这个变量在 Linux 以外会被
+   忽略，且只影响新启动的常驻实例；要替换正在跑的实例，用
    `POPTERM_XWAYLAND=1 popterm --restart`。
 
 纯 Wayland 下，启动日志会有一行可操作的提示，说明这些兜底路径；已经走 X11
@@ -527,8 +526,7 @@ GlobalShortcuts portal 热键，或从桌面快捷键启动并带上合成器注
 关闭叉和标记条提示；这次拖动对应的松开仍由 tab 条吞掉，不会落进终端。拖动能力
 来自 `wayland-client` 开发包（Debian/Ubuntu 是 `libwayland-dev`）；没装它时构建
 仍会成功，只是禁用 Wayland 拖动，也不会退回无效的 SDL 应用内定位。合成器 move
-失败（例如 press serial 已失效）时同样直接取消，不来回尝试定位窗口。已在 GNOME
-50.1 的隔离 headless Wayland 会话里验证，其他合成器尚未逐一验证。
+失败（例如 press serial 已失效）时同样直接取消，不来回尝试定位窗口。
 
 切换显示器、拔掉当前输出或桌面可用区域变化时，即使显示缩放比例没变，popterm
 也会刷新窗口的可用区域、尺寸夹取范围和双击缩放目标；缓存输出已经不存在的
@@ -538,9 +536,8 @@ GlobalShortcuts portal 热键，或从桌面快捷键启动并带上合成器注
 `popterm.desktop`、GlobalShortcuts portal 登记和通知提示用的是同一个身份；
 启动时通过 SDL 应用元数据把应用名、版本和这个 ID 交给 SDL，不再依赖可执行文件
 名推断。窗口图标使用仓库自带的 256×256 PNG（`packaging/linux/popterm.png`），
-主窗口和设置窗口在平台支持时都会设置；合成器缺少 `xdg_toplevel_icon_v1`
-（GNOME 50 就没有）或运行时找不到图标资产时只记一次日志并继续，不影响终端和
-设置面板。
+主窗口和设置窗口在平台支持时都会设置；合成器不支持窗口图标或找不到图标资产时
+的降级见 [limitations.md](limitations.md)，不影响终端和设置面板。
 
 ## Shell 集成（OSC 133）
 

@@ -42,6 +42,7 @@
 #include "core/PaneTree.h"
 #include "core/PixelDensity.h"
 #include "core/Rail.h"
+#include "core/Result.h"
 #include "core/Scrollbar.h"
 #include "core/Selection.h"
 #include "core/TabBarLayout.h"
@@ -645,8 +646,8 @@ struct App::Impl {
     void updateLogicalPresentation(int windowW, int windowH);
     void syncLogicalPresentation();
     // Logical-to-backing-pixel scale of the current framebuffer, for physical
-    // pixel snapping. False when no logical presentation or output size exists.
-    bool renderPixelScale(float* scaleX, float* scaleY) const;
+    // pixel snapping. Fails when no logical presentation or output size exists.
+    Result<std::pair<float, float>> renderPixelScale() const;
     void registerHotkey();
     void onWindowResized(int eventW, int eventH);
     void handleEvent(const SDL_Event& event);
@@ -2635,33 +2636,33 @@ void App::Impl::updateLogicalPresentation(int windowW, int windowH) {
     }
 }
 
-bool App::Impl::renderPixelScale(float* scaleX, float* scaleY) const {
-    if (!sdlRenderer_ || !scaleX || !scaleY) return false;
+Result<std::pair<float, float>> App::Impl::renderPixelScale() const {
+    if (!sdlRenderer_) return fail("renderer not created");
     int logicalW = 0;
     int logicalH = 0;
     if (!SDL_GetRenderLogicalPresentation(sdlRenderer_, &logicalW, &logicalH,
                                           nullptr) ||
         logicalW <= 0 || logicalH <= 0) {
-        return false;
+        return fail("no logical presentation");
     }
     SDL_FRect dst{};
     if (!SDL_GetRenderLogicalPresentationRect(sdlRenderer_, &dst) ||
         !(dst.w > 0.0f) || !(dst.h > 0.0f)) {
-        return false;
+        return fail("no logical presentation rect");
     }
     float renderScaleX = 1.0f;
     float renderScaleY = 1.0f;
     if (!SDL_GetRenderScale(sdlRenderer_, &renderScaleX, &renderScaleY)) {
-        return false;
+        return fail("no render scale");
     }
     // The logical presentation rect is in output pixels and SDL applies the
     // renderer scale before it, so the physical pixel size of one logical
     // coordinate is their product. Snapping uses this actual mapping rather
     // than the nominal backing ratio: letterbox rounding can differ by a
     // fraction of a pixel and shifts the phase of every cell boundary.
-    *scaleX = (dst.w / static_cast<float>(logicalW)) * renderScaleX;
-    *scaleY = (dst.h / static_cast<float>(logicalH)) * renderScaleY;
-    return true;
+    return std::pair{
+        (dst.w / static_cast<float>(logicalW)) * renderScaleX,
+        (dst.h / static_cast<float>(logicalH)) * renderScaleY};
 }
 
 // A settled window must render 1:1, otherwise SDL rescales the whole frame
@@ -5472,25 +5473,20 @@ bool App::Impl::attemptActivation(SDL_Window* window,
 }
 
 void App::Impl::tickPendingActivation() {
-    if (!pendingSettingsActivationToken_.empty()) {
-        if (!settingsOpen_ || !settings_.window()) {
-            pendingSettingsActivationToken_.clear();
-        } else {
-            const std::string token = pendingSettingsActivationToken_;
-            if (attemptActivation(settings_.window(), token)) {
-                pendingSettingsActivationToken_.clear();
-            }
-        }
+    auto applyPending = [this](std::string& pending, SDL_Window* target) {
+        if (pending.empty() || !target) return;
+        const std::string token = pending;
+        if (attemptActivation(target, token)) pending.clear();
+    };
+    if (!settingsOpen_ || !settings_.window()) {
+        pendingSettingsActivationToken_.clear();
+    } else {
+        applyPending(pendingSettingsActivationToken_, settings_.window());
     }
-    if (!pendingPopupActivationToken_.empty()) {
-        if (!window_ || settingsOpen_) {
-            pendingPopupActivationToken_.clear();
-        } else if (wc_.isVisible()) {
-            const std::string token = pendingPopupActivationToken_;
-            if (attemptActivation(window_, token)) {
-                pendingPopupActivationToken_.clear();
-            }
-        }
+    if (!window_ || settingsOpen_) {
+        pendingPopupActivationToken_.clear();
+    } else if (wc_.isVisible()) {
+        applyPending(pendingPopupActivationToken_, window_);
     }
 }
 
@@ -6093,7 +6089,10 @@ void App::Impl::renderFrame() {
         FrameScene scene;
         scene.windowW = w;
         scene.windowH = h;
-        if (!renderPixelScale(&scene.pixelScaleX, &scene.pixelScaleY)) {
+        if (auto scale = renderPixelScale()) {
+            scene.pixelScaleX = scale->first;
+            scene.pixelScaleY = scale->second;
+        } else {
             scene.pixelScaleX = 0.0f;
             scene.pixelScaleY = 0.0f;
         }
