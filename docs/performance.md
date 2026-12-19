@@ -25,7 +25,9 @@ macOS 本机 Release 基线；Linux Wayland 的实测见
 | 线程 | 3 个（主线程、I/O、子进程回收） |
 
 内存数字取自同一份 Release 构建的物理占用（`footprint`，与活动监视器的「内存」
-接近）。它会随安装的回退字体和 `scrollback_bytes` 变化。
+接近）。它会随安装的回退字体和 `scrollback_bytes` 变化。滚动历史改为紧凑行存储
+后的 Linux 实测见 [回滚历史内存与延迟](#回滚历史内存与延迟linux)；上面的 macOS
+物理占用还没有重新测量。
 
 ## 冷启动基准
 
@@ -213,6 +215,54 @@ tools/bench-startup.sh --config /tmp/popterm-bench-linux.toml --warmup 1 --runs 
 共享库与驱动堆，PSS 更低；不要把它和 macOS 的 `footprint` 物理占用直接比较。
 设置面板打开的额外内存也要相对同一进程的隐藏启动或 show/hide 后状态看，不能和
 macOS 的绝对值混用。
+
+## 回滚历史内存与延迟（Linux）
+
+每个窗格的滚动历史按紧凑行存储：一行保存 UTF-8 文本、样式段，以及宽字符和组合
+字符的稀疏信息，不再为每个格保存 16 字节的 `Cell`；行尾默认空白照旧裁剪，被淘汰
+行的缓冲回到有界缓冲池复用。`popterm_bench_scrollback` 在独立进程里把单窗格
+8 MiB 的 `scrollback_bytes` 预算填满，用 `/proc/self/statm` 的 `VmRSS` 差值
+（填满后减去引擎初始化后，不含引擎自身）和 glibc `mallinfo2().uordblks` 记账，
+并在 plain80 上测延迟。测于 2026-12-20，与上面 Linux Wayland 基线同一台机器、
+CMake Release preset 构建：
+
+```bash
+./build/popterm_bench_scrollback plain80 120000 --latency
+./build/popterm_bench_scrollback plain40 200000
+./build/popterm_bench_scrollback plain20 400000
+./build/popterm_bench_scrollback color80 120000
+./build/popterm_bench_scrollback wide 100000
+./build/popterm_bench_scrollback long 60000
+```
+
+plain80 是 80 列纯文本行，plain40/plain20 是 40/20 字符行，color80 每 20 个字符
+换一次 SGR 颜色，wide 是中文宽字符加组合重音，long 是 200 列行；每种工作负载都
+喂足够多行，使历史达到预算上限并持续淘汰。与同一台机器上旧固定 16 字节 cell
+存储（同样 8 MiB 预算）的对比：
+
+| 工作负载 | 旧存储保留行数 | 紧凑存储保留行数 | 旧存储 RSS 增量 (MiB) | 紧凑存储 RSS 增量 (MiB) |
+|---|---:|---:|---:|---:|
+| plain80 | 6204 | 43690 | 8.0 | 6.8 |
+| plain40 | 11781 | 55188 | 15.2 | 6.1 |
+| plain20 | 21399 | 63550 | 27.6 | 6.1 |
+| color80 | 6204 | 34952 | 8.0 | 7.0 |
+| long | 2563 | 26886 | 8.0 | 7.1 |
+
+旧存储给每行按完整屏宽分配 cell 缓冲，行尾裁掉空白后容量仍留在分配里，所以短行
+越多，RSS 越超过预算；紧凑存储按实际内容记账并复用淘汰缓冲，满载时每窗格额外
+内存约 6-7 MiB。宽字符工作负载保留 29127 行，RSS 增量 7.2 MiB；`mallinfo2`
+记账与 RSS 增量一致。plain80 延迟（历史 43690 行、整段文本约 3.5 MB）：
+
+| 操作 | 平均耗时 |
+|---|---:|
+| 滚到某个历史位置并物化 24 行视口（100 个均匀位置） | 0.004ms |
+| 全文搜索无命中（扫完整段历史） | 8.3ms |
+| 复制最老的一屏（1943 字节） | 0.02ms |
+| 复制整段历史（3540753 字节） | 12.1ms |
+
+旧存储 6204 行（约 0.5 MB 文本）的全文搜索约 1.1ms、复制整段约 1.2ms；按文本
+字节折算，搜索吞吐基本持平，复制约慢四成，但换来同样预算下 7 倍的保留行数和
+更低的满载内存。滚动、搜索和复制都在毫秒级，大历史下没有明显等待。
 
 ## macOS 冷启动基线
 

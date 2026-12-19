@@ -246,7 +246,9 @@
   `mac_option_as_meta` 后 SDL 的 `SDL_HINT_MAC_OPTION_AS_ALT` 是否立即停止
   合成字符，还没在 macOS 真机确认；未确认前按“可能要重启常驻实例”处理。
 - 滚动历史视口、选择和复制粘贴由 `popterm_term_tests` 覆盖（`scrollback_bytes`
-  的字节记账、软换行拼接、宽字符保持、粘性滚动、备用屏幕）。
+  的字节记账、紧凑行存储与样式/宽字符/组合字符往返、行尾空白裁剪、软换行拼接、
+  粘性滚动、历史行回填实时网格、淘汰锚点、备用屏幕和淘汰缓冲复用）；历史满载内存与延迟
+  由 `popterm_bench_scrollback` 测量，数字见 [performance.md](performance.md)。
 - 滚动条由 `popterm_scrollbar_tests` 覆盖（滑块比例与 16px 下限、到底为偏移 0 /
   顶部为最早、轨道点击与反向映射、零历史和退化轨道），`popterm_input_tests`
   覆盖拖动归属、悬停、在条外松手被吞掉、以及不把事件转发给开了鼠标上报的应用。

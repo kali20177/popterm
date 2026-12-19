@@ -12,6 +12,10 @@
 #include <string_view>
 #include <vector>
 
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
+
 #include "term/VTermEngine.h"
 
 using namespace pt;
@@ -151,8 +155,8 @@ void testScrollbackViewport() {
 
 void testScrollbackByteLimit() {
     Engine t;
-    // Every full line is about 130 bytes (overhead + five cells); two lines
-    // must not fit into 200 bytes.
+    // Every short line is about 120 bytes (per-line overhead, five-byte text
+    // and one style run); two lines must not fit into 200 bytes.
     CHECK(t.init(20, 2, 200));
     for (int i = 0; i < 10; ++i) {
         t.feed("line");
@@ -3777,6 +3781,283 @@ void testOsc8InvalidInput() {
     CHECK_EQ_STR(partial.row(0), "tail");
 }
 
+
+// Compact history lines keep the complete cell state: text, per-cell style
+// runs, background-coloured trailing spaces (not trimmed) and default trailing
+// blanks (trimmed). Compare every cell against the live grid as the reference.
+void testCompactHistoryStylesAndTrimming() {
+    const std::string styled =
+        "\x1b[1;31mab\x1b[0m \x1b[44;32m  \x1b[0m   ";
+
+    Engine ref;
+    CHECK(ref.init(12, 2));
+    ref.feed(styled);
+
+    Engine t;
+    CHECK(t.init(12, 2));
+    t.feed(styled);
+    t.feed("\r\n\r\n");
+    CHECK(t.engine.historyLines() >= 1);
+    t.engine.scrollUp(99);
+    CHECK(t.engine.scrollOffset() == t.engine.historyLines());
+
+    // The history row matches the reference live row cell-for-cell, including
+    // the bold/red prefix, the green-on-blue spaces (retained even at the
+    // end) and the default blanks after the trimmed tail.
+    for (int x = 0; x < 12; ++x) {
+        CHECK(sameCell(t.engine.cell(x, 0), ref.engine.cell(x, 0)));
+    }
+    const std::span<const Cell> hist = t.engine.row(0);
+    const std::span<const Cell> live = ref.engine.row(0);
+    CHECK(hist.size() == 12);
+    CHECK(live.size() == 12);
+    for (int x = 0; x < 12; ++x) {
+        CHECK(sameCell(hist[static_cast<size_t>(x)],
+                       live[static_cast<size_t>(x)]));
+    }
+    CHECK(t.engine.cell(0, 0).flags & kCellBold);
+    CHECK(t.engine.cell(0, 0).fg.kind() == Color::kPalette);
+    CHECK(t.engine.cell(3, 0).bg.kind() == Color::kPalette);
+    CHECK(t.engine.cell(4, 0).bg.kind() == Color::kPalette);
+    CHECK(sameCell(t.engine.cell(11, 0), Cell{}));
+
+    // The stored trailing blanks of the history line are padded back for
+    // row(), while toUtf8() trims trailing spaces exactly as the live grid.
+    CHECK_EQ_STR(t.engine.toUtf8(0, 0, 11, 0),
+                 ref.engine.toUtf8(0, 0, 11, 0));
+}
+
+// Wide cells, combining marks, soft wraps and style runs all survive the
+// compact history encoding and the selection/search/copy paths.
+void testCompactHistoryWideCombiningWrap() {
+    const std::string wrapped = "你好 e\xCC\x81xy";
+
+    Engine ref;
+    CHECK(ref.init(5, 2));
+    ref.feed(wrapped);
+    CHECK(ref.engine.rowWrapped(1));
+
+    Engine t;
+    CHECK(t.init(5, 2));
+    t.feed(wrapped);
+    t.feed("\r\n\r\n\r\n");
+    CHECK(t.engine.historyLines() >= 2);
+    t.engine.scrollUp(99);
+
+    // Both wrapped rows now live in scrollback; row 1 is the continuation.
+    CHECK(!t.engine.rowWrapped(0));
+    CHECK(t.engine.rowWrapped(1));
+    for (int x = 0; x < 5; ++x) {
+        CHECK(sameCell(t.engine.cell(x, 0), ref.engine.cell(x, 0)));
+        CHECK(sameCell(t.engine.cell(x, 1), ref.engine.cell(x, 1)));
+    }
+    CHECK(t.engine.cell(0, 0).width() == 2);
+    CHECK(t.engine.cell(1, 0).isWideRight());
+    checkCluster(t, 0, 1, {'e', 0x0301});
+    CHECK(t.engine.cellCluster(0, 0).empty());  // wide left has no cluster
+    CHECK(t.engine.cellCluster(1, 0).empty());  // wide right has no cluster
+
+    // Copy keeps the soft-wrap seam, including the blank before the wrap.
+    CHECK_EQ_STR(t.engine.toUtf8(0, 0, 4, 1),
+                 ref.engine.toUtf8(0, 0, 4, 1));
+    CHECK_EQ_STR(t.engine.toUtf8(0, 0, 4, 1), "你好 e\xCC\x81xy");
+    CHECK_EQ_STR(t.engine.toUtf8Absolute(0, 0, 4, 1), "你好 e\xCC\x81xy");
+    CHECK_EQ_STR(t.engine.toUtf8Absolute(2, 0, 1, 1), "好 e\xCC\x81x");
+
+    // Search still crosses the soft wrap in history and addresses the match
+    // in absolute rows/columns.
+    const std::vector<SearchMatch> match = t.engine.search("好 e");
+    CHECK(match.size() == 1);
+    if (match.size() == 1) {
+        CHECK(match[0].row == 0 && match[0].startCol == 2);
+        CHECK(match[0].endRow == 1 && match[0].endCol == 0);
+    }
+}
+
+// Wide and combining cells, plus their styles, survive the resize path that
+// pops a history line back into the live grid.
+void testCompactHistoryPoplineRoundTrip() {
+    const std::string line =
+        "\x1b[1;31mred\x1b[0m 你好 e\xCC\x81\x1b[44m \x1b[0m";
+
+    Engine ref;
+    CHECK(ref.init(12, 3));
+    ref.feed(line);
+
+    Engine popped;
+    CHECK(popped.init(12, 3));
+    popped.feed(line);
+    popped.feed("\r\n\r\n\r\n");
+    CHECK(popped.engine.historyLines() >= 1);
+    popped.engine.scrollUp(99);
+    for (int x = 0; x < 12; ++x) {
+        CHECK(sameCell(popped.engine.cell(x, 0), ref.engine.cell(x, 0)));
+    }
+    checkCluster(popped, 9, 0, {'e', 0x0301});
+
+    popped.engine.scrollToBottom();
+    popped.engine.resize(12, 6);
+    CHECK(popped.engine.historyLines() == 0);
+    // libvterm rebuilds the right half of a wide cell itself (pos.col steps by
+    // width), so compare those halves by shape and every other cell by value.
+    for (int x = 0; x < 12; ++x) {
+        const Cell expected = ref.engine.cell(x, 0);
+        const Cell actual = popped.engine.cell(x, 0);
+        if (expected.isWideRight()) {
+            CHECK(actual.isWideRight());
+            CHECK(actual.cp == expected.cp);
+            CHECK(actual.width() == expected.width());
+        } else {
+            CHECK(sameCell(actual, expected));
+        }
+    }
+    checkCluster(popped, 9, 0, {'e', 0x0301});
+    CHECK(popped.engine.cell(4, 0).width() == 2);
+    CHECK(popped.engine.cell(5, 0).isWideRight());
+    CHECK(popped.engine.cell(6, 0).width() == 2);
+    CHECK(popped.engine.cell(7, 0).isWideRight());
+    CHECK(popped.engine.cell(0, 0).flags & kCellBold);
+}
+
+// A compact history line keeps its styles, wide cells and clusters while the
+// alternate screen is active, and the alternate grid never adds history.
+void testCompactHistoryAlternateScreen() {
+    const std::string line = "\x1b[1;32m你好\x1b[0m e\xCC\x81";
+
+    Engine t;
+    CHECK(t.init(8, 2));
+    t.feed(line);
+    t.feed("\r\n\r\n");
+    CHECK(t.engine.historyLines() >= 1);
+    const int savedLines = t.engine.historyLines();
+
+    t.feed("\x1b[?1049h");
+    CHECK(t.engine.modes().altScreen);
+    t.feed("alt\r\nmore\r\n");
+    CHECK(t.engine.historyLines() == savedLines);
+    t.engine.scrollUp(5);
+    CHECK(t.engine.scrollOffset() == 0);
+
+    t.feed("\x1b[?1049l");
+    CHECK(!t.engine.modes().altScreen);
+    CHECK(t.engine.historyLines() == savedLines);
+    t.engine.scrollUp(99);
+    CHECK(t.engine.cell(0, 0).cp == 0x4F60);
+    CHECK(t.engine.cell(0, 0).width() == 2);
+    CHECK(t.engine.cell(0, 0).flags & kCellBold);
+    CHECK(t.engine.cell(0, 0).fg.kind() == Color::kPalette);
+    CHECK(t.engine.cell(1, 0).isWideRight());
+    checkCluster(t, 5, 0, {'e', 0x0301});
+    CHECK_EQ_STR(t.engine.toUtf8(0, 0, 7, 0), "你好 e\xCC\x81");
+}
+
+// History eviction migrates both kinds of absolute-row anchors (OSC 133
+// command marks and OSC 8 links) alongside compact lines.
+void testCompactHistoryEvictionAnchors() {
+    Engine t;
+    CHECK(t.init(10, 3, 400));
+
+    // Prompt mark on the first row, then a linked row, then enough filler to
+    // evict the mark's row while the linked row survives and shifts up.
+    t.feed("\x1b]133;A\x07keepA\r\n");
+    t.feed(osc8("", "http://compact") + "hist" + osc8CloseBel());
+    t.feed("\r\n");
+    t.feed("\x1b]133;A\x07keepB\r\n");
+    for (int i = 0; i < 3; ++i) {
+        t.feed("filler" + std::to_string(i) + "\r\n");
+    }
+    CHECK(t.engine.evictedLines() >= 1);
+    CHECK(t.engine.historyLines() >= 1);
+
+    // The surviving labels have marks/links exactly on their text rows, and
+    // every mark still lies inside the buffer and stays ascending.
+    const int hist = t.engine.historyLines();
+    const int total = hist + t.engine.rows();
+    int previous = -1;
+    for (const CommandMark& mark : t.engine.commandMarks()) {
+        CHECK(mark.row >= 0 && mark.row < total);
+        CHECK(mark.row >= previous);
+        previous = mark.row;
+    }
+    const int rowB = rowOfText(t, "keepB");
+    CHECK(rowB >= 0);
+    if (rowB >= 0) CHECK(markRow(t, 0, MarkEvent::PromptStart) == rowB);
+
+    // The linked row was later than the evicted mark row; scroll up to find
+    // it and verify the link moved with its text after eviction.
+    t.engine.scrollUp(9999);
+    int linkX = -1;
+    int linkY = -1;
+    const std::optional<HyperlinkSpan> found = findLink(t, &linkX, &linkY);
+    CHECK(found.has_value());
+    if (found) {
+        CHECK(found->uri == "http://compact");
+        CHECK(linkX == 0);
+        CHECK_EQ_STR(t.row(linkY), "hist");
+    }
+
+    // A link that starts on an evicted row keeps its surviving suffix, and
+    // its start clamps to row 0.
+    Engine span;
+    CHECK(span.init(4, 2, 400));
+    span.feed("\x1b]133;A\x07p1\r\n");
+    span.feed(osc8("", "http://span") + "abcd");
+    span.feed("efgh" + osc8CloseBel());
+    span.feed("\r\n");
+    for (int i = 0; i < 3; ++i) span.feed("tail\r\n");
+    CHECK(span.engine.evictedLines() >= 2);
+    span.engine.scrollUp(9999);
+    const std::optional<HyperlinkSpan> suffix =
+        findLink(span, &linkX, &linkY);
+    CHECK(suffix.has_value());
+    if (suffix) {
+        CHECK(suffix->uri == "http://span");
+        CHECK_EQ_STR(span.row(linkY), "efgh");
+    }
+}
+
+// Long-running scrolling with varying compact lines reuses evicted buffers:
+// content and anchors stay correct and steady-state heap use does not grow.
+void testCompactHistoryBufferReuse() {
+    Engine t;
+    CHECK(t.init(20, 3, 4096));
+    const std::string line = "\x1b[1;36mline-x\x1b[0m 你好 e\xCC\x81";
+
+    // Warm up to steady state.
+    for (int i = 0; i < 400; ++i) {
+        t.feed(line);
+        t.feed("\r\n");
+    }
+    CHECK(t.engine.historyLines() > 0);
+    const uint64_t evictedBefore = t.engine.evictedLines();
+    CHECK(evictedBefore > 0);
+
+#if defined(__GLIBC__)
+    const size_t heapBefore = mallinfo2().uordblks;
+#endif
+    for (int i = 0; i < 2000; ++i) {
+        t.feed(line);
+        t.feed("\r\n");
+    }
+#if defined(__GLIBC__)
+    const size_t heapAfter = mallinfo2().uordblks;
+    CHECK(heapAfter <= heapBefore + 64u * 1024u);
+#endif
+    CHECK(t.engine.evictedLines() > evictedBefore);
+    CHECK(t.engine.historyLines() > 0);
+    CHECK(rowOfText(t, "line-x") >= 0);
+
+    // Scrolling and copying the churned history stays consistent.
+    t.engine.scrollUp(9999);
+    CHECK(t.engine.scrollOffset() == t.engine.historyLines());
+    const std::string copy =
+        t.engine.toUtf8Absolute(0, 0, 19, t.engine.historyLines() +
+                                                t.engine.rows() - 1);
+    CHECK(copy.find("line-x") != std::string::npos);
+    CHECK(copy.find("你好") != std::string::npos);
+    t.engine.scrollToBottom();
+}
+
 }  // namespace
 
 int main() {
@@ -3895,6 +4176,12 @@ int main() {
     testOsc8Reflow();
     testOsc8Limits();
     testOsc8InvalidInput();
+    testCompactHistoryStylesAndTrimming();
+    testCompactHistoryWideCombiningWrap();
+    testCompactHistoryPoplineRoundTrip();
+    testCompactHistoryAlternateScreen();
+    testCompactHistoryEvictionAnchors();
+    testCompactHistoryBufferReuse();
 
     if (gFailures) {
         std::fprintf(stderr, "%d test(s) failed\n", gFailures);

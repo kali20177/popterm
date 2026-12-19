@@ -10,6 +10,7 @@
 #include <cctype>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <deque>
 #include <limits>
 #include <optional>
@@ -48,19 +49,56 @@ constexpr size_t kMaxCachedClusters = 4096;
 std::atomic<uint64_t> nextGraphicsEpoch{1};
 
 // A column in a scrollback line that carries a cluster. Lines are sparse: most
-// of them store no clusters at all, and the vector stays empty (just a header).
+// of them store no clusters at all, and the serialized array stays empty.
 struct HistoryCluster {
     uint32_t col = 0;
     ClusterEntry entry;
 };
 
-// One line pushed out of the primary screen. Trailing blanks are not stored,
-// so a mostly-empty line costs only the vector header.
+// One style run in a compact history line. Runs cover the stored columns
+// contiguously, so each run only records its exclusive end column and the
+// style; the start is the previous run's end (0 for the first).
+struct HistoryStyle {
+    Color fg;
+    Color bg;
+    uint32_t flags = 0;  // attribute bits; width and wide-right live in kinds
+
+    friend bool operator==(const HistoryStyle&, const HistoryStyle&) = default;
+};
+
+struct StyleRun {
+    uint32_t end = 0;  // exclusive column
+    HistoryStyle style;
+};
+static_assert(sizeof(StyleRun) == 16);
+
+// Cell kind packed at two bits per stored column. Width bits and the wide
+// right-half flag are the only cell properties a style run cannot share.
+enum HistoryKind : uint8_t {
+    kHistoryWidth1 = 0,
+    kHistoryWidth2 = 1,
+    kHistoryWideRight = 2,
+    kHistoryWidth0 = 3,
+};
+
+// One line pushed out of the primary screen, stored compactly as UTF-8 text
+// plus style runs. Trailing blanks are not stored, so a mostly-empty line
+// costs only the header and a short buffer.
+//
+// `data` layout (all offsets derived from the fields below):
+//   [0, textBytes)              one UTF-8 base codepoint per stored column
+//   [textBytes, ...)            runCount StyleRun entries (unaligned)
+//   alignUp4(...)               clusterCount HistoryCluster entries
+//   ...                         optional 2-bit kind bitset (hasKinds)
+// The buffer comes from a small pool of evicted lines and is reused, so a
+// long-running scrolling session does not churn the allocator.
 struct HistoryLine {
-    std::vector<Cell> cells;
-    // Sorted by column, so cellCluster() can binary-search and the popline
-    // callback can walk it in step with the column loop.
-    std::vector<HistoryCluster> clusters;
+    std::vector<uint8_t> data;
+    uint32_t textBytes = 0;
+    uint32_t cellCount = 0;
+    uint32_t runCount = 0;
+    uint32_t clusterCount = 0;
+    bool hasKinds = false;
     bool continuation = false;
 };
 
@@ -288,10 +326,13 @@ struct Core {
     bool cursorVisible = true;
     bool cursorBlink = true;
 
-    // Scrollback. Charged per stored cell plus a small per-line overhead.
+    // Scrollback. Charged by each line's serialized buffer plus a per-line
+    // overhead. Evicted line buffers go back to a bounded pool.
     std::deque<HistoryLine> history;
     size_t historyBytes = 0;
     size_t historyLimit = 8u * 1024u * 1024u;
+    std::vector<std::vector<uint8_t>> linePool;
+    size_t linePoolBytes = 0;
     int scrollOffset = 0;
 
     std::string title;
@@ -415,7 +456,16 @@ struct Core {
     mutable std::vector<uint8_t> clusterRows;
 };
 
-constexpr size_t kHistoryLineOverhead = sizeof(HistoryLine) + 16;
+// Charged per line on top of its buffer: the HistoryLine header, allocator
+// bookkeeping/alignment and the deque slot. The allowance stays conservative
+// so the scrollback budget remains an upper bound on resident memory rather
+// than only on payload bytes.
+constexpr size_t kHistoryLineOverhead = sizeof(HistoryLine) + 48;
+// The pool only needs to absorb steady-state churn and short eviction bursts;
+// keeping full cleared scrollback in it would just retain memory the budget
+// already dropped.
+constexpr size_t kHistoryPoolMaxLines = 64;
+constexpr size_t kHistoryPoolMaxBytes = 128u * 1024u;
 
 // The flag stack of the buffer that is currently displayed.
 KittyKeyStack& activeKittyStack(Core& c) {
@@ -436,9 +486,104 @@ void emitSequence(const Core& c, std::string_view bytes) {
 
 Cell blankCell() { return Cell{}; }
 
+inline size_t alignUp4(size_t value) { return (value + 3u) & ~size_t{3}; }
+
+size_t historyRunOffset(const HistoryLine& line) { return line.textBytes; }
+
+size_t historyClusterOffset(const HistoryLine& line) {
+    return alignUp4(historyRunOffset(line) +
+                    static_cast<size_t>(line.runCount) * sizeof(StyleRun));
+}
+
+size_t historyKindOffset(const HistoryLine& line) {
+    return historyClusterOffset(line) +
+           static_cast<size_t>(line.clusterCount) * sizeof(HistoryCluster);
+}
+
 size_t historyLineBytes(const HistoryLine& line) {
-    return kHistoryLineOverhead + line.cells.size() * sizeof(Cell) +
-           line.clusters.size() * sizeof(HistoryCluster);
+    // Capacity, not size: a reused buffer keeps its allocation, and the byte
+    // budget must account for the memory actually held.
+    return kHistoryLineOverhead + line.data.capacity();
+}
+
+void releaseHistoryBuffer(Core& c, std::vector<uint8_t>&& buffer) {
+    buffer.clear();
+    if (buffer.capacity() == 0) return;
+    if (c.linePool.size() >= kHistoryPoolMaxLines) return;
+    if (c.linePoolBytes + buffer.capacity() > kHistoryPoolMaxBytes) return;
+    c.linePoolBytes += buffer.capacity();
+    c.linePool.push_back(std::move(buffer));
+}
+
+std::vector<uint8_t> takeHistoryBuffer(Core& c) {
+    if (c.linePool.empty()) return {};
+    std::vector<uint8_t> out = std::move(c.linePool.back());
+    c.linePool.pop_back();
+    c.linePoolBytes -= out.capacity();
+    out.clear();
+    return out;
+}
+
+uint8_t historyKindAt(const HistoryLine& line, uint32_t col) {
+    if (!line.hasKinds) return kHistoryWidth1;
+    const size_t byte = historyKindOffset(line) + (col >> 2);
+    return static_cast<uint8_t>((line.data[byte] >> ((col & 3u) * 2u)) & 3u);
+}
+
+void setHistoryKind(HistoryLine& line, uint32_t col, uint8_t kind) {
+    const size_t byte = historyKindOffset(line) + (col >> 2);
+    const uint32_t shift = (col & 3u) * 2u;
+    line.data[byte] = static_cast<uint8_t>(
+        (line.data[byte] & ~(3u << shift)) | ((kind & 3u) << shift));
+}
+
+const HistoryCluster* historyClusters(const HistoryLine& line) {
+    if (line.clusterCount == 0) return nullptr;
+    return reinterpret_cast<const HistoryCluster*>(line.data.data() +
+                                                   historyClusterOffset(line));
+}
+
+StyleRun historyRunAt(const HistoryLine& line, uint32_t index) {
+    StyleRun run;
+    std::memcpy(&run,
+                line.data.data() + historyRunOffset(line) +
+                    static_cast<size_t>(index) * sizeof(StyleRun),
+                sizeof(run));
+    return run;
+}
+
+HistoryStyle historyStyleForCell(const Cell& cell) {
+    HistoryStyle style;
+    style.fg = cell.fg;
+    style.bg = cell.bg;
+    style.flags = cell.flags & ~(std::to_underlying(kCellWidthMask) |
+                                 std::to_underlying(kCellWideRight));
+    return style;
+}
+
+uint8_t historyKindForCell(const Cell& cell) {
+    if (cell.isWideRight()) return kHistoryWideRight;
+    switch (cell.width()) {
+        case 2: return kHistoryWidth2;
+        case 0: return kHistoryWidth0;
+        default: return kHistoryWidth1;
+    }
+}
+
+Cell cellFromHistory(uint32_t cp, uint8_t kind, const HistoryStyle& style) {
+    Cell out;
+    out.cp = cp;
+    out.fg = style.fg;
+    out.bg = style.bg;
+    uint32_t flags = style.flags;
+    switch (kind) {
+        case kHistoryWidth2: flags |= 2u; break;
+        case kHistoryWideRight: flags |= kCellWideRight; break;
+        case kHistoryWidth0: break;
+        default: flags |= 1u; break;
+    }
+    out.flags = flags;
+    return out;
 }
 
 uint64_t clusterKey(int absoluteRow, int col) {
@@ -662,6 +807,45 @@ void appendUtf8(std::string& out, uint32_t cp) {
     }
 }
 
+size_t historyCodepointLength(uint32_t cp) {
+    if (cp > 0x10FFFFu) cp = 0xFFFDu;
+    if (cp < 0x80u) return 1;
+    if (cp < 0x800u) return 2;
+    if (cp < 0x10000u) return 3;
+    return 4;
+}
+
+// Encodes one stored cell's base codepoint. libvterm only produces Unicode
+// scalar values; an out-of-range value is replaced with U+FFFD so the column
+// still occupies a decodable cell.
+size_t encodeHistoryCodepoint(uint8_t* out, uint32_t cp) {
+    if (cp == 0) {
+        out[0] = 0;
+        return 1;
+    }
+    if (cp > 0x10FFFFu) cp = 0xFFFDu;
+    if (cp < 0x80u) {
+        out[0] = static_cast<uint8_t>(cp);
+        return 1;
+    }
+    if (cp < 0x800u) {
+        out[0] = static_cast<uint8_t>(0xC0u | (cp >> 6));
+        out[1] = static_cast<uint8_t>(0x80u | (cp & 0x3Fu));
+        return 2;
+    }
+    if (cp < 0x10000u) {
+        out[0] = static_cast<uint8_t>(0xE0u | (cp >> 12));
+        out[1] = static_cast<uint8_t>(0x80u | ((cp >> 6) & 0x3Fu));
+        out[2] = static_cast<uint8_t>(0x80u | (cp & 0x3Fu));
+        return 3;
+    }
+    out[0] = static_cast<uint8_t>(0xF0u | (cp >> 18));
+    out[1] = static_cast<uint8_t>(0x80u | ((cp >> 12) & 0x3Fu));
+    out[2] = static_cast<uint8_t>(0x80u | ((cp >> 6) & 0x3Fu));
+    out[3] = static_cast<uint8_t>(0x80u | (cp & 0x3Fu));
+    return 4;
+}
+
 void trimTrailingSpaces(std::string& s) {
     while (!s.empty() && s.back() == ' ') s.pop_back();
 }
@@ -705,6 +889,70 @@ Utf8Codepoint decodeUtf8(std::string_view s, size_t i) {
         d.len = 4;
     }
     return d;
+}
+
+// One decoded cell of a compact history line.
+struct HistoryCell {
+    uint32_t cp = ' ';
+    uint8_t kind = kHistoryWidth1;
+    HistoryStyle style;
+};
+
+// Sequential reader over a HistoryLine. Text codepoints, style runs, kinds
+// and clusters all advance by column, so every consumer walks one coordinate
+// at a time without duplicating the storage layout.
+class HistoryCursor {
+public:
+    explicit HistoryCursor(const HistoryLine& line)
+        : line_(line),
+          text_(line.textBytes == 0
+                    ? std::string_view{}
+                    : std::string_view(
+                          reinterpret_cast<const char*>(line.data.data()),
+                          line.textBytes)) {}
+
+    bool next(HistoryCell* out) {
+        if (col_ >= line_.cellCount) return false;
+        const Utf8Codepoint decoded = decodeUtf8(text_, textPos_);
+        textPos_ += decoded.len;
+        while (col_ >= runEnd_) loadRun();
+        out->cp = decoded.cp;
+        out->kind = historyKindAt(line_, col_);
+        out->style = style_;
+        ++col_;
+        return true;
+    }
+
+private:
+    void loadRun() {
+        if (runIndex_ >= line_.runCount) {
+            runEnd_ = line_.cellCount;
+            return;
+        }
+        const StyleRun run = historyRunAt(line_, runIndex_++);
+        style_ = run.style;
+        runEnd_ = run.end;
+    }
+
+    const HistoryLine& line_;
+    std::string_view text_;
+    size_t textPos_ = 0;
+    uint32_t col_ = 0;
+    uint32_t runIndex_ = 0;
+    uint32_t runEnd_ = 0;
+    HistoryStyle style_{};
+};
+
+// Index of the first stored cluster at or after column `col`.
+uint32_t findHistoryCluster(const HistoryLine& line, uint32_t col) {
+    if (line.clusterCount == 0) return 0;
+    const HistoryCluster* clusters = historyClusters(line);
+    const HistoryCluster* it = std::lower_bound(
+        clusters, clusters + line.clusterCount, col,
+        [](const HistoryCluster& cluster, uint32_t target) {
+            return cluster.col < target;
+        });
+    return static_cast<uint32_t>(it - clusters);
 }
 
 std::vector<uint32_t> decodeQuery(std::string_view query) {
@@ -753,10 +1001,15 @@ struct SearchLine {
     }
 
     void append(const Cell& cell, int col) {
-        if (cell.isWideRight() || cell.width() == 0) return;
-        cps.push_back(cell.cp);
+        append(cell.cp, col,
+               cell.isWideRight() ? 0 : static_cast<int>(cell.width()));
+    }
+
+    void append(uint32_t cp, int col, int width) {
+        if (width <= 0) return;
+        cps.push_back(cp);
         startCols.push_back(col);
-        endCols.push_back(col + static_cast<int>(cell.width()) - 1);
+        endCols.push_back(col + width - 1);
     }
 
     // Segment holding codepoint `index`, which must be a live index. Segments
@@ -821,30 +1074,43 @@ void appendAbsRowText(const Core& c, int absRow, int fromCol, int toCol,
     const int historyCount = static_cast<int>(c.history.size());
     if (absRow < historyCount) {
         const HistoryLine& line = c.history[static_cast<size_t>(absRow)];
-        const int stored = static_cast<int>(line.cells.size());
+        const int stored = static_cast<int>(line.cellCount);
         const int count = padMissing ? std::min(toCol, c.cols)
                                      : std::min(toCol, stored);
-        const size_t clusterCount = line.clusters.size();
-        size_t ci = 0;
-        for (int x = std::max(0, fromCol); x < count; ++x) {
-            const bool hasCell = x < stored;
-            const Cell v =
-                hasCell ? line.cells[static_cast<size_t>(x)] : blankCell();
-            if (v.isWideRight() || v.width() == 0) continue;
-            appendUtf8(*out, v.cp == 0 ? ' ' : v.cp);
-            if (!hasCell) continue;
-            while (ci < clusterCount &&
-                   line.clusters[ci].col < static_cast<uint32_t>(x)) {
-                ++ci;
-            }
-            if (ci < clusterCount &&
-                line.clusters[ci].col == static_cast<uint32_t>(x)) {
-                const std::span<const uint32_t> cluster =
-                    line.clusters[ci].entry.span();
-                for (size_t k = 1; k < cluster.size(); ++k) {
-                    appendUtf8(*out, cluster[k]);
+        const int start = std::max(0, fromCol);
+        if (start >= count) return;
+        const int storedEnd = std::min(count, stored);
+        const HistoryCluster* clusters = historyClusters(line);
+        uint32_t ci = findHistoryCluster(line, static_cast<uint32_t>(start));
+        if (start < storedEnd) {
+            HistoryCursor cursor(line);
+            HistoryCell cell;
+            for (int x = 0; x < start; ++x) cursor.next(&cell);
+            for (int x = start; x < storedEnd; ++x) {
+                if (!cursor.next(&cell)) break;
+                if (cell.kind == kHistoryWideRight ||
+                    cell.kind == kHistoryWidth0) {
+                    continue;
+                }
+                appendUtf8(*out, cell.cp == 0 ? ' ' : cell.cp);
+                while (ci < line.clusterCount &&
+                       clusters[ci].col < static_cast<uint32_t>(x)) {
+                    ++ci;
+                }
+                if (ci < line.clusterCount &&
+                    clusters[ci].col == static_cast<uint32_t>(x)) {
+                    const std::span<const uint32_t> cluster =
+                        clusters[ci].entry.span();
+                    for (size_t k = 1; k < cluster.size(); ++k) {
+                        appendUtf8(*out, cluster[k]);
+                    }
                 }
             }
+        }
+        // Stored tail blanks were trimmed; padMissing restores them so a
+        // soft-wrap seam inside the selection stays intact.
+        for (int x = std::max(start, storedEnd); x < count; ++x) {
+            appendUtf8(*out, ' ');
         }
         return;
     }
@@ -971,12 +1237,118 @@ void clearAllHyperlinks(Core& c) {
     c.hyperlinkLimitWarned = false;
 }
 
+void writeHistoryRun(HistoryLine& line, uint32_t index, uint32_t end,
+                     const HistoryStyle& style) {
+    const StyleRun run{.end = end, .style = style};
+    std::memcpy(line.data.data() + historyRunOffset(line) +
+                    static_cast<size_t>(index) * sizeof(StyleRun),
+                &run, sizeof(run));
+}
+
+// Serializes one row pushed by libvterm into a compact history line. Two
+// passes over the row keep the buffer to one exact-sized allocation: the
+// first counts text bytes, runs, clusters and kinds; the second writes them.
+HistoryLine buildHistoryLine(Core& c, int cols, const VTermScreenCell* cells,
+                             bool continuation) {
+    HistoryLine line;
+    line.continuation = continuation;
+    line.data = takeHistoryBuffer(c);
+    if (cols <= 0) {
+        releaseHistoryBuffer(c, std::move(line.data));
+        return line;
+    }
+
+    int last = -1;
+    for (int x = 0; x < cols; ++x) {
+        const Cell cell = cellFromVTerm(cells[x]);
+        ClusterEntry entry;
+        const bool clustered = clusterFromVTerm(cells[x], &entry);
+        // A lone combining mark on a blank base leaves a cell that isBlank()
+        // considers empty; keep the column so the cluster is not trimmed.
+        if (clustered || !isBlank(cell)) last = x;
+    }
+    if (last < 0) {
+        releaseHistoryBuffer(c, std::move(line.data));
+        return line;
+    }
+
+    line.cellCount = static_cast<uint32_t>(last + 1);
+    HistoryStyle previous;
+    bool haveRun = false;
+    for (int x = 0; x <= last; ++x) {
+        const Cell cell = cellFromVTerm(cells[x]);
+        line.textBytes +=
+            static_cast<uint32_t>(historyCodepointLength(cell.cp));
+        if (historyKindForCell(cell) != kHistoryWidth1) line.hasKinds = true;
+        const HistoryStyle style = historyStyleForCell(cell);
+        if (!haveRun || !(style == previous)) {
+            ++line.runCount;
+            previous = style;
+            haveRun = true;
+        }
+        ClusterEntry entry;
+        if (clusterFromVTerm(cells[x], &entry)) ++line.clusterCount;
+    }
+
+    const size_t kindBytes =
+        line.hasKinds
+            ? (static_cast<size_t>(line.cellCount) * 2u + 7u) / 8u
+            : 0u;
+    line.data.resize(historyKindOffset(line) + kindBytes);
+    std::fill(line.data.begin(), line.data.end(), uint8_t{0});
+
+    size_t textPos = 0;
+    uint32_t runIndex = 0;
+    uint32_t clusterIndex = 0;
+    HistoryStyle runStyle{};
+    for (int x = 0; x <= last; ++x) {
+        const Cell cell = cellFromVTerm(cells[x]);
+        textPos += encodeHistoryCodepoint(line.data.data() + textPos, cell.cp);
+        if (line.hasKinds) {
+            setHistoryKind(line, static_cast<uint32_t>(x),
+                           historyKindForCell(cell));
+        }
+        const HistoryStyle style = historyStyleForCell(cell);
+        if (x == 0) {
+            runStyle = style;
+        } else if (!(style == runStyle)) {
+            writeHistoryRun(line, runIndex++,
+                            static_cast<uint32_t>(x), runStyle);
+            runStyle = style;
+        }
+        ClusterEntry entry;
+        if (clusterFromVTerm(cells[x], &entry)) {
+            const HistoryCluster cluster{static_cast<uint32_t>(x), entry};
+            std::memcpy(line.data.data() + historyClusterOffset(line) +
+                            static_cast<size_t>(clusterIndex) *
+                                sizeof(HistoryCluster),
+                        &cluster, sizeof(cluster));
+            ++clusterIndex;
+        }
+    }
+    writeHistoryRun(line, runIndex++, line.cellCount, runStyle);
+    return line;
+}
+
+void releaseHistoryLine(Core& c, HistoryLine&& line) {
+    releaseHistoryBuffer(c, std::move(line.data));
+}
+
+void clearHistoryStorage(Core& c) {
+    while (!c.history.empty()) {
+        releaseHistoryLine(c, std::move(c.history.front()));
+        c.history.pop_front();
+    }
+    c.historyBytes = 0;
+}
+
 void appendHistory(Core& c, HistoryLine&& line) {
     if (c.historyLimit == 0) {
         // Scrollback is disabled: the line is discarded, but the live grid
         // still scrolled it out, so anchors on the surviving content move up
         // one absolute row. History is empty here (setScrollbackLimit(0)
         // clears it), so this is exactly the eviction of the first row.
+        releaseHistoryLine(c, std::move(line));
         if (c.reflowInProgress) {
             c.reflowEvictedLines += 1;
         } else {
@@ -990,6 +1362,7 @@ void appendHistory(Core& c, HistoryLine&& line) {
         // live grid still scrolled by one row: absolute anchors on the
         // surviving content move up exactly like the historyLimit == 0 path
         // above (and the row deserves an eviction count).
+        releaseHistoryLine(c, std::move(line));
         if (c.reflowInProgress) {
             c.reflowEvictedLines += 1;
         } else {
@@ -1001,6 +1374,7 @@ void appendHistory(Core& c, HistoryLine&& line) {
     int evicted = 0;
     while (!c.history.empty() && c.historyBytes + bytes > c.historyLimit) {
         c.historyBytes -= historyLineBytes(c.history.front());
+        releaseHistoryLine(c, std::move(c.history.front()));
         c.history.pop_front();
         ++evicted;
     }
@@ -1137,25 +1511,7 @@ int onResize(int /*rows*/, int /*cols*/, void* /*user*/) { return 1; }
 int onSbPushLine4(int cols, const VTermScreenCell* cells, bool continuation,
                   void* user) {
     auto& c = *static_cast<Core*>(user);
-    HistoryLine line;
-    line.continuation = continuation;
-    line.cells.resize(static_cast<size_t>(cols));
-
-    int last = -1;
-    for (int x = 0; x < cols; ++x) {
-        line.cells[static_cast<size_t>(x)] = cellFromVTerm(cells[x]);
-        ClusterEntry entry;
-        const bool clustered = clusterFromVTerm(cells[x], &entry);
-        if (clustered) {
-            line.clusters.push_back(
-                HistoryCluster{static_cast<uint32_t>(x), entry});
-        }
-        // A lone combining mark on a blank base leaves a cell that isBlank()
-        // considers empty; keep the column so the cluster is not trimmed away.
-        if (clustered || !isBlank(line.cells[static_cast<size_t>(x)])) last = x;
-    }
-    line.cells.resize(static_cast<size_t>(last + 1));
-    appendHistory(c, std::move(line));
+    appendHistory(c, buildHistoryLine(c, cols, cells, continuation));
     return 1;
 }
 
@@ -1167,14 +1523,18 @@ int onSbPopLine(int cols, VTermScreenCell* cells, void* user) {
     c.history.pop_back();
     c.historyBytes -= historyLineBytes(line);
 
-    size_t nextCluster = 0;
+    const HistoryCluster* clusters = historyClusters(line);
+    uint32_t nextCluster = 0;
+    HistoryCursor cursor(line);
+    HistoryCell decoded;
+    bool hasCell = cursor.next(&decoded);
     for (int x = 0; x < cols; ++x) {
         VTermScreenCell& out = cells[x];
         out = VTermScreenCell{};
-        const Cell src =
-            static_cast<size_t>(x) < line.cells.size()
-                ? line.cells[static_cast<size_t>(x)]
-                : Cell{};
+        Cell src = blankCell();
+        if (hasCell) {
+            src = cellFromHistory(decoded.cp, decoded.kind, decoded.style);
+        }
 
         if (src.flags & kCellWideRight) {
             out.chars[0] = static_cast<uint32_t>(-1);
@@ -1187,13 +1547,13 @@ int onSbPopLine(int cols, VTermScreenCell* cells, void* user) {
         // Put the combining / ZWJ codepoints back so the reflowed grid keeps
         // the grapheme instead of silently flattening it to its base.
         const uint32_t column = static_cast<uint32_t>(x);
-        while (nextCluster < line.clusters.size() &&
-               line.clusters[nextCluster].col < column) {
+        while (nextCluster < line.clusterCount &&
+               clusters[nextCluster].col < column) {
             ++nextCluster;
         }
-        if (nextCluster < line.clusters.size() &&
-            line.clusters[nextCluster].col == column) {
-            const ClusterEntry& entry = line.clusters[nextCluster].entry;
+        if (nextCluster < line.clusterCount &&
+            clusters[nextCluster].col == column) {
+            const ClusterEntry& entry = clusters[nextCluster].entry;
             for (size_t i = 1; i < entry.count; ++i) out.chars[i] = entry.cps[i];
             ++nextCluster;
         }
@@ -1209,8 +1569,10 @@ int onSbPopLine(int cols, VTermScreenCell* cells, void* user) {
         out.attrs.conceal = (src.flags & kCellDim) ? 1 : 0;
         out.fg = toVTermColor(src.fg);
         out.bg = toVTermColor(src.bg);
+        if (hasCell) hasCell = cursor.next(&decoded);
     }
 
+    releaseHistoryLine(c, std::move(line));
     clearClusters(c);
     if (c.scrollOffset > 0) --c.scrollOffset;
     clampScroll(c);
@@ -1223,8 +1585,7 @@ int onSbClear(void* user) {
     // their content, grid marks re-anchor onto the live rows -- exactly the
     // eviction of the whole history prefix.
     const int evicted = static_cast<int>(c.history.size());
-    c.history.clear();
-    c.historyBytes = 0;
+    clearHistoryStorage(c);
     c.scrollOffset = 0;
     clearClusters(c);
     evictAnchoredRows(c, evicted);
@@ -2455,8 +2816,9 @@ void VTermEngine::shutdown() {
     c.modes = TermModes{};
     c.cursorVisible = true;
     c.cursorBlink = true;
-    c.history.clear();
-    c.historyBytes = 0;
+    clearHistoryStorage(c);
+    c.linePool.clear();
+    c.linePoolBytes = 0;
     c.scrollOffset = 0;
     c.title.clear();
     c.bells = 0;
@@ -2493,13 +2855,13 @@ void VTermEngine::setScrollbackLimit(size_t bytes) {
     int evicted = 0;
     while (!c.history.empty() && c.historyBytes > c.historyLimit) {
         c.historyBytes -= historyLineBytes(c.history.front());
+        releaseHistoryLine(c, std::move(c.history.front()));
         c.history.pop_front();
         ++evicted;
     }
     if (bytes == 0) {
         evicted += static_cast<int>(c.history.size());
-        c.history.clear();
-        c.historyBytes = 0;
+        clearHistoryStorage(c);
     }
     // Same anchoring rule as the eviction inside appendHistory().
     evictAnchoredRows(c, evicted);
@@ -2513,8 +2875,7 @@ void VTermEngine::clearScrollback() {
     // marks in the saved prefix go with their content and grid marks shift
     // down by the evicted count.
     const int evicted = static_cast<int>(c.history.size());
-    c.history.clear();
-    c.historyBytes = 0;
+    clearHistoryStorage(c);
     c.scrollOffset = 0;
     clearClusters(c);
     evictAnchoredRows(c, evicted);
@@ -3020,9 +3381,14 @@ Cell VTermEngine::cell(int x, int y) const {
     RowRef row;
     if (!resolveRow(c, y, &row)) return blankCell();
     if (row.history) {
-        return static_cast<size_t>(x) < row.history->cells.size()
-                   ? row.history->cells[static_cast<size_t>(x)]
-                   : blankCell();
+        const HistoryLine& line = *row.history;
+        if (static_cast<uint32_t>(x) >= line.cellCount) return blankCell();
+        HistoryCursor cursor(line);
+        HistoryCell cell;
+        for (int col = 0; col <= x; ++col) {
+            if (!cursor.next(&cell)) return blankCell();
+        }
+        return cellFromHistory(cell.cp, cell.kind, cell.style);
     }
 
     VTermScreenCell vc{};
@@ -3041,16 +3407,15 @@ std::span<const uint32_t> VTermEngine::cellCluster(int x, int y) const {
     if (!resolveRow(c, y, &row)) return {};
 
     if (row.history) {
-        const std::vector<HistoryCluster>& stored = row.history->clusters;
-        if (stored.empty()) return {};
+        const HistoryLine& line = *row.history;
+        if (line.clusterCount == 0) return {};
         const uint32_t column = static_cast<uint32_t>(x);
-        const auto it = std::lower_bound(
-            stored.begin(), stored.end(), column,
-            [](const HistoryCluster& entry, uint32_t col) {
-                return entry.col < col;
-            });
-        if (it == stored.end() || it->col != column) return {};
-        return it->entry.span();
+        const uint32_t index = findHistoryCluster(line, column);
+        const HistoryCluster* clusters = historyClusters(line);
+        if (index >= line.clusterCount || clusters[index].col != column) {
+            return {};
+        }
+        return clusters[index].entry.span();
     }
 
     // First touch of a live row scans it once; the row state then short
@@ -3079,10 +3444,18 @@ std::span<const Cell> VTermEngine::row(int y) const {
     if (ref.history) {
         // History lines drop their trailing blanks, so pad the tail to keep
         // the span length exactly cols().
-        const std::vector<Cell>& stored = ref.history->cells;
-        const size_t copied = std::min(stored.size(), cols);
-        std::copy_n(stored.begin(), copied, scratch.begin());
-        std::fill(scratch.begin() + static_cast<std::ptrdiff_t>(copied),
+        const HistoryLine& stored = *ref.history;
+        const size_t copied =
+            std::min(static_cast<size_t>(stored.cellCount), cols);
+        HistoryCursor cursor(stored);
+        HistoryCell decoded;
+        size_t x = 0;
+        while (x < copied && cursor.next(&decoded)) {
+            scratch[x] = cellFromHistory(decoded.cp, decoded.kind,
+                                         decoded.style);
+            ++x;
+        }
+        std::fill(scratch.begin() + static_cast<std::ptrdiff_t>(x),
                   scratch.end(), blankCell());
     } else {
         const int absRow = static_cast<int>(c.history.size()) + ref.gridY;
@@ -3233,8 +3606,13 @@ std::string VTermEngine::toUtf8(int x0, int y0, int x1, int y1) const {
         firstX = std::clamp(firstX, 0, c.cols - 1);
         lastX = std::clamp(lastX, 0, c.cols - 1);
 
+        // Materialise the row once; for history rows cell() would otherwise
+        // re-decode the compact text from column zero for every column.
+        const std::span<const Cell> rowCells = row(y);
         for (int x = firstX; x <= lastX; ++x) {
-            const Cell v = cell(x, y);
+            const Cell v = rowCells.empty()
+                               ? cell(x, y)
+                               : rowCells[static_cast<size_t>(x)];
             if (v.isWideRight() || v.width() == 0) continue;
             appendUtf8(logical, v.cp == 0 ? ' ' : v.cp);
             // Combining marks and ZWJ parts live in the same cell; a copy that
@@ -3312,12 +3690,25 @@ void appendSearchRow(const Core& c, int absRow, bool continues,
     const int historyCount = static_cast<int>(c.history.size());
     if (absRow < historyCount) {
         const HistoryLine& stored = c.history[static_cast<size_t>(absRow)];
-        const int storedCount = static_cast<int>(stored.cells.size());
+        const int storedCount = static_cast<int>(stored.cellCount);
         const int count = continues ? c.cols : std::min(storedCount, c.cols);
+        HistoryCursor cursor(stored);
+        HistoryCell cell;
+        bool hasCell = cursor.next(&cell);
         for (int x = 0; x < count; ++x) {
-            line->append(x < storedCount ? stored.cells[static_cast<size_t>(x)]
-                                         : blankCell(),
-                         x);
+            if (x < storedCount) {
+                if (!hasCell) {
+                    line->append(blankCell(), x);
+                    continue;
+                }
+                const int width = cell.kind == kHistoryWidth2
+                                      ? 2
+                                      : (cell.kind == kHistoryWidth1 ? 1 : 0);
+                line->append(cell.cp, x, width);
+                hasCell = cursor.next(&cell);
+            } else {
+                line->append(blankCell(), x);
+            }
         }
         return;
     }
