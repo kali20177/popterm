@@ -81,7 +81,7 @@ tools/bench-startup.sh --keep-logs /tmp/popterm-bench-logs
 | `spawn at` | 从 `App::run()` 到调用拉起 shell 的绝对时间 |
 | `sdl-init` | `SDL_Init(SDL_INIT_VIDEO \| SDL_INIT_EVENTS)`；macOS 上这一步会建 `NSApplication` 和 Cocoa 视频驱动 |
 | `window+gfx` | 隐藏的无边框窗口（只有配置了才置顶）、文本输入、`SDL_CreateRenderer`、vsync、像素密度 |
-| `font+atlas` | 字体发现、FreeType 字面、字形图集、渲染器初始化 |
+| `font+atlas` | 打开主字面和当前语言选定的一个 CJK 字面（共享只读映射）、FreeType 初始化、字形图集与渲染器初始化；其余字面、emoji 和 Nerd Font 在首次缺字时加载 |
 | `engine` | 网格几何、逻辑呈现尺寸、把 prewarm 的 tab 调到真实网格 |
 | `ipc+hotkey` | 平台层、窗口控制器与窗口装饰、全局热键、单实例 socket。托盘**不在**这个阶段 |
 | `tray setup` | `NSStatusItem` 加菜单构建；现在放在首帧呈现之后（隐藏启动时放在第一个空闲回合） |
@@ -175,6 +175,32 @@ tools/bench-startup.sh --config /tmp/popterm-bench-linux.toml --warmup 1 --runs 
 `libcairo`、`libpango` 等映射，stderr 也没有多出 libdecor 的提示行。本文
 Linux 基线的快速提示符表、内存表和唤醒表都是改动后的数字。
 
+### 字体延迟加载前后对比
+
+同一台机器、同一会话、同一份配置和命令：改动前是提交 `e150be8` 的构建，改动后
+是本分支；快速提示符各跑 5 次并丢弃 1 次预热，唤醒与内存各跑 20 次并丢弃 2 次
+预热。改动后启动只打开主字面和一个按当前语言选定的 CJK 字面，Nerd Font 目录
+扫描与其余回退字面移出启动路径（首次缺字时加载并缓存），同一字体文件共享一次
+只读映射。
+
+| 快速提示符 `font+atlas`（ms） | min | median | max |
+|---|---:|---:|---:|
+| 改动前 | 5.9 | 6.6 | 8.9 |
+| 改动后 | 1.2 | 1.3 | 1.6 |
+
+| 内存检查点 RSS（MiB） | 改动前 | 改动后 | 差值 |
+|---|---:|---:|---:|
+| 隐藏启动（`hidden startup`） | 135.4 | 117.5 | -17.9 |
+| show/hide 之后隐藏（`hidden after show/hide`） | 144.8 | 125.8 | -19.0 |
+| 设置面板打开（`settings open`） | 169.6 | 151.1 | -18.5 |
+| 关闭设置后隐藏（`hidden after settings close`） | 149.4 | 131.0 | -18.4 |
+
+同一轮隐藏启动的 PSS 从 43.1 降到 35.9 MiB，Anonymous 从 33.1 降到 24.7 MiB，
+Private Dirty 从 35.0 降到 24.9 MiB。首次普通输入（ASCII、当前语言中文）命中的
+主字面或预加载 CJK 字面已经打开，不触发额外加载；首次 emoji、符号或 Nerd 图标
+触发对应字面或目录扫描一次，之后命中缓存。下表是改动后的实测明细。
+
+
 ### 唤醒与常驻内存
 
 `popterm_bench_wake` 和 `popterm_bench_pty` 一样由 release preset 构建到
@@ -229,7 +255,6 @@ Linux 基线的快速提示符表、内存表和唤醒表都是改动后的数�
 | show/hide 之后隐藏（`hidden after show/hide`） | 144.7 | 49.0 | 35.6 | 35.8 |
 | 设置面板打开（`settings open`） | 154.2 | 54.5 | 39.8 | 42.5 |
 | 关闭设置后隐藏（`hidden after settings close`） | 149.1 | 53.3 | 39.0 | 41.7 |
-
 这里的“唤醒到首帧”必须分清口径：常驻进程内部 `show -> first frame` 约 6.8ms，
 而用户触发 `popterm --show` 的端到端中位约 12ms，剩下约 5ms 主要是客户端进程
 启动、一次兼容性握手、等待 `ok` 与日志管道延迟。旧基线中位约 92ms，其中大头是

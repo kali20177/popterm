@@ -2482,6 +2482,7 @@ FontSpec App::Impl::displayFont() const {
     FontSpec spec = cfg_.font;
     if (fontZoomPx_ > 0) spec.px = fontZoomPx_;
     spec.rasterScale = pixelDensity_;
+    spec.language = uiLanguageTag(uiLanguage_);
     return spec;
 }
 

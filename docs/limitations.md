@@ -278,9 +278,14 @@
   没有正则、整词或大小写开关，也不能跨硬换行。搜索框打开时查询为空（不恢复
   上次的查询），只接收 SDL 提交后的文本输入（输入法预编辑不会在栏里预览），
   点在面板外会先关掉它再让点击落到网格上。
-- 字体回退与彩色 emoji 由 `popterm_font_tests` 覆盖。回退链是平台默认（macOS 上
-  Hiragino/Arial Unicode/Apple Color Emoji，Linux 上 Noto CJK/Noto Color
-  Emoji）；`FontSpec::fallbackPaths` 是扩展点，但没有配置键暴露它。
+- 字体回退与彩色 emoji 由 `popterm_font_tests`、`popterm_shaping_tests` 和
+  `popterm_lazy_font_tests` 覆盖。回退链是平台默认（macOS 上 Hiragino/Arial
+  Unicode/Apple Color Emoji，Linux 上 Noto CJK/Noto Color Emoji）；
+  `FontSpec::fallbackPaths` 是扩展点，但没有配置键暴露它。启动只打开主字面和
+  按界面语言选定的一个 CJK 字面，其余按首次缺字加载并共享同一文件的只读映射；
+  非 CJK 码点缺字时不会把同一个 CJK 集合的其余语言字面全部打开，只有 CJK 范围的
+  缺字才会继续探测集合里的其他字面。每次字体加载最多对 16 个不同码点各记一条
+  缺字警告，之后的缺字静默按空白绘制。
 - 字素簇按**每格**整形：libvterm 把基字符和它的组合标记（以及 ZWJ）合并进一个
   `VTermScreenCell`，引擎通过 `ScreenView::cellCluster()` 暴露这串序列，构建里
   有 HarfBuzz 就用它整形，否则用 FreeType 分层叠标记。覆盖范围：
@@ -314,7 +319,9 @@
 - 快捷键的解析和匹配由 `popterm_hotkey_tests` 覆盖；从系统按键事件到动作的端到端
   路径仍需要 GUI 注入。
 - Nerd Font 图标来自用户和系统字体目录里自动发现的 `*NerdFont*Mono*Regular*`
-  文件；仍然没有按家族名查找，装在非标准位置的字体需要 `[font] path`。设置面板
+  文件；仍然没有按家族名查找，装在非标准位置的字体需要 `[font] path`。扫描推迟
+  到第一次缺字，结果只在本次字体加载内缓存：重新加载配置、字号缩放等重建字体
+  加载后会重新按需扫描。设置面板
   的字体下拉框扫描同样的标准目录（加上 Linux 常见的字体根），每个家族一行：
   扩展名和 `Regular`/`Bold`/`Italic` 后缀会被去掉，保存的是常规字面（光栅化器
   自己会加载同族样式）。这些目录之外的路径会作为自定义行保留可选。用
