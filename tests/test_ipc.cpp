@@ -20,6 +20,7 @@
 #include <utility>
 #include <vector>
 
+#include "app/Activation.h"
 #include "app/SingleInstance.h"
 
 using namespace pt;
@@ -741,7 +742,45 @@ void testActivationTokenFromEnvironment() {
     ::setenv("XDG_ACTIVATION_TOKEN", "bad\ttoken", 1);
     CHECK(SingleInstance::activationTokenFromEnvironment().empty());
 
+    // The cold-start helper consumes the variable even when it is malformed,
+    // so SDL's Wayland backend can never see and misapply it.
+    ::setenv("XDG_ACTIVATION_TOKEN", "cold-start-token", 1);
+    CHECK(SingleInstance::takeActivationTokenFromEnvironment() ==
+          "cold-start-token");
+    CHECK(::getenv("XDG_ACTIVATION_TOKEN") == nullptr);
+    CHECK(SingleInstance::takeActivationTokenFromEnvironment().empty());
+
+    ::setenv("XDG_ACTIVATION_TOKEN", "bad\ttoken", 1);
+    CHECK(SingleInstance::takeActivationTokenFromEnvironment().empty());
+    CHECK(::getenv("XDG_ACTIVATION_TOKEN") == nullptr);
+
     ::unsetenv("XDG_ACTIVATION_TOKEN");
+}
+
+// Cold-start token routing and pending-token rules: --settings targets the
+// settings panel (never the popup behind it); only a not-yet-ready Wayland
+// toplevel keeps a token pending.
+void testActivationRoutingRules() {
+    CHECK(coldStartActivationTarget("") == ActivationTarget::None);
+    CHECK(coldStartActivationTarget("show") == ActivationTarget::Popup);
+    CHECK(coldStartActivationTarget("toggle") == ActivationTarget::Popup);
+    CHECK(coldStartActivationTarget("settings") == ActivationTarget::Settings);
+    CHECK(coldStartActivationTarget("hide") == ActivationTarget::None);
+    CHECK(coldStartActivationTarget("reload") == ActivationTarget::None);
+    CHECK(coldStartActivationTarget("quit") == ActivationTarget::None);
+    CHECK(coldStartActivationTarget("unknown") == ActivationTarget::None);
+
+    CHECK(commandShowsWindow("show"));
+    CHECK(commandShowsWindow("toggle"));
+    CHECK(commandShowsWindow("settings"));
+    CHECK(!commandShowsWindow("hide"));
+    CHECK(!commandShowsWindow("reload"));
+    CHECK(!commandShowsWindow("quit"));
+    CHECK(!commandShowsWindow(""));
+
+    CHECK(keepPendingActivationToken(ActivationOutcome::NotReady));
+    CHECK(!keepPendingActivationToken(ActivationOutcome::Sent));
+    CHECK(!keepPendingActivationToken(ActivationOutcome::Unavailable));
 }
 
 // The wire format carries a non-empty token hex-encoded after a tab; an empty
@@ -918,6 +957,7 @@ int main() {
     testDifferentProtocolIsIncompatible();
     testOldProtocolTwoIsRejected();
     testActivationTokenFromEnvironment();
+    testActivationRoutingRules();
     testActivationTokenWireFormat();
     testCommandsWithAndWithoutActivationToken();
     testQueryParsesConfigPathWithSpaces();

@@ -4,11 +4,15 @@
 路径。命令见 [usage.md](usage.md)，构建见 [building.md](building.md)。
 
 - Wayland 在运行时判断（`SDL_GetCurrentVideoDriver()` 加 `WAYLAND_DISPLAY`）。纯
-  Wayland 的 toplevel 会报 `nativePlacement=false`、`layerShell=false`、
-  `xdgActivation=true`，因为 SDL3 的 Wayland 后端用 xdg-activation 实现
-  `SDL_RaiseWindow`。构建时找到 `dbus-1` 时还会报 `hotkey=true`、
-  `globalShortcutsPortal=true`，热键
-  走 `org.freedesktop.portal.GlobalShortcuts`：首次绑定时由桌面确认（GNOME 50
+  Wayland 的 toplevel 会报 `nativePlacement=false`、`layerShell=false`；
+  `xdgActivation` 只有在 Wayland 会话、构建链接了 `wayland-client`、且合成器
+  实际提供并绑定 `xdg_activation_v1` 全局对象时才为 `true`，缺少链接库或协议时
+  为 `false`。该能力只说明 token 激活路径可用；没有 token 的路径（托盘、无 token
+  IPC、关闭设置窗回到弹窗）仍只调用 `SDL_RaiseWindow` 并记一条尽力而为的日志，
+  Wayland 下返回成功不代表合成器一定给焦点。Linux 的 `activateApp` 能力位为
+  `false`（没有单独实现，macOS 为 `true`）。构建时找到 `dbus-1` 时还会报
+  `hotkey=true`、`globalShortcutsPortal=true`，热键走
+  `org.freedesktop.portal.GlobalShortcuts`：首次绑定时由桌面确认（GNOME 50
   会弹出确认框），失败、用户取消或会话总线断开后会按有界退避自动重试，重试用尽
   后需要 `popterm --reload` 才会再试；GNOME 50.1 已验证，其他桌面尚未逐一验证；
   没有 `dbus-1` 时两者为 `false`，退回桌面快捷键加 IPC。portal 按应用 ID 保存

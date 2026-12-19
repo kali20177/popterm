@@ -109,6 +109,17 @@ std::string startupGuidanceMessage(const StartupDecision& decision) {
     return {};
 }
 
+bool waylandActivationAvailable(bool waylandSession,
+                                bool waylandClientCompiled,
+                                bool protocolBound) {
+    return waylandSession && waylandClientCompiled && protocolBound;
+}
+
+bool waylandActivationTargetReady(bool hasWlSurface, bool hasXdgSurface,
+                                  bool hasXdgToplevel) {
+    return hasWlSurface && hasXdgSurface && hasXdgToplevel;
+}
+
 void applyPlatformStartupHints() {
 #if defined(__linux__)
     const char* const value = std::getenv("POPTERM_XWAYLAND");

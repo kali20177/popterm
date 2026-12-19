@@ -8,6 +8,7 @@
 #include <string>
 
 #include "core/Log.h"
+#include "platform/PlatformStartup.h"
 
 namespace pt {
 namespace {
@@ -153,15 +154,29 @@ bool WaylandActivation::available() const {
     return impl_ && impl_->available();
 }
 
-bool WaylandActivation::activate(SDL_Window* window, std::string_view token) {
+bool WaylandActivation::protocolBound() const {
+    return impl_ && impl_->activation != nullptr;
+}
+
+ActivationOutcome WaylandActivation::activate(SDL_Window* window,
+                                              std::string_view token) {
     if (!impl_ || !impl_->available() || !impl_->activation || !window ||
         !usableToken(token)) {
-        return false;
+        return ActivationOutcome::Unavailable;
     }
     const SDL_PropertiesID props = SDL_GetWindowProperties(window);
     auto* surface = static_cast<wl_surface*>(SDL_GetPointerProperty(
         props, SDL_PROP_WINDOW_WAYLAND_SURFACE_POINTER, nullptr));
-    if (!surface) return false;
+    const bool hasXdgSurface =
+        SDL_GetPointerProperty(props, SDL_PROP_WINDOW_WAYLAND_XDG_SURFACE_POINTER,
+                               nullptr) != nullptr;
+    const bool hasToplevel =
+        SDL_GetPointerProperty(props, SDL_PROP_WINDOW_WAYLAND_XDG_TOPLEVEL_POINTER,
+                               nullptr) != nullptr;
+    if (!waylandActivationTargetReady(surface != nullptr, hasXdgSurface,
+                                      hasToplevel)) {
+        return ActivationOutcome::NotReady;
+    }
 
     const std::string copy(token);
     wl_proxy_marshal_flags(impl_->activation, kXdgActivationActivate, nullptr,
@@ -169,9 +184,9 @@ bool WaylandActivation::activate(SDL_Window* window, std::string_view token) {
                            copy.c_str(), surface);
     if (wl_display_flush(impl_->display) < 0 && errno != EAGAIN) {
         logWarn("wayland: xdg_activation.activate flush failed");
-        return false;
+        return ActivationOutcome::Unavailable;
     }
-    return true;
+    return ActivationOutcome::Sent;
 }
 
 }  // namespace pt

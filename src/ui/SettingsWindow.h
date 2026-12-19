@@ -77,9 +77,9 @@ public:
 
     void processEvent(const SDL_Event& event);
 
-    // Shows the host window; call after init() and open(). The app activates
-    // it afterwards through the platform layer, which can use a Wayland
-    // activation token and otherwise falls back to SDL_RaiseWindow.
+    // Shows the host window; call after init() and open(). The app attempts
+    // token activation afterwards; a token for a delayed Wayland toplevel is
+    // held until ready, otherwise the app falls back to SDL_RaiseWindow.
     void show();
 
     void setStatus(std::string text);

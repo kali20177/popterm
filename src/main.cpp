@@ -8,6 +8,7 @@
 #include <utility>
 #include <vector>
 
+#include "app/Activation.h"
 #include "app/App.h"
 #include "app/Config.h"
 #include "app/SingleInstance.h"
@@ -327,8 +328,7 @@ int main(int argc, char** argv) {
             // XDG_ACTIVATION_TOKEN. Forward it only with commands that may
             // show a window; an empty token is not written to the socket.
             std::string activationToken;
-            if (command == "show" || command == "toggle" ||
-                command == "settings") {
+            if (pt::commandShowsWindow(command)) {
                 activationToken =
                     pt::SingleInstance::activationTokenFromEnvironment();
             }
@@ -362,6 +362,17 @@ int main(int argc, char** argv) {
         }
     }
 
+    // popterm applies activation tokens itself through xdg_activation_v1.
+    // SDL 3.4's Wayland backend also consumes XDG_ACTIVATION_TOKEN inside
+    // Wayland_ShowWindow and would apply it to the first window it maps (the
+    // popup behind --settings). Consume the variable here for every cold start
+    // so SDL never sees it; only a display command may use the token.
+    const std::string environmentToken =
+        pt::SingleInstance::takeActivationTokenFromEnvironment();
+    const std::string initialActivationToken =
+        initialShow || pt::commandShowsWindow(command) ? environmentToken
+                                                       : std::string{};
+
     // Start the child reaper before the first shell exists: every shell is
     // reaped and torn down on this thread, never on the UI thread.
     openLogFile();
@@ -369,6 +380,8 @@ int main(int argc, char** argv) {
     pt::ChildReaper::instance().start();
 
     pt::App app;
-    if (command == "settings") return app.run("settings");
-    return app.run(initialShow ? "show" : "");
+    if (command == "settings") {
+        return app.run("settings", initialActivationToken);
+    }
+    return app.run(initialShow ? "show" : "", initialActivationToken);
 }

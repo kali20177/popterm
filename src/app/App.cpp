@@ -19,6 +19,7 @@
 #include <utility>
 #include <vector>
 
+#include "app/Activation.h"
 #include "app/AppInput.h"
 #include "app/AttentionPolicy.h"
 #include "app/Config.h"
@@ -416,9 +417,16 @@ struct App::Impl {
     uint64_t blinkNextMs_ = 0;
 
     std::string windowTitle_ = "popterm";
-    // Compositor activation token saved from the request that started a show;
-    // consumed by onShown once the window is mapped and settled.
-    std::string pendingActivationToken_;
+    // Compositor activation tokens kept until their own Wayland toplevel is
+    // ready. Popup and settings are separate targets: a token for --settings
+    // must never leak to the popup shown behind it, and a delayed child
+    // window's token waits for its xdg_toplevel instead of being applied to a
+    // bare wl_surface.
+    std::string pendingPopupActivationToken_;
+    std::string pendingSettingsActivationToken_;
+    // One clear log line per process when a Wayland focus request has no
+    // compositor token (tray, no-token IPC, or settings close).
+    bool notedBestEffortFocus_ = false;
     // Resolved once per config apply; auto-detection on macOS allocates a
     // CFLocale, so it must not run per frame/per tab.
     UiLanguage uiLanguage_ = UiLanguage::English;
@@ -491,7 +499,7 @@ struct App::Impl {
     // so the backstop call after run() is a true no-op.
     ~Impl() { cleanup(); }
 
-    int run(std::string_view initialCommand);
+    int run(std::string_view initialCommand, std::string_view activationToken);
 
     // Single teardown path, idempotent by construction: the first call tears
     // everything down in the order below and latches cleaned_; later calls
@@ -614,10 +622,18 @@ struct App::Impl {
     // Raise a visible-but-unfocused popup and pull a pin that drifted off its
     // display back into view, exactly like a summon from hidden.
     void recallWindow(std::string_view activationToken = {});
-    // Platform token activation when supported, otherwise SDL_RaiseWindow plus
-    // the platform's application activation.
-    void activateWindow(SDL_Window* window,
-                        std::string_view activationToken = {});
+    // Attempts platform token activation for `window`. Returns true when the
+    // request was sent or the best-effort fallback ran; returns false only
+    // when the target Wayland toplevel is not ready yet and the caller must
+    // keep/deliver the token on a later tick.
+    bool attemptActivation(SDL_Window* window,
+                           std::string_view activationToken = {});
+    // Retries tokens held for a delayed Wayland toplevel. Called once per loop
+    // turn after the window controller tick.
+    void tickPendingActivation();
+    // Logs the one-per-process best-effort Wayland focus notice when there is
+    // no token to hand to xdg_activation_v1.
+    void noteBestEffortWaylandFocus();
     // Tab-bar drag: the router reports the threshold crossing, App owns the
     // SDL position calls and the anchor taken at that moment. The move is
     // sampled every loop turn (not only on motion events, which a fast fling
@@ -797,7 +813,8 @@ struct App::Impl {
     void paintCrtPlaceholder(int w, int h, const CrtFrame& crt);
 };
 
-int App::Impl::run(std::string_view initialCommand) {
+int App::Impl::run(std::string_view initialCommand,
+                   std::string_view activationToken) {
     // Must run before SDL_Init: POPTERM_XWAYLAND=1 forces
     // SDL_HINT_VIDEO_DRIVER=x11. No-op on non-Linux platforms.
     applyPlatformStartupHints();
@@ -1062,12 +1079,17 @@ int App::Impl::run(std::string_view initialCommand) {
         }
         resetCursorBlink();
         dirty_ = true;
-        const std::string activationToken = std::move(pendingActivationToken_);
-        pendingActivationToken_.clear();
-        if (!settingsOpen_) activateWindow(window_, activationToken);
+        std::string token = std::move(pendingPopupActivationToken_);
+        pendingPopupActivationToken_.clear();
+        if (settingsOpen_) return;
+        if (!attemptActivation(window_, token) && !token.empty()) {
+            pendingPopupActivationToken_ = std::move(token);
+        }
     };
     wc_.onHidden = [this]() {
         logDebug("window: hidden");
+        pendingPopupActivationToken_.clear();
+        pendingSettingsActivationToken_.clear();
         // The controller already dropped any queued show when the hide began;
         // this clears UI state that belonged to the visible window. Run the
         // same bookkeeping as the hide start again: an event that arrived
@@ -1080,12 +1102,21 @@ int App::Impl::run(std::string_view initialCommand) {
         SDL_ClearComposition(window_);
     };
 
-    if (initialCommand == "show" || initialCommand == "toggle" ||
-        initialCommand == "settings") {
-        noteShowRequest();
-        showWindow();
+    switch (coldStartActivationTarget(initialCommand)) {
+        case ActivationTarget::Settings:
+            // The popup is only the live-preview backdrop behind the panel;
+            // the cold-start token belongs to the settings window.
+            noteShowRequest();
+            showWindow();
+            openSettings(activationToken);
+            break;
+        case ActivationTarget::Popup:
+            noteShowRequest();
+            showWindow(activationToken);
+            break;
+        case ActivationTarget::None:
+            break;
     }
-    if (initialCommand == "settings") openSettings();
 
     // The shell is already running (M0 always prewarms): config.prewarm only
     // decides whether that would happen lazily on first show in later phases.
@@ -1257,6 +1288,7 @@ int App::Impl::run(std::string_view initialCommand) {
             // the popup it belongs to.
             hideWindow();
         }
+        tickPendingActivation();
 
         const bool onScreen = wc_.isVisible() || wc_.isAnimating();
         updateTextInputArea();
@@ -1917,7 +1949,8 @@ void App::Impl::clearWindowUiState() {
 
 void App::Impl::hideWindow() {
     logDebug("window: hide requested");
-    pendingActivationToken_.clear();
+    pendingPopupActivationToken_.clear();
+    pendingSettingsActivationToken_.clear();
     // The settings window belongs to the popup; it must not outlive it.
     closeSettings(false);
     // Stale hover would make the next click look like it landed on a visible
@@ -4876,7 +4909,12 @@ void App::Impl::openSettings(std::string_view activationToken) {
     if (!window_ || !sdlRenderer_) return;
     if (settingsOpen_) {
         if (settings_.window()) {
-            activateWindow(settings_.window(), activationToken);
+            const std::string token(activationToken);
+            if (attemptActivation(settings_.window(), token)) {
+                pendingSettingsActivationToken_.clear();
+            } else if (!token.empty()) {
+                pendingSettingsActivationToken_ = token;
+            }
         }
         return;
     }
@@ -4885,7 +4923,8 @@ void App::Impl::openSettings(std::string_view activationToken) {
     cancelWindowMove();
     // Settings is the final activation target: do not let the popup behind it
     // consume a token meant for the panel.
-    pendingActivationToken_.clear();
+    pendingPopupActivationToken_.clear();
+    pendingSettingsActivationToken_.clear();
 
     const int64_t start = benchEnabled_ ? steadyNs() : 0;
     // Anchor on the popup's resting rect, not its current one: opening
@@ -4943,11 +4982,23 @@ void App::Impl::openSettings(std::string_view activationToken) {
         }
     }
     settings_.show();
-    activateWindow(settings_.window(), activationToken);
+    if (!attemptActivation(settings_.window(), activationToken) &&
+        !activationToken.empty()) {
+        // SDL delays showing a child window until its parent is mapped, so
+        // the settings window may still have only a wl_surface and no
+        // xdg_toplevel here. Keep the token and retry from the loop instead
+        // of losing it on a bare surface.
+        pendingSettingsActivationToken_.assign(activationToken);
+        logDebug("settings: holding activation token until its Wayland "
+                 "toplevel is ready");
+    }
     dirty_ = true;
 }
 
 void App::Impl::closeSettings(bool focusTerminal) {
+    // A pending token belongs to the panel that is going away and must not
+    // be applied after its window is destroyed.
+    pendingSettingsActivationToken_.clear();
     // The press state refers to UI that is no longer on screen; never let it
     // swallow the next terminal release.
     input_.clearTabBarPress();
@@ -4965,8 +5016,12 @@ void App::Impl::closeSettings(bool focusTerminal) {
     dirty_ = true;
     // Closing the settings window normally hands the keyboard back to the
     // popup, which is still on screen for live preview. Hide paths pass false
-    // because the popup is about to animate out.
+    // because the popup is about to animate out. No fresh compositor token
+    // exists for a close, so this raise is best-effort (logged once on
+    // Wayland when it goes through the no-token path).
     if (focusTerminal && window_ && wc_.isVisible() && !wc_.isAnimating()) {
+        logDebug("settings: returning focus to popup (best-effort; no fresh "
+                 "activation token)");
         raiseWindow();
     }
     // Settings may be the only content left after the last tab closed.
@@ -5205,20 +5260,77 @@ void App::Impl::raiseWindow(std::string_view activationToken) {
     // another app; the summon disarms it so the deadline cannot hide the
     // window moments after it was brought forward.
     wc_.focusGained();
-    activateWindow(window_, activationToken);
+    if (!attemptActivation(window_, activationToken) &&
+        !activationToken.empty()) {
+        pendingPopupActivationToken_.assign(activationToken);
+    }
     dirty_ = true;
 }
 
-void App::Impl::activateWindow(SDL_Window* window,
-                               std::string_view activationToken) {
-    if (!window) return;
-    if (platform_ && platform_->activateWindow(window, activationToken)) {
-        return;
+bool App::Impl::attemptActivation(SDL_Window* window,
+                                  std::string_view activationToken) {
+    if (!window) return true;
+    const ActivationOutcome outcome =
+        platform_ ? platform_->activateWindow(window, activationToken)
+                  : ActivationOutcome::Unavailable;
+    if (keepPendingActivationToken(outcome)) {
+        logDebug("activation: Wayland toplevel not ready; keeping token "
+                 "pending");
+        return false;
+    }
+    if (outcome == ActivationOutcome::Sent) {
+        logDebug("activation: sent activation token via xdg_activation_v1");
+        return true;
+    }
+    // Unavailable: no token, no xdg-activation protocol, or no wayland-client
+    // build. SDL_RaiseWindow can report success on Wayland without the
+    // compositor granting focus, so this is explicitly best-effort.
+    if (!activationToken.empty()) {
+        logInfo("activation: activation token could not be applied "
+                "(xdg-activation unavailable); falling back to best-effort "
+                "focus");
+    } else {
+        noteBestEffortWaylandFocus();
     }
     if (!SDL_RaiseWindow(window)) {
         logWarn("SDL_RaiseWindow failed: {}", SDL_GetError());
     }
-    if (platform_) platform_->activateApp();
+    if (platform_ && platform_->capabilities().activateApp) {
+        platform_->activateApp();
+    }
+    return true;
+}
+
+void App::Impl::tickPendingActivation() {
+    if (!pendingSettingsActivationToken_.empty()) {
+        if (!settingsOpen_ || !settings_.window()) {
+            pendingSettingsActivationToken_.clear();
+        } else {
+            const std::string token = pendingSettingsActivationToken_;
+            if (attemptActivation(settings_.window(), token)) {
+                pendingSettingsActivationToken_.clear();
+            }
+        }
+    }
+    if (!pendingPopupActivationToken_.empty()) {
+        if (!window_ || settingsOpen_) {
+            pendingPopupActivationToken_.clear();
+        } else if (wc_.isVisible()) {
+            const std::string token = pendingPopupActivationToken_;
+            if (attemptActivation(window_, token)) {
+                pendingPopupActivationToken_.clear();
+            }
+        }
+    }
+}
+
+void App::Impl::noteBestEffortWaylandFocus() {
+    if (notedBestEffortFocus_) return;
+    const char* driver = SDL_GetCurrentVideoDriver();
+    if (driver == nullptr || std::string_view(driver) != "wayland") return;
+    notedBestEffortFocus_ = true;
+    logInfo("activation: no compositor token; focus is best-effort on Wayland "
+            "(tray, no-token IPC, or settings close)");
 }
 
 // The router reports the 4 pt threshold crossing; from here App owns the
@@ -5343,7 +5455,7 @@ void App::Impl::showWindow(std::string_view activationToken) {
         // No shell could be created: stay hidden rather than presenting an
         // empty window. The hotkey/IPC command can retry.
         logError("no terminal session available; popup stays hidden");
-        pendingActivationToken_.clear();
+        pendingPopupActivationToken_.clear();
         wc_.cancelPendingShow();
         return;
     }
@@ -5363,14 +5475,14 @@ void App::Impl::showWindow(std::string_view activationToken) {
     // command cannot keep the window hidden forever.
     const TerminalSession* tab = activeSession();
     if (!tab) {
-        pendingActivationToken_.clear();
+        pendingPopupActivationToken_.clear();
         wc_.cancelPendingShow();
         return;
     }
     logDebug("window: show requested (contentReady={})", tab->gotOutput());
     // The window may map only after the prompt arrives; keep the compositor
     // token for the activation request when the show settles.
-    pendingActivationToken_.assign(activationToken);
+    pendingPopupActivationToken_.assign(activationToken);
     wc_.requestShow(tab->gotOutput());
 }
 
@@ -5381,7 +5493,7 @@ void App::Impl::toggleWindow(std::string_view activationToken) {
     if (!tab) {
         if (!ensureTab()) {
             logError("no terminal session available; popup stays hidden");
-            pendingActivationToken_.clear();
+            pendingPopupActivationToken_.clear();
             wc_.cancelPendingShow();
             return;
         }
@@ -5404,11 +5516,12 @@ void App::Impl::toggleWindow(std::string_view activationToken) {
     // here: no settings window, search bar, hover link or live selection drag
     // may survive it.
     if (wc_.toggle(tab && tab->gotOutput())) {
-        pendingActivationToken_.clear();
+        pendingPopupActivationToken_.clear();
+        pendingSettingsActivationToken_.clear();
         closeSettings(false);
         clearWindowUiState();
     } else {
-        pendingActivationToken_.assign(activationToken);
+        pendingPopupActivationToken_.assign(activationToken);
     }
 }
 
@@ -5942,8 +6055,9 @@ App::App() : impl_(std::make_unique<Impl>()) {}
 
 App::~App() = default;
 
-int App::run(std::string_view initialCommand) {
-    return impl_->run(initialCommand);
+int App::run(std::string_view initialCommand,
+             std::string_view activationToken) {
+    return impl_->run(initialCommand, activationToken);
 }
 
 }  // namespace pt

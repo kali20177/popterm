@@ -67,6 +67,21 @@ bool backendSupportsAlwaysOnTop(const StartupDecision& decision);
 // an empty string for StartupGuidance::None.
 std::string startupGuidanceMessage(const StartupDecision& decision);
 
+// True when token-based Wayland activation is usable: a Wayland session,
+// wayland-client compiled in, and xdg_activation_v1 bound from the registry.
+// A Wayland driver alone is not enough: without the client library or the
+// protocol global, capabilities().xdgActivation must stay false.
+bool waylandActivationAvailable(bool waylandSession, bool waylandClientCompiled,
+                                bool protocolBound);
+
+// True when a Wayland window has the wl_surface and xdg-shell role objects
+// xdg_activation_v1.activate targets. A child window can own a wl_surface
+// before its xdg_toplevel exists (or while SDL delays showing it behind an
+// unmapped parent), so callers must wait for this rather than trusting
+// SDL_EVENT_WINDOW_SHOWN.
+bool waylandActivationTargetReady(bool hasWlSurface, bool hasXdgSurface,
+                                  bool hasXdgToplevel);
+
 // Applies hints that must be set before SDL_Init(). On Linux,
 // POPTERM_XWAYLAND=1 sets SDL_HINT_VIDEO_DRIVER="x11,wayland": XWayland is
 // preferred, but SDL falls back to the Wayland driver when XWayland is not

@@ -25,6 +25,7 @@ add_library(popterm::config ALIAS popterm_config)
 target_link_libraries(popterm_config PUBLIC popterm_core)
 
 add_library(popterm_app STATIC
+    Activation.cpp
     App.cpp
     InputRouter.cpp
     PresentationController.cpp

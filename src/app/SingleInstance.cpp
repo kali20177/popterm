@@ -228,6 +228,12 @@ std::string SingleInstance::activationTokenFromEnvironment() {
     return value;
 }
 
+std::string SingleInstance::takeActivationTokenFromEnvironment() {
+    std::string token = activationTokenFromEnvironment();
+    ::unsetenv("XDG_ACTIVATION_TOKEN");
+    return token;
+}
+
 std::string SingleInstance::helloResponse(const std::string& configPath) {
     std::string reply = std::string("popterm ") + POPTERM_VERSION +
                         " protocol " + std::to_string(kProtocolVersion);

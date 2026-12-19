@@ -61,6 +61,12 @@ public:
     // Callers must never log the token or persist it.
     static std::string activationTokenFromEnvironment();
 
+    // Same validation as activationTokenFromEnvironment(), and removes
+    // XDG_ACTIVATION_TOKEN from the environment whether it was valid or not.
+    // Cold starts use this before SDL_ShowWindow so SDL's Wayland backend
+    // cannot consume and misapply the token to the first window it maps.
+    static std::string takeActivationTokenFromEnvironment();
+
     // The full hello reply: "popterm <version> protocol <n>", followed by
     // " config <path>" when the daemon advertises the config file it loaded.
     // The path is the rest of the line and is intentionally not tokenised, so

@@ -447,10 +447,10 @@ Wayland 没有核心的全局热键协议，普通 toplevel 也不能自己决�
    进程通过 D-Bus 调用 `org.freedesktop.portal.GlobalShortcuts` 的
    `CreateSession` 和 `BindShortcuts`，把 `[keys] hotkey` 作为首选触发键提交；
    portal 在快捷键触发时发回 `Activated`，popterm 据此显隐窗口。`Activated` 若
-   带有 `activation_token`，popterm 会在构建链接 `wayland-client` 时用它经
-   `xdg_activation_v1` 激活目标窗口（设置窗口也是激活目标），否则退回普通的
-   `SDL_RaiseWindow`。GNOME 50 第一次绑定会弹出「Add Keyboard Shortcuts（添加
-   键盘快捷键）」确认框，里面预填配置里的首选触发键（Linux 默认
+   带有 `activation_token`，popterm 会在构建链接 `wayland-client`、合成器实际
+   提供 `xdg_activation_v1` 时用它激活目标窗口；缺少协议或链接库时退回
+   `SDL_RaiseWindow`（Wayland 下只是尽力而为）。GNOME 50 第一次绑定会弹出
+   「Add Keyboard Shortcuts（添加键盘快捷键）」确认框，里面预填配置里的首选触发键（Linux 默认
    `Ctrl+Alt+grave`），点 Add 后才生效；之后绑定由桌面保存，也可在系统设置里
    修改。portal 返回错误、用户取消确认框或者会话总线断开时，popterm 不会把热键
    永久停在未注册状态：它会在 3、6、12、24、30 秒后自动重试，一轮最多尝试 6 次
@@ -479,6 +479,34 @@ Wayland 没有核心的全局热键协议，普通 toplevel 也不能自己决�
 
 纯 Wayland 下，启动日志会有一行可操作的提示，说明这些兜底路径；已经走 X11
 兜底时，日志会改为打印选中的 X11 驱动并标明 XGrabKey 已启用。
+
+### 激活与聚焦
+
+窗口激活使用合成器提供的 `XDG_ACTIVATION_TOKEN`，通过 `xdg_activation_v1` 发回
+给合成器；需要构建时找到 `wayland-client`，并且运行时的合成器提供该协议全局
+对象。冷启动的 `--show`、`--toggle`、`--settings` 和 `--restart` 会从环境里读取
+非空 token，并在 SDL 初始化前删掉这个环境变量：SDL 3.4 的 Wayland 后端会在
+`SDL_ShowWindow` 里自己消费 `XDG_ACTIVATION_TOKEN`，如果不清掉，它会先把 token
+用到第一个映射的窗口（例如 `--settings` 身后那个用来预览的弹窗）上。popterm
+随后自己把 token 交给真正的目标窗口。
+
+`--settings` 的 token 只作用于设置窗口。设置窗口是作为弹窗的子窗口延迟映射的，
+SDL 在父窗口显示前可能只创建了 `wl_surface`，真正的 `xdg_toplevel` 还没出现。
+popterm 会检查窗口属性里的 `wl_surface`、`xdg_surface` 和 `xdg_toplevel`，在
+toplevel 真正就绪之前把 token 留在待应用状态（弹窗和设置窗口的待用 token 分开
+保存），在后续循环里重试，不会只凭 `SDL_EVENT_WINDOW_SHOWN` 或裸 surface 提前
+把 token 用掉。已经有常驻实例时，`popterm --show/--toggle/--settings` 通过 IPC
+转发非空 token；设置窗口在打开或重新打开时也按同样规则处理。
+
+从设置窗口关闭回到弹窗、托盘菜单动作，以及没有携带 token 的 IPC 请求或热键，
+都没有新的合成器 token 可用，只能尽力而为地请求焦点：popterm 会调用
+`SDL_RaiseWindow`，但 Wayland 下它返回成功不代表合成器一定会授予焦点。第一次
+遇到这种情况时会记一条日志说明焦点是尽力而为；需要稳定焦点时，优先用
+GlobalShortcuts portal 热键，或从桌面快捷键启动并带上合成器注入的
+`XDG_ACTIVATION_TOKEN`。启动日志与能力位里的 `xdgActivation` 只有在 Wayland
+会话、构建带 `wayland-client` 且实际绑定到 `xdg_activation_v1` 时才为 `true`，
+缺任意一项都是 `false`；Linux 的 `activateApp` 能力位始终为 `false`（macOS 为
+`true`），没有额外的应用级激活调用。
 
 纯 Wayland 下，弹窗的 tab 条和设置窗口的标题区都可以拖动窗口：按下事件先进入
 应用，跨过 4pt 阈值后才移动。tab 条越过阈值后调用合成器的 `xdg_toplevel.move`，

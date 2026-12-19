@@ -102,6 +102,9 @@ public:
 struct PlatformCapabilities {
     bool hotkey = false;
     bool screenBounds = false;
+    // True only when activateApp() has a real implementation (macOS). On
+    // Linux the method is a no-op and focus comes from SDL_RaiseWindow/the
+    // window manager, so reporting true would overclaim the capability.
     bool activateApp = false;
     bool pollEvents = false;
     bool windowChrome = false;
@@ -132,9 +135,20 @@ struct PlatformCapabilities {
     // binding: the compositor may still be showing its consent dialog or may
     // lack the portal interface.
     bool globalShortcutsPortal = false;
-    // Window activation/raising can use the Wayland xdg-activation protocol
-    // (SDL's Wayland backend uses it for SDL_RaiseWindow).
+    // Token-based wayland activation through xdg_activation_v1 is actually
+    // usable: Wayland session, wayland-client compiled in, and the protocol
+    // global bound from the registry. False when the protocol or build
+    // dependency is missing; SDL's own SDL_RaiseWindow path may still exist,
+    // but that is best-effort, not a guarantee.
     bool xdgActivation = false;
+};
+
+// Result of attempting token-based window activation.
+enum class ActivationOutcome {
+    Sent,         // the platform sent the token activation request itself
+    NotReady,     // token path exists but the target toplevel is not ready yet
+    Unavailable,  // no token path (or empty/malformed token); caller may fall
+                  // back to its best-effort raise path
 };
 
 // Platform abstraction: one interface with safe no-op defaults. Callers may
@@ -165,13 +179,16 @@ public:
     virtual void activateApp() {}
 
     // Brings `window` to the front using an optional activation token from the
-    // compositor (GlobalShortcuts portal on Wayland). Returns true when the
-    // platform sent the activation request itself; false keeps the caller's
-    // SDL_RaiseWindow/activateApp fallback. Non-Wayland platforms ignore the
-    // token and return false.
-    virtual bool activateWindow(SDL_Window* /*window*/,
-                                std::string_view /*activationToken*/) {
-        return false;
+    // compositor (GlobalShortcuts portal, IPC, or a cold-start environment).
+    // Sent when the platform sent xdg_activation_v1.activate itself; NotReady
+    // when the target Wayland toplevel does not exist yet, so the caller must
+    // keep the token and retry on a later tick; Unavailable when there is no
+    // token path or the token is empty/malformed, so the caller may fall back
+    // to best-effort SDL_RaiseWindow/activateApp. Non-Wayland platforms return
+    // Unavailable.
+    virtual ActivationOutcome activateWindow(SDL_Window* /*window*/,
+                                             std::string_view /*activationToken*/) {
+        return ActivationOutcome::Unavailable;
     }
 
     // Called once after the main window exists and before it is shown.

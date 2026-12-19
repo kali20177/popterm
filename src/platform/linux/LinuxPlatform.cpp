@@ -130,8 +130,11 @@ constexpr const char* kWaylandHotkeyError =
 //   false on Wayland.
 //
 // xdg-activation
-//   SDL3's Wayland backend already drives xdg_activation_v1 for
-//   SDL_RaiseWindow; capabilities().xdgActivation reports that path.
+//   WaylandActivation.cpp binds xdg_activation_v1 from SDL's display and
+//   applies tokens from the portal, IPC or a cold-start environment.
+//   capabilities().xdgActivation reports true only when wayland-client was
+//   compiled in and the protocol global is actually bound, not merely because
+//   the SDL driver is Wayland; SDL_RaiseWindow remains a best-effort fallback.
 //
 // tray
 //   Tray (org.kde.StatusNotifierItem + com.canonical.dbusmenu) lives in
@@ -412,10 +415,10 @@ public:
         // GlobalShortcuts portal on Wayland when dbus-1 was compiled in.
         caps.hotkey = hotkey_ != nullptr && (x11 || wayland);
         caps.screenBounds = true;
-        // SDL_RaiseWindow plus the window manager's own _NET_ACTIVE_WINDOW
-        // handling already focus the window, so activateApp() is a deliberate
-        // no-op rather than a missing feature.
-        caps.activateApp = true;
+        // Linux has no separate application-level activation implementation;
+        // the method is a no-op, so report false instead of overclaiming it.
+        // Focus comes from SDL_RaiseWindow and the window manager.
+        caps.activateApp = false;
         // True when at least one event source has to be drained: the X11 or
         // portal hotkey pump, or the D-Bus tray connection (which also exists
         // under Wayland, so this cannot be gated on the X11 backend alone).
@@ -435,15 +438,21 @@ public:
         caps.nativePlacement = x11;
         caps.alwaysOnTop = backendSupportsAlwaysOnTop(startup_);
 #if defined(POPTERM_HAVE_WAYLAND)
+        const bool waylandClientCompiled = true;
+        const bool protocolBound =
+            waylandActivation_ && waylandActivation_->protocolBound();
         // Native Wayland hands interactive moves to the compositor after the
         // app's own drag threshold (xdg_toplevel.move).
         caps.compositorMove = waylandMove_ && waylandMove_->available();
+#else
+        const bool waylandClientCompiled = false;
+        const bool protocolBound = false;
 #endif
         caps.layerShell = false;
         caps.globalShortcutsPortal =
             wayland && linuxGlobalShortcutsCompiledIn() && hotkey_ != nullptr;
-        // SDL3's Wayland backend uses xdg_activation_v1 for SDL_RaiseWindow.
-        caps.xdgActivation = wayland;
+        caps.xdgActivation = waylandActivationAvailable(
+            wayland, waylandClientCompiled, protocolBound);
         return caps;
     }
 
@@ -473,17 +482,15 @@ public:
         return displayUsableBoundsContaining(rect);
     }
 
-    void activateApp() override {}
-
-    bool activateWindow(SDL_Window* window,
-                        std::string_view activationToken) override {
+    ActivationOutcome activateWindow(SDL_Window* window,
+                                     std::string_view activationToken) override {
 #if defined(POPTERM_HAVE_WAYLAND)
-        return waylandActivation_ &&
-               waylandActivation_->activate(window, activationToken);
+        if (!waylandActivation_) return ActivationOutcome::Unavailable;
+        return waylandActivation_->activate(window, activationToken);
 #else
         (void)window;
         (void)activationToken;
-        return false;
+        return ActivationOutcome::Unavailable;
 #endif
     }
 

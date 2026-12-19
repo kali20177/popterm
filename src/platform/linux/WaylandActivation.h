@@ -10,6 +10,8 @@
 #include <memory>
 #include <string_view>
 
+#include "platform/IPlatform.h"
+
 struct SDL_Window;
 
 namespace pt {
@@ -24,15 +26,21 @@ public:
     WaylandActivation& operator=(const WaylandActivation&) = delete;
 
     // True while the helper is attached to SDL's display and registry. The
-    // xdg_activation_v1 global may still appear later; activate() reports
-    // whether it could actually send a request.
+    // xdg_activation_v1 global may still appear later; protocolBound() is the
+    // runtime check used for capabilities().xdgActivation.
     bool available() const;
 
-    // Sends xdg_activation_v1.activate with `token` and `window`'s surface.
-    // Returns false when the token is empty or malformed, the window has no
-    // Wayland surface, or the protocol objects are unavailable, so the caller
-    // can fall back to SDL_RaiseWindow.
-    bool activate(SDL_Window* window, std::string_view token);
+    // True while xdg_activation_v1 is actually bound from the registry. False
+    // when the compositor does not expose it (or removed the global).
+    bool protocolBound() const;
+
+    // Sends xdg_activation_v1.activate with `token` and `window`'s surface
+    // once the window owns a wl_surface and xdg_toplevel role. Returns Sent
+    // when the request was marshalled, NotReady when the window's xdg_toplevel
+    // is not created yet (for example a hidden child window whose show SDL
+    // delayed), and Unavailable when the token/protocol/window cannot be used
+    // so the caller can fall back to a best-effort raise.
+    ActivationOutcome activate(SDL_Window* window, std::string_view token);
 
 private:
     struct Impl;

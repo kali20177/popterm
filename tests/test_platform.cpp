@@ -156,8 +156,10 @@ void testDefaultMethodsAreSafeNoOps() {
 
     // None of these may crash or require an SDL window.
     platform.activateApp();
-    CHECK(!platform.activateWindow(nullptr, "token"));
-    CHECK(!platform.activateWindow(nullptr, {}));
+    CHECK(platform.activateWindow(nullptr, "token") ==
+          ActivationOutcome::Unavailable);
+    CHECK(platform.activateWindow(nullptr, {}) ==
+          ActivationOutcome::Unavailable);
     platform.attachWindow(nullptr);
     CHECK(!platform.startWindowMove(nullptr));
     platform.pollEvents();
@@ -408,6 +410,18 @@ void testWaylandMoveLateSeatState() {
 }
 #endif
 
+void testWaylandActivationHelpers() {
+    CHECK(!waylandActivationAvailable(false, true, true));
+    CHECK(!waylandActivationAvailable(true, false, true));
+    CHECK(!waylandActivationAvailable(true, true, false));
+    CHECK(waylandActivationAvailable(true, true, true));
+
+    CHECK(!waylandActivationTargetReady(false, true, true));
+    CHECK(!waylandActivationTargetReady(true, false, true));
+    CHECK(!waylandActivationTargetReady(true, true, false));
+    CHECK(waylandActivationTargetReady(true, true, true));
+}
+
 void testBackendAlwaysOnTopSupport() {
     // Plain Wayland's xdg-shell cannot keep a toplevel above others.
     CHECK(!backendSupportsAlwaysOnTop(decideStartup("wayland", "", "")));
@@ -499,6 +513,7 @@ int main() {
 #if defined(__linux__)
     testWaylandMoveLateSeatState();
 #endif
+    testWaylandActivationHelpers();
     testBackendAlwaysOnTopSupport();
     testGuidanceMessages();
     testStartupHintIsSafeToCall();
