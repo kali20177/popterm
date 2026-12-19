@@ -385,6 +385,55 @@ void testCornerMaskCoverage() {
     CHECK(cornerMaskCoverage(0, r, 0, r) == 0);
 }
 
+void testClipIntersection() {
+    const Rect base{0, 0, 100, 80};
+    CHECK(intersectRect(base, Rect{20, 10, 30, 40}) ==
+          (Rect{20, 10, 30, 40}));
+    CHECK(intersectRect(base, Rect{90, 70, 40, 40}) ==
+          (Rect{90, 70, 10, 10}));
+    // Disjoint or zero-size inputs collapse to an empty rect; callers pass it
+    // to SDL's clip rect where width 0 paints nothing.
+    CHECK(intersectRect(base, Rect{120, 0, 20, 20}).w == 0);
+    CHECK(intersectRect(base, Rect{0, 120, 20, 20}).h == 0);
+    CHECK(intersectRect(Rect{0, 0, 0, 80}, base).w == 0);
+    CHECK(intersectRect(base, Rect{-10, -10, 5, 5}).w == 0);
+}
+
+void testSlideViewportUsesLogicalCoordinates() {
+    // A 960x600 logical scene, regardless of backing scale, slides by half
+    // its logical width/height. Passing output pixels (e.g. 1920x1200 at 2x)
+    // would double both the offset and viewport; the helper fixes the
+    // coordinate space to the logical size the caller passes.
+    const Rect shifted = slideViewportRect(-0.5f, -0.25f, 960, 600);
+    CHECK(shifted == (Rect{-480, -150, 960, 600}));
+    CHECK(slideViewportRect(0.0f, 0.0f, 1200, 750) ==
+          (Rect{0, 0, 1200, 750}));
+    CHECK(slideViewportRect(1.0f, -1.0f, 960, 600) ==
+          (Rect{960, -600, 960, 600}));
+    // Fractional logical positions round to whole points rather than
+    // truncating toward zero.
+    CHECK(slideViewportRect(0.333f, 0.0f, 10, 10).x == 3);
+    CHECK(slideViewportRect(-0.5f, 0.0f, 5, 5).x == -3);
+    // Degenerate logical sizes never produce negative viewport extents.
+    CHECK(slideViewportRect(0.5f, 0.5f, 0, -10) == (Rect{0, 0, 0, 0}));
+}
+
+void testWindowOpacityPlan() {
+    // Native window alpha owns the configured opacity; the renderer pass must
+    // stay neutral so the frame is not multiplied twice.
+    const WindowOpacityPlan native = windowOpacityPlan(true, 0.5f);
+    CHECK(!native.rendererPass);
+    CHECK(native.opacity == 1.0f);
+
+    // Without native alpha the renderer applies the configured opacity once
+    // to the completed frame (including during Crt's placeholder dissolve).
+    const WindowOpacityPlan fallback = windowOpacityPlan(false, 0.5f);
+    CHECK(fallback.rendererPass);
+    CHECK(fallback.opacity == 0.5f);
+    CHECK(windowOpacityPlan(false, 1.5f).opacity == 1.0f);
+    CHECK(windowOpacityPlan(false, -0.2f).opacity == 0.0f);
+}
+
 }  // namespace
 
 int main() {
@@ -404,6 +453,9 @@ int main() {
     testSearchBarGeometry();
     testCornerRadiusClamp();
     testCornerMaskCoverage();
+    testClipIntersection();
+    testSlideViewportUsesLogicalCoordinates();
+    testWindowOpacityPlan();
     if (gFailures != 0) {
         std::fprintf(stderr, "%d painter check(s) failed\n", gFailures);
         return 1;

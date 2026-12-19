@@ -270,6 +270,17 @@ void Renderer::draw(const FrameScene& scene) {
 
     d.batch.begin(d.renderer, d.atlasTexture, d.atlasSize, d.text.white());
 
+    // The app may already have set a whole-frame clip (wipe reveal or crt
+    // tube band). Keep it as the base clip: each pane uses the intersection
+    // with its own rect and restores the base clip instead of clearing it, so
+    // later panes and every overlay stay inside the transition's reveal.
+    SDL_Rect baseClip{};
+    bool hasBaseClip = SDL_RenderClipEnabled(d.renderer);
+    if (hasBaseClip && !SDL_GetRenderClipRect(d.renderer, &baseClip)) {
+        hasBaseClip = false;
+        SDL_ClearError();
+    }
+
     // Order is output: base fill, then every pane clipped to its own grid,
     // then dividers and the focused pane's border, then the UI overlays. Each
     // pane flushes its own batch before the clip changes; images are separate
@@ -285,14 +296,22 @@ void Renderer::draw(const FrameScene& scene) {
         const GridGeometry grid =
             GridGeometry::forPane(pane.rect.x, pane.rect.y, cw, ch, cols,
                                   rows);
-        const SDL_Rect clip{pane.rect.x, pane.rect.y, pane.rect.w,
-                            pane.rect.h};
+        Rect visible = pane.rect;
+        if (hasBaseClip) {
+            visible = intersectRect(
+                Rect{baseClip.x, baseClip.y, baseClip.w, baseClip.h}, visible);
+        }
+        const SDL_Rect clip{visible.x, visible.y, visible.w, visible.h};
         SDL_SetRenderClipRect(d.renderer, &clip);
         d.grid.paint(d.batch, pane, grid, scene.focused);
         if (!pane.graphics.empty()) d.batch.flush();
         d.images.paint(d.renderer, pane, grid);
         d.batch.flush();
-        SDL_SetRenderClipRect(d.renderer, nullptr);
+        if (hasBaseClip) {
+            SDL_SetRenderClipRect(d.renderer, &baseClip);
+        } else {
+            SDL_SetRenderClipRect(d.renderer, nullptr);
+        }
     }
 
     // Dividers first, then the focus border: on a shared edge the focused

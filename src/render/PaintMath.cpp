@@ -1,9 +1,10 @@
-// Painting arithmetic with no SDL dependency: label fitting, menu-row clipping
-// and corner-mask coverage. Shared by the painters, Renderer and headless
-// tests.
+// Painting arithmetic with no SDL dependency: label fitting, menu-row clipping,
+// animation rectangles and corner-mask coverage. Shared by the painters,
+// Renderer, App and headless tests.
 #include "render/PaintMath.h"
 
 #include <algorithm>
+#include <cmath>
 
 #include "core/TabBarLayout.h"
 
@@ -109,6 +110,33 @@ uint8_t cornerMaskCoverage(int corner, int size, int x, int y) {
     }
     constexpr int kTotal = kSamples * kSamples;
     return static_cast<uint8_t>((covered * 255 + kTotal / 2) / kTotal);
+}
+
+Rect intersectRect(const Rect& a, const Rect& b) {
+    const int x0 = std::max(a.x, b.x);
+    const int y0 = std::max(a.y, b.y);
+    const int x1 = std::min(a.x + std::max(0, a.w), b.x + std::max(0, b.w));
+    const int y1 = std::min(a.y + std::max(0, a.h), b.y + std::max(0, b.h));
+    if (x1 <= x0 || y1 <= y0) return Rect{x0, y0, 0, 0};
+    return Rect{x0, y0, x1 - x0, y1 - y0};
+}
+
+Rect slideViewportRect(float slideX, float slideY, int logicalW,
+                       int logicalH) {
+    const int w = std::max(0, logicalW);
+    const int h = std::max(0, logicalH);
+    return Rect{static_cast<int>(std::lround(slideX * static_cast<float>(w))),
+                static_cast<int>(std::lround(slideY * static_cast<float>(h))),
+                w, h};
+}
+
+WindowOpacityPlan windowOpacityPlan(bool nativeWindowAlpha,
+                                    float configuredOpacity) {
+    WindowOpacityPlan plan;
+    if (nativeWindowAlpha) return plan;
+    plan.rendererPass = true;
+    plan.opacity = std::clamp(configuredOpacity, 0.0f, 1.0f);
+    return plan;
 }
 
 }  // namespace pt

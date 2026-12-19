@@ -1113,8 +1113,10 @@ void testCrtHidesImmediately() {
     CHECK(t.visibility() == Visibility::Hidden);
 }
 
-// Both layer alphas follow the configured window opacity, so a translucent
-// popup stays translucent for the whole summon.
+// Crt keeps the configured window opacity on the frame itself and leaves the
+// placeholder's cover/flash as raw layer alphas. The renderer or compositor
+// applies the configured opacity once to the whole frame, so a translucent
+// popup stays translucent without squaring the placeholder alpha.
 void testCrtRespectsOpacity() {
     WindowSpec spec = makeStyledSpec(AnimationStyle::Crt,
                                      PlacementMode::DropDownTop);
@@ -1125,16 +1127,17 @@ void testCrtRespectsOpacity() {
     CHECK(near(f.opacity, 0.5f));
     f = pc.tick(0, true);
     CHECK(near(f.opacity, 0.5f));
-    CHECK(near(f.crt.cover, 0.5f));
+    CHECK(near(f.crt.cover, 1.0f));
     CHECK(near(f.crt.flash, 0.0f));
 
-    f = pc.tick(55, true);  // the white peak is scaled by the same opacity
+    f = pc.tick(55, true);  // the white peak is still a raw layer alpha
     CHECK(near(f.opacity, 0.5f));
-    CHECK(near(f.crt.flash, 0.5f));
+    CHECK(near(f.crt.flash, 1.0f));
 
     f = pc.tick(65, true);
     CHECK(near(f.opacity, 0.5f));
-    CHECK(f.crt.cover < 0.5f);
+    const float expectedCover = 1.0f - (0.65f - 0.55f) / 0.45f;
+    CHECK(near(f.crt.cover, expectedCover));
 }
 
 // animate = false and duration 0 both skip the placeholder entirely.
@@ -1260,7 +1263,8 @@ void testCrtRetargetKeepsProgress() {
     f = pc.tick(51, true);
     CHECK(near(f.crt.tube, 1.0f));  // still expanded, not a fresh scanline
     CHECK(near(f.opacity, 0.6f));
-    CHECK(near(f.crt.cover, 0.6f));  // the layer follows the new opacity
+    // The placeholder layer stays raw; opacity is applied once to the frame.
+    CHECK(near(f.crt.cover, 1.0f));
 
     // The same holds for a content-size change mid-summon.
     f = pc.setContentSize(1200, 600, 51);

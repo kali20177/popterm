@@ -296,13 +296,13 @@ PresentationFrame PresentationController::tick(uint64_t nowMs,
         if (transition_.running() &&
             spec_.animation.style == AnimationStyle::Crt) {
             // The placeholder is a function of the eased progress, not a lerp
-            // of the resting endpoints. Both layer alphas follow the configured
-            // window opacity so a translucent popup stays translucent.
+            // of the resting endpoints. Its cover and flash stay raw layer
+            // alphas: the configured window opacity is applied once to the
+            // whole frame (native window alpha or the renderer's final pass),
+            // never pre-multiplied into the placeholder.
             out.crt = computeCrtFrame(
                 crtSeed_, crtFrame_++,
                 easeValue(spec_.animation.ease, transition_.progress()));
-            out.crt.cover *= spec_.opacity;
-            out.crt.flash *= spec_.opacity;
         }
         if (!transition_.running()) {
             // Settle exactly on the target; rounding can leave a pixel or two.

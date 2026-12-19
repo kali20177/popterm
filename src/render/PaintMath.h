@@ -11,6 +11,8 @@
 #include <span>
 #include <string>
 
+#include "core/Types.h"
+
 namespace pt {
 
 // How a label fits into a pixel budget.
@@ -76,5 +78,27 @@ int effectiveCornerRadius(int windowW, int windowH, int radiusPx);
 // of side `size`. Corners are 0=top-left, 1=top-right, 2=bottom-left,
 // 3=bottom-right; the tile holds the quarter circle at the outer corner.
 uint8_t cornerMaskCoverage(int corner, int size, int x, int y);
+
+// Intersection of two logical-coordinate rectangles. A disjoint or
+// zero-size pair returns an empty rect (w or h is 0) at the clipped origin.
+Rect intersectRect(const Rect& a, const Rect& b);
+
+// Viewport for the slide animation in logical window coordinates. The scene
+// is `logicalW` x `logicalH`; a fractional offset shifts the viewport by a
+// fraction of that logical size, never by the backing pixel output size.
+Rect slideViewportRect(float slideX, float slideY, int logicalW,
+                       int logicalH);
+
+// How the configured window opacity reaches the frame. Native window alpha
+// (SDL_SetWindowOpacity) applies it once in the compositor, so the renderer's
+// final pass must stay neutral. Without native alpha, the final multiply pass
+// applies the configured opacity once to the whole finished frame.
+struct WindowOpacityPlan {
+    bool rendererPass = false;
+    float opacity = 1.0f;  // frame alpha when rendererPass is true
+};
+
+WindowOpacityPlan windowOpacityPlan(bool nativeWindowAlpha,
+                                    float configuredOpacity);
 
 }  // namespace pt

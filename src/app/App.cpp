@@ -42,6 +42,7 @@
 #include "core/UrlDetect.h"
 #include "platform/IPlatform.h"
 #include "platform/PlatformStartup.h"
+#include "render/PaintMath.h"
 #include "render/Renderer.h"
 #include "term/ChildReaper.h"
 #include "term/IoThread.h"
@@ -5494,23 +5495,20 @@ void App::Impl::renderFrame() {
     // placement's edge without AppKit clamping it.
     const bool sliding = presentationFrame_.slideX != 0.0f ||
                          presentationFrame_.slideY != 0.0f;
-    SDL_Rect savedViewport{};
     bool viewportShifted = false;
     if (sliding) {
-        int outW = 0;
-        int outH = 0;
-        if (SDL_GetRenderOutputSize(sdlRenderer_, &outW, &outH) && outW > 0 &&
-            outH > 0 && SDL_GetRenderViewport(sdlRenderer_, &savedViewport)) {
-            const SDL_Rect shifted{
-                static_cast<int>(std::lround(presentationFrame_.slideX * outW)),
-                static_cast<int>(std::lround(presentationFrame_.slideY * outH)),
-                outW, outH};
-            if (SDL_SetRenderViewport(sdlRenderer_, &shifted)) {
-                viewportShifted = true;
-            } else if (!warnedViewport_) {
-                warnedViewport_ = true;
-                logWarn("SDL_SetRenderViewport failed: {}", SDL_GetError());
-            }
+        // Slide runs in the renderer's logical space (the fixed grid-fitted
+        // content size). Using output pixels here would double the offset and
+        // viewport at 2x and make the speed scale with the display.
+        const Rect shiftedRect = slideViewportRect(
+            presentationFrame_.slideX, presentationFrame_.slideY, w, h);
+        const SDL_Rect shifted{shiftedRect.x, shiftedRect.y, shiftedRect.w,
+                               shiftedRect.h};
+        if (SDL_SetRenderViewport(sdlRenderer_, &shifted)) {
+            viewportShifted = true;
+        } else if (!warnedViewport_) {
+            warnedViewport_ = true;
+            logWarn("SDL_SetRenderViewport failed: {}", SDL_GetError());
         }
     }
 
@@ -5729,8 +5727,10 @@ void App::Impl::renderFrame() {
                  "SDL_SetRenderClipRect");
     }
     if (viewportShifted) {
-        checkSdl(SDL_SetRenderViewport(sdlRenderer_, &savedViewport),
-                 warnedViewport_, "SDL_SetRenderViewport");
+        // No explicit viewport existed before the slide, so restoring means
+        // clearing it back to the full logical presentation area.
+        checkSdl(SDL_SetRenderViewport(sdlRenderer_, nullptr), warnedViewport_,
+                 "SDL_SetRenderViewport");
     }
 
     if (crtActive) {
@@ -5755,12 +5755,13 @@ void App::Impl::renderFrame() {
     // some compositors expose no per-window alpha protocol (GNOME Wayland
     // lacks wp_alpha_modifier_v1), and Linux has no native window chrome. Run
     // the final in-place blend pass so the configured opacity and corner
-    // radius still take effect there. Crt already folds the configured opacity
-    // into its placeholder layers while that animation owns the frame.
-    const bool rendererAlpha =
-        !wc_.capabilities().windowAlpha && !crtActive;
+    // radius still take effect there. Crt uses the same plan: its placeholder
+    // layers stay raw and this pass applies opacity once to the composited
+    // frame, so the terminal never leaks through and settling does not jump.
+    const WindowOpacityPlan opacityPlan = windowOpacityPlan(
+        wc_.capabilities().windowAlpha, presentationFrame_.opacity);
     const float frameOpacity =
-        rendererAlpha ? presentationFrame_.opacity : 1.0f;
+        opacityPlan.rendererPass ? opacityPlan.opacity : 1.0f;
     const int frameRadius =
         nativeWindowChrome_ ? 0 : cfg_.window.cornerRadiusPx;
     (void)renderer_.applyWindowEffects(w, h, frameOpacity, frameRadius);
