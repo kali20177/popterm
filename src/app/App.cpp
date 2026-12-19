@@ -685,6 +685,7 @@ struct App::Impl {
                                  int windowH) const;
     void runActions(const InputActions& actions);
     void noteShowRequest();
+    void noteShellPrompt();
     void loadBindings();
     void applyWindowChrome();
     void openSettings(std::string_view activationToken = {});
@@ -1094,7 +1095,10 @@ int App::Impl::run(std::string_view initialCommand,
     if (!tabs_.empty()) {
         for (const auto& [paneId, session] : tabs_[0]->sessions) {
             (void)paneId;
-            session->drainPendingOutput();
+            const bool hadOutput = session->gotOutput();
+            if (session->drainPendingOutput() > 0 && !hadOutput) {
+                noteShellPrompt();
+            }
         }
         resizePanes();
     }
@@ -1278,12 +1282,7 @@ int App::Impl::run(std::string_view initialCommand,
                 if (!session) return;
                 if (!session->gotOutput()) {
                     session->markGotOutput();
-                    if (benchEnabled_ && !promptLogged_) {
-                        promptLogged_ = true;
-                        logInfo("bench: shell prompt {:.1f} ms after start",
-                                static_cast<double>(steadyNs() - runStartNs_) /
-                                    1e6);
-                    }
+                    noteShellPrompt();
                 }
                 session->feed(data);
                 const int tabIndex = tabIndexForChannel(channel);
@@ -5734,6 +5733,13 @@ void App::Impl::noteShowRequest() {
     if (wc_.isVisible() || wc_.isAnimating()) return;
     showRequestNs_ = steadyNs();
     benchShowFrameLogged_ = false;
+}
+
+void App::Impl::noteShellPrompt() {
+    if (!benchEnabled_ || promptLogged_) return;
+    promptLogged_ = true;
+    logInfo("bench: shell prompt {:.1f} ms after start",
+            static_cast<double>(steadyNs() - runStartNs_) / 1e6);
 }
 
 void App::Impl::handleCommand(std::string_view command,

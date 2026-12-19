@@ -200,6 +200,16 @@ if(UNIX AND NOT APPLE)
         LABELS "integration"
         TIMEOUT 180
         SKIP_RETURN_CODE 77)
+
+    # Benchmark plumbing needs SDL's dummy driver and POSIX tools; skip when
+    # the driver is unavailable.
+    add_test(NAME popterm_bench_tests
+        COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/test_bench.sh
+            $<TARGET_FILE:popterm> ${PROJECT_SOURCE_DIR})
+    set_tests_properties(popterm_bench_tests PROPERTIES
+        LABELS "integration"
+        TIMEOUT 180
+        SKIP_RETURN_CODE 77)
 endif()
 
 endif()  # BUILD_TESTING
@@ -211,4 +221,11 @@ target_link_libraries(popterm_bench_pty PRIVATE popterm_term popterm_flags)
 # The README addresses this tool as ./build/popterm_bench_pty; keep it next to
 # the application rather than under the tests/ subdirectory.
 set_target_properties(popterm_bench_pty PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY ${PROJECT_BINARY_DIR})
+
+add_executable(popterm_bench_wake bench_wake.cpp)
+target_link_libraries(popterm_bench_wake PRIVATE popterm_flags)
+target_compile_definitions(popterm_bench_wake PRIVATE
+    POPTERM_BENCH_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+set_target_properties(popterm_bench_wake PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY ${PROJECT_BINARY_DIR})

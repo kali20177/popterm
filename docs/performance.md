@@ -3,7 +3,11 @@
 这份文档只管实测数字：冷启动、唤醒延迟、PTY 创建与回收、内存，以及与其他终端的
 对比。命令见 [usage.md](usage.md)；逐阶段的启动基线如下。
 
-## 延迟概览
+除特别注明外，“延迟概览”“内存与二进制体积”和“macOS 冷启动基线”里的数字是
+macOS 本机 Release 基线；Linux Wayland 的实测见
+[Linux Wayland 基线](#linux-wayland-基线)。
+
+## 延迟概览（macOS）
 
 | 指标 | 数值 |
 |---|---|
@@ -12,7 +16,7 @@
 | 打开设置（`--settings` 或齿轮） | 约 30ms（热缓存，2026-12-05 在本机测得 25-37ms），含创建独立设置窗口与 renderer、建 ImGui 上下文并载入字体，以及面板首帧；每次打开都付，因为关闭时这些都销毁。字体目录第一次扫描受磁盘缓存影响，可能明显更慢 |
 | 冷启动，默认配置 | 见下面的基线 |
 
-## 内存与二进制体积
+## 内存与二进制体积（macOS）
 
 | 指标 | 数值 |
 |---|---|
@@ -29,7 +33,11 @@
 等首帧和 shell 提示符，通过正常的 `--quit` IPC 命令退出，然后打印每个 `bench:`
 阶段的 min / median / max。每次运行用自己的 `TMPDIR`（Linux 上还有
 `XDG_RUNTIME_DIR`）和一份复制出来的配置，所以不会碰到真实的 popterm 实例，也不
-留下进程或临时目录。
+留下进程或临时目录。Linux Wayland 会话下，脚本会把真实的 Wayland socket 软链进
+这个隔离目录，并打印每次运行实际选中的 SDL 视频驱动；如果 Wayland 会话静默回退
+到 X11，本次运行会失败（显式设置 `POPTERM_XWAYLAND=1` 或 `SDL_VIDEODRIVER` 时
+按显式选择只报告驱动）。Linux 上的完整基线见后面的
+[Linux Wayland 基线](#linux-wayland-基线)。
 
 ```bash
 # 默认：测 5 次，macOS 上用 build/popterm.app 和 examples/config.toml
@@ -76,7 +84,7 @@ tools/bench-startup.sh --keep-logs /tmp/popterm-bench-logs
 | `engine` | 网格几何、逻辑呈现尺寸、把 prewarm 的 tab 调到真实网格 |
 | `ipc+hotkey` | 平台层、窗口控制器与窗口装饰、全局热键、单实例 socket。托盘**不在**这个阶段 |
 | `tray setup` | `NSStatusItem` 加菜单构建；现在放在首帧呈现之后（隐藏启动时放在第一个空闲回合） |
-| `shell prompt` | prewarmed shell 输出的第一个字节，在事件循环的 I/O 泵看到时打时间戳 |
+| `shell prompt` | prewarmed shell 输出的第一个字节，在应用读到它时打时间戳；提示符在 I/O 泵启动前就被读走时也会记录 |
 | `process -> first frame` | `main()` 顶部到一次完成的 `SDL_RenderPresent` |
 | `first frame` | `App::run()` 开始到一次完成的 `SDL_RenderPresent`，含等待 shell 提示符的时间 |
 | `show -> first frame` | 从最初的 show 请求算起。启动时含等待提示符；提示符已经就绪的唤醒场景下，这就是真实的唤出延迟 |
@@ -91,7 +99,116 @@ tools/bench-startup.sh --keep-logs /tmp/popterm-bench-logs
 在 prewarm 的 `newSession()` 之后执行。各自的数值仍然单独测量，只是顺序变了。
 因此 `pty` 现在覆盖单实例探测加上拉起本身。
 
-## 基线
+## Linux Wayland 基线
+
+测于 2026-12-20，Ubuntu 26.04.1（内核 7.0）、GNOME Wayland 会话、125% 缩放
+（逻辑 1536×960 / 物理 1920×1200）、AMD Radeon 860M、系统 SDL3 3.4.2，CMake
+Release preset 构建。数字是这台开发机的回归基线，不是 Linux 的保证值；换硬件、
+字体、桌面合成器或 SDL 版本都会改变结果。
+
+`examples/config.toml` 的 `[font] path` 指向作者的 macOS 字体路径，Linux 上先
+复制一份去掉这一行；下面两条命令和 `popterm_bench_wake` 都使用这份副本：
+
+```bash
+sed '/^path = .*Library\/Fonts/d' examples/config.toml > /tmp/popterm-bench-linux.toml
+```
+
+### 启动
+
+```bash
+# 快速提示符（shell = /bin/sh）：应用初始化下限
+tools/bench-startup.sh --config /tmp/popterm-bench-linux.toml --fast-prompt \
+    --warmup 1 --runs 5
+
+# 默认配置：使用 examples 配置里的 shell（本机为 /bin/zsh）
+tools/bench-startup.sh --config /tmp/popterm-bench-linux.toml --warmup 1 --runs 5
+```
+
+本机各跑 5 次（丢弃 1 次预热），每次运行的视频驱动都是 `wayland`。快速提示符
+（`--fast-prompt`）逐阶段中位数：
+
+| 阶段 | min (ms) | median (ms) | max (ms) |
+|---|---:|---:|---:|
+| process -> run | 0.2 | 0.2 | 0.3 |
+| config.load | 0.1 | 0.2 | 0.2 |
+| config.paths | 0.0 | 0.0 | 0.0 |
+| config.lang | 0.0 | 0.0 | 0.0 |
+| config.keys | 0.0 | 0.0 | 0.0 |
+| pty | 3.3 | 3.6 | 4.5 |
+| spawn at (绝对值) | 0.1 | 0.2 | 0.2 |
+| sdl-init | 70.1 | 73.3 | 81.4 |
+| window+gfx | 28.7 | 29.1 | 37.5 |
+| font+atlas | 4.9 | 6.6 | 8.9 |
+| engine | 0.1 | 0.1 | 0.2 |
+| ipc+hotkey | 1.2 | 1.4 | 2.1 |
+| tray setup（首帧之后） | 3.5 | 5.0 | 10.4 |
+| shell prompt | 112.5 | 114.7 | 120.8 |
+| **process -> first frame** | **126.5** | **129.1** | **136.8** |
+| first frame (App::run) | 126.2 | 128.9 | 136.6 |
+| show -> first frame | 10.9 | 12.4 | 15.0 |
+| show -> fully visible | 224.3 | 226.8 | 233.5 |
+
+默认配置（本机 `/bin/zsh`）的中位数是：`process -> first frame` 124.6ms
+（123.7-128.8ms）、`shell prompt` 112.9ms、`show -> first frame` 10.2ms、
+`show -> fully visible` 232.8ms。Linux 上冷启动的大头是 `sdl-init`（约 73ms）
+和窗口/渲染器创建（约 29ms）；popterm 自身的配置、PTY、字体内核合计约 12ms。
+
+### 唤醒与常驻内存
+
+`popterm_bench_wake` 和 `popterm_bench_pty` 一样由 release preset 构建到
+`build/`。它在隔离运行目录里启动一个隐藏常驻实例（链接宿主机 Wayland socket，
+并像启动基准一样检查 SDL 实际驱动），等 shell 提示符就绪后测量两种唤醒方式，再
+在几个操作节点采样常驻进程内存：
+
+```bash
+./build/popterm_bench_wake --config /tmp/popterm-bench-linux.toml \
+    --fast-prompt --warmup 2 --runs 20
+```
+
+口径：
+
+- **end-to-end**：从一次唤醒动作开始，到父进程读到 daemon 的
+  `bench: show -> first frame` 日志行。`client --show` 的动作点包含 fork/exec
+  `popterm --show` 客户端、协议握手和等待 daemon 处理；`raw IPC show` 是测试程序
+  直接连接 Unix socket 发送 `show` 并等待 `ok`。每次唤醒前随机等待 0-55ms，覆盖
+  隐藏态主循环的轮询相位。
+- **internal show->frame**：daemon 日志里的 `bench: show -> first frame`，从 daemon
+  收到 show 请求到一次完成的 `SDL_RenderPresent`；不含客户端启动、握手和主循环
+  等待。
+- **pre-handler overhead** = end-to-end − internal show->frame，是客户端和隐藏态
+  主循环在 daemon 处理命令之前花掉的时间。
+- **内存**只采样常驻主进程（不含它的 shell 子进程），单位 MiB：RSS 取
+  `/proc/<pid>/status` 的 `VmRSS`，PSS、Anonymous、Private Dirty 取
+  `/proc/<pid>/smaps_rollup`。检查点是隐藏启动稳定后、完整 show/hide 之后、
+  设置面板打开期间，以及关闭设置再次隐藏之后。
+
+本机 20 次（丢弃 2 次预热），驱动 `wayland`、renderer `opengl`：
+
+| 唤醒指标 (ms) | min | median | max |
+|---|---:|---:|---:|
+| client --show end-to-end | 17.64 | 90.61 | 112.74 |
+| client --show internal show->frame | 5.73 | 6.73 | 10.34 |
+| client --show pre-handler overhead | 10.14 | 83.77 | 104.55 |
+| raw IPC show end-to-end | 7.82 | 16.76 | 56.08 |
+| raw IPC show internal show->frame | 6.37 | 7.15 | 9.46 |
+| raw IPC show pre-handler overhead | 0.32 | 10.09 | 49.10 |
+| raw IPC show command ack | 7.19 | 16.23 | 55.24 |
+
+| 内存检查点 (MiB) | RSS | PSS | Anonymous | Private Dirty |
+|---|---:|---:|---:|---:|
+| 隐藏启动 | 134.2 | 45.3 | 33.0 | 33.3 |
+| show/hide 之后隐藏 | 144.7 | 49.0 | 35.5 | 35.8 |
+| 设置面板打开 | 169.5 | 73.8 | 59.4 | 59.7 |
+| 关闭设置后隐藏 | 149.4 | 53.7 | 39.3 | 39.6 |
+
+这里的“唤醒到首帧”必须分清口径：内部 `show -> first frame` 只有约 7ms，而用户
+触发 `popterm --show` 的端到端中位约 91ms，差距来自客户端进程启动、兼容性握手、
+隐藏态轮询唤醒和等待 ack。Linux Wayland 的 RSS 含 Wayland/GTK/Mesa 共享库与驱动
+堆，PSS 更低；不要把它和 macOS 的 `footprint` 物理占用直接比较。设置面板打开的
+额外内存也要相对同一进程的隐藏启动或 show/hide 后状态看，不能和 macOS 的绝对值
+混用。
+
+## macOS 冷启动基线
 
 测于 Darwin 27.2.0 arm64（Apple Silicon）、AppleClang C++23、CMake Release
 （`-O3`）、Homebrew 的 SDL3/FreeType、ad-hoc 签名的 `.app`。6 次运行（丢弃 1 次

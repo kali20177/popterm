@@ -28,14 +28,20 @@
 # Notes:
 #   * Each run gets its own TMPDIR (and XDG_RUNTIME_DIR on Linux), so the
 #     single-instance socket never collides with a real running popterm (or
-#     with a previous run).
+#     with a previous run). In a Wayland session the real Wayland socket is
+#     symlinked into that runtime directory so SDL still reaches the compositor.
+#   * The result prints the SDL video driver used by each run. When the
+#     session is Wayland, SDL is required to select the wayland driver; an X11
+#     fallback is an error unless POPTERM_XWAYLAND or SDL_VIDEODRIVER was set
+#     explicitly.
 #   * Run 1 usually pays cold page-cache / code-signature costs. Use
 #     `--warmup 1` to report steady-state numbers instead.
 #   * `first frame` is measured from App::run(). `process -> first frame`
 #     starts at the top of main(), so it also includes argument parsing and
 #     child-reaper startup (but not the dynamic loader before main()).
 #   * Exit status is non-zero if a measured run never logged the first frame,
-#     or if --budget-ms was given and the budget was exceeded.
+#     if a Wayland session silently fell back to X11, or if --budget-ms was
+#     given and the budget was exceeded.
 
 set -u
 
@@ -181,6 +187,60 @@ esac
 binary=$(cd -- "$(dirname -- "$binary")" && pwd)/$(basename "$binary")
 [ -f "$config" ] || die "config file not found: $config"
 
+# Capture the host session before replacing XDG_RUNTIME_DIR per run. SDL
+# locates the Wayland socket under XDG_RUNTIME_DIR; if we only point that at a
+# temporary directory, SDL silently falls back to X11/XWayland when DISPLAY is
+# set.
+host_xdg_runtime_dir=${XDG_RUNTIME_DIR:-}
+host_wayland_display=${WAYLAND_DISPLAY:-}
+host_session_type=${XDG_SESSION_TYPE:-}
+host_sdl_video_driver=${SDL_VIDEODRIVER:-}
+host_xwayland=${POPTERM_XWAYLAND:-}
+
+is_truthy() {
+    case "$1" in
+        1 | true | TRUE | True | yes | YES | Yes | on | ON | On) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+host_wayland_session=0
+if [ -n "$host_wayland_display" ] || [ "$host_session_type" = "wayland" ]; then
+    host_wayland_session=1
+fi
+
+wayland_source=""
+if [ -n "$host_wayland_display" ]; then
+    case "$host_wayland_display" in
+        /*) wayland_source=$host_wayland_display ;;
+        *)
+            if [ -n "$host_xdg_runtime_dir" ]; then
+                wayland_source="$host_xdg_runtime_dir/$host_wayland_display"
+            fi
+            ;;
+    esac
+elif [ -n "$host_xdg_runtime_dir" ] && [ -S "$host_xdg_runtime_dir/wayland-0" ]; then
+    wayland_source="$host_xdg_runtime_dir/wayland-0"
+fi
+
+# Enforce Wayland only in a Wayland session and only when the caller did not
+# explicitly ask for another driver (POPTERM_XWAYLAND=1 or SDL_VIDEODRIVER).
+enforce_wayland=0
+if [ "$host_wayland_session" -eq 1 ] && ! is_truthy "$host_xwayland" &&
+    [ -z "$host_sdl_video_driver" ]; then
+    enforce_wayland=1
+fi
+
+if [ "$enforce_wayland" -eq 1 ] && [ ! -S "$wayland_source" ]; then
+    die "Wayland session detected but no Wayland socket was found (WAYLAND_DISPLAY='${host_wayland_display}', XDG_RUNTIME_DIR='${host_xdg_runtime_dir}'); refusing to run where SDL could silently fall back to X11. Set POPTERM_XWAYLAND=1 or SDL_VIDEODRIVER to measure another driver on purpose."
+fi
+
+# Fixed local socket name inside each run's private runtime directory.
+wayland_local_display=""
+if [ -S "$wayland_source" ]; then
+    wayland_local_display="wayland-bench"
+fi
+
 # Keep the parent environment from changing the measurement or hiding the
 # bench lines: the app's own `--log-level 2` sets the level after arg parsing,
 # but POPTERM_LOG would override it later in main().
@@ -239,8 +299,10 @@ stop_app() {
     if alive "$app_pid"; then
         # The normal path: the socket exists by the time the first frame was
         # logged, so quit is delivered as a regular IPC command.
-        env TMPDIR="$run_tmp" XDG_RUNTIME_DIR="$run_tmp" \
-            POPTERM_LOG_FILE=none "$binary" --quit \
+        quit_env=(TMPDIR="$run_tmp" XDG_RUNTIME_DIR="$run_tmp")
+        [ -n "$wayland_local_display" ] &&
+            quit_env+=(WAYLAND_DISPLAY="$wayland_local_display")
+        env "${quit_env[@]}" POPTERM_LOG_FILE=none "$binary" --quit \
             >/dev/null 2>&1 || true
         waited=0
         while alive "$app_pid" && [ "$waited" -lt 150 ]; do
@@ -294,6 +356,14 @@ extract_pairs() {
 
 value_for() {
     extract_pairs "$2" | awk -F'|' -v want="$1" '$1 == want { print $2; exit }'
+}
+
+video_driver_for() {
+    awk '
+        /video: driver / {
+            driver = $NF
+        }
+        END { print driver }' "$1"
 }
 
 # Prints one table row from a sorted values file.
@@ -355,6 +425,15 @@ if [ "$fast_prompt" -eq 1 ]; then
 else
     printf 'config: %s (copied)\n' "$config"
 fi
+if [ -n "$wayland_source" ] && [ -S "$wayland_source" ]; then
+    printf 'wayland: socket %s (linked as %s in each isolated runtime dir)\n' \
+        "$wayland_source" "$wayland_local_display"
+elif [ "$host_wayland_session" -eq 0 ]; then
+    printf 'wayland: not a Wayland session\n'
+fi
+if [ "$enforce_wayland" -eq 1 ]; then
+    printf 'video driver: requiring wayland (silent X11 fallback fails the run)\n'
+fi
 printf 'runs:   %d measured' "$runs"
 [ "$warmup" -gt 0 ] && printf ' + %d warmup' "$warmup"
 printf '\n\n'
@@ -367,7 +446,15 @@ while [ "$index" -lt "$total_runs" ]; do
     mkdir -p "$run_tmp"
     : > "$log"
 
-    env TMPDIR="$run_tmp" XDG_RUNTIME_DIR="$run_tmp" POPTERM_BENCH=1 \
+    if [ -n "$wayland_local_display" ]; then
+        ln -s "$wayland_source" "$run_tmp/$wayland_local_display" ||
+            die "cannot link Wayland socket into $run_tmp"
+    fi
+    run_env=(TMPDIR="$run_tmp" XDG_RUNTIME_DIR="$run_tmp")
+    [ -n "$wayland_local_display" ] &&
+        run_env+=(WAYLAND_DISPLAY="$wayland_local_display")
+
+    env "${run_env[@]}" POPTERM_BENCH=1 \
         POPTERM_LOG_FILE="$run_tmp/popterm.log" \
         "$binary" --config "$config_copy" --log-level 2 --show \
         >"$log" 2>&1 &
@@ -401,10 +488,28 @@ while [ "$index" -lt "$total_runs" ]; do
         continue
     fi
 
+    driver=$(video_driver_for "$log")
+    if [ -z "$driver" ]; then
+        printf 'run %d: FAILED (no SDL video driver line in log)\n' "$index" >&2
+        tail -n 20 "$log" >&2
+        failed=1
+        continue
+    fi
+    printf '%s\n' "$driver" >>"$work/drivers.txt"
+    if [ "$enforce_wayland" -eq 1 ] && [ "$driver" != "wayland" ]; then
+        printf 'run %d: FAILED (Wayland session selected SDL driver %s)\n' \
+            "$index" "$driver" >&2
+        grep -E 'video: driver|startup:' "$log" >&2 || true
+        failed=1
+        continue
+    fi
+
     if [ "$index" -le "$warmup" ]; then
-        printf 'warmup %d: %s ms to first frame\n' "$index" "$total"
+        printf 'warmup %d: %s ms to first frame (driver: %s)\n' \
+            "$index" "$total" "$driver"
     else
-        printf 'run %d: %s ms to first frame\n' "$((index - warmup))" "$total"
+        printf 'run %d: %s ms to first frame (driver: %s)\n' \
+            "$((index - warmup))" "$total" "$driver"
         extract_pairs "$log" |
             while IFS='|' read -r label value; do
                 printf '%d|%s|%s\n' "$index" "$label" "$value" >>"$raw"
@@ -445,6 +550,11 @@ awk -F'|' '{ print $2 }' "$raw" | sort -u |
             print_stats "$values" "$label (other)"
         fi
     done
+
+if [ -s "$work/drivers.txt" ]; then
+    printf '\nvideo driver: %s\n' \
+        "$(sort -u "$work/drivers.txt" | awk 'NR > 1 { printf ", " } { printf "%s", $0 }')"
+fi
 
 printf '\n'
 if [ "$failed" -ne 0 ]; then
