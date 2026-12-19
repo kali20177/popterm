@@ -1755,10 +1755,10 @@ void testKittyGraphics() {
     }
     CHECK(t.engine.graphic(999) == nullptr);
 
-    // ED clears placements but keeps the image addressable for a re-display.
+    // ED clears placements and also releases the now-unreferenced image.
     t.feed("\x1b[2J");
     CHECK(t.engine.graphics().empty());
-    CHECK(t.engine.graphic(42) != nullptr);
+    CHECK(t.engine.graphic(42) == nullptr);
 
     // Deleting the image removes it from the view too.
     t.feed("\x1b_Ga=d,d=i,i=42\x1b\\");
@@ -1849,9 +1849,12 @@ void testGraphicsClearing() {
     feedKittyImage(t, "f=32,s=1,v=1,i=2,a=T", pixel);
     CHECK(t.engine.graphics().size() == 2);
 
-    // Alternate screen: placements belong to the buffer that created them.
+    // Alternate screen: placements and the now-unreferenced images belong to
+    // the buffer that created them and are released on the switch.
     t.feed("\x1b[?1049h");
     CHECK(t.engine.graphics().empty());
+    CHECK(t.engine.graphic(1) == nullptr);
+    CHECK(t.engine.graphic(2) == nullptr);
     t.feed("\x1b[?1049l");
     CHECK(t.engine.graphics().empty());
 
@@ -1861,14 +1864,16 @@ void testGraphicsClearing() {
     // RIS.
     t.feed("\x1b" "c");
     CHECK(t.engine.graphics().empty());
+    CHECK(t.engine.graphic(3) == nullptr);
 
     feedKittyImage(t, "f=32,s=1,v=1,i=4,a=T", pixel);
     CHECK(t.engine.graphics().size() == 1);
 
-    // Resize: the old cell coordinates no longer describe the grid.
+    // Resize: the old cell coordinates no longer describe the grid and the
+    // image is unreferenced once its placement is dropped.
     t.engine.resize(21, 7);
     CHECK(t.engine.graphics().empty());
-    CHECK(t.engine.graphic(4) != nullptr);
+    CHECK(t.engine.graphic(4) == nullptr);
 }
 
 // ED/EL in every form must drop placements: v1 clears all of them rather than
@@ -1896,8 +1901,8 @@ void testGraphicsPartialEraseClears() {
                          t.engine.graphics().size());
             ++gFailures;
         }
-        // The image itself remains addressable for a re-transmit.
-        CHECK(t.engine.graphic(1) != nullptr);
+        // The image is released with the placement that referenced it.
+        CHECK(t.engine.graphic(1) == nullptr);
         ++index;
     }
 
@@ -1918,21 +1923,101 @@ void testGraphicsPlacementCap() {
     t.engine.setCellPixelSize(8, 16);
     const std::vector<uint8_t> pixel = {1, 2, 3, 255};
 
-    // 300 placements against the 256-placement cap: the oldest are evicted,
-    // but their image data stays addressable.
-    for (uint32_t id = 1; id <= 300; ++id) {
-        feedKittyImage(t, "f=32,s=1,v=1,i=" + std::to_string(id) + ",a=T",
-                       pixel);
+    // Repeated placements of the same image hit the 256-placement cap; the
+    // oldest placement is evicted while the image remains referenced.
+    for (int i = 0; i < 300; ++i) {
+        feedKittyImage(t, "f=32,s=1,v=1,i=1,a=T", pixel);
     }
     const std::span<const GraphicPlacement> placements = t.engine.graphics();
     CHECK(placements.size() == 256);
-    if (!placements.empty()) {
-        CHECK(placements.front().imageId == 45);
-        CHECK(placements.back().imageId == 300);
-    }
     CHECK(t.engine.graphic(1) != nullptr);
-    CHECK(t.engine.graphic(44) != nullptr);
-    CHECK(t.engine.graphic(45) != nullptr);
+}
+
+// The per-pane image cap evicts LRU images and removes their placements.
+void testGraphicsImageLru() {
+    Engine t;
+    CHECK(t.init(20, 6));
+    t.engine.setCellPixelSize(8, 16);
+    const std::vector<uint8_t> pixel = {1, 2, 3, 255};
+
+    for (uint32_t id = 1; id <= 70; ++id) {
+        feedKittyImage(t, "f=32,s=1,v=1,i=" + std::to_string(id) + ",a=T",
+                       pixel);
+    }
+    // Default per-pane budget keeps the newest 64 images and their
+    // placements; the six oldest were evicted together with their placements.
+    CHECK(t.engine.graphics().size() == 64);
+    if (!t.engine.graphics().empty()) {
+        CHECK(t.engine.graphics().front().imageId == 7);
+        CHECK(t.engine.graphics().back().imageId == 70);
+    }
+    for (uint32_t id = 1; id <= 6; ++id) {
+        CHECK(t.engine.graphic(id) == nullptr);
+    }
+    for (uint32_t id = 7; id <= 70; ++id) {
+        CHECK(t.engine.graphic(id) != nullptr);
+    }
+}
+
+// Scrollback eviction/clear and an explicit release reclaim unreferenced
+// images, while referenced placements/image data survive scrolling.
+void testGraphicsReleaseOnScrollbackAndReleaseGraphics() {
+    {
+        Engine t;
+        CHECK(t.init(10, 2, 64));
+        t.engine.setCellPixelSize(8, 16);
+        const std::vector<uint8_t> pixel = {1, 2, 3, 255};
+
+        // Transmit-only image (no placement) is unreferenced once history
+        // evicts a line.
+        feedKittyImage(t, "f=32,s=1,v=1,i=88", pixel);
+        CHECK(t.engine.graphic(88) != nullptr);
+        t.feed("\r\n\r\n\r\n\r\n");
+        CHECK(t.engine.graphic(88) == nullptr);
+    }
+    {
+        Engine t;
+        CHECK(t.init(10, 2));
+        t.engine.setCellPixelSize(8, 16);
+        const std::vector<uint8_t> pixel = {1, 2, 3, 255};
+
+        // clearScrollback() reclaims an unreferenced image too.
+        feedKittyImage(t, "f=32,s=1,v=1,i=89", pixel);
+        CHECK(t.engine.graphic(89) != nullptr);
+        t.engine.clearScrollback();
+        CHECK(t.engine.graphic(89) == nullptr);
+
+        // A placed image stays referenced while scrolling, then releaseGraphics
+        // drops both image and placement and announces a repaint.
+        feedKittyImage(t, "f=32,s=1,v=1,i=90,a=T", pixel);
+        CHECK(t.engine.graphic(90) != nullptr);
+        CHECK(t.engine.graphics().size() == 1);
+        t.feed("\r\n\r\n\r\n");
+        CHECK(t.engine.graphic(90) != nullptr);
+        const uint64_t before = t.engine.damageGeneration();
+        t.engine.releaseGraphics();
+        CHECK(t.engine.graphic(90) == nullptr);
+        CHECK(t.engine.graphics().empty());
+        CHECK(t.engine.damageGeneration() > before);
+    }
+}
+
+// A plain text session never stores images and leaves no budget footprint
+// behind when it is destroyed.
+void testPlainTextSessionNoGraphicsBudget() {
+    const size_t bytesBefore = sharedGraphicsBudget().usedBytes();
+    const size_t countBefore = sharedGraphicsBudget().imageCount();
+    {
+        Engine t;
+        CHECK(t.init(80, 24));
+        t.feed("plain text line\r\nsecond line\r\n");
+        CHECK(t.engine.graphics().empty());
+        CHECK(t.engine.graphic(1) == nullptr);
+        CHECK(sharedGraphicsBudget().usedBytes() == bytesBefore);
+        CHECK(sharedGraphicsBudget().imageCount() == countBefore);
+    }
+    CHECK(sharedGraphicsBudget().usedBytes() == bytesBefore);
+    CHECK(sharedGraphicsBudget().imageCount() == countBefore);
 }
 
 // --- OSC 133 command marks --------------------------------------------------
@@ -4125,6 +4210,9 @@ int main() {
     testGraphicsClearing();
     testGraphicsPartialEraseClears();
     testGraphicsPlacementCap();
+    testGraphicsImageLru();
+    testGraphicsReleaseOnScrollbackAndReleaseGraphics();
+    testPlainTextSessionNoGraphicsBudget();
     testCommandMarksRecordEvents();
     testCommandMarksResizeReflow();
     testCommandMarksHistoryEviction();

@@ -251,11 +251,12 @@ void testKittyDelete() {
     feedApc(parser, kittySequence("a=T,f=32,s=1,v=1,i=6", pixel));
     feedApc(parser, kittySequence("a=T,f=32,s=1,v=1,i=7", pixel));
     CHECK(parser.placements().size() == 2);
-    // Delete all placements, keep the image data.
+    // Delete all placements: with no placements left the images are
+    // unreferenced and released as well.
     feedApc(parser, "Ga=d,d=A");
     CHECK(parser.placements().empty());
-    CHECK(parser.imageCount() == 2);
-    CHECK(parser.image(6) != nullptr);
+    CHECK(parser.imageCount() == 0);
+    CHECK(parser.imageBytes() == 0);
 
     feedApc(parser, kittySequence("a=T,f=32,s=1,v=1,i=8", pixel));
     // Tolerant form without d=: id present deletes that image.
@@ -263,7 +264,15 @@ void testKittyDelete() {
     CHECK(parser.image(8) == nullptr);
     CHECK(parser.placements().empty());
 
+    // Delete placement for an image, leaving the image unreferenced: the
+    // placement-only delete releases it too.
+    feedApc(parser, kittySequence("a=T,f=32,s=1,v=1,i=9", pixel));
+    feedApc(parser, "Ga=d,d=p,i=9");
+    CHECK(parser.placements().empty());
+    CHECK(parser.image(9) == nullptr);
+
     // Delete everything.
+    feedApc(parser, kittySequence("a=T,f=32,s=1,v=1,i=10", pixel));
     feedApc(parser, "Ga=d,d=a");
     CHECK(parser.imageCount() == 0);
     CHECK(parser.imageBytes() == 0);
@@ -493,17 +502,35 @@ void testDcsFragments() {
     }
 }
 
-void testClearKeepsImages() {
+void testClearReleasesUnreferencedImages() {
     GraphicsParser parser;
     const std::vector<uint8_t> pixel = {1, 2, 3, 255};
     feedApc(parser, kittySequence("a=T,f=32,s=1,v=1,i=30", pixel));
     CHECK(parser.imageCount() == 1);
     CHECK(parser.placements().size() == 1);
 
+    // Clearing placements leaves no references, so the image bytes go too.
     parser.clearPlacements();
     CHECK(parser.placements().empty());
+    CHECK(parser.imageCount() == 0);
+    CHECK(parser.imageBytes() == 0);
+    CHECK(parser.image(30) == nullptr);
+
+    // A transmit-only image is unreferenced; scrollback/clear hooks reclaim
+    // it without touching a placed image.
+    feedApc(parser, kittySequence("a=t,f=32,s=1,v=1,i=31", pixel));
     CHECK(parser.imageCount() == 1);
-    CHECK(parser.image(30) != nullptr);
+    CHECK(parser.placements().empty());
+    parser.releaseUnreferencedImages();
+    CHECK(parser.imageCount() == 0);
+    CHECK(parser.imageBytes() == 0);
+
+    feedApc(parser, kittySequence("a=T,f=32,s=1,v=1,i=32", pixel));
+    CHECK(parser.imageCount() == 1);
+    CHECK(parser.placements().size() == 1);
+    parser.releaseUnreferencedImages();
+    CHECK(parser.imageCount() == 1);
+    CHECK(parser.image(32) != nullptr);
 
     parser.reset();
     CHECK(parser.imageCount() == 0);
@@ -514,12 +541,13 @@ void testClearKeepsImages() {
 void testLimits() {
     GraphicsLimits limits;
     limits.maxDimension = 32;
+    limits.maxSourceDimension = 32;
     limits.maxTotalBytes = 64;  // exactly one 4x4 RGBA image
     limits.maxImages = 2;
     limits.maxPlacements = 2;
     GraphicsParser parser(limits);
 
-    // Dimension cap: 33 columns in the raster attributes.
+    // Source-dimension cap: 33 columns in the raster attributes.
     feedDcs(parser, "q", "#1;2;255;255;255\"1;1;33;1#1~");
     CHECK(parser.imageCount() == 0);
 
@@ -533,13 +561,18 @@ void testLimits() {
     CHECK(parser.imageCount() == 1);
     CHECK(parser.imageBytes() == 64);
 
-    // A second image no longer fits, and its placement is not added either.
+    // A second image evicts the old LRU image (and its placement) to fit.
     const std::vector<uint8_t> pixel = {1, 2, 3, 255};
     feedApc(parser, kittySequence("a=T,f=32,s=1,v=1,i=40", pixel));
     CHECK(parser.imageCount() == 1);
-    CHECK(parser.placements().size() == 1);  // only the sixel placement
+    CHECK(parser.imageBytes() == 4);
+    CHECK(parser.image(40) != nullptr);
+    CHECK(parser.placements().size() == 1);  // only the kitty placement
+    if (!parser.placements().empty()) {
+        CHECK(parser.placements()[0].imageId == 40);
+    }
 
-    // Image-count cap with a roomy byte budget.
+    // Image-count cap with a roomy byte budget: the oldest image is evicted.
     GraphicsLimits countLimits;
     countLimits.maxImages = 2;
     GraphicsParser counted(countLimits);
@@ -547,7 +580,9 @@ void testLimits() {
     feedApc(counted, kittySequence("a=t,f=32,s=1,v=1,i=2", pixel));
     feedApc(counted, kittySequence("a=t,f=32,s=1,v=1,i=3", pixel));
     CHECK(counted.imageCount() == 2);
-    CHECK(counted.image(3) == nullptr);
+    CHECK(counted.image(1) == nullptr);
+    CHECK(counted.image(2) != nullptr);
+    CHECK(counted.image(3) != nullptr);
 
     // Placement cap: the oldest placement is evicted.
     GraphicsLimits placementLimits;
@@ -559,8 +594,255 @@ void testLimits() {
     CHECK(placed.placements().size() == 2);
     CHECK(placed.placements()[0].imageId == 2);
     CHECK(placed.placements()[1].imageId == 3);
-    // Evicting a placement does not delete its image.
+    // Evicting a placement does not delete its image on its own.
     CHECK(placed.image(1) != nullptr);
+}
+
+// Per-pane LRU: over budget evicts the least recently used image, removes
+// its placements, and a lookup refreshes recency.
+void testBudgetLruEvictsOldest() {
+    GraphicsLimits limits;
+    limits.maxDimension = 16;
+    limits.maxSourceDimension = 16;
+    limits.maxSourceBytes = 4096;
+    limits.maxTotalBytes = 48;  // three 2x2 RGBA images
+    limits.maxImages = 3;
+    GraphicsParser parser(limits);
+    parser.setCellSize(4, 8);
+
+    const std::vector<uint8_t> block(16, 0x7F);
+    for (uint32_t id = 1; id <= 3; ++id) {
+        feedApc(parser, kittySequence("a=T,f=32,s=2,v=2,i=" +
+                                          std::to_string(id),
+                                      block));
+    }
+    CHECK(parser.imageCount() == 3);
+    CHECK(parser.imageBytes() == 48);
+    CHECK(parser.placements().size() == 3);
+
+    // Fourth image exceeds the byte cap: image 1 is oldest and goes along
+    // with its placement.
+    feedApc(parser, kittySequence("a=T,f=32,s=2,v=2,i=4", block));
+    CHECK(parser.imageCount() == 3);
+    CHECK(parser.imageBytes() == 48);
+    CHECK(parser.image(1) == nullptr);
+    CHECK(parser.image(2) != nullptr);
+    CHECK(parser.image(3) != nullptr);
+    CHECK(parser.image(4) != nullptr);
+    CHECK(parser.placements().size() == 3);
+    for (const GraphicPlacement& placement : parser.placements()) {
+        CHECK(placement.imageId != 1);
+    }
+
+    // Touch image 2, then add image 5: image 3 is now the least recently used.
+    CHECK(parser.image(2) != nullptr);
+    feedApc(parser, kittySequence("a=T,f=32,s=2,v=2,i=5", block));
+    CHECK(parser.image(3) == nullptr);
+    CHECK(parser.image(2) != nullptr);
+    CHECK(parser.image(4) != nullptr);
+    CHECK(parser.image(5) != nullptr);
+    CHECK(parser.imageBytes() == 48);
+    for (const GraphicPlacement& placement : parser.placements()) {
+        CHECK(placement.imageId != 3);
+    }
+}
+
+// Shared budget across panes: crossing the process-wide bound evicts the
+// globally least recently used image, even from another parser, and cleans
+// its placements.
+void testGlobalImageBudgetEvictsAcrossPanes() {
+    GraphicsBudget budget(GraphicsBudgetLimits{24, 4});
+    GraphicsLimits limits;
+    limits.maxDimension = 16;
+    limits.maxSourceDimension = 16;
+    limits.maxSourceBytes = 4096;
+    limits.maxTotalBytes = 64;
+    limits.maxImages = 4;
+    GraphicsParser a(limits, &budget);
+    GraphicsParser b(limits, &budget);
+    a.setCellSize(4, 8);
+    b.setCellSize(4, 8);
+
+    const std::vector<uint8_t> block16(16, 0x40);
+    const std::vector<uint8_t> block4(4, 0x80);
+    feedApc(a, kittySequence("a=T,f=32,s=2,v=2,i=1", block16));
+    feedApc(b, kittySequence("a=T,f=32,s=2,v=2,i=2", block16));
+    CHECK(budget.usedBytes() == 16);
+    CHECK(budget.imageCount() == 1);
+    CHECK(a.imageCount() == 0);
+    CHECK(a.placements().empty());
+    CHECK(b.imageCount() == 1);
+    CHECK(b.image(2) != nullptr);
+
+    feedApc(a, kittySequence("a=T,f=32,s=1,v=1,i=3", block4));
+    feedApc(b, kittySequence("a=T,f=32,s=1,v=1,i=4", block4));
+    CHECK(budget.usedBytes() == 24);
+    CHECK(budget.imageCount() == 3);
+
+    // Over the global byte cap: the oldest remaining image (id 2 in b) is
+    // evicted together with b's placement.
+    feedApc(a, kittySequence("a=T,f=32,s=1,v=1,i=5", block4));
+    CHECK(budget.usedBytes() == 12);
+    CHECK(budget.imageCount() == 3);
+    CHECK(b.image(2) == nullptr);
+    CHECK(b.placements().size() == 1);
+    if (!b.placements().empty()) {
+        CHECK(b.placements()[0].imageId == 4);
+    }
+    CHECK(a.image(3) != nullptr);
+    CHECK(a.image(5) != nullptr);
+    CHECK(b.image(4) != nullptr);
+}
+
+// Kitty decoding resizes to the target display cell extent before storage.
+void testKittyDownscalesToDisplayTarget() {
+    GraphicsParser parser;
+    parser.setCellSize(2, 2);
+    parser.setCursor(0, 0);
+
+    // 4x4 RGBA source displayed in one 2x2-cell box = 2x2 pixels. Each source
+    // pixel has a unique colour so the nearest-neighbour resample is visible.
+    std::vector<uint8_t> pixels;
+    for (int y = 0; y < 4; ++y) {
+        for (int x = 0; x < 4; ++x) {
+            pixels.push_back(static_cast<uint8_t>(x * 60));
+            pixels.push_back(static_cast<uint8_t>(y * 60));
+            pixels.push_back(20);
+            pixels.push_back(255);
+        }
+    }
+    feedApc(parser,
+            kittySequence("a=T,f=32,s=4,v=4,i=80,c=1,r=1", pixels));
+    CHECK(parser.imageCount() == 1);
+    const GraphicImage* image = parser.image(80);
+    CHECK(image != nullptr);
+    if (image) {
+        CHECK(image->width == 2);
+        CHECK(image->height == 2);
+        CHECK(image->rgba.size() == 16);
+        // Sampled source pixels (1,1), (3,1), (1,3), (3,3).
+        checkPixel(*image, 0, 0, 60, 60, 20, 255);
+        checkPixel(*image, 1, 0, 180, 60, 20, 255);
+        checkPixel(*image, 0, 1, 60, 180, 20, 255);
+        checkPixel(*image, 1, 1, 180, 180, 20, 255);
+    }
+    CHECK(parser.placements().size() == 1);
+    if (!parser.placements().empty()) {
+        CHECK(parser.placements()[0].cols == 1);
+        CHECK(parser.placements()[0].rows == 1);
+    }
+
+    // Without c=/r= the display extent is derived from the source, but the
+    // stored edge cap still downscales it uniformly.
+    GraphicsLimits limits;
+    limits.maxDimension = 2;
+    limits.maxSourceDimension = 16;
+    limits.maxSourceBytes = 4096;
+    limits.maxTotalBytes = 64;
+    GraphicsParser capped(limits);
+    capped.setCellSize(2, 2);
+    feedApc(capped, kittySequence("a=T,f=32,s=4,v=4,i=81", pixels));
+    const GraphicImage* scaled = capped.image(81);
+    CHECK(scaled != nullptr);
+    if (scaled) {
+        CHECK(scaled->width == 2);
+        CHECK(scaled->height == 2);
+        checkPixel(*scaled, 0, 0, 60, 60, 20, 255);
+        checkPixel(*scaled, 1, 1, 180, 180, 20, 255);
+    }
+
+    // RGB (f=24) shrinks the same way and gets an opaque alpha.
+    std::vector<uint8_t> rgb;
+    for (int y = 0; y < 4; ++y) {
+        for (int x = 0; x < 4; ++x) {
+            rgb.push_back(static_cast<uint8_t>(x * 50));
+            rgb.push_back(static_cast<uint8_t>(y * 50));
+            rgb.push_back(10);
+        }
+    }
+    GraphicsParser rgbParser;
+    rgbParser.setCellSize(2, 2);
+    feedApc(rgbParser,
+            kittySequence("a=T,f=24,s=4,v=4,i=82,c=1,r=1", rgb));
+    const GraphicImage* rgbImage = rgbParser.image(82);
+    CHECK(rgbImage != nullptr);
+    if (rgbImage) {
+        CHECK(rgbImage->width == 2);
+        CHECK(rgbImage->height == 2);
+        checkPixel(*rgbImage, 1, 1, 150, 150, 10, 255);
+    }
+}
+
+// Sixel raster attributes drive the source extent; oversized payloads shrink
+// to the edge cap and still paint the right pixels.
+void testSixelDownscalesToTarget() {
+    GraphicsLimits limits;
+    limits.maxDimension = 4;
+    limits.maxSourceDimension = 16;
+    limits.maxSourceBytes = 4096;
+    limits.maxTotalBytes = 1024;
+    limits.maxImages = 4;
+    GraphicsParser parser(limits);
+    parser.setCellSize(8, 16);
+
+    // 8x2 source, all red (B sets bits 0 and 1), shrunk uniformly to 4x1.
+    feedDcs(parser, "q", "#1;2;100;0;0\"1;1;8;2!8B");
+    CHECK(parser.imageCount() == 1);
+    const GraphicImage* image = parser.image(1);
+    CHECK(image != nullptr);
+    if (image) {
+        CHECK(image->width == 4);
+        CHECK(image->height == 1);
+        CHECK(image->rgba.size() == 16);
+        for (int x = 0; x < 4; ++x) {
+            checkPixel(*image, x, 0, 255, 0, 0, 255);
+        }
+    }
+    CHECK(parser.placements().size() == 1);
+}
+
+// Explicit source bounds: kitty and sixel reject headers beyond the source
+// dimension/byte caps before decoding, while images under the cap shrink.
+void testSourceCaps() {
+    GraphicsLimits limits;
+    limits.maxDimension = 4;
+    limits.maxSourceDimension = 8;
+    limits.maxSourceBytes = 128;
+    limits.maxTotalBytes = 1024;
+    limits.maxImages = 8;
+    GraphicsParser parser(limits);
+    parser.setCellSize(4, 8);
+
+    const std::vector<uint8_t> oversized(200, 0x11);
+    // Declared source edge 9 > maxSourceDimension 8.
+    feedApc(parser, kittySequence("a=T,f=32,s=9,v=1,i=1", oversized));
+    CHECK(parser.imageCount() == 0);
+
+    // 8x8 RGBA source = 256 bytes > maxSourceBytes 128.
+    const std::vector<uint8_t> big(256, 0x22);
+    feedApc(parser, kittySequence("a=T,f=32,s=8,v=8,i=2", big));
+    CHECK(parser.imageCount() == 0);
+
+    // 8x4 RGBA = 128 bytes exactly at cap, shrunk 4x2.
+    const std::vector<uint8_t> atCap(128, 0x33);
+    feedApc(parser, kittySequence("a=T,f=32,s=8,v=4,i=3", atCap));
+    CHECK(parser.imageCount() == 1);
+    const GraphicImage* scaled = parser.image(3);
+    CHECK(scaled != nullptr);
+    if (scaled) {
+        CHECK(scaled->width == 4);
+        CHECK(scaled->height == 2);
+    }
+
+    // Sixel source beyond the dimension cap.
+    feedDcs(parser, "q", "#1;2;255;0;0\"1;1;9;1#1B");
+    CHECK(parser.imageCount() == 1);
+    // Sixel 8x8 RGBA source = 256 > maxSourceBytes 128.
+    feedDcs(parser, "q", "#1;2;255;0;0\"1;1;8;8#1B");
+    CHECK(parser.imageCount() == 1);
+    // Sixel 8x4 = 128 bytes at cap shrinks to 4x2.
+    feedDcs(parser, "q", "#1;2;255;0;0\"1;1;8;4#1B");
+    CHECK(parser.imageCount() == 2);
 }
 
 void testRevision() {
@@ -592,8 +874,13 @@ int main() {
     testSixelRepeatLineAndCarriageReturn();
     testSixelPlacementMath();
     testDcsFragments();
-    testClearKeepsImages();
+    testClearReleasesUnreferencedImages();
     testLimits();
+    testBudgetLruEvictsOldest();
+    testGlobalImageBudgetEvictsAcrossPanes();
+    testKittyDownscalesToDisplayTarget();
+    testSixelDownscalesToTarget();
+    testSourceCaps();
     testRevision();
 
     if (gFailures) {

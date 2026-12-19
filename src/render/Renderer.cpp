@@ -339,6 +339,10 @@ bool Renderer::Impl::paintFrame(const FrameScene& scene,
     batch.begin(renderer, atlasTexture, atlasSize, text.white());
     text.beginFrame();
 
+    // Release textures for panes/tabs that are no longer visible before the
+    // per-pane reconcile below runs.
+    d.images.beginFrame(scene.panes);
+
     // Order is output: base fill, then every pane clipped to its own grid,
     // then dividers and the focused pane's border, then the UI overlays. Each
     // pane flushes its own batch before the clip changes; images are separate
@@ -517,6 +521,10 @@ void Renderer::draw(const FrameScene& scene) {
         d.batch.clear();
         if (!d.growOrRepackAtlas()) return;
     }
+}
+
+void Renderer::releaseImagesFor(const ScreenView* screen) {
+    if (impl_) impl_->images.releaseScreen(screen);
 }
 
 bool Renderer::windowEffectsSupported() const {

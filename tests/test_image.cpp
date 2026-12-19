@@ -321,6 +321,160 @@ void testShortImageBufferIsSkipped(SDL_Renderer* renderer) {
     SDL_DestroyTexture(target);
 }
 
+// Per-pane texture budget evicts least-recently-used textures, keeps the
+// currently drawn texture, and releases everything when the image/placement
+// or visible pane disappears.
+void testTextureBudgetLruAndCleanup(SDL_Renderer* renderer) {
+    SDL_Texture* target =
+        SDL_CreateTexture(renderer, SDL_PIXELFORMAT_RGBA32,
+                          SDL_TEXTUREACCESS_TARGET, 64, 64);
+    CHECK(target != nullptr);
+    if (!target) return;
+
+    MockScreen screen;
+    screen.images[1] = solidImage(1, 255, 0, 0, 1);
+    screen.images[2] = solidImage(2, 0, 255, 0, 1);
+    screen.images[3] = solidImage(3, 0, 0, 255, 1);
+    screen.placements.push_back(GraphicPlacement{1, 0, 0, 2, 2, 0, true});
+    screen.placements.push_back(GraphicPlacement{2, 2, 0, 2, 2, 0, true});
+    screen.placements.push_back(GraphicPlacement{3, 4, 0, 2, 2, 0, true});
+
+    PaneScene pane;
+    pane.screen = &screen;
+    pane.rect = Rect{0, 0, 64, 64};
+    pane.cols = 8;
+    pane.rows = 8;
+    pane.graphics = screen.graphics();
+    const GridGeometry grid = GridGeometry::compute(64, 64, 8, 8, 0, 0);
+
+    ImageTextureCacheLimits limits;
+    limits.maxTexturesPerPane = 2;
+    limits.maxBytesPerPane = 32;   // two 2x2 RGBA textures
+    limits.maxTotalTextures = 4;
+    limits.maxTotalBytes = 64;
+    ImagePainter painter(limits);
+
+    CHECK(SDL_SetRenderTarget(renderer, target));
+    SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255);
+    SDL_RenderClear(renderer);
+    painter.paint(renderer, pane, grid);
+    ImageTextureCacheStats stats = painter.stats();
+    CHECK(stats.textures == 2);
+    CHECK(stats.bytes <= 32);
+    CHECK(stats.bytes == 32);
+
+    // Deleting the images and placements reconciles the cache to empty; the
+    // next frame draws nothing rather than referencing a destroyed texture.
+    screen.images.clear();
+    screen.placements.clear();
+    pane.graphics = screen.graphics();
+    SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255);
+    SDL_RenderClear(renderer);
+    painter.paint(renderer, pane, grid);
+    stats = painter.stats();
+    CHECK(stats.textures == 0);
+    CHECK(stats.bytes == 0);
+    const std::vector<uint8_t> pixels = readTarget(renderer, 64, 64);
+    checkRed(pixels, 64, 4, 4, 0, 0, 0);
+
+    // An alternate-screen switch clears the engine's images/placements: the
+    // cached texture must be released on the next paint.
+    screen.images[1] = solidImage(1, 255, 0, 0, 1);
+    screen.placements.push_back(GraphicPlacement{1, 0, 0, 2, 2, 0, true});
+    pane.graphics = screen.graphics();
+    painter.paint(renderer, pane, grid);
+    CHECK(painter.stats().textures == 1);
+    screen.images.clear();
+    screen.placements.clear();
+    pane.graphics = screen.graphics();
+    painter.paint(renderer, pane, grid);
+    CHECK(painter.stats().textures == 0);
+
+    // Closing/hiding the pane: beginFrame with no visible panes or an empty
+    // placement list on a still-visible screen releases the texture.
+    screen.images[1] = solidImage(1, 255, 0, 0, 1);
+    screen.placements.push_back(GraphicPlacement{1, 0, 0, 2, 2, 0, true});
+    pane.graphics = screen.graphics();
+    painter.paint(renderer, pane, grid);
+    CHECK(painter.stats().textures == 1);
+    painter.beginFrame({});
+    CHECK(painter.stats().textures == 0);
+    CHECK(painter.stats().bytes == 0);
+
+    painter.paint(renderer, pane, grid);
+    CHECK(painter.stats().textures == 1);
+    painter.releaseScreen(&screen);
+    CHECK(painter.stats().textures == 0);
+
+    painter.paint(renderer, pane, grid);
+    CHECK(painter.stats().textures == 1);
+    painter.shutdown();
+    CHECK(painter.stats().textures == 0);
+    CHECK(painter.stats().bytes == 0);
+
+    CHECK(SDL_SetRenderTarget(renderer, nullptr));
+    SDL_DestroyTexture(target);
+}
+
+// Global texture budget spans panes and evicts the oldest pane's texture when
+// another pane needs the room. Per-pane budgets stay independent.
+void testTextureGlobalBudgetAcrossPanes(SDL_Renderer* renderer) {
+    SDL_Texture* target =
+        SDL_CreateTexture(renderer, SDL_PIXELFORMAT_RGBA32,
+                          SDL_TEXTUREACCESS_TARGET, 64, 64);
+    CHECK(target != nullptr);
+    if (!target) return;
+
+    MockScreen a;
+    MockScreen b;
+    b.epoch = 1;
+    a.images[1] = solidImage(1, 255, 0, 0, 1);
+    b.images[1] = solidImage(1, 0, 0, 255, 1);
+    a.placements.push_back(GraphicPlacement{1, 0, 0, 2, 2, 0, true});
+    b.placements.push_back(GraphicPlacement{1, 0, 0, 2, 2, 0, true});
+
+    PaneScene paneA;
+    paneA.screen = &a;
+    paneA.rect = Rect{0, 0, 64, 64};
+    paneA.cols = 8;
+    paneA.rows = 8;
+    paneA.graphics = a.graphics();
+    PaneScene paneB = paneA;
+    paneB.screen = &b;
+    paneB.graphics = b.graphics();
+    const GridGeometry grid = GridGeometry::compute(64, 64, 8, 8, 0, 0);
+
+    ImageTextureCacheLimits limits;
+    limits.maxTexturesPerPane = 2;
+    limits.maxBytesPerPane = 32;
+    limits.maxTotalTextures = 4;
+    limits.maxTotalBytes = 24;  // 1.5 2x2 textures: only one pane fits
+    ImagePainter painter(limits);
+
+    CHECK(SDL_SetRenderTarget(renderer, target));
+    SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255);
+    SDL_RenderClear(renderer);
+    painter.paint(renderer, paneA, grid);
+    CHECK(painter.stats().textures == 1);
+    CHECK(painter.stats().bytes == 16);
+
+    painter.paint(renderer, paneB, grid);
+    const ImageTextureCacheStats stats = painter.stats();
+    CHECK(stats.textures == 1);
+    CHECK(stats.bytes == 16);
+
+    // The retained texture is B's blue one: repaint B and check pixels.
+    SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255);
+    SDL_RenderClear(renderer);
+    painter.paint(renderer, paneB, grid);
+    const std::vector<uint8_t> pixels = readTarget(renderer, 64, 64);
+    checkRed(pixels, 64, 4, 4, 0, 0, 255);
+
+    painter.shutdown();
+    CHECK(SDL_SetRenderTarget(renderer, nullptr));
+    SDL_DestroyTexture(target);
+}
+
 }  // namespace
 
 int main() {
@@ -359,6 +513,8 @@ int main() {
     testImageReachesTexture(renderer);
     testEpochInvalidatesCache(renderer);
     testShortImageBufferIsSkipped(renderer);
+    testTextureBudgetLruAndCleanup(renderer);
+    testTextureGlobalBudgetAcrossPanes(renderer);
 
     SDL_DestroyRenderer(renderer);
     SDL_DestroyWindow(window);

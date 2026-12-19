@@ -71,14 +71,63 @@ struct GraphicStringFragment {
     }
 };
 
+// Process-wide bounds on decoded images across every pane. A pane's own
+// GraphicsLimits cap applies in addition to this shared budget; crossing
+// either bound evicts the least-recently-used image (with its placements)
+// rather than rejecting the new one. The defaults are intentionally stricter
+// than the old per-parser caps so a few panes cannot pin hundreds of MiB of
+// RGBA buffers while hidden.
+struct GraphicsBudgetLimits {
+    size_t maxTotalBytes = 24u * 1024u * 1024u;
+    size_t maxImages = 128;
+};
+
+class GraphicsParser;
+
+// Shared budget registered by parsers that currently store images. Parsers
+// without images never attach, so a plain text session allocates nothing here.
+// A parser may be given its own instance (tests) or the process-wide default.
+class GraphicsBudget {
+public:
+    explicit GraphicsBudget(const GraphicsBudgetLimits& limits = {});
+
+    const GraphicsBudgetLimits& limits() const { return limits_; }
+    size_t usedBytes() const { return usedBytes_; }
+    size_t imageCount() const { return imageCount_; }
+
+private:
+    friend class GraphicsParser;
+    void attach(GraphicsParser* parser);
+    void detach(GraphicsParser* parser);
+    void add(size_t bytes, size_t images = 1);
+    void remove(size_t bytes, size_t images = 1);
+
+    GraphicsBudgetLimits limits_;
+    size_t usedBytes_ = 0;
+    size_t imageCount_ = 0;
+    std::vector<GraphicsParser*> parsers_;
+};
+
+// Process-wide image budget shared by every engine in the application.
+GraphicsBudget& sharedGraphicsBudget();
+
 // Bounds that keep a hostile or buggy payload from exhausting memory. The
 // defaults are the production values; tests use a smaller set to exercise the
-// rejection paths without allocating megabytes.
+// rejection/eviction paths without allocating megabytes.
 struct GraphicsLimits {
-    int maxDimension = 8192;
-    // Total RGBA bytes across every stored image, not per image.
-    size_t maxTotalBytes = 64u * 1024u * 1024u;
-    size_t maxImages = 1024;
+    // Largest stored image edge. Larger target displays are proportionally
+    // downscaled before decoding so storage stays bounded.
+    int maxDimension = 1536;
+    // Input images above this edge are rejected before decode, keeping a
+    // hostile header from describing an impossible source raster.
+    int maxSourceDimension = 8192;
+    // Largest decoded source buffer a single payload may produce. The base64
+    // APC/DCS accumulation caps are derived from this value.
+    size_t maxSourceBytes = 32u * 1024u * 1024u;
+    // Per-pane cap on stored RGBA bytes; the shared GraphicsBudget adds the
+    // cross-pane bound.
+    size_t maxTotalBytes = 12u * 1024u * 1024u;
+    size_t maxImages = 64;
     // Placements kept at once; the oldest is evicted beyond this.
     size_t maxPlacements = 256;
 };
@@ -87,7 +136,12 @@ struct GraphicsLimits {
 // per terminal engine; it owns the decoded images and placements.
 class GraphicsParser {
 public:
-    explicit GraphicsParser(const GraphicsLimits& limits = GraphicsLimits{});
+    explicit GraphicsParser(const GraphicsLimits& limits = GraphicsLimits{},
+                            GraphicsBudget* budget = nullptr);
+    ~GraphicsParser();
+
+    GraphicsParser(const GraphicsParser&) = delete;
+    GraphicsParser& operator=(const GraphicsParser&) = delete;
 
     // Cell metrics used to convert an image's pixel size into the default
     // cols/rows when the protocol does not carry an explicit display size.
@@ -114,8 +168,13 @@ public:
     void feedDcs(std::string_view command, const GraphicStringFragment& data);
 
     // Drops every placement (ED/RIS, alternate-screen switch, resize) and any
-    // partially received APC/DCS. Images remain addressable by id.
+    // partially received APC/DCS. Images no longer referenced by a placement
+    // are released as well, so clearing the screen returns their bytes.
     void clearPlacements();
+
+    // Drops every image not referenced by a current placement. Scrollback
+    // eviction/clear calls this to reclaim transmit-only images.
+    void releaseUnreferencedImages();
 
     // Drops every image and placement (delete-all or engine shutdown).
     void clearImages();
@@ -167,20 +226,30 @@ private:
     bool storeImage(uint32_t id, int width, int height,
                     std::vector<uint8_t> rgba);
     void removePlacementsFor(uint32_t id);
+    // Erases one image, its placements and its budget share without bumping
+    // the revision; callers bump once for the whole operation.
+    void eraseImage(uint32_t id);
     void deleteImage(uint32_t id);
     uint32_t allocateImageId();
     int ceilDiv(int value, int divisor) const;
+    bool oldestImage(uint32_t excludeId, uint32_t* out) const;
+    void releaseBudgetIfEmpty();
+    void pruneImagesWithoutPlacements();
 
     void bump() { ++revision_; }
     void warnOnce(bool* flag, const char* message);
 
     GraphicsLimits limits_;
+    GraphicsBudget* budget_ = nullptr;
     int cellWidth_ = 8;
     int cellHeight_ = 16;
     int cursorCol_ = 0;
     int cursorRow_ = 0;
 
     std::unordered_map<uint32_t, GraphicImage> images_;
+    // Recency tickets for LRU eviction (mutable so graphic() lookups from the
+    // renderer refresh the same recency as placements).
+    mutable std::unordered_map<uint32_t, uint64_t> imageUse_;
     std::vector<GraphicPlacement> placements_;
     size_t imageBytes_ = 0;
     // Monotonic serial for GraphicImage::serial.

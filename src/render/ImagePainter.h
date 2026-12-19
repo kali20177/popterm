@@ -12,6 +12,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <span>
 
 #include <SDL3/SDL.h>
 
@@ -20,9 +21,25 @@
 
 namespace pt {
 
+// Texture-cache budgets. Per-pane bounds cap one split pane; global bounds
+// cap every pane together. Crossing any bound evicts the least recently drawn
+// textures first; the image currently being drawn is protected. Both are
+// lower than the old single global 32 MiB / 64 texture cache.
+struct ImageTextureCacheLimits {
+    size_t maxBytesPerPane = 12u * 1024u * 1024u;
+    size_t maxTexturesPerPane = 8;
+    size_t maxTotalBytes = 24u * 1024u * 1024u;
+    size_t maxTotalTextures = 16;
+};
+
+struct ImageTextureCacheStats {
+    size_t textures = 0;
+    size_t bytes = 0;
+};
+
 class ImagePainter {
 public:
-    ImagePainter() = default;
+    explicit ImagePainter(const ImageTextureCacheLimits& limits = {});
     ~ImagePainter();
 
     ImagePainter(const ImagePainter&) = delete;
@@ -30,6 +47,18 @@ public:
 
     // Releases every cached texture. Must run while the SDL_Renderer is alive.
     void shutdown();
+
+    // Drops textures whose screen is not among this frame's visible panes.
+    // Renderer calls this before painting the frame so a closed pane/tab or a
+    // hidden tab releases its GPU copies immediately.
+    void beginFrame(std::span<const PaneScene> panes);
+
+    // Drops every texture cached for one screen (closed pane/tab or a tab
+    // switched away from).
+    void releaseScreen(const ScreenView* screen);
+
+    // Current cache occupancy, used by tests and diagnostics.
+    ImageTextureCacheStats stats() const;
 
     // Reconciles this pane's texture entries against its ScreenView and draws
     // every placement in z order. Textures for deleted or replaced images are
@@ -60,10 +89,14 @@ private:
     };
 
     void destroy(CachedTexture& entry);
-    void evictExcept(const TextureKey& protectedKey);
+    void removeEntry(const TextureKey& key);
+    void evictScreen(const TextureKey& protectedKey);
+    void evictGlobal(const TextureKey& protectedKey);
+    bool fitsLimits(size_t bytes) const;
     SDL_Texture* textureFor(SDL_Renderer* renderer, const GraphicImage& image,
                             size_t* bytes);
 
+    ImageTextureCacheLimits limits_;
     std::map<TextureKey, CachedTexture> textures_;
     size_t textureBytes_ = 0;
     uint64_t frame_ = 0;

@@ -4,7 +4,10 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <limits>
 #include <cstring>
+#include <unordered_set>
 #include <utility>
 
 #include "core/Log.h"
@@ -21,50 +24,6 @@ int base64Value(unsigned char c) {
     if (c == '+') return 62;
     if (c == '/') return 63;
     return -1;
-}
-
-// `maxOut` is the exact decoded size the caller expects (taken from the image
-// header). The decoder stops at the first byte beyond it instead of expanding
-// the whole payload first: a hostile APC can claim a 1x1 image and still carry
-// megabytes of base64, and the full expansion would cost ~3x the payload cap
-// in temporary memory. The caller's size check still rejects short output.
-bool base64Decode(std::string_view in, size_t maxOut,
-                  std::vector<uint8_t>* out) {
-    out->clear();
-    const size_t estimate = in.size() / 4 * 3 + 3;
-    out->reserve(std::min(estimate, maxOut));
-
-    uint32_t acc = 0;
-    int bits = 0;
-    size_t chars = 0;
-    size_t padding = 0;
-    bool sawPad = false;
-    for (const char raw : in) {
-        const unsigned char c = static_cast<unsigned char>(raw);
-        if (c == '=') {
-            if (++padding > 2) return false;
-            sawPad = true;
-            continue;
-        }
-        if (sawPad) return false;  // data after padding
-        const int value = base64Value(c);
-        if (value < 0) return false;
-        acc = ((acc << 6) | static_cast<uint32_t>(value)) & 0xFFFFFFu;
-        bits += 6;
-        if (bits >= 8) {
-            bits -= 8;
-            if (out->size() >= maxOut) return false;
-            out->push_back(static_cast<uint8_t>((acc >> bits) & 0xFFu));
-        }
-        ++chars;
-    }
-    // A base64 group has 4 characters; one leftover character carries only
-    // 6 bits and can never encode a byte.
-    if (chars % 4 == 1) return false;
-    if (bits >= 6) return false;
-    if (bits > 0 && (acc & ((1u << bits) - 1u)) != 0) return false;
-    if (padding > 0 && (chars + padding) % 4 != 0) return false;
-    return true;
 }
 
 bool parseUnsigned(std::string_view text, uint64_t* out) {
@@ -136,6 +95,121 @@ uint8_t sixelChannel(int value) {
     return static_cast<uint8_t>(std::min(value, 255));
 }
 
+// Streams base64 into a destination RGBA canvas of target dimensions,
+// sampling source pixels on the fly. The decoded source size must match the
+// header exactly; no full-size source buffer is materialised, so downscaling a
+// large kitty image happens before decode/storage.
+bool decodeKittyScaled(std::string_view in, int srcW, int srcH, int channels,
+                       int dstW, int dstH, std::vector<uint8_t>* out) {
+    if (srcW <= 0 || srcH <= 0 || dstW <= 0 || dstH <= 0 || dstW > srcW ||
+        dstH > srcH || (channels != 3 && channels != 4)) {
+        return false;
+    }
+    const size_t expected = static_cast<size_t>(srcW) *
+                            static_cast<size_t>(srcH) *
+                            static_cast<size_t>(channels);
+    out->assign(static_cast<size_t>(dstW) * static_cast<size_t>(dstH) * 4u, 0);
+
+    std::vector<int> xMap(static_cast<size_t>(srcW), -1);
+    std::vector<int> yMap(static_cast<size_t>(srcH), -1);
+    for (int dx = 0; dx < dstW; ++dx) {
+        int sx = static_cast<int>((static_cast<int64_t>(2 * dx + 1) * srcW) /
+                                  (2 * dstW));
+        sx = std::clamp(sx, 0, srcW - 1);
+        if (xMap[static_cast<size_t>(sx)] < 0) {
+            xMap[static_cast<size_t>(sx)] = dx;
+        }
+    }
+    for (int dy = 0; dy < dstH; ++dy) {
+        int sy = static_cast<int>((static_cast<int64_t>(2 * dy + 1) * srcH) /
+                                  (2 * dstH));
+        sy = std::clamp(sy, 0, srcH - 1);
+        if (yMap[static_cast<size_t>(sy)] < 0) {
+            yMap[static_cast<size_t>(sy)] = dy;
+        }
+    }
+
+    std::array<uint8_t, 4> pixel{};
+    int fill = 0;
+    int sx = 0;
+    int sy = 0;
+    size_t decoded = 0;
+    const auto emit = [&](uint8_t byte) -> bool {
+        if (decoded >= expected) return false;
+        ++decoded;
+        pixel[static_cast<size_t>(fill++)] = byte;
+        if (fill == channels) {
+            fill = 0;
+            const int dx = xMap[static_cast<size_t>(sx)];
+            const int dy = yMap[static_cast<size_t>(sy)];
+            if (dx >= 0 && dy >= 0) {
+                uint8_t* dest =
+                    &(*out)[(static_cast<size_t>(dy) * static_cast<size_t>(dstW) +
+                             static_cast<size_t>(dx)) *
+                            4u];
+                dest[0] = pixel[0];
+                dest[1] = pixel[1];
+                dest[2] = pixel[2];
+                dest[3] = channels == 4 ? pixel[3] : 255;
+            }
+            if (++sx == srcW) {
+                sx = 0;
+                ++sy;
+            }
+        }
+        return true;
+    };
+
+    uint32_t acc = 0;
+    int bits = 0;
+    size_t chars = 0;
+    size_t padding = 0;
+    bool sawPad = false;
+    for (const char raw : in) {
+        const unsigned char c = static_cast<unsigned char>(raw);
+        if (c == '=') {
+            if (++padding > 2) return false;
+            sawPad = true;
+            continue;
+        }
+        if (sawPad) return false;
+        const int value = base64Value(c);
+        if (value < 0) return false;
+        acc = ((acc << 6) | static_cast<uint32_t>(value)) & 0xFFFFFFu;
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            if (!emit(static_cast<uint8_t>((acc >> bits) & 0xFFu))) return false;
+        }
+        ++chars;
+    }
+    if (chars % 4 == 1) return false;
+    if (bits >= 6) return false;
+    if (bits > 0 && (acc & ((1u << bits) - 1u)) != 0) return false;
+    if (padding > 0 && (chars + padding) % 4 != 0) return false;
+    return decoded == expected && sy == srcH;
+}
+
+// Scales (width, height) down to fit maxDimension on both edges without
+// upscaling; the aspect ratio stays unchanged.
+void fitWithinDimension(int width, int height, int maxDimension, int* outW,
+                        int* outH) {
+    int w = std::max(1, width);
+    int h = std::max(1, height);
+    const int maxDim = std::max(1, maxDimension);
+    if (w > maxDim || h > maxDim) {
+        const int side = std::max(w, h);
+        const int scaledW = static_cast<int>(
+            static_cast<int64_t>(w) * maxDim / side);
+        const int scaledH = static_cast<int>(
+            static_cast<int64_t>(h) * maxDim / side);
+        w = std::clamp(scaledW, 1, maxDim);
+        h = std::clamp(scaledH, 1, maxDim);
+    }
+    *outW = w;
+    *outH = h;
+}
+
 struct SixelDecoded {
     int width = 0;
     int height = 0;
@@ -144,12 +218,134 @@ struct SixelDecoded {
 
 enum class SixelStatus { Ok, Malformed, TooLarge };
 
-// Decodes one sixel payload into an RGBA canvas. The parser wraps this so the
-// decoder itself does not need to know about ids or placements.
+int parseRepeatInt(std::string_view text, size_t* pos) {
+    int value = 0;
+    bool have = false;
+    while (*pos < text.size() && text[*pos] >= '0' && text[*pos] <= '9') {
+        if (value > 1000000) return -1;
+        value = value * 10 + (text[*pos] - '0');
+        have = true;
+        ++*pos;
+    }
+    return have ? value : -1;
+}
+
+// First pass: compute a sixel payload's source raster extent without
+// allocating pixel storage. The decoder then maps source pixels into the
+// smaller target canvas directly, so a huge payload never materialises a
+// full-size RGBA buffer.
+SixelStatus measureSixel(std::string_view payload, int maxSourceDimension,
+                         size_t maxSourceBytes, int* outW, int* outH) {
+    const int maxDim = std::max(1, maxSourceDimension);
+    int x = 0;
+    int y = 0;
+    int maxX = 0;
+    int maxY = 0;
+    int rasterW = 0;
+    int rasterH = 0;
+    const auto applyDraw = [&](int repeat, int value) -> bool {
+        if (repeat <= 0 || x > maxDim - repeat) return false;
+        int highestBit = -1;
+        for (int bit = 0; bit < 6; ++bit) {
+            if (value & (1 << bit)) highestBit = bit;
+        }
+        if (highestBit >= 0) {
+            if (y > maxDim - (highestBit + 1)) return false;
+            maxY = std::max(maxY, y + highestBit + 1);
+        }
+        maxX = std::max(maxX, x + repeat);
+        x += repeat;
+        return true;
+    };
+
+    size_t i = 0;
+    while (i < payload.size()) {
+        const char c = payload[i];
+        if (c == '#') {
+            ++i;
+            int values[5] = {0, 0, 0, 0, 0};
+            const int count = parseParams(payload, &i, values, 5);
+            if (count <= 0) return SixelStatus::Malformed;
+            const int index = values[0];
+            if (index < 0 || index > 255) return SixelStatus::Malformed;
+            if (count == 1) {
+                // register selection
+            } else if (count >= 5 &&
+                       (values[1] == 2 || values[1] == 1)) {
+                // colour definition (RGB or unsupported HLS placeholder)
+            } else {
+                return SixelStatus::Malformed;
+            }
+        } else if (c == '"') {
+            ++i;
+            int values[4] = {0, 0, 0, 0};
+            const int count = parseParams(payload, &i, values, 4);
+            if (count < 0) return SixelStatus::Malformed;
+            if (count >= 3) rasterW = values[2];
+            if (count >= 4) rasterH = values[3];
+            if (rasterW < 0 || rasterH < 0 || rasterW > maxDim ||
+                rasterH > maxDim) {
+                return SixelStatus::TooLarge;
+            }
+        } else if (c == '!') {
+            ++i;
+            const int repeat = parseRepeatInt(payload, &i);
+            if (repeat <= 0 || i >= payload.size()) {
+                return SixelStatus::Malformed;
+            }
+            const char sixel = payload[i++];
+            if (sixel < 0x3F || sixel > 0x7E) {
+                return SixelStatus::Malformed;
+            }
+            if (repeat > maxDim || !applyDraw(repeat, sixel - 0x3F)) {
+                return SixelStatus::TooLarge;
+            }
+        } else if (c == '$') {
+            ++i;
+            x = 0;
+        } else if (c == '-') {
+            ++i;
+            x = 0;
+            if (y < maxDim) y = std::min(maxDim, y + 6);
+        } else if (c == '?') {
+            ++i;
+        } else if (c >= 0x3F && c <= 0x7E) {
+            ++i;
+            if (!applyDraw(1, c - 0x3F)) return SixelStatus::TooLarge;
+        } else if (c == '\r' || c == '\n' || c == ' ' || c == '\t') {
+            ++i;
+        } else {
+            return SixelStatus::Malformed;
+        }
+    }
+
+    const int width = std::max(rasterW, maxX);
+    const int height = std::max(rasterH, maxY);
+    if (width <= 0 || height <= 0) return SixelStatus::Malformed;
+    if (width > maxDim || height > maxDim) return SixelStatus::TooLarge;
+    if (static_cast<size_t>(width) * static_cast<size_t>(height) * 4u >
+        maxSourceBytes) {
+        return SixelStatus::TooLarge;
+    }
+    *outW = width;
+    *outH = height;
+    return SixelStatus::Ok;
+}
+
+// Decodes one sixel payload directly into a target RGBA canvas, mapping each
+// source pixel through nearest-neighbour scaling.
 class SixelDecoder {
 public:
-    SixelDecoder(int maxDimension, size_t maxBytes)
-        : maxDimension_(std::max(1, maxDimension)), maxBytes_(maxBytes) {
+    SixelDecoder(int maxSourceDimension, int sourceWidth, int sourceHeight,
+                 int targetWidth, int targetHeight)
+        : maxSourceDimension_(std::max(1, maxSourceDimension)),
+          sourceWidth_(std::max(1, sourceWidth)),
+          sourceHeight_(std::max(1, sourceHeight)),
+          targetWidth_(std::max(1, targetWidth)),
+          targetHeight_(std::max(1, targetHeight)),
+          rgba_(static_cast<size_t>(targetWidth_) *
+                    static_cast<size_t>(targetHeight_) * 4u,
+                0) {
         palette_[0] = {0, 0, 0};
         palette_[1] = {255, 255, 255};
     }
@@ -171,7 +367,6 @@ public:
                 if (count == 1) {
                     current_ = index;
                 } else if (count >= 5 && values[1] == 2) {
-                    // A colour definition also selects the register.
                     palette_[static_cast<size_t>(index)] = {
                         sixelChannel(values[2]), sixelChannel(values[3]),
                         sixelChannel(values[4])};
@@ -186,21 +381,9 @@ public:
                 int values[4] = {0, 0, 0, 0};
                 const int count = parseParams(payload, &i, values, 4);
                 if (count < 0) return SixelStatus::Malformed;
-                if (count >= 3) rasterWidth_ = values[2];
-                if (count >= 4) rasterHeight_ = values[3];
-                if (rasterWidth_ < 0 || rasterHeight_ < 0 ||
-                    rasterWidth_ > maxDimension_ ||
-                    rasterHeight_ > maxDimension_) {
-                    return SixelStatus::TooLarge;
-                }
-                if (static_cast<size_t>(rasterWidth_) *
-                        static_cast<size_t>(rasterHeight_) * 4u >
-                    maxBytes_) {
-                    return SixelStatus::TooLarge;
-                }
             } else if (c == '!') {
                 ++i;
-                const int repeat = parseInteger(payload, &i);
+                const int repeat = parseRepeatInt(payload, &i);
                 if (repeat <= 0 || i >= payload.size()) {
                     return SixelStatus::Malformed;
                 }
@@ -208,19 +391,20 @@ public:
                 if (sixel < 0x3F || sixel > 0x7E) {
                     return SixelStatus::Malformed;
                 }
-                if (repeat > maxDimension_) return SixelStatus::TooLarge;
-                if (!drawSixel(sixel, repeat)) return SixelStatus::TooLarge;
+                if (repeat > maxSourceDimension_ ||
+                    !drawSixel(sixel, repeat)) {
+                    return SixelStatus::TooLarge;
+                }
             } else if (c == '$') {
                 ++i;
                 x_ = 0;
             } else if (c == '-') {
                 ++i;
                 x_ = 0;
-                y_ += 6;
+                if (y_ < maxSourceDimension_) {
+                    y_ = std::min(maxSourceDimension_, y_ + 6);
+                }
             } else if (c == '?') {
-                // DEC transparent-background marker. '?' is also sixel value
-                // 0, which draws nothing, so treating it as the marker is
-                // harmless for real image data.
                 ++i;
                 transparentBackground = true;
             } else if (c >= 0x3F && c <= 0x7E) {
@@ -232,178 +416,145 @@ public:
                 return SixelStatus::Malformed;
             }
         }
-        return finish(transparentBackground, out);
+        if (!transparentBackground) {
+            const std::array<uint8_t, 3>& bg =
+                palette_[static_cast<size_t>(0)];
+            for (size_t p = 0; p + 3 < rgba_.size(); p += 4) {
+                if (rgba_[p + 3] != 0) continue;
+                rgba_[p] = bg[0];
+                rgba_[p + 1] = bg[1];
+                rgba_[p + 2] = bg[2];
+                rgba_[p + 3] = 255;
+            }
+        }
+        out->width = targetWidth_;
+        out->height = targetHeight_;
+        out->rgba = std::move(rgba_);
+        return SixelStatus::Ok;
     }
 
 private:
-    static int parseInteger(std::string_view text, size_t* pos) {
-        int value = 0;
-        bool have = false;
-        while (*pos < text.size() && text[*pos] >= '0' &&
-               text[*pos] <= '9') {
-            if (value > 1000000) return -1;
-            value = value * 10 + (text[*pos] - '0');
-            have = true;
-            ++*pos;
-        }
-        return have ? value : -1;
-    }
-
-    // Grow the sparse canvas so (x, y) is addressable. Rows hold RGBA with
-    // alpha 0 for untouched pixels; the background is composed in finish().
-    bool ensure(int x, int y) {
-        if (x < 0 || y < 0 || x >= maxDimension_ || y >= maxDimension_) {
-            return false;
-        }
-        if (static_cast<size_t>(y) >= rows_.size()) {
-            if (rowCapacity_ > 0) {
-                const size_t bytes = static_cast<size_t>(y + 1) *
-                                     static_cast<size_t>(rowCapacity_) * 4u;
-                if (bytes > maxBytes_) return false;
-            }
-            rows_.resize(static_cast<size_t>(y) + 1);
-            if (rowCapacity_ > 0) {
-                for (std::vector<uint8_t>& row : rows_) {
-                    if (row.empty()) {
-                        row.assign(static_cast<size_t>(rowCapacity_) * 4u, 0);
-                    }
-                }
-            }
-        }
-        if (x >= rowCapacity_) {
-            int capacity = rowCapacity_ == 0 ? 64 : rowCapacity_;
-            while (capacity <= x && capacity < maxDimension_) {
-                capacity *= 2;
-            }
-            capacity = std::min(capacity, maxDimension_);
-            // A sparse canvas still stores every row at the same width. Shrink
-            // the block to what the remaining byte budget can hold instead of
-            // rejecting a small image that only touches a few columns.
-            if (!rows_.empty()) {
-                const size_t maxPixels =
-                    maxBytes_ / (rows_.size() * 4u);
-                if (maxPixels < static_cast<size_t>(capacity)) {
-                    capacity = static_cast<int>(maxPixels);
-                }
-            }
-            if (capacity <= x) return false;
-            const size_t bytes = rows_.size() * static_cast<size_t>(capacity) *
-                                 4u;
-            if (bytes > maxBytes_) return false;
-            for (std::vector<uint8_t>& row : rows_) {
-                row.resize(static_cast<size_t>(capacity) * 4u, 0);
-            }
-            rowCapacity_ = capacity;
-        }
-        std::vector<uint8_t>& row = rows_[static_cast<size_t>(y)];
-        if (row.size() < static_cast<size_t>(rowCapacity_) * 4u) {
-            row.resize(static_cast<size_t>(rowCapacity_) * 4u, 0);
-        }
-        return true;
-    }
-
     bool drawSixel(char sixel, int repeat) {
         const int value = static_cast<unsigned char>(sixel) - 0x3F;
         int highestBit = -1;
         for (int bit = 0; bit < 6; ++bit) {
             if (value & (1 << bit)) highestBit = bit;
         }
-        if (x_ + repeat > maxDimension_) return false;
+        if (repeat <= 0 || repeat > maxSourceDimension_ ||
+            x_ > maxSourceDimension_ - repeat) {
+            return false;
+        }
         if (highestBit >= 0) {
-            if (y_ + highestBit >= maxDimension_) return false;
-            if (!ensure(x_ + repeat - 1, y_ + highestBit)) return false;
+            if (y_ > maxSourceDimension_ - (highestBit + 1)) return false;
             const std::array<uint8_t, 3>& rgb =
                 palette_[static_cast<size_t>(current_)];
             for (int dx = 0; dx < repeat; ++dx) {
+                const int sx = x_ + dx;
+                const int dstX = static_cast<int>(
+                    static_cast<int64_t>(sx) * targetWidth_ / sourceWidth_);
                 for (int bit = 0; bit <= highestBit; ++bit) {
                     if (!(value & (1 << bit))) continue;
-                    std::vector<uint8_t>& row =
-                        rows_[static_cast<size_t>(y_ + bit)];
+                    const int sy = y_ + bit;
+                    const int dstY = static_cast<int>(
+                        static_cast<int64_t>(sy) * targetHeight_ /
+                        sourceHeight_);
+                    if (dstX < 0 || dstX >= targetWidth_ || dstY < 0 ||
+                        dstY >= targetHeight_) {
+                        continue;
+                    }
                     uint8_t* pixel =
-                        &row[static_cast<size_t>(x_ + dx) * 4u];
+                        &rgba_[(static_cast<size_t>(dstY) *
+                                    static_cast<size_t>(targetWidth_) +
+                                static_cast<size_t>(dstX)) *
+                               4u];
                     pixel[0] = rgb[0];
                     pixel[1] = rgb[1];
                     pixel[2] = rgb[2];
                     pixel[3] = 255;
                 }
             }
-            maxY_ = std::max(maxY_, y_ + highestBit + 1);
         }
-        maxX_ = std::max(maxX_, x_ + repeat);
         x_ += repeat;
         return true;
     }
 
-    SixelStatus finish(bool transparent, SixelDecoded* out) {
-        const int width = std::max(rasterWidth_, maxX_);
-        const int height = std::max(rasterHeight_, maxY_);
-        if (width <= 0 || height <= 0) return SixelStatus::Malformed;
-        if (width > maxDimension_ || height > maxDimension_) {
-            return SixelStatus::TooLarge;
-        }
-        const size_t bytes =
-            static_cast<size_t>(width) * static_cast<size_t>(height) * 4u;
-        if (bytes > maxBytes_) return SixelStatus::TooLarge;
-
-        std::vector<uint8_t> rgba(bytes, 0);
-        if (!transparent) {
-            // An opaque sixel clears to colour register 0 first.
-            const std::array<uint8_t, 3>& bg =
-                palette_[static_cast<size_t>(0)];
-            for (size_t p = 0; p < bytes; p += 4) {
-                rgba[p] = bg[0];
-                rgba[p + 1] = bg[1];
-                rgba[p + 2] = bg[2];
-                rgba[p + 3] = 255;
-            }
-        }
-        const int copyRows =
-            std::min(height, static_cast<int>(rows_.size()));
-        for (int y = 0; y < copyRows; ++y) {
-            const std::vector<uint8_t>& row = rows_[static_cast<size_t>(y)];
-            const int rowPixels = static_cast<int>(row.size() / 4u);
-            const int copyCols = std::min({width, rowCapacity_, rowPixels});
-            for (int x = 0; x < copyCols; ++x) {
-                const uint8_t* src = &row[static_cast<size_t>(x) * 4u];
-                if (src[3] == 0) continue;  // untouched: keep background
-                uint8_t* dst =
-                    &rgba[(static_cast<size_t>(y) * static_cast<size_t>(width) +
-                           static_cast<size_t>(x)) *
-                          4u];
-                dst[0] = src[0];
-                dst[1] = src[1];
-                dst[2] = src[2];
-                dst[3] = 255;
-            }
-        }
-
-        out->width = width;
-        out->height = height;
-        out->rgba = std::move(rgba);
-        return SixelStatus::Ok;
-    }
-
-    int maxDimension_ = 8192;
-    size_t maxBytes_ = 0;
+    int maxSourceDimension_ = 8192;
+    int sourceWidth_ = 1;
+    int sourceHeight_ = 1;
+    int targetWidth_ = 1;
+    int targetHeight_ = 1;
     std::array<std::array<uint8_t, 3>, 256> palette_{};
     int current_ = 0;
     int x_ = 0;
     int y_ = 0;
-    int maxX_ = 0;
-    int maxY_ = 0;
-    int rasterWidth_ = 0;
-    int rasterHeight_ = 0;
-    int rowCapacity_ = 0;
-    std::vector<std::vector<uint8_t>> rows_;
+    std::vector<uint8_t> rgba_;
 };
 
 }  // namespace
 
-GraphicsParser::GraphicsParser(const GraphicsLimits& limits)
+GraphicsBudget::GraphicsBudget(const GraphicsBudgetLimits& limits)
     : limits_(limits) {
+    if (limits_.maxTotalBytes < 1) limits_.maxTotalBytes = 1;
+    if (limits_.maxImages < 1) limits_.maxImages = 1;
+}
+
+void GraphicsBudget::attach(GraphicsParser* parser) {
+    if (std::find(parsers_.begin(), parsers_.end(), parser) ==
+        parsers_.end()) {
+        parsers_.push_back(parser);
+    }
+}
+
+void GraphicsBudget::detach(GraphicsParser* parser) {
+    parsers_.erase(std::remove(parsers_.begin(), parsers_.end(), parser),
+                   parsers_.end());
+}
+
+void GraphicsBudget::add(size_t bytes, size_t images) {
+    usedBytes_ += bytes;
+    imageCount_ += images;
+}
+
+void GraphicsBudget::remove(size_t bytes, size_t images) {
+    usedBytes_ = bytes >= usedBytes_ ? 0 : usedBytes_ - bytes;
+    imageCount_ = images >= imageCount_ ? 0 : imageCount_ - images;
+}
+
+GraphicsBudget& sharedGraphicsBudget() {
+    // Leaked on purpose: parsers may be destroyed during static teardown in
+    // an arbitrary order relative to a function-local static object.
+    static GraphicsBudget* budget = new GraphicsBudget();
+    return *budget;
+}
+
+namespace {
+
+std::atomic<uint64_t> nextImageUse{1};
+
+uint64_t touchUseTicket() {
+    return nextImageUse.fetch_add(1, std::memory_order_relaxed);
+}
+
+}  // namespace
+
+GraphicsParser::GraphicsParser(const GraphicsLimits& limits,
+                               GraphicsBudget* budget)
+    : limits_(limits), budget_(budget ? budget : &sharedGraphicsBudget()) {
     if (limits_.maxDimension < 1) limits_.maxDimension = 1;
+    if (limits_.maxSourceDimension < limits_.maxDimension) {
+        limits_.maxSourceDimension = limits_.maxDimension;
+    }
+    if (limits_.maxSourceBytes < 4) limits_.maxSourceBytes = 4;
+    if (limits_.maxTotalBytes < 1) limits_.maxTotalBytes = 1;
     if (limits_.maxImages < 1) limits_.maxImages = 1;
     if (limits_.maxPlacements < 1) limits_.maxPlacements = 1;
+}
+
+GraphicsParser::~GraphicsParser() {
+    if (budget_ && !images_.empty()) {
+        budget_->remove(imageBytes_, images_.size());
+        budget_->detach(this);
+    }
 }
 
 void GraphicsParser::setCellSize(int width, int height) {
@@ -432,7 +583,7 @@ void GraphicsParser::feedApc(std::string_view payload, bool initial,
         if (final) apcDiscard_ = false;
         return;
     }
-    const size_t limit = limits_.maxTotalBytes / 3u * 4u + 64u;
+    const size_t limit = limits_.maxSourceBytes / 3u * 4u + 64u;
     if (payload.size() > limit || apcBuffer_.size() > limit - payload.size()) {
         apcBuffer_.clear();
         apcDiscard_ = !final;
@@ -463,7 +614,7 @@ void GraphicsParser::feedDcs(std::string_view command,
         return;
     }
     const std::string_view bytes = data.view();
-    const size_t limit = limits_.maxTotalBytes + 64u;
+    const size_t limit = limits_.maxSourceBytes + 64u;
     if (bytes.size() > limit || dcsBuffer_.size() > limit - bytes.size()) {
         dcsBuffer_.clear();
         dcsOverflow_ = !data.final;
@@ -480,9 +631,21 @@ void GraphicsParser::feedDcs(std::string_view command,
 }
 
 void GraphicsParser::clearPlacements() {
-    const bool changed = !placements_.empty() || kittyPending_ ||
-                         !apcBuffer_.empty() || !dcsBuffer_.empty();
+    const bool changed = !placements_.empty() || !images_.empty() ||
+                         kittyPending_ || !apcBuffer_.empty() ||
+                         !dcsBuffer_.empty();
     placements_.clear();
+    // With the placements gone nothing references the decoded images, so
+    // clear screen/alt-switch/resize releases their memory too.
+    if (!images_.empty()) {
+        if (budget_) {
+            budget_->remove(imageBytes_, images_.size());
+            budget_->detach(this);
+        }
+        images_.clear();
+        imageUse_.clear();
+        imageBytes_ = 0;
+    }
     kittyPending_ = false;
     kittyPayload_.clear();
     apcBuffer_.clear();
@@ -493,10 +656,33 @@ void GraphicsParser::clearPlacements() {
     if (changed) bump();
 }
 
+void GraphicsParser::releaseUnreferencedImages() {
+    if (images_.empty()) return;
+    std::unordered_set<uint32_t> referenced;
+    referenced.reserve(placements_.size());
+    for (const GraphicPlacement& placement : placements_) {
+        if (placement.valid) referenced.insert(placement.imageId);
+    }
+    std::vector<uint32_t> victims;
+    for (const auto& [id, image] : images_) {
+        (void)image;
+        if (!referenced.contains(id)) victims.push_back(id);
+    }
+    if (victims.empty()) return;
+    for (const uint32_t id : victims) eraseImage(id);
+    releaseBudgetIfEmpty();
+    bump();
+}
+
 void GraphicsParser::clearImages() {
     const bool changed = !images_.empty() || !placements_.empty();
-    images_.clear();
     placements_.clear();
+    if (budget_ && !images_.empty()) {
+        budget_->remove(imageBytes_, images_.size());
+        budget_->detach(this);
+    }
+    images_.clear();
+    imageUse_.clear();
     imageBytes_ = 0;
     kittyPending_ = false;
     kittyPayload_.clear();
@@ -518,7 +704,9 @@ void GraphicsParser::reset() {
 
 const GraphicImage* GraphicsParser::image(uint32_t id) const {
     const auto it = images_.find(id);
-    return it == images_.end() ? nullptr : &it->second;
+    if (it == images_.end()) return nullptr;
+    imageUse_[id] = touchUseTicket();
+    return &it->second;
 }
 
 bool GraphicsParser::parseKittyControl(std::string_view control,
@@ -635,7 +823,7 @@ void GraphicsParser::handleKittyApc(std::string_view sequence) {
     }
 
     if (kittyPending_) {
-        const size_t limit = limits_.maxTotalBytes / 3u * 4u + 64u;
+        const size_t limit = limits_.maxSourceBytes / 3u * 4u + 64u;
         if (data.size() > limit ||
             kittyPayload_.size() > limit - data.size()) {
             kittyPending_ = false;
@@ -712,10 +900,11 @@ void GraphicsParser::finishKittyTransmission(const KittyControl& control,
                  "graphics: kitty image without valid dimensions; ignored");
         return;
     }
-    if (control.width > limits_.maxDimension ||
-        control.height > limits_.maxDimension) {
+    if (control.width > limits_.maxSourceDimension ||
+        control.height > limits_.maxSourceDimension) {
         warnOnce(&warnedTooLarge_,
-                 "graphics: kitty image exceeds the size cap; ignored");
+                 "graphics: kitty source image exceeds the dimension cap; "
+                 "ignored");
         return;
     }
 
@@ -723,34 +912,53 @@ void GraphicsParser::finishKittyTransmission(const KittyControl& control,
                           static_cast<size_t>(control.height);
     const size_t channels = control.format == 24 ? 3u : 4u;
     const size_t sourceBytes = pixels * channels;
-    if (sourceBytes > limits_.maxTotalBytes) {
+    if (sourceBytes > limits_.maxSourceBytes) {
+        warnOnce(&warnedTooLarge_,
+                 "graphics: kitty source image exceeds the memory cap; "
+                 "ignored");
+        return;
+    }
+
+    // The target display size comes from explicit c/r cells or, when absent,
+    // from the source pixel size. Clamp that to maxDimension before decoding
+    // so an oversized payload is never expanded at full source resolution.
+    int displayCols = control.cols > 0
+                          ? control.cols
+                          : ceilDiv(control.width, cellWidth_);
+    int displayRows = control.rows > 0
+                          ? control.rows
+                          : ceilDiv(control.height, cellHeight_);
+    displayCols = std::clamp(displayCols, 1, 4096);
+    displayRows = std::clamp(displayRows, 1, 4096);
+    const int64_t displayW = std::min<int64_t>(
+        control.width, static_cast<int64_t>(displayCols) * cellWidth_);
+    const int64_t displayH = std::min<int64_t>(
+        control.height, static_cast<int64_t>(displayRows) * cellHeight_);
+    int targetW = 0;
+    int targetH = 0;
+    fitWithinDimension(static_cast<int>(std::max<int64_t>(1, displayW)),
+                       static_cast<int>(std::max<int64_t>(1, displayH)),
+                       limits_.maxDimension, &targetW, &targetH);
+    const size_t targetBytes = static_cast<size_t>(targetW) *
+                               static_cast<size_t>(targetH) * 4u;
+    if (targetBytes > limits_.maxTotalBytes ||
+        targetBytes > budget_->limits().maxTotalBytes) {
         warnOnce(&warnedTooLarge_,
                  "graphics: kitty image exceeds the memory cap; ignored");
         return;
     }
 
-    std::vector<uint8_t> decoded;
-    if (!base64Decode(base64, sourceBytes, &decoded) ||
-        decoded.size() != sourceBytes) {
+    std::vector<uint8_t> rgba;
+    if (!decodeKittyScaled(base64, control.width, control.height,
+                           static_cast<int>(channels), targetW, targetH,
+                           &rgba)) {
         warnOnce(&warnedMalformed_, "graphics: malformed kitty image data");
         return;
     }
 
-    std::vector<uint8_t> rgba(pixels * 4u);
-    if (channels == 4) {
-        std::memcpy(rgba.data(), decoded.data(), sourceBytes);
-    } else {
-        for (size_t i = 0; i < pixels; ++i) {
-            rgba[i * 4u] = decoded[i * 3u];
-            rgba[i * 4u + 1] = decoded[i * 3u + 1];
-            rgba[i * 4u + 2] = decoded[i * 3u + 2];
-            rgba[i * 4u + 3] = 255;
-        }
-    }
-
     const uint32_t id =
         control.imageId != 0 ? control.imageId : allocateImageId();
-    if (!storeImage(id, control.width, control.height, std::move(rgba))) {
+    if (!storeImage(id, targetW, targetH, std::move(rgba))) {
         return;
     }
     if (control.action == 'T') {
@@ -784,6 +992,7 @@ void GraphicsParser::deleteFromKitty(const KittyControl& control) {
                          "id ignored");
             } else {
                 removePlacementsFor(control.imageId);
+                releaseUnreferencedImages();
             }
             break;
         case '\0':
@@ -833,17 +1042,37 @@ void GraphicsParser::handleSixel(std::string_view command,
         }
     }
 
-    const size_t used = imageBytes_ > limits_.maxTotalBytes
-                            ? limits_.maxTotalBytes
-                            : imageBytes_;
-    const size_t remaining = limits_.maxTotalBytes - used;
-    if (remaining < 4) {
+    int sourceW = 0;
+    int sourceH = 0;
+    switch (measureSixel(payload, limits_.maxSourceDimension,
+                         limits_.maxSourceBytes, &sourceW, &sourceH)) {
+        case SixelStatus::Ok:
+            break;
+        case SixelStatus::TooLarge:
+            warnOnce(&warnedTooLarge_,
+                     "graphics: sixel source image exceeds the size cap; "
+                     "ignored");
+            return;
+        case SixelStatus::Malformed:
+            warnOnce(&warnedMalformed_, "graphics: malformed sixel payload");
+            return;
+    }
+
+    int targetW = 0;
+    int targetH = 0;
+    fitWithinDimension(sourceW, sourceH, limits_.maxDimension, &targetW,
+                       &targetH);
+    const size_t targetBytes = static_cast<size_t>(targetW) *
+                               static_cast<size_t>(targetH) * 4u;
+    if (targetBytes > limits_.maxTotalBytes ||
+        targetBytes > budget_->limits().maxTotalBytes) {
         warnOnce(&warnedTooLarge_,
                  "graphics: sixel image exceeds the memory cap; ignored");
         return;
     }
 
-    SixelDecoder decoder(limits_.maxDimension, remaining);
+    SixelDecoder decoder(limits_.maxSourceDimension, sourceW, sourceH, targetW,
+                         targetH);
     SixelDecoded decoded;
     switch (decoder.decode(payload, transparent, &decoded)) {
         case SixelStatus::Ok:
@@ -897,25 +1126,85 @@ bool GraphicsParser::storeImage(uint32_t id, int width, int height,
         return false;
     }
     const size_t bytes = rgba.size();
-    if (bytes == 0 || bytes > limits_.maxTotalBytes) {
+    if (bytes == 0 || bytes > limits_.maxTotalBytes ||
+        bytes > budget_->limits().maxTotalBytes) {
         warnOnce(&warnedTooLarge_,
                  "graphics: image exceeds the memory cap; ignored");
         return false;
     }
 
     const auto existing = images_.find(id);
-    const size_t previous = existing == images_.end()
-                                ? 0
-                                : existing->second.rgba.size();
-    if (existing == images_.end() && images_.size() >= limits_.maxImages) {
-        warnOnce(&warnedTooLarge_,
-                 "graphics: image count cap reached; ignored");
-        return false;
+    const bool replacing = existing != images_.end();
+    const size_t previous = replacing ? existing->second.rgba.size() : 0;
+
+    // Per-pane LRU eviction: discard the least recently used images (and
+    // their placements) until the new image fits. Replacing an id subtracts
+    // its old bytes first and never evicts the id being replaced.
+    for (;;) {
+        const bool countFits =
+            replacing || images_.size() + 1 <= limits_.maxImages;
+        const bool bytesFit =
+            imageBytes_ - previous + bytes <= limits_.maxTotalBytes;
+        if (countFits && bytesFit) break;
+        uint32_t victim = 0;
+        if (!oldestImage(id, &victim)) {
+            warnOnce(&warnedTooLarge_,
+                     "graphics: image exceeds the memory cap; ignored");
+            return false;
+        }
+        eraseImage(victim);
     }
-    if (imageBytes_ - previous + bytes > limits_.maxTotalBytes) {
-        warnOnce(&warnedTooLarge_,
-                 "graphics: image exceeds the memory cap; ignored");
-        return false;
+
+    // Shared across-pane LRU eviction applies the same rule against the
+    // process-wide budget.
+    for (;;) {
+        const size_t budgetPrevious =
+            replacing ? std::min(budget_->usedBytes(), previous) : 0;
+        const size_t budgetImagesPrev =
+            replacing ? std::min(budget_->imageCount(), size_t{1}) : 0;
+        const bool bytesFit =
+            budget_->usedBytes() - budgetPrevious + bytes <=
+            budget_->limits().maxTotalBytes;
+        const bool countFits =
+            budget_->imageCount() - budgetImagesPrev + 1 <=
+            budget_->limits().maxImages;
+        if (bytesFit && countFits) break;
+
+        GraphicsParser* victimParser = nullptr;
+        uint32_t victimId = 0;
+        uint64_t oldest = std::numeric_limits<uint64_t>::max();
+        for (GraphicsParser* parser : budget_->parsers_) {
+            for (const auto& [candidateId, candidate] : parser->images_) {
+                (void)candidate;
+                if (parser == this && candidateId == id) continue;
+                const auto useIt = parser->imageUse_.find(candidateId);
+                const uint64_t use =
+                    useIt == parser->imageUse_.end() ? 0 : useIt->second;
+                if (victimParser == nullptr || use < oldest) {
+                    victimParser = parser;
+                    victimId = candidateId;
+                    oldest = use;
+                }
+            }
+        }
+        if (victimParser == nullptr) {
+            warnOnce(&warnedTooLarge_,
+                     "graphics: shared image cache exceeds the memory cap; "
+                     "ignored");
+            return false;
+        }
+        victimParser->eraseImage(victimId);
+        // The victim may have been this parser's last image; re-check the
+        // local budget too when it belonged to us.
+        if (victimParser == this) {
+            while (imageBytes_ - previous + bytes > limits_.maxTotalBytes ||
+                   (!replacing &&
+                    images_.size() + 1 > limits_.maxImages)) {
+                uint32_t nextVictim = 0;
+                if (!oldestImage(id, &nextVictim)) break;
+                eraseImage(nextVictim);
+            }
+        }
     }
 
     GraphicImage stored;
@@ -924,8 +1213,14 @@ bool GraphicsParser::storeImage(uint32_t id, int width, int height,
     stored.height = height;
     stored.rgba = std::move(rgba);
     stored.serial = nextSerial_++;
+    if (!replacing) budget_->attach(this);
     images_[id] = std::move(stored);
+    imageUse_[id] = touchUseTicket();
     imageBytes_ = imageBytes_ - previous + bytes;
+    if (replacing) {
+        budget_->remove(previous, 1);
+    }
+    budget_->add(bytes, 1);
     bump();
     return true;
 }
@@ -941,13 +1236,46 @@ void GraphicsParser::removePlacementsFor(uint32_t id) {
     bump();
 }
 
-void GraphicsParser::deleteImage(uint32_t id) {
+void GraphicsParser::eraseImage(uint32_t id) {
     const auto it = images_.find(id);
     if (it == images_.end()) return;
-    imageBytes_ -= it->second.rgba.size();
+    const size_t bytes = it->second.rgba.size();
+    imageBytes_ -= bytes;
     images_.erase(it);
+    imageUse_.erase(id);
+    if (budget_) budget_->remove(bytes, 1);
     removePlacementsFor(id);
+    releaseBudgetIfEmpty();
+}
+
+void GraphicsParser::deleteImage(uint32_t id) {
+    if (images_.find(id) == images_.end()) return;
+    eraseImage(id);
     bump();
+}
+
+void GraphicsParser::releaseBudgetIfEmpty() {
+    if (images_.empty() && budget_) budget_->detach(this);
+}
+
+bool GraphicsParser::oldestImage(uint32_t excludeId, uint32_t* out) const {
+    bool found = false;
+    uint64_t oldest = std::numeric_limits<uint64_t>::max();
+    uint32_t victim = 0;
+    for (const auto& [id, image] : images_) {
+        (void)image;
+        if (id == excludeId) continue;
+        const auto useIt = imageUse_.find(id);
+        const uint64_t use = useIt == imageUse_.end() ? 0 : useIt->second;
+        if (!found || use < oldest || (use == oldest && id < victim)) {
+            found = true;
+            oldest = use;
+            victim = id;
+        }
+    }
+    if (!found) return false;
+    *out = victim;
+    return true;
 }
 
 uint32_t GraphicsParser::allocateImageId() {

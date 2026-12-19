@@ -116,6 +116,10 @@ public:
     // (8x16) keep the engine usable before that.
     void setCellPixelSize(int width, int height);
 
+    // Drops every decoded image and placement, releasing their memory and
+    // budget share. Used when a tab is switched away or a session closes.
+    void releaseGraphics();
+
     const TermModes& modes() const;
 
     // Window title set through OSC 0/2; empty until the application sets one.
