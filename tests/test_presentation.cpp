@@ -3,6 +3,7 @@
 #include <cstdio>
 #include <cstdlib>
 
+#include "app/AttentionPolicy.h"
 #include "app/PresentationController.h"
 
 using namespace pt;
@@ -1331,9 +1332,48 @@ void testSteadyStateNoOps() {
     CHECK(!f.apply);
 }
 
+// Alert policy: either popterm window counts as app focus, visual bells stay
+// silent while focused, and an unavailable audible path falls back to the
+// visible alert instead of failing silently.
+void testAlertPolicy() {
+    CHECK(appHasFocus(true, false, false));
+    CHECK(appHasFocus(false, true, true));
+    CHECK(!appHasFocus(false, false, false));
+    CHECK(!appHasFocus(false, true, false));
+    CHECK(!appHasFocus(false, false, true));
+
+    CHECK(bellAction(BellMode::Off, false, true) == BellAction::None);
+    CHECK(bellAction(BellMode::Off, false, false) == BellAction::None);
+    CHECK(bellAction(BellMode::Visual, false, true) ==
+          BellAction::VisualAlert);
+    CHECK(bellAction(BellMode::Visual, true, true) == BellAction::None);
+    // Settings window focused: the popup itself is unfocused, but the app is
+    // focused, so a visual bell must not fire.
+    const bool appFocusedThroughSettings = appHasFocus(false, true, true);
+    CHECK(bellAction(BellMode::Visual, appFocusedThroughSettings, true) ==
+          BellAction::None);
+    CHECK(bellAction(BellMode::Audible, false, true) == BellAction::Beep);
+    CHECK(bellAction(BellMode::Audible, true, true) == BellAction::Beep);
+    CHECK(bellAction(BellMode::Audible, false, false) ==
+          BellAction::VisualAlert);
+    CHECK(bellAction(BellMode::Audible, true, false) ==
+          BellAction::VisualAlert);
+
+    CHECK(shouldAlertForNotification(true, false));
+    CHECK(!shouldAlertForNotification(false, false));
+    CHECK(!shouldAlertForNotification(true, true));
+    CHECK(!shouldAlertForNotification(true, appFocusedThroughSettings));
+
+    const std::string_view message = audibleBellFallbackMessage();
+    CHECK(message.find("[term] bell") != std::string_view::npos);
+    CHECK(message.find("visual") != std::string_view::npos);
+    CHECK(message.find("POPTERM_XWAYLAND=1") != std::string_view::npos);
+}
+
 }  // namespace
 
 int main() {
+    testAlertPolicy();
     testToggleReversesMidShow();
     testToggleReversesMidHide();
     testShowWaitsForPromptOutput();

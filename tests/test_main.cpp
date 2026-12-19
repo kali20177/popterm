@@ -3,6 +3,7 @@
 #include <cstdlib>
 
 #include "app/AppInput.h"
+#include "core/Attention.h"
 #include "core/Selection.h"
 #include "core/Transition.h"
 
@@ -430,6 +431,27 @@ void testSelectionModel() {
     CHECK(!selectionAutoscrollActive(GridRegion::Inside, false));
 }
 
+// The in-app attention border starts fully visible and decays to zero at the
+// documented lifetime, so callers can rely on the expiry without guessing.
+void testAttentionPulse() {
+    CHECK(attentionPulse(0) == 1.0f);
+    CHECK(attentionPulse(kAttentionDurationMs) == 0.0f);
+    CHECK(attentionPulse(kAttentionDurationMs + 1000) == 0.0f);
+
+    for (uint64_t elapsed = 0; elapsed < kAttentionDurationMs; elapsed += 50) {
+        const float value = attentionPulse(elapsed);
+        CHECK(value >= 0.0f && value <= 1.0f);
+        if (elapsed > kAttentionDurationMs / 2) CHECK(value <= 0.5f);
+    }
+    // Halfway through the lifetime the first pulse has faded back to half.
+    CHECK(attentionPulse(kAttentionDurationMs / 2) > 0.49f);
+    CHECK(attentionPulse(kAttentionDurationMs / 2) < 0.51f);
+    // The tail of the pulse is visible but weak enough not to linger.
+    const float tail = attentionPulse(kAttentionDurationMs - 100);
+    CHECK(tail > 0.0f);
+    CHECK(tail < 0.15f);
+}
+
 }  // namespace
 
 int main() {
@@ -445,6 +467,7 @@ int main() {
     testSearchHelpers();
     testSearchHighlightRows();
     testSelectionModel();
+    testAttentionPulse();
 
     if (gFailures) {
         std::fprintf(stderr, "%d test(s) failed\n", gFailures);

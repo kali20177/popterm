@@ -138,6 +138,9 @@ scrollback_bytes = 8388608
 # Default cursor; a full-screen application's DECSCUSR overrides it.
 cursor_style = "block"   # block | underline | bar
 cursor_blink = true
+# visual: unfocused popup shows a transient in-app attention border (plus a
+# best-effort window flash). audible: system beep (macOS, X11/XWayland); with
+# no audible path it logs one warning and falls back to the border. off: silent.
 bell = "visual"          # visual | audible | off
 # OSC 52 clipboard access: off | write | read-write. The default write lets
 # programs set the clipboard but not read it; read-write also serves queries.
@@ -145,8 +148,10 @@ osc52 = "write"
 # Copy a mouse selection as soon as the button is released (default false).
 # The explicit copy binding and the selection highlight are unchanged.
 copy_on_select = false
-# Show OS notifications for OSC 9 / OSC 777 while the window is not focused
-# (default true). Without a notification backend the window flashes instead.
+# Show OS notifications for OSC 9 / OSC 777 while the app is not focused
+# (default true). A missing backend/permission, an unreachable daemon or a
+# failed send falls back to the in-app attention border (plus a best-effort
+# window flash); false silences all alerts.
 notifications = true
 
 [input]

@@ -168,18 +168,29 @@
   到被淘汰，RIS 清空全部链接。链接最多 4096 条、单条 URI 最多 2048 字节；
   悬停只给指针所在的那一行画下划线，链接的 `id` 参数不暴露。只有 http、
   https、ftp、file 和裸 `www.` 会交给系统打开，其他协议按普通文本处理。
-- 桌面通知只在窗口未聚焦、`[term] notifications = true` 且平台有能力时发送；
-  平台没有能力、没有授权或发送失败时退回闪窗。macOS 走
-  `UNUserNotificationCenter`，需要 bundle 标识和一个系统接受的签名身份。本仓库
-  的开发构建是链接器/ad-hoc 签名，系统直接以 `UNErrorDomain error 1`
-  （notificationsNotAllowed）拒绝授权，不会出现授权弹窗，通知只闪窗；通常需要
-  Developer ID 或 Apple Development 证书签名才能请求授权，本机没有签名凭据，
-  所以授权弹窗、系统横幅和点击行为仍未验证。授权结果未知时第一条
-  通知本来就只闪窗，同时触发授权查询或请求。Linux 走 D-Bus 的
-  `org.freedesktop.Notifications`，只在编译了 dbus 后端时可用，且没有在本机
-  真机/守护进程环境验证。通知全局限流 500ms 一条，每个窗格队列最多 16 条，
-  标题和正文各截断 4096 字节。OSC 9 的 ConEmu 进度约定（`9;4;...`）会被当成
-  普通消息弹出来。
+- 响铃的提醒是弹窗四边一条约 1.8 秒、逐渐淡出的主题光标色边框，由 popterm 自己
+  绘制，不依赖任务栏或标题栏闪烁；同时调用 `SDL_FlashWindow` 作为补充，纯 Wayland
+  上后者可能被合成器忽略。`[term] bell = "visual"` 只在应用未聚焦（终端和设置
+  窗口都没有焦点才算失焦）时显示这条边框。`[term] bell = "audible"` 在 macOS 调用
+  `NSBeep`；Linux 通过临时 X11 连接调用 `XBell`，需要能打开 X display。没有可用
+  声音路径或运行时调用失败时，无论当前是否有焦点都退回这条提醒边框并记警告：纯
+  Wayland 没有 X11/XWayland 时，启动和首次需要退回时会记一条包含
+  `[term] bell = "visual"` 与 `POPTERM_XWAYLAND=1` 的可操作警告，之后每次 BEL
+  退回提醒边框；平台报告有声音路径但运行时调用失败也同样退回。`off` 完全静默。
+- 桌面通知只在应用未聚焦、`[term] notifications = true` 且平台有能力时发送；
+  平台没有能力、没有授权、连接或发送失败时退回上面同一条应用内提醒边框，并尝试
+  `SDL_FlashWindow`。macOS 走 `UNUserNotificationCenter`，需要 bundle 标识和一个
+  系统接受的签名身份；它是异步提交接口，请求交给系统后 `notify()` 就回报成功，
+  之后的投递失败只能记警告日志，无法再显示回退。本仓库的开发构建是链接器/ad-hoc
+  签名，系统直接以 `UNErrorDomain error 1`（notificationsNotAllowed）拒绝授权，
+  不会出现授权弹窗，通知退回提醒边框；通常需要 Developer ID 或 Apple Development
+  证书签名才能请求授权，本机没有签名凭据，所以授权弹窗、系统横幅和点击行为仍未
+  验证。授权结果未知时第一条通知本来就退回提醒边框，同时触发授权查询或请求。
+  Linux 走 D-Bus 的 `org.freedesktop.Notifications`，只在编译了 dbus 后端时可用，
+  只能检测会话总线、服务所有者或发送失败，守护进程之后的处理结果不在可检测范围，
+  且没有在本机真机/守护进程环境验证。通知全局限流 500ms 一条，每个窗格队列最多
+  16 条，标题和正文各截断 4096 字节。OSC 9 的 ConEmu 进度约定（`9;4;...`）会被
+  当成普通消息弹出来。
 - 新 tab/分屏的目录继承按进程目录 → OSC 7 → `$HOME` 逐级回退。进程目录读取
   失败（权限、进程已退出、目录已删除）时依赖 OSC 7；shell 没装 OSC 7 钩子时
   直接落到 `$HOME`。popterm 不会自动修改 shell 配置，钩子示例见

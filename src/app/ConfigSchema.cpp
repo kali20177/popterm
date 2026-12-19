@@ -753,7 +753,15 @@ constexpr ConfigKey kConfigKeys[] = {
      .panelOrder = 3,
      .widget = SettingsWidget::Combo,
      .labelEn = "Bell",
-     .labelZh = "响铃"},
+     .labelZh = "响铃",
+     .tooltipEn = "How BEL is handled: visual shows an in-app attention border "
+                  "while the popup is unfocused; audible uses the system beep "
+                  "(macOS, X11/XWayland) and falls back to the border with a "
+                  "one-time log warning when no audible path exists; off is "
+                  "silent.",
+     .tooltipZh = "BEL 的处理方式：visual 在弹窗未聚焦时显示应用内提醒边框；"
+                  "audible 使用系统提示音（macOS、X11/XWayland），没有可用声音路径时"
+                  "退回提醒边框并记一次警告；off 静默。"},
     {.section = "term",
      .key = "osc52",
      .kind = ConfigValueKind::Enum,
@@ -797,10 +805,13 @@ constexpr ConfigKey kConfigKeys[] = {
      .labelEn = "Desktop notifications",
      .labelZh = "桌面通知",
      .tooltipEn = "Show a system notification for OSC 9 / OSC 777 while the "
-                  "window is not focused; without a notification backend the "
-                  "window flashes instead.",
-     .tooltipZh = "窗口未聚焦时用系统通知显示 OSC 9 / OSC 777；"
-                  "系统没有通知能力时改为闪窗。"},
+                  "app is unfocused. If permission is missing, the daemon is "
+                  "unreachable or sending fails, the popup shows the in-app "
+                  "attention border and attempts a platform flash. Off "
+                  "silences all alerts.",
+     .tooltipZh = "应用未聚焦时用系统通知显示 OSC 9 / OSC 777。没有权限、"
+                  "通知守护进程不可达或发送失败时，弹窗显示应用内提醒边框并尝试"
+                  "平台闪窗。关闭后完全静默。"},
 
     // ----- [input] ---------------------------------------------------------
     // Keyboard input semantics. The row is macOS-only in the panel, but the

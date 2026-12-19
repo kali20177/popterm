@@ -86,6 +86,9 @@ struct Config {
     // Default cursor; DECSCUSR from the running application overrides it.
     int cursorShape = 1;  // 1 = block, 2 = underline, 3 = bar
     bool cursorBlink = true;
+    // Visual: transient in-app attention border while the app is unfocused
+    // (plus a best-effort platform flash). Audible: system beep where a path
+    // exists; without one it warns once and falls back to the visible border.
     BellMode bell = BellMode::Visual;
 
     // OSC 52 clipboard access. Write is the default: remote programs can put
@@ -96,10 +99,10 @@ struct Config {
     // copy binding and the selection highlight are unaffected.
     bool copyOnSelect = false;
 
-    // Desktop notifications for OSC 9 / OSC 777 while the window is not
-    // focused. The engine always parses the sequences; this only decides
-    // whether the platform sees them. A platform without notification support
-    // falls back to flashing the window instead.
+    // Desktop notifications for OSC 9 / OSC 777 while the app is unfocused.
+    // The engine always parses the sequences; this only decides whether the
+    // platform sees them. A failed send or missing backend falls back to the
+    // in-app attention border and a best-effort platform flash.
     bool notifications = true;
 
     // [input] keyboard semantics. On macOS, true makes Option a Meta key (ESC

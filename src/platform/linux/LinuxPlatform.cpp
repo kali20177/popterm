@@ -525,15 +525,20 @@ public:
         if (tray_) tray_->pollEvents();
     }
 
-    void beep() override {
+    bool beep() override {
 #if defined(__linux__)
         // XBell through a throwaway connection: bells are rare, and this works
-        // even when the hotkey grab failed (Wayland/XWayland).
+        // even when the hotkey grab failed (X11/Wayland with XWayland). A
+        // session without an X display has no XBell path; report that so the
+        // caller can fall back to visible attention and warn once.
         Display* display = XOpenDisplay(nullptr);
-        if (!display) return;
-        XBell(display, 0);
+        if (!display) return false;
+        const int result = XBell(display, 0);
         XFlush(display);
         XCloseDisplay(display);
+        return result != 0;
+#else
+        return false;
 #endif
     }
 

@@ -70,6 +70,11 @@ struct FrameScene {
     // topmost panel of the frame: drawn after the tab strip and the context
     // menu, so a floating preview never hides behind other chrome.
     const RailTooltip* railTooltip = nullptr;
+    // Transient in-app attention reminder (visual bell / notification
+    // fallback). 0 = off; 0..1 is the border strength. Painted topmost around
+    // the whole window, so it stays visible on borderless windows where a
+    // taskbar/title-bar flash may be ignored.
+    float attention = 0.0f;
 };
 
 SDL_FColor toFColor(uint32_t rgb);

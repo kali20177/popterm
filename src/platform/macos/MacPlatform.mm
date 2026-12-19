@@ -697,7 +697,10 @@ public:
         }
     }
 
-    void beep() override { NSBeep(); }
+    bool beep() override {
+        NSBeep();
+        return true;
+    }
 
     bool notify(std::string_view title, std::string_view body) override {
         return postNotification(title, body);

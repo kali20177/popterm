@@ -516,6 +516,24 @@ void testNotificationsRow() {
     CHECK(key->panelOrder == 8);
     CHECK(key->labelEn != nullptr && key->labelZh != nullptr);
     CHECK(key->tooltipEn != nullptr && key->tooltipZh != nullptr);
+    // The tooltip promises the in-app fallback, not a platform flash alone.
+    CHECK(contains(key->tooltipEn, "attention border"));
+    CHECK(contains(key->tooltipEn, "Off silences"));
+    CHECK(contains(key->tooltipZh, "提醒边框"));
+    CHECK(contains(key->tooltipZh, "完全静默"));
+
+    // Bell is one enum row with bilingual tooltips describing visual/audible
+    // and the visible fallback when no audible path exists.
+    const ConfigKey* bell = findConfigKey("term", "bell");
+    CHECK(bell != nullptr);
+    if (bell) {
+        CHECK(bell->widget == SettingsWidget::Combo);
+        CHECK(bell->tooltipEn != nullptr && bell->tooltipZh != nullptr);
+        CHECK(contains(bell->tooltipEn, "attention border"));
+        CHECK(contains(bell->tooltipEn, "audible"));
+        CHECK(contains(bell->tooltipZh, "提醒边框"));
+        CHECK(contains(bell->tooltipZh, "系统提示音"));
+    }
 
     // Loading the spelling flips the member; a bad value leaves it alone.
     const std::string path = "/tmp/popterm-schema-notifications.toml";

@@ -362,6 +362,24 @@ void Renderer::draw(const FrameScene& scene) {
     if (scene.menu) d.menu.paint(d.batch, *scene.menu);
     if (scene.railTooltip) d.railTooltip.paint(d.batch, *scene.railTooltip);
 
+    if (scene.attention > 0.0f) {
+        // The app-internal reminder: a bright inset border on every edge,
+        // drawn after all other layers so it cannot be hidden by the terminal
+        // or chrome. The cursor colour contrasts with the theme background,
+        // matching the existing focus border.
+        const float strength = std::clamp(scene.attention, 0.0f, 1.0f);
+        SDL_FColor color = toFColor(d.theme.resolve(d.theme.cursor));
+        color.a = strength;
+        const float w = static_cast<float>(scene.windowW);
+        const float h = static_cast<float>(scene.windowH);
+        const float thickness = std::clamp(
+            std::min(w, h) * 0.018f, 3.0f, 6.0f);
+        d.batch.addSolidQuad(0.0f, 0.0f, w, thickness, color);
+        d.batch.addSolidQuad(0.0f, h - thickness, w, h, color);
+        d.batch.addSolidQuad(0.0f, 0.0f, thickness, h, color);
+        d.batch.addSolidQuad(w - thickness, 0.0f, w, h, color);
+    }
+
     d.batch.flush();
 }
 

@@ -50,6 +50,18 @@ private:
     PlatformCapabilities caps_{};
 };
 
+// A backend with a working audible path: beep() reports success so App can
+// distinguish "rang" from "no path" and choose visible fallback.
+class BeepPlatform final : public IPlatform {
+public:
+    PlatformCapabilities capabilities() const override {
+        PlatformCapabilities caps;
+        caps.audibleBell = true;
+        return caps;
+    }
+    bool beep() override { return true; }
+};
+
 // Overriding the five methods is enough to plug a backend into the tray seam.
 class RecordingTray final : public ITray {
 public:
@@ -150,9 +162,15 @@ void testDefaultMethodsAreSafeNoOps() {
     CHECK(!platform.startWindowMove(nullptr));
     platform.pollEvents();
     platform.applyWindowChrome(nullptr, 12, true);
-    platform.beep();
+    // No backend: beep() reports false so the app warns once and shows the
+    // visible fallback instead of failing silently. A backend that implements
+    // it reports success.
+    CHECK(!platform.beep());
+    BeepPlatform beeping;
+    CHECK(beeping.capabilities().audibleBell);
+    CHECK(beeping.beep());
     // No backend, no permission: the notification call is a false no-op, so
-    // the caller can fall back to flashing the window.
+    // the caller can fall back to the in-app attention border/flash.
     CHECK(!platform.notify("title", "body"));
     CHECK(!platform.notify("", ""));
 

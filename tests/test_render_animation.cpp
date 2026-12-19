@@ -190,6 +190,62 @@ void testOuterClipSurvivesPanes(SDL_Renderer* renderer) {
     SDL_DestroyTexture(target);
 }
 
+// The in-app attention reminder is painted around the whole window in the
+// theme cursor colour, even with no visible panes, so a visual bell or a
+// notification fallback does not depend on the taskbar noticing a flash.
+void testAttentionBorderPaints(SDL_Renderer* renderer) {
+    constexpr int kWidth = 120;
+    constexpr int kHeight = 80;
+    SDL_Texture* target =
+        SDL_CreateTexture(renderer, SDL_PIXELFORMAT_RGBA32,
+                          SDL_TEXTUREACCESS_TARGET, kWidth, kHeight);
+    CHECK(target != nullptr);
+    if (!target) return;
+
+    Renderer render;
+    const Theme theme = makeDefaultTheme();
+    if (auto init = render.init(renderer, FontSpec{}, theme); !init) {
+        std::fprintf(stderr, "Renderer::init failed: %s\n",
+                     init.error().message.c_str());
+        ++gFailures;
+        SDL_DestroyTexture(target);
+        return;
+    }
+
+    FrameScene scene;
+    scene.windowW = kWidth;
+    scene.windowH = kHeight;
+    scene.attention = 1.0f;
+
+    CHECK(SDL_SetRenderTarget(renderer, target));
+    SDL_SetRenderDrawColor(renderer, 0, 0, 255, 255);
+    SDL_RenderClear(renderer);
+    render.draw(scene);
+
+    const uint32_t cursor = theme.resolve(theme.cursor);
+    const uint8_t cr = static_cast<uint8_t>((cursor >> 16) & 0xFFu);
+    const uint8_t cg = static_cast<uint8_t>((cursor >> 8) & 0xFFu);
+    const uint8_t cb = static_cast<uint8_t>(cursor & 0xFFu);
+    std::vector<uint8_t> pixels = readTarget(renderer, kWidth, kHeight);
+    checkPixel(pixels, kWidth, 0, 0, cr, cg, cb);
+    checkPixel(pixels, kWidth, kWidth - 1, 0, cr, cg, cb);
+    checkPixel(pixels, kWidth, 0, kHeight - 1, cr, cg, cb);
+    checkPixel(pixels, kWidth, kWidth - 1, kHeight - 1, cr, cg, cb);
+
+    // With no attention the border disappears and the base theme fill shows.
+    scene.attention = 0.0f;
+    render.draw(scene);
+    const uint32_t background = theme.resolve(theme.defaultBg);
+    pixels = readTarget(renderer, kWidth, kHeight);
+    checkPixel(pixels, kWidth, 0, 0,
+               static_cast<uint8_t>((background >> 16) & 0xFFu),
+               static_cast<uint8_t>((background >> 8) & 0xFFu),
+               static_cast<uint8_t>(background & 0xFFu));
+
+    CHECK(SDL_SetRenderTarget(renderer, nullptr));
+    SDL_DestroyTexture(target);
+}
+
 }  // namespace
 
 int main() {
@@ -226,6 +282,7 @@ int main() {
     std::printf("renderer: %s\n", SDL_GetRendererName(renderer));
 
     testOuterClipSurvivesPanes(renderer);
+    testAttentionBorderPaints(renderer);
 
     SDL_DestroyRenderer(renderer);
     SDL_DestroyWindow(window);

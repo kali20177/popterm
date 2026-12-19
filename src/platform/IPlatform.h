@@ -174,8 +174,10 @@ public:
     virtual void applyWindowChrome(SDL_Window* /*window*/,
                                    int /*cornerRadiusPx*/, bool /*shadow*/) {}
 
-    // Audible bell (terminal BEL when [term] bell = "audible").
-    virtual void beep() {}
+    // Audible bell (terminal BEL when [term] bell = "audible"). Returns true
+    // when the backend actually emitted a beep; false when no usable audio
+    // path exists, so the caller can warn once and show the visible fallback.
+    virtual bool beep() { return false; }
 
     // Desktop notification for a terminal event while the window is not
     // focused. Returns true when the backend submitted it; false when the

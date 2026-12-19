@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "app/AppInput.h"
+#include "app/AttentionPolicy.h"
 #include "app/Config.h"
 #include "app/ConfigSchema.h"
 #include "app/InputRouter.h"
@@ -28,6 +29,7 @@
 #include "app/TerminalSession.h"
 #include "app/ThemeSelection.h"
 #include "app/WindowController.h"
+#include "core/Attention.h"
 #include "core/Bench.h"
 #include "core/GridGeometry.h"
 #include "core/Hotkey.h"
@@ -272,6 +274,12 @@ struct App::Impl {
     bool running_ = false;
     bool dirty_ = true;
     bool focused_ = false;
+    // Transient in-app attention reminder (visual bell / notification
+    // fallback): start time of the current pulse and a one-shot latch for the
+    // audible-bell fallback warning.
+    uint64_t attentionStartMs_ = 0;
+    bool attentionActive_ = false;
+    bool audibleFallbackWarned_ = false;
     // Earliest time the next OSC 9/777 notification may leave the process.
     // The limiter is global: every tab and pane shares this deadline, so one
     // chatty program cannot starve the others indefinitely.
@@ -759,9 +767,21 @@ struct App::Impl {
     void clearScreen();
     void resetCursorBlink();
     // Drains the OSC 9 / OSC 777 queue of every pane and hands at most one
-    // notification per limiter window to the platform. Focused windows, a
+    // notification per limiter window to the platform. A focused app, a
     // disabled switch and a missing backend never reach notify().
-    void drainNotifications();
+    void drainNotifications(uint64_t nowMs);
+    // Handles one BEL burst according to [term] bell and the app focus. An
+    // unavailable or failed audible path warns once and shows visual
+    // attention instead of failing silently.
+    void handleBell(uint64_t nowMs);
+    // Starts the transient in-app attention border and attempts a best-effort
+    // platform flash as a supplement.
+    void triggerAttention(uint64_t nowMs);
+    // Keeps the frame dirty while the pulse plays and clears it at expiry.
+    void tickAttention(uint64_t nowMs);
+    float attentionStrength(uint64_t nowMs) const;
+    void warnAudibleBellUnavailable();
+    void warnIfAudibleUnavailable();
     void syncTitle();
     int cellX(float windowX) const;
     int cellY(float windowY) const;
@@ -972,6 +992,7 @@ int App::Impl::run(std::string_view initialCommand) {
             caps.windowChrome, caps.audibleBell, caps.tray, caps.notifications,
             caps.nativePlacement, caps.alwaysOnTop, caps.compositorMove,
             caps.layerShell, caps.globalShortcutsPortal, caps.xdgActivation);
+    warnIfAudibleUnavailable();
     wc_.setAlwaysOnTopSupported(alwaysOnTopSupported_);
     settings_.setAlwaysOnTopSupported(alwaysOnTopSupported_);
     if (alwaysOnTopSupported_) {
@@ -1176,31 +1197,17 @@ int App::Impl::run(std::string_view initialCommand) {
             }
         }
 
+        const uint64_t nowMs = SDL_GetTicks();
         bool rang = false;
         for (const std::unique_ptr<Tab>& tab : tabs_) {
             for (auto& [paneId, session] : tab->sessions) {
                 if (session->engine().takeBellCount() > 0) rang = true;
             }
         }
-        if (rang) {
-            switch (cfg_.bell) {
-                case BellMode::Off:
-                    break;
-                case BellMode::Audible:
-                    if (platform_) platform_->beep();
-                    break;
-                case BellMode::Visual:
-                default:
-                    // A focused window already has the user's attention.
-                    if (!focused_) {
-                        SDL_FlashWindow(window_, SDL_FLASH_BRIEFLY);
-                    }
-                    break;
-            }
-        }
+        if (rang) handleBell(nowMs);
         // The engines queued OSC 9 / OSC 777 notifications while the feeds
         // above ran; hand them to the platform in the same frame.
-        drainNotifications();
+        drainNotifications(nowMs);
         syncTitle();
 
         // Do not reap here: waitpid() consumes the status that the IoThread
@@ -1210,7 +1217,7 @@ int App::Impl::run(std::string_view initialCommand) {
 
         if (platform_) platform_->pollEvents();
 
-        const uint64_t nowMs = SDL_GetTicks();
+        tickAttention(nowMs);
         // A drag held above/below the grid scrolls one line every 50 ms and
         // pins the moving end to the edge. The 16 ms loop tick only decides
         // when a scheduled autoscroll is due.
@@ -3410,21 +3417,23 @@ void App::Impl::clearScreen() {
     dirty_ = true;
 }
 
-void App::Impl::drainNotifications() {
+void App::Impl::drainNotifications(uint64_t nowMs) {
     // Drain every pane even when the feature is off or the user is looking:
     // the queue is bounded, but stale entries must not survive a config
     // reload and fire later. Only the notification that wins the limiter
     // reaches the platform.
-    const uint64_t nowMs = SDL_GetTicks();
     int dropped = 0;
     for (const std::unique_ptr<Tab>& tab : tabs_) {
         for (auto& [paneId, session] : tab->sessions) {
             for (VTermEngine::Notification& note :
                  session->engine().drainNotifications()) {
-                // A focused window already has the user's attention, and the
-                // switch being off means "no alerts at all", not "flash
-                // instead".
-                if (!cfg_.notifications || focused_) continue;
+                // A focused app (either window) already has the user's
+                // attention, and the switch being off means "no alerts at
+                // all", not "fall back to a flash".
+                if (!shouldAlertForNotification(cfg_.notifications,
+                                                appFocused())) {
+                    continue;
+                }
                 if (nowMs < nextNotificationMs_) {
                     ++dropped;
                     continue;
@@ -3434,8 +3443,12 @@ void App::Impl::drainNotifications() {
                     platform_ && platform_->capabilities().notifications &&
                     platform_->notify(note.title, note.body);
                 // Without a backend, permission or a reachable daemon the
-                // alert degrades to the same brief flash as the visual bell.
-                if (!shown) SDL_FlashWindow(window_, SDL_FLASH_BRIEFLY);
+                // alert degrades to the same in-app attention border as the
+                // visual bell (plus a best-effort platform flash).
+                if (!shown) {
+                    logDebug("notify: fallback to in-app attention");
+                    triggerAttention(nowMs);
+                }
             }
         }
     }
@@ -3443,6 +3456,64 @@ void App::Impl::drainNotifications() {
         logDebug("notify: dropped {} notification(s) under the {} ms limit",
                  dropped, kNotificationIntervalMs);
     }
+}
+
+void App::Impl::handleBell(uint64_t nowMs) {
+    const bool audibleBell =
+        platform_ && platform_->capabilities().audibleBell;
+    const BellAction action =
+        bellAction(cfg_.bell, appFocused(), audibleBell);
+    switch (action) {
+        case BellAction::None:
+            return;
+        case BellAction::Beep:
+            if (platform_ && platform_->beep()) return;
+            warnAudibleBellUnavailable();
+            triggerAttention(nowMs);
+            return;
+        case BellAction::VisualAlert:
+            // An audible bell that has no working path is an explicit
+            // fallback, not a focus-gated visual bell.
+            if (cfg_.bell == BellMode::Audible) warnAudibleBellUnavailable();
+            triggerAttention(nowMs);
+            return;
+    }
+}
+
+void App::Impl::triggerAttention(uint64_t nowMs) {
+    attentionStartMs_ = nowMs;
+    attentionActive_ = true;
+    dirty_ = true;
+    // Best-effort supplement for environments that honor a taskbar/title-bar
+    // flash. Wayland may ignore it; the painted border is the guaranteed
+    // in-app indicator.
+    if (window_) SDL_FlashWindow(window_, SDL_FLASH_BRIEFLY);
+}
+
+void App::Impl::tickAttention(uint64_t nowMs) {
+    if (!attentionActive_) return;
+    dirty_ = true;
+    if (nowMs < attentionStartMs_) return;
+    if (attentionPulse(nowMs - attentionStartMs_) <= 0.0f) {
+        attentionActive_ = false;
+    }
+}
+
+float App::Impl::attentionStrength(uint64_t nowMs) const {
+    if (!attentionActive_ || nowMs < attentionStartMs_) return 0.0f;
+    return attentionPulse(nowMs - attentionStartMs_);
+}
+
+void App::Impl::warnAudibleBellUnavailable() {
+    if (audibleFallbackWarned_) return;
+    audibleFallbackWarned_ = true;
+    logWarn("{}", audibleBellFallbackMessage());
+}
+
+void App::Impl::warnIfAudibleUnavailable() {
+    if (cfg_.bell != BellMode::Audible) return;
+    if (platform_ && platform_->capabilities().audibleBell) return;
+    warnAudibleBellUnavailable();
 }
 
 void App::Impl::syncTitle() {
@@ -4654,6 +4725,7 @@ void App::Impl::handleEvent(const SDL_Event& event) {
             focused_ = event.type == SDL_EVENT_WINDOW_FOCUS_GAINED;
             engine().focusEvent(focused_);
             if (focused_) {
+                attentionActive_ = false;
                 startTextInput();
             } else {
                 clearPreedit();
@@ -4897,7 +4969,7 @@ void App::Impl::closeSettings(bool focusTerminal) {
 }
 
 bool App::Impl::appFocused() const {
-    return focused_ || (settingsOpen_ && settingsFocused_);
+    return appHasFocus(focused_, settingsOpen_, settingsFocused_);
 }
 
 void App::Impl::handleSettingsEvent(const SDL_Event& event) {
@@ -4909,6 +4981,7 @@ void App::Impl::handleSettingsEvent(const SDL_Event& event) {
             return;
         case SDL_EVENT_WINDOW_FOCUS_GAINED:
             settingsFocused_ = true;
+            attentionActive_ = false;
             // Cancels a hide deadline armed while focus was elsewhere.
             wc_.focusGained();
             break;
@@ -5084,6 +5157,7 @@ void App::Impl::applyConfig(Config next) {
             session->engine().markAllDirty();
         }
     }
+    warnIfAudibleUnavailable();
     dirty_ = true;
 }
 
@@ -5714,6 +5788,7 @@ void App::Impl::renderFrame() {
         scene.scrollbar = scrollbar;
         scene.markerRail = markerRail;
         scene.railTooltip = railTooltip;
+        scene.attention = attentionStrength(SDL_GetTicks());
         renderer_.draw(scene);
     }
 

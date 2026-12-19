@@ -311,21 +311,32 @@ bash 5.1 起 `PROMPT_COMMAND` 也可以是数组；用数组时把 `popterm_repo
 
 程序可以用 OSC 9（`ESC ] 9 ; 消息 ST`）或 OSC 777
 （`ESC ] 777 ; notify ; 标题 ; 正文 ST`）请求桌面通知。popterm 始终解析这些
-序列，但只在窗口未聚焦、`[term] notifications = true` 且平台有通知能力时发送；
-窗口聚焦时不发，避免重复打扰。
+序列，但只在整个应用未聚焦（终端和设置窗口都没有焦点）、
+`[term] notifications = true` 且平台有通知能力时发送；窗口聚焦时不发，避免重复
+打扰。
 
-macOS 走 `UNUserNotificationCenter`，需要 bundle 标识和用户授权。授权结果未知
-时，第一条通知只闪窗，同时触发授权查询或请求；授权通过前不会显示系统通知。
-开发构建的签名不被 macOS 接受时不会出现授权提示，直接闪窗，见
-[limitations.md](limitations.md)。拒绝后本次运行不再弹系统通知，只闪窗。Linux
-走 D-Bus 的 `org.freedesktop.Notifications`，只在编译了 dbus 后端时可用；没有
-通知守护进程时同样退回闪窗。平台没有能力、发送失败或没有授权时都不报错，只
-闪窗。
+发送失败不会静默丢失提醒：平台没有通知能力、macOS 尚未授权或拒绝授权、Linux
+找不到会话总线或通知守护进程、D-Bus 发送失败时，popterm 会在弹窗四边显示一条
+约 1.8 秒的应用内提醒边框（主题光标色，不依赖任务栏或标题栏闪烁），同时调用
+`SDL_FlashWindow` 作为补充；纯 Wayland 不保证后者可见。macOS 走
+`UNUserNotificationCenter`，需要 bundle 标识和用户授权：授权结果未知时第一条
+通知只显示提醒边框，并触发授权查询或请求；授权通过前不会显示系统通知；开发构建
+的签名不被 macOS 接受时不会出现授权提示，直接退回提醒边框，见
+[limitations.md](limitations.md)。拒绝后本次运行不再弹系统通知。Linux 走 D-Bus
+的 `org.freedesktop.Notifications`，只在编译了 dbus 后端时可用。通知是发送后
+不等回复的：macOS 把请求交给系统后就算已提交，之后投递失败只能记警告日志，不能
+再显示回退；Linux 只能发现到连接或发送失败，守护进程之后的处理结果不在可检测
+范围。
 
 通知有全局限流：500ms 内最多一条，多余的在应用层丢弃并记调试日志。每个窗格的
 待发队列最多 16 条，满了丢最旧；标题和正文各截断到 4096 字节。通知内容不写
 日志。有些程序用 OSC 9 的 `9;4;...` 报告进度（ConEmu 约定），popterm 会把它
 当成一条普通通知，见 [limitations.md](limitations.md)。
+
+终端响铃（`[term] bell`）同样使用这条应用内提醒边框：`visual` 在应用未聚焦时
+显示；`audible` 在 macOS 用 `NSBeep`，Linux 需要能打开 X11 display 才能
+`XBell`，没有可用声音路径时会记一次带处理方法的警告并退回提醒边框。详见
+[limitations.md](limitations.md)。
 
 ## 设置面板
 
