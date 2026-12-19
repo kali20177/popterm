@@ -104,6 +104,9 @@ target_link_libraries(popterm_font_tests PRIVATE popterm_render)
 popterm_add_test(popterm_shaping_tests test_shaping.cpp)
 target_link_libraries(popterm_shaping_tests PRIVATE popterm_render)
 
+popterm_add_test(popterm_lazy_font_tests test_lazy_font.cpp)
+target_link_libraries(popterm_lazy_font_tests PRIVATE popterm_render)
+
 popterm_add_test(popterm_painter_tests test_painters.cpp)
 target_link_libraries(popterm_painter_tests PRIVATE popterm_render)
 

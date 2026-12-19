@@ -304,17 +304,22 @@ popterm --import-theme ~/Downloads/settings.json --scheme "One Half Dark"
 | Linux | `/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf`、`.../liberation/LiberationMono-Regular.ttf`、`.../noto/NotoSansMono-Regular.ttf` | Noto Sans CJK（三种布局）、DejaVu Sans、Noto Color Emoji、Symbola |
 
 这份列表是按路径写死的，不走 fontconfig。发行版把字体装在别处（Fedora 的
-`dejavu-sans-mono-fonts`、Arch、NixOS）时，需要写 `[font] path`。启动日志会
-打印最终解析到的字面，例如：
+`dejavu-sans-mono-fonts`、Arch、NixOS）时，需要写 `[font] path`。配置的路径打不开
+时，启动会记一条警告并退回这里的默认主字体；主字体候选都不可用时才失败并说明。
+启动时只打开主字体的常规字面和按当前界面语言选定的一个 CJK 字面（中文优先
+简体 SC/GB 字面，其他语言取集合里的第一个常规 CJK 字面）；其余集合字面、粗体/
+斜体、emoji、符号和 Nerd Font 都在第一次需要它时（缺字或粗/斜体样式）打开并
+缓存。同一个字体文件只做一次只读映射，集合里后续打开的字面共用这份映射。
+启动日志会打印实际加载的字面数和选中的 CJK 字面，例如：
 
 ```
-font: Menlo-Regular at 14px -> cell 8x18, ascent 13.0 (raster 1.00x, 16 faces, 4 bold, 2 italic)
+font: Menlo-Regular at 14px -> cell 8x18, ascent 13.0 (raster 1.00x, 2 loaded faces, 0 bold, 0 italic, CJK Hiragino Sans GB)
 ```
 
 粗体和斜体优先用家族自带的字面：`.ttc` 里的集合字体，或主字体旁边的同族文件
 （`DejaVuSansMono-Bold.ttf`、`LiberationMono-Bold.ttf`、`Arial Narrow Bold.ttf`）。
-只有家族没有对应字面时才做合成加粗（1px 横向重描），多数 CJK 回退字体属于这种
-情况。
+这些字面也按首次使用加载。只有家族没有对应字面时才做合成加粗（1px 横向重描），
+多数 CJK 回退字体属于这种情况。
 
 ### Nerd Fonts
 
@@ -322,7 +327,9 @@ Nerd Font 的图标放在 Unicode 私有区，只有打过补丁的字体才有�
 和 `/Library/Fonts`（Linux 上是 `/usr/share/fonts`、`/usr/local/share/fonts`、
 `~/.local/share/fonts`）下的 Nerd Font **Mono** 文件会被自动发现，并插到回退链
 最前面，所以 `lsd`/`eza` 图标、Powerline 分隔符、devicons、Font Awesome 和
-Material Design 图标不用配置就能显示。
+Material Design 图标不用配置就能显示。目录扫描不在启动时进行：第一次遇到已加载
+字面都没有的缺字才会扫描并加入回退链，结果在本次字体加载内缓存；找不到任何可用
+字面时在本次字体加载内对每个缺字码点记一条警告（最多 16 个码点），终端继续运行。
 
 把 `[font] path` 指向 Nerd Font 可以用它当主字体，度量也来自它：
 

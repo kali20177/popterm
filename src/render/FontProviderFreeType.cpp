@@ -1,5 +1,7 @@
 // FreeType-backed font provider: a primary monospace face for metrics plus a
-// fallback chain (CJK, symbols, colour emoji) looked up per codepoint.
+// lazily loaded fallback chain (CJK, symbols, colour emoji, Nerd Fonts) looked
+// up per codepoint. Font files are read-only mapped once and shared by every
+// face opened from them.
 #include <ft2build.h>
 #include FT_FREETYPE_H
 
@@ -8,19 +10,32 @@
 #include <hb.h>
 #endif
 
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <limits>
 #include <map>
+#include <memory>
 #include <span>
 #include <string>
+#include <string_view>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
+#include "core/Locale.h"
 #include "core/Log.h"
+#include "core/UniqueFd.h"
 #include "render/FontProvider.h"
 
 namespace pt {
@@ -43,7 +58,7 @@ const char* const kDefaultFontPaths[] = {
     "/System/Library/Fonts/Supplemental/Andale Mono.ttf",
 };
 // Ordered cheapest/best first; colour emoji is last because the 190 MB file is
-// only mmapped and touched when an emoji is actually drawn.
+// only mapped and touched when an emoji is actually drawn.
 const char* const kFallbackFontPaths[] = {
     "/System/Library/Fonts/Hiragino Sans GB.ttc",
     "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
@@ -149,6 +164,14 @@ std::vector<std::string> discoverNerdFonts() {
 
 int scaleRound(int value, double scale) {
     return static_cast<int>(std::lround(static_cast<double>(value) * scale));
+}
+
+std::string lowerAscii(std::string text) {
+    for (char& c : text) {
+        c = static_cast<char>(
+            std::tolower(static_cast<unsigned char>(c)));
+    }
+    return text;
 }
 
 // Box-filter resample of an A8 image (also used at scale 1 as a strided copy).
@@ -259,6 +282,18 @@ bool isColorFace(FT_Face face) {
     return face != nullptr && FT_HAS_COLOR(face) != 0;
 }
 
+std::string faceName(FT_Face face) {
+    if (!face) return "unknown";
+    if (const char* ps = FT_Get_Postscript_Name(face)) return ps;
+    if (face->family_name) return face->family_name;
+    return "unknown";
+}
+
+bool faceHasGlyph(FT_Face face, uint32_t cp) {
+    return face != nullptr &&
+           FT_Get_Char_Index(face, static_cast<FT_ULong>(cp)) != 0;
+}
+
 // Codepoints whose default presentation is the colour emoji. The emoji font
 // also maps text codepoints such as '0', '#' and '©' (keycap bases and symbol
 // fallbacks), so this decision cannot be made per face: a plain "0" must keep
@@ -269,20 +304,156 @@ bool prefersColorGlyph(uint32_t cp) {
     return cp >= 0x1F000 || (cp >= 0x2600 && cp <= 0x27BF);
 }
 
+// CJK ideographs, kana, Hangul and their compatibility forms: codepoints where
+// a collection's other language faces are worth probing after its preferred
+// face misses.
+bool isCjkCodepoint(uint32_t cp) {
+    return (cp >= 0x2E80 && cp <= 0x9FFF) ||
+           (cp >= 0xAC00 && cp <= 0xD7AF) ||
+           (cp >= 0xF900 && cp <= 0xFAFF) ||
+           (cp >= 0x20000 && cp <= 0x3FFFF);
+}
+
+bool faceMatchesChinese(FT_Face face) {
+    if (!face || !face->family_name) return false;
+    const std::string family = lowerAscii(face->family_name);
+    std::string token;
+    auto matches = [](const std::string& word) {
+        return word == "sc" || word == "gb" || word == "cn" ||
+               word == "hans" || word == "simplified";
+    };
+    for (size_t i = 0; i <= family.size(); ++i) {
+        const char c = i < family.size() ? family[i] : ' ';
+        if (std::isalnum(static_cast<unsigned char>(c))) {
+            token.push_back(c);
+        } else if (!token.empty()) {
+            if (matches(token)) return true;
+            token.clear();
+        }
+    }
+    return false;
+}
+
+bool pathLooksLikeColorFont(const std::string& path) {
+    const std::string lower = lowerAscii(path);
+    return lower.find("emoji") != std::string::npos ||
+           lower.find("color") != std::string::npos;
+}
+
+// A read-only private mapping of one font file. Shared by every face opened
+// from the same path; the mapping outlives the faces that use it.
+struct FontMapping {
+    void* base = nullptr;
+    size_t size = 0;
+
+    ~FontMapping() {
+        if (base != nullptr) {
+            ::munmap(base, size);
+        }
+    }
+};
+
+bool openFontMapping(const std::string& path,
+                     std::shared_ptr<FontMapping>* out) {
+    if (!out) return false;
+    out->reset();
+    UniqueFd fd(::open(path.c_str(), O_RDONLY | O_CLOEXEC));
+    if (!fd) return false;
+
+    struct stat st {};
+    if (::fstat(fd.get(), &st) != 0 || !S_ISREG(st.st_mode) ||
+        st.st_size <= 0) {
+        return false;
+    }
+    const auto size = static_cast<size_t>(st.st_size);
+    if (static_cast<uintmax_t>(size) > std::numeric_limits<size_t>::max() ||
+        static_cast<off_t>(size) != st.st_size) {
+        return false;
+    }
+    void* base = ::mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd.get(), 0);
+    if (base == MAP_FAILED) return false;
+
+    auto mapping = std::make_shared<FontMapping>();
+    mapping->base = base;
+    mapping->size = size;
+    *out = std::move(mapping);
+    return true;
+}
+
+// Candidate sibling style files next to a single-face primary font:
+// "X-Regular.ttf" -> X-Bold.ttf, X-Italic.ttf, X-BoldItalic.ttf; otherwise
+// try the common "-Bold" / " Bold" suffixes.
+std::vector<std::string> styleSiblingCandidates(const std::string& path) {
+    namespace fs = std::filesystem;
+    const fs::path file(path);
+    const std::string stem = file.stem().string();
+    const std::string ext = file.extension().string();
+    const fs::path dir = file.parent_path();
+
+    std::vector<std::string> candidates;
+    const size_t regular = stem.find("Regular");
+    if (regular != std::string::npos) {
+        for (const char* style : {"Bold", "Italic", "BoldItalic"}) {
+            std::string name = stem;
+            name.replace(regular, std::strlen("Regular"), style);
+            candidates.push_back((dir / (name + ext)).string());
+        }
+    } else {
+        // "X-Bold.ttf" (DejaVu) and "X Bold.ttf" (macOS supplemental).
+        for (const char* style :
+             {"-Bold", " Bold", "Bold", "-Italic", " Italic", "Italic",
+              "-Oblique", " Oblique", "Oblique", "-BoldOblique",
+              " BoldOblique", "BoldOblique"}) {
+            candidates.push_back((dir / (stem + style + ext)).string());
+        }
+    }
+    return candidates;
+}
+
 }  // namespace
 
 struct FontProvider::Impl {
     struct FaceEntry {
         FT_Face face = nullptr;
-        bool sized = false;
+        int index = 0;
         uint32_t style = 0;  // 1 = bold, 2 = italic (glyph style bits)
         bool color = false;  // FT_FACE_FLAG_COLOR (CBDT/COLR/SVG emoji)
     };
 
+    // One font file and the faces opened from it so far. A collection keeps
+    // only its preferred face loaded initially; other faces join lazily.
+    struct FontGroup {
+        std::string path;
+        bool primary = false;
+        bool explicitPath = false;
+        bool nerd = false;
+        bool mappingTried = false;
+        bool unavailableLogged = false;
+        long faceCount = -1;
+        int preferredIndex = -1;
+        int nextProbeIndex = 0;
+        std::shared_ptr<FontMapping> mapping;
+        std::vector<FaceEntry> faces;
+    };
+
     FT_Library library = nullptr;
-    std::vector<FaceEntry> faces;  // [0] is the primary metrics face
+    FontGroup primary;
+    std::vector<FontGroup> primaryStyleGroups;
+    std::vector<FontGroup> nerdGroups;
+    std::vector<FontGroup> fallbackGroups;
+    std::unordered_map<std::string, std::shared_ptr<FontMapping>> mappings;
+    std::vector<std::string> primaryStyleCandidates;
+    std::unordered_set<std::string> primaryStyleTried;
+    std::array<bool, 4> primaryStyleScanned{};
+    std::unordered_set<uint32_t> missingGlyphCps;
+    bool explicitFallback = false;
+    bool nerdDiscovered = false;
+    std::string cjkFaceName;
+    UiLanguage language = UiLanguage::English;
+
     FontSpec spec;
     double scale = 1.0;  // device pixels per logical pixel
+    int devicePx = 0;
     int cw = 0;
     int ch = 0;
     float asc = 0.0f;
@@ -292,7 +463,7 @@ struct FontProvider::Impl {
     // One hb_font_t per FT face, created on first shape. The hb font keeps a
     // reference on the FT face (and derives its 26.6 pixel scale from the
     // face's current size), so these must be dropped before the faces.
-    mutable std::map<FT_Face, hb_font_t*> hbFonts;
+    std::map<FT_Face, hb_font_t*> hbFonts;
 #endif
 
     ~Impl() { release(); }
@@ -304,22 +475,611 @@ struct FontProvider::Impl {
 #endif
     }
 
-    void release() {
-        dropShapingFonts();
-        for (FaceEntry& entry : faces) {
+    void releaseGroup(FontGroup& group) {
+        for (FaceEntry& entry : group.faces) {
             if (entry.face) FT_Done_Face(entry.face);
         }
-        faces.clear();
+        group.faces.clear();
+        group.mapping.reset();
+        group.path.clear();
+        group.primary = false;
+        group.explicitPath = false;
+        group.nerd = false;
+        group.mappingTried = false;
+        group.unavailableLogged = false;
+        group.faceCount = -1;
+        group.preferredIndex = -1;
+        group.nextProbeIndex = 0;
+    }
+
+    void release() {
+        dropShapingFonts();
+        releaseGroup(primary);
+        for (FontGroup& group : primaryStyleGroups) releaseGroup(group);
+        for (FontGroup& group : nerdGroups) releaseGroup(group);
+        for (FontGroup& group : fallbackGroups) releaseGroup(group);
+        primaryStyleGroups.clear();
+        nerdGroups.clear();
+        fallbackGroups.clear();
+        mappings.clear();
+        primaryStyleCandidates.clear();
+        primaryStyleTried.clear();
+        primaryStyleScanned.fill(false);
+        missingGlyphCps.clear();
+        explicitFallback = false;
+        nerdDiscovered = false;
+        cjkFaceName.clear();
         if (library) {
             FT_Done_FreeType(library);
             library = nullptr;
         }
         spec = FontSpec{};
         scale = 1.0;
+        devicePx = 0;
         cw = 0;
         ch = 0;
         asc = 0.0f;
         px = 0;
+        language = UiLanguage::English;
+    }
+
+    bool ensureMapping(FontGroup& group) {
+        if (group.mapping) return true;
+        if (group.mappingTried) return false;
+        group.mappingTried = true;
+        const auto found = mappings.find(group.path);
+        if (found != mappings.end()) {
+            group.mapping = found->second;
+            return true;
+        }
+        std::shared_ptr<FontMapping> mapping;
+        if (!openFontMapping(group.path, &mapping)) {
+            if (group.explicitPath) {
+                if (!group.unavailableLogged) {
+                    group.unavailableLogged = true;
+                    logWarn("font: fallback font {} unavailable; skipping",
+                            group.path.c_str());
+                }
+            } else {
+                logDebug("font: cannot map font file {}", group.path.c_str());
+            }
+            return false;
+        }
+        logDebug("font: mapped {} ({} bytes)", group.path.c_str(),
+                 mapping->size);
+        mappings.emplace(group.path, mapping);
+        group.mapping = std::move(mapping);
+        return true;
+    }
+
+    FT_Face createFace(FontGroup& group, int index) {
+        if (!ensureMapping(group)) return nullptr;
+        FT_Face face = nullptr;
+        const FT_Error error = FT_New_Memory_Face(
+            library,
+            static_cast<const FT_Byte*>(group.mapping->base),
+            static_cast<FT_Long>(group.mapping->size), index, &face);
+        if (error != 0 || !face) {
+            logDebug("font: cannot open face {} from {} (FreeType error {})",
+                     index, group.path.c_str(), static_cast<int>(error));
+            return nullptr;
+        }
+        group.faceCount =
+            face->num_faces > 0 ? static_cast<long>(face->num_faces) : 1;
+        return face;
+    }
+
+    static uint32_t styleOf(FT_Face face) {
+        uint32_t style = 0;
+        if (face->style_flags & FT_STYLE_FLAG_BOLD) style |= 1u;
+        if (face->style_flags & FT_STYLE_FLAG_ITALIC) style |= 2u;
+        return style;
+    }
+
+    static bool isRegularInstance(FT_Face face) {
+        if (styleOf(face) != 0) return false;
+        const char* name = FT_Get_Postscript_Name(face);
+        return name && std::strstr(name, "Regular") != nullptr;
+    }
+
+    // Pixel sizes work for scalable faces; bitmap-only faces (Apple Color
+    // Emoji, CBDT) expose fixed strikes and must be selected instead.
+    bool configureSize(FT_Face face, int sizePx) {
+        if (FT_Set_Pixel_Sizes(face, 0, static_cast<FT_UInt>(sizePx)) == 0) {
+            return true;
+        }
+        if (face->num_fixed_sizes <= 0) return false;
+
+        int best = 0;
+        for (int i = 0; i < face->num_fixed_sizes; ++i) {
+            best = i;
+            if (face->available_sizes[i].height >= sizePx) break;
+        }
+        return FT_Select_Size(face, best) == 0;
+    }
+
+    int localRank(const FontGroup& group, int index) const {
+        return index == group.preferredIndex ? -1 : index;
+    }
+
+    void addFace(FontGroup& group, FT_Face face, int index) {
+        if (!face) return;
+        if (devicePx > 0) {
+            // Best effort: a face that cannot hit this size still contributes
+            // glyphs at its nearest strike.
+            configureSize(face, devicePx);
+        }
+        FaceEntry entry;
+        entry.face = face;
+        entry.index = index;
+        entry.style = styleOf(face);
+        entry.color = isColorFace(face);
+        auto it = std::upper_bound(
+            group.faces.begin(), group.faces.end(), entry,
+            [&](const FaceEntry& lhs, const FaceEntry& rhs) {
+                return localRank(group, lhs.index) <
+                       localRank(group, rhs.index);
+            });
+        const char* name = FT_Get_Postscript_Name(face);
+        group.faces.insert(it, entry);
+        logDebug("font: loaded face {} '{}' from {}", index,
+                 name ? name
+                      : (face->family_name ? face->family_name : "unknown"),
+                 group.path.c_str());
+    }
+
+    bool hasFaceIndex(const FontGroup& group, int index) const {
+        for (const FaceEntry& entry : group.faces) {
+            if (entry.index == index) return true;
+        }
+        return false;
+    }
+
+    // Opens the regular face of the primary font (or the first usable face if
+    // no Regular instance exists). A collection's style faces stay unopened.
+    bool openPrimaryPath(const std::string& path) {
+        releaseGroup(primary);
+        primary.primary = true;
+        primary.path = path;
+
+        FT_Face first = createFace(primary, 0);
+        if (!first) {
+            releaseGroup(primary);
+            return false;
+        }
+        if (isRegularInstance(first) || primary.faceCount <= 1) {
+            primary.preferredIndex = 0;
+            addFace(primary, first, 0);
+            return true;
+        }
+
+        FT_Face chosen = nullptr;
+        int chosenIndex = -1;
+        FT_Face fallback = first;
+        int fallbackIndex = 0;
+        bool fallbackPlain = styleOf(first) == 0;
+        for (long i = 1; i < primary.faceCount; ++i) {
+            FT_Face face = createFace(primary, static_cast<int>(i));
+            if (!face) continue;
+            if (isRegularInstance(face)) {
+                chosen = face;
+                chosenIndex = static_cast<int>(i);
+                break;
+            }
+            const bool plain = styleOf(face) == 0;
+            if (plain && !fallbackPlain) {
+                FT_Done_Face(fallback);
+                fallback = face;
+                fallbackIndex = static_cast<int>(i);
+                fallbackPlain = true;
+            } else {
+                FT_Done_Face(face);
+            }
+        }
+        if (chosen) {
+            FT_Done_Face(fallback);
+            primary.preferredIndex = chosenIndex;
+            addFace(primary, chosen, chosenIndex);
+        } else {
+            primary.preferredIndex = fallbackIndex;
+            addFace(primary, fallback, fallbackIndex);
+        }
+        return true;
+    }
+
+    void configureFallbackSources(
+        const std::vector<std::string>& explicitPaths) {
+        for (FontGroup& group : fallbackGroups) {
+            // Nothing should be loaded yet, but release cleanly if so.
+            releaseGroup(group);
+        }
+        fallbackGroups.clear();
+        explicitFallback = !explicitPaths.empty();
+
+        std::unordered_set<std::string> seen;
+        auto addPath = [&](const std::string& path, bool explicitSource) {
+            if (path.empty() || !seen.insert(path).second) return;
+            if (explicitSource) {
+                std::error_code ec;
+                if (!std::filesystem::is_regular_file(path, ec) || ec) {
+                    logWarn("font: fallback font {} not found; skipping",
+                            path.c_str());
+                    return;
+                }
+            }
+            FontGroup group;
+            group.path = path;
+            group.explicitPath = explicitSource;
+            fallbackGroups.push_back(std::move(group));
+        };
+
+        if (explicitFallback) {
+            for (const std::string& path : explicitPaths) {
+                addPath(path, true);
+            }
+        } else {
+            for (const char* path : kFallbackFontPaths) {
+                addPath(path, false);
+            }
+        }
+    }
+
+    bool faceIsCjk(FT_Face face) const {
+        return faceHasGlyph(face, 0x4E2Du);  // 中
+    }
+
+    // Opens only the language-preferred face of a candidate CJK collection (or
+    // single-face font), keeping the mapping shared with future faces.
+    bool preloadCjkGroup(FontGroup& group, UiLanguage wanted) {
+        if (!group.faces.empty()) return false;
+        FT_Face first = createFace(group, 0);
+        if (!first) return false;
+        if (!faceIsCjk(first)) {
+            FT_Done_Face(first);
+            return false;
+        }
+
+        const long count = group.faceCount > 0 ? group.faceCount : 1;
+        FT_Face chosen = nullptr;
+        int chosenIndex = -1;
+        FT_Face matchFallback = nullptr;
+        int matchFallbackIndex = -1;
+        FT_Face firstCjk = nullptr;
+        int firstCjkIndex = -1;
+
+        for (long i = 0; i < count; ++i) {
+            FT_Face face =
+                (i == 0) ? first : createFace(group, static_cast<int>(i));
+            if (!face) continue;
+            const bool cjk = (i == 0) ? true : faceIsCjk(face);
+            if (!cjk) {
+                FT_Done_Face(face);
+                continue;
+            }
+            const bool plain = styleOf(face) == 0;
+            const bool matched =
+                wanted == UiLanguage::Chinese && faceMatchesChinese(face);
+            if ((wanted == UiLanguage::Chinese && matched && plain) ||
+                (wanted != UiLanguage::Chinese && plain)) {
+                chosen = face;
+                chosenIndex = static_cast<int>(i);
+                break;
+            }
+            if (wanted == UiLanguage::Chinese && matched && !matchFallback) {
+                matchFallback = face;
+                matchFallbackIndex = static_cast<int>(i);
+                continue;
+            }
+            if (!firstCjk || (plain && styleOf(firstCjk) != 0)) {
+                if (firstCjk) FT_Done_Face(firstCjk);
+                firstCjk = face;
+                firstCjkIndex = static_cast<int>(i);
+            } else {
+                FT_Done_Face(face);
+            }
+        }
+
+        if (!chosen) {
+            if (matchFallback) {
+                chosen = matchFallback;
+                chosenIndex = matchFallbackIndex;
+                matchFallback = nullptr;
+            } else if (firstCjk) {
+                chosen = firstCjk;
+                chosenIndex = firstCjkIndex;
+                firstCjk = nullptr;
+            }
+        }
+        if (matchFallback && matchFallback != chosen) {
+            FT_Done_Face(matchFallback);
+        }
+        if (firstCjk && firstCjk != chosen) FT_Done_Face(firstCjk);
+        if (!chosen) return false;
+
+        group.preferredIndex = chosenIndex;
+        const char* family = chosen->family_name;
+        cjkFaceName = family ? family : faceName(chosen);
+        addFace(group, chosen, chosenIndex);
+        return true;
+    }
+
+    void preloadCjkFace() {
+        for (FontGroup& group : fallbackGroups) {
+            if (preloadCjkGroup(group, language)) break;
+        }
+    }
+
+    bool hasPrimaryStyle(uint32_t style) const {
+        for (const FaceEntry& entry : primary.faces) {
+            if ((entry.style & 3u) == style) return true;
+        }
+        for (const FontGroup& group : primaryStyleGroups) {
+            for (const FaceEntry& entry : group.faces) {
+                if ((entry.style & 3u) == style) return true;
+            }
+        }
+        return false;
+    }
+
+    void loadPrimaryStyleSiblings(uint32_t style) {
+        if (primaryStyleCandidates.empty()) {
+            primaryStyleCandidates = styleSiblingCandidates(primary.path);
+        }
+        namespace fs = std::filesystem;
+        for (const std::string& candidate : primaryStyleCandidates) {
+            if (!primaryStyleTried.insert(candidate).second) continue;
+            std::error_code ec;
+            if (!fs::is_regular_file(candidate, ec) || ec) continue;
+
+            FontGroup group;
+            group.path = candidate;
+            // Primary style siblings belong to the primary family; do not log
+            // them as explicit configured fallbacks if missing.
+            FT_Face face = createFace(group, 0);
+            if (!face) continue;
+            const uint32_t styleBits = styleOf(face);
+            if (styleBits == 0) {
+                FT_Done_Face(face);
+                continue;
+            }
+            if (styleBits == style) {
+                group.faceCount = 1;
+                group.preferredIndex = 0;
+                addFace(group, face, 0);
+                primaryStyleGroups.push_back(std::move(group));
+                break;
+            }
+            if (hasPrimaryStyle(styleBits)) {
+                FT_Done_Face(face);
+                continue;
+            }
+            group.faceCount = 1;
+            group.preferredIndex = 0;
+            addFace(group, face, 0);
+            primaryStyleGroups.push_back(std::move(group));
+        }
+    }
+
+    void ensurePrimaryStyle(uint32_t style) {
+        style &= 3u;
+        if (style == 0 || primaryStyleScanned[style]) return;
+        primaryStyleScanned[style] = true;
+        if (hasPrimaryStyle(style)) return;
+        if (primary.faces.empty()) return;
+
+        if (primary.faceCount > 1) {
+            for (long i = primary.nextProbeIndex; i < primary.faceCount; ++i) {
+                primary.nextProbeIndex = static_cast<int>(i) + 1;
+                if (hasFaceIndex(primary, static_cast<int>(i))) continue;
+                FT_Face face = createFace(primary, static_cast<int>(i));
+                if (!face) continue;
+                const uint32_t faceStyle = styleOf(face) & 3u;
+                if (faceStyle == style) {
+                    addFace(primary, face, static_cast<int>(i));
+                    break;
+                }
+                if (faceStyle != 0) {
+                    addFace(primary, face, static_cast<int>(i));
+                } else {
+                    FT_Done_Face(face);
+                }
+            }
+            if (hasPrimaryStyle(style)) return;
+        }
+        if (primary.faceCount <= 1) {
+            loadPrimaryStyleSiblings(style);
+        }
+    }
+
+    bool loadedGroupHasGlyph(const FontGroup& group, uint32_t cp) const {
+        for (const FaceEntry& entry : group.faces) {
+            if (entry.face && faceHasGlyph(entry.face, cp)) return true;
+        }
+        return false;
+    }
+
+    const FaceEntry* loadedFaceFor(uint32_t cp, bool colorOnly) {
+        const FaceEntry* found = nullptr;
+        auto visit = [&](FontGroup& group) -> bool {
+            for (const FaceEntry& entry : group.faces) {
+                if (!entry.face) continue;
+                if (colorOnly && !entry.color) continue;
+                if (faceHasGlyph(entry.face, cp)) {
+                    found = &entry;
+                    return true;
+                }
+            }
+            return false;
+        };
+        if (visit(primary)) return found;
+        for (FontGroup& group : primaryStyleGroups) {
+            if (visit(group)) return found;
+        }
+        for (FontGroup& group : nerdGroups) {
+            if (visit(group)) return found;
+        }
+        for (FontGroup& group : fallbackGroups) {
+            if (visit(group)) return found;
+        }
+        return nullptr;
+    }
+
+    bool tryGroupColor(FontGroup& group, uint32_t cp) {
+        if (!group.faces.empty()) return false;
+        const int index = group.preferredIndex >= 0 ? group.preferredIndex : 0;
+        FT_Face face = createFace(group, index);
+        if (!face) return false;
+        const bool matches = isColorFace(face) && faceHasGlyph(face, cp);
+        addFace(group, face, index);
+        return matches;
+    }
+
+    bool tryColorGroups(bool likelyColorOnly, uint32_t cp) {
+        auto shouldTry = [&](const FontGroup& group) {
+            if (!group.faces.empty()) return false;
+            return !likelyColorOnly || pathLooksLikeColorFont(group.path);
+        };
+        auto tryLists = [&]() -> bool {
+            if (shouldTry(primary) && tryGroupColor(primary, cp)) return true;
+            for (FontGroup& group : primaryStyleGroups) {
+                if (shouldTry(group) && tryGroupColor(group, cp)) return true;
+            }
+            for (FontGroup& group : nerdGroups) {
+                if (shouldTry(group) && tryGroupColor(group, cp)) return true;
+            }
+            for (FontGroup& group : fallbackGroups) {
+                if (shouldTry(group) && tryGroupColor(group, cp)) return true;
+            }
+            return false;
+        };
+        return tryLists();
+    }
+
+    bool openColorCandidates(uint32_t cp) {
+        // Prefer files whose name says emoji/color so a colour lookup does not
+        // load the ordinary symbol fonts first.
+        if (tryColorGroups(true, cp)) return true;
+        return tryColorGroups(false, cp);
+    }
+
+    bool tryGroupNormal(FontGroup& group, uint32_t cp) {
+        auto openAndCheck = [&](int index) -> bool {
+            FT_Face face = createFace(group, index);
+            if (!face) return false;
+            const bool matches = faceHasGlyph(face, cp);
+            addFace(group, face, index);
+            return matches;
+        };
+
+        if (group.faces.empty()) {
+            const int index =
+                group.preferredIndex >= 0 ? group.preferredIndex : 0;
+            if (openAndCheck(index)) return true;
+        }
+        if (!isCjkCodepoint(cp) || group.faceCount <= 1) return false;
+        if (static_cast<long>(group.faces.size()) >= group.faceCount) {
+            return false;
+        }
+        for (long index = 0; index < group.faceCount; ++index) {
+            if (hasFaceIndex(group, static_cast<int>(index))) continue;
+            if (openAndCheck(static_cast<int>(index))) return true;
+        }
+        return false;
+    }
+
+    void discoverNerdFontsOnce() {
+        if (nerdDiscovered) return;
+        nerdDiscovered = true;
+        const std::vector<std::string> paths = discoverNerdFonts();
+        for (const std::string& path : paths) {
+            FontGroup group;
+            group.path = path;
+            group.nerd = true;
+            nerdGroups.push_back(std::move(group));
+        }
+        if (!paths.empty()) {
+            logInfo("font: {} Nerd Font fallback(s), first {}",
+                    paths.size(), paths.front().c_str());
+        }
+    }
+
+    bool openNormalCandidates(uint32_t cp) {
+        if (!explicitFallback && !nerdDiscovered) discoverNerdFontsOnce();
+        if (tryGroupNormal(primary, cp)) return true;
+        for (FontGroup& group : primaryStyleGroups) {
+            if (tryGroupNormal(group, cp)) return true;
+        }
+        for (FontGroup& group : nerdGroups) {
+            if (tryGroupNormal(group, cp)) return true;
+        }
+        for (FontGroup& group : fallbackGroups) {
+            if (tryGroupNormal(group, cp)) return true;
+        }
+        return false;
+    }
+
+    void noteMissingGlyph(uint32_t cp) {
+        if (missingGlyphCps.size() >= 16) return;
+        if (!missingGlyphCps.insert(cp).second) return;
+        logWarn("font: missing glyph U+{:04X}: no face in the fallback chain "
+                "provides it",
+                cp);
+    }
+
+    void ensureGlyphCandidate(uint32_t cp) {
+        if (prefersColorGlyph(cp)) {
+            if (loadedFaceFor(cp, true) != nullptr) return;
+            if (openColorCandidates(cp)) return;
+            if (loadedFaceFor(cp, false) != nullptr) return;
+        } else if (loadedFaceFor(cp, false) != nullptr) {
+            return;
+        }
+        if (openNormalCandidates(cp)) return;
+        noteMissingGlyph(cp);
+    }
+
+    const FaceEntry* faceFor(uint32_t cp) {
+        ensureGlyphCandidate(cp);
+        if (prefersColorGlyph(cp)) {
+            if (const FaceEntry* color = loadedFaceFor(cp, true)) {
+                return color;
+            }
+        }
+        return loadedFaceFor(cp, false);
+    }
+
+    const FaceEntry* styleFace(uint32_t cp, uint32_t style) {
+        ensurePrimaryStyle(style);
+        ensureGlyphCandidate(cp);
+        if (prefersColorGlyph(cp)) {
+            if (const FaceEntry* color = loadedFaceFor(cp, true)) {
+                return color;
+            }
+        }
+        const FaceEntry* fallback = nullptr;
+        const FaceEntry* found = nullptr;
+        auto visit = [&](FontGroup& group) -> bool {
+            for (const FaceEntry& entry : group.faces) {
+                if (!entry.face || !faceHasGlyph(entry.face, cp)) continue;
+                if ((entry.style & 3u) == (style & 3u)) {
+                    found = &entry;
+                    return true;
+                }
+                if (!fallback) fallback = &entry;
+            }
+            return false;
+        };
+        if (visit(primary)) return found;
+        for (FontGroup& group : primaryStyleGroups) {
+            if (visit(group)) return found;
+        }
+        for (FontGroup& group : nerdGroups) {
+            if (visit(group)) return found;
+        }
+        for (FontGroup& group : fallbackGroups) {
+            if (visit(group)) return found;
+        }
+        return found ? found : fallback;
     }
 
 #if defined(POPTERM_HAVE_HARFBUZZ)
@@ -342,144 +1102,131 @@ struct FontProvider::Impl {
     }
 #endif
 
-    // Pixel sizes work for scalable faces; bitmap-only faces (Apple Color
-    // Emoji, CBDT) expose fixed strikes and must be selected instead.
-    bool configureSize(FT_Face face, int sizePx) {
-        if (FT_Set_Pixel_Sizes(face, 0, static_cast<FT_UInt>(sizePx)) == 0) {
-            return true;
+    template <typename Fn>
+    bool forEachFace(Fn&& fn) {
+        auto visitGroup = [&](FontGroup& group) -> bool {
+            for (const FaceEntry& entry : group.faces) {
+                if (fn(entry)) return true;
+            }
+            return false;
+        };
+        if (visitGroup(primary)) return true;
+        for (FontGroup& group : primaryStyleGroups) {
+            if (visitGroup(group)) return true;
         }
-        if (face->num_fixed_sizes <= 0) return false;
-
-        int best = 0;
-        for (int i = 0; i < face->num_fixed_sizes; ++i) {
-            best = i;
-            if (face->available_sizes[i].height >= sizePx) break;
+        for (FontGroup& group : nerdGroups) {
+            if (visitGroup(group)) return true;
         }
-        return FT_Select_Size(face, best) == 0;
+        for (FontGroup& group : fallbackGroups) {
+            if (visitGroup(group)) return true;
+        }
+        return false;
     }
 
-    static uint32_t styleOf(const FT_Face face) {
-        uint32_t style = 0;
-        if (face->style_flags & FT_STYLE_FLAG_BOLD) style |= 1u;
-        if (face->style_flags & FT_STYLE_FLAG_ITALIC) style |= 2u;
-        return style;
-    }
+    bool rasterizeIndex(FT_Face face, FT_UInt index, int maxWidthPx,
+                        int maxHeightPx, bool synthesizeBold,
+                        GlyphBitmap* out) const {
+        if (index == 0) return false;
 
-    static bool isRegularInstance(const FT_Face face) {
-        if (styleOf(face) != 0) return false;
-        const char* name = FT_Get_Postscript_Name(face);
-        return name && std::strstr(name, "Regular") != nullptr;
-    }
-
-    // Opens every face in `path` (a .ttc collection holds Regular/Bold/Italic/
-    // BoldItalic) so bold text uses the designed face instead of a synthetic
-    // smear. The first opened file is the metrics family; inside it a face
-    // named "Regular" wins over whatever face the collection lists first.
-    bool openFace(const std::string& path) {
-        FT_Face first = nullptr;
-        if (FT_New_Face(library, path.c_str(), 0, &first) != 0 || !first) {
+        if (FT_Load_Glyph(face, index,
+                          FT_LOAD_RENDER | FT_LOAD_COLOR) != 0) {
             return false;
         }
 
-        const bool isPrimaryFile = faces.empty();
-        std::vector<FT_Face> opened;
-        opened.push_back(first);
-
-        const long numFaces = first->num_faces;
-        for (long i = 1; i < numFaces; ++i) {
-            FT_Face face = nullptr;
-            if (FT_New_Face(library, path.c_str(), i, &face) == 0 && face) {
-                opened.push_back(face);
-            }
+        FT_GlyphSlot slot = face->glyph;
+        const FT_Bitmap& bitmap = slot->bitmap;
+        if (bitmap.width == 0 || bitmap.rows == 0 || !bitmap.buffer) {
+            return false;
         }
 
-        if (isPrimaryFile) {
-            // Keep the regular instance first: it defines the cell metrics and
-            // draws unstyled text.
-            for (size_t i = 1; i < opened.size(); ++i) {
-                if (isRegularInstance(opened[i]) &&
-                    !isRegularInstance(opened[0])) {
-                    std::swap(opened[0], opened[i]);
-                    break;
+        const int srcW = static_cast<int>(bitmap.width);
+        const int srcH = static_cast<int>(bitmap.rows);
+        const int pitch = static_cast<int>(bitmap.pitch);
+
+        // Limits arrive in logical pixels; the bitmap is in device pixels.
+        const int limitW = maxWidthPx > 0 ? scaleRound(maxWidthPx, scale) : 0;
+        const int limitH =
+            maxHeightPx > 0 ? scaleRound(maxHeightPx, scale) : 0;
+
+        double fit = 1.0;
+        // Grid-designed glyphs (Powerline separators, box drawing)
+        // deliberately overshoot their advance and line box by a pixel or two
+        // so adjacent cells tile seamlessly. Only shrink genuinely oversized
+        // glyphs (a full-width fallback in a narrow cell, a fixed-size emoji
+        // strike).
+        constexpr double kOvershoot = 1.25;
+        if (limitW > 0 && srcW > limitW * kOvershoot) {
+            fit = std::min(fit, static_cast<double>(limitW) / srcW);
+        }
+        if (limitH > 0 && srcH > limitH * kOvershoot) {
+            fit = std::min(fit, static_cast<double>(limitH) / srcH);
+        }
+        const int dstW = std::max(1, scaleRound(srcW, fit));
+        const int dstH = std::max(1, scaleRound(srcH, fit));
+
+        if (bitmap.pixel_mode == FT_PIXEL_MODE_GRAY) {
+            out->pixels =
+                resampleGray(bitmap.buffer, srcW, srcH, pitch, dstW, dstH);
+            if (synthesizeBold) {
+                applySyntheticBold(out->pixels.data(), dstW, dstH);
+            }
+        } else if (bitmap.pixel_mode == FT_PIXEL_MODE_BGRA) {
+            out->rgba =
+                resampleBGRA(bitmap.buffer, srcW, srcH, pitch, dstW, dstH);
+            out->color = true;
+        } else if (bitmap.pixel_mode == FT_PIXEL_MODE_MONO) {
+            std::vector<uint8_t> mono(
+                static_cast<size_t>(srcW) * static_cast<size_t>(srcH), 0);
+            for (int y = 0; y < srcH; ++y) {
+                const uint8_t* row =
+                    bitmap.buffer + static_cast<std::ptrdiff_t>(y) * pitch;
+                for (int x = 0; x < srcW; ++x) {
+                    const bool on = (row[x >> 3] >> (7 - (x & 7))) & 1;
+                    mono[static_cast<size_t>(y) * srcW + x] = on ? 255 : 0;
                 }
             }
+            out->pixels =
+                resampleGray(mono.data(), srcW, srcH, srcW, dstW, dstH);
+            if (synthesizeBold) {
+                applySyntheticBold(out->pixels.data(), dstW, dstH);
+            }
+        } else {
+            return false;  // unsupported format
         }
 
-        for (FT_Face face : opened) {
-            faces.push_back(
-                FaceEntry{face, false, styleOf(face), isColorFace(face)});
-        }
-
-        // Distributions ship bold/italic as separate files (DejaVuSansMono[-Bold]
-        // .ttf, LiberationMono-Regular/-Bold.ttf) rather than as collection
-        // faces, so the family would otherwise be emboldened by hand.
-        if (isPrimaryFile) openStyleSiblings(path);
+        out->w = dstW;
+        out->h = dstH;
+        out->bearingX = scaleRound(slot->bitmap_left, fit);
+        out->bearingY = scaleRound(slot->bitmap_top, fit);
+        out->advance =
+            scaleRound(static_cast<int>((slot->advance.x + 32) >> 6), fit);
         return true;
     }
 
-    // Adds `dir/stem<Style><ext>` next to a single-face primary font.
-    void openStyleSiblings(const std::string& path) {
-        namespace fs = std::filesystem;
-        const fs::path file(path);
-        const std::string stem = file.stem().string();
-        const std::string ext = file.extension().string();
-        const fs::path dir = file.parent_path();
-
-        std::vector<std::string> candidates;
-        const size_t regular = stem.find("Regular");
-        if (regular != std::string::npos) {
-            for (const char* style : {"Bold", "Italic", "BoldItalic"}) {
-                std::string name = stem;
-                name.replace(regular, std::strlen("Regular"), style);
-                candidates.push_back((dir / (name + ext)).string());
-            }
-        } else {
-            // "X-Bold.ttf" (DejaVu) and "X Bold.ttf" (macOS supplemental).
-            for (const char* style :
-                 {"-Bold", " Bold", "Bold", "-Italic", " Italic", "Italic",
-                  "-Oblique", " Oblique", "Oblique", "-BoldOblique",
-                  " BoldOblique", "BoldOblique"}) {
-                candidates.push_back((dir / (stem + style + ext)).string());
-            }
-        }
-
-        uint32_t present = 0;
-        for (const FaceEntry& entry : faces) present |= entry.style;
-
-        std::error_code ec;
-        for (const std::string& candidate : candidates) {
-            if (!fs::is_regular_file(candidate, ec)) continue;
-            FT_Face face = nullptr;
-            if (FT_New_Face(library, candidate.c_str(), 0, &face) != 0 || !face) {
-                continue;
-            }
-            const uint32_t style = styleOf(face);
-            if (style == 0 || (present & style) == style) {
-                FT_Done_Face(face);
-                continue;
-            }
-            present |= style;
-            faces.push_back(FaceEntry{face, false, style, isColorFace(face)});
-        }
+    bool rasterizeFace(FT_Face face, uint32_t cp, int maxWidthPx,
+                       int maxHeightPx, bool synthesizeBold,
+                       GlyphBitmap* out) const {
+        return rasterizeIndex(
+            face, FT_Get_Char_Index(face, static_cast<FT_ULong>(cp)),
+            maxWidthPx, maxHeightPx, synthesizeBold, out);
     }
 
     bool applySize(int sizePx, std::string* err) {
-        if (faces.empty() || !faces[0].face) {
+        if (primary.faces.empty() || !primary.faces[0].face) {
             if (err) *err = "font face is not loaded";
             return false;
         }
         if (sizePx < 1) sizePx = 1;
-        FT_Face face = faces[0].face;
+        FT_Face face = primary.faces[0].face;
 
         // Rasterise at the device resolution; every metric below is converted
         // back to logical pixels so the grid and all draw coordinates stay in
         // one space.
-        const int devicePx = std::max(1, scaleRound(sizePx, scale));
-        if (!configureSize(face, devicePx)) {
+        const int newDevicePx = std::max(1, scaleRound(sizePx, scale));
+        if (!configureSize(face, newDevicePx)) {
             if (err) *err = "cannot set font pixel size";
             return false;
         }
-        faces[0].sized = true;
 
         FT_Error e = FT_Load_Char(face, 'M', FT_LOAD_DEFAULT);
         if (e) {
@@ -512,143 +1259,17 @@ struct FontProvider::Impl {
             std::ceil(ascentDevice < 0.0 ? 0.0 : ascentDevice);
         asc = static_cast<float>(ascentOnGrid / scale);
         px = sizePx;
+        devicePx = newDevicePx;
 
-        // Fallback sizing is best effort: a face that cannot hit this size
-        // still contributes glyphs at its nearest strike.
-        for (size_t i = 1; i < faces.size(); ++i) {
-            faces[i].sized = configureSize(faces[i].face, devicePx);
-        }
+        // Faces loaded lazily are sized when they join; size every open face
+        // now so a resize updates them too. Best effort as before.
+        forEachFace([&](const FaceEntry& entry) {
+            if (entry.face) configureSize(entry.face, newDevicePx);
+            return false;
+        });
         // The hb fonts cache advances derived from the old pixel size.
         dropShapingFonts();
         return true;
-    }
-
-bool rasterizeIndex(FT_Face face, FT_UInt index, int maxWidthPx,
-                    int maxHeightPx, bool synthesizeBold,
-                    GlyphBitmap* out) const {
-    if (index == 0) return false;
-
-    if (FT_Load_Glyph(face, index, FT_LOAD_RENDER | FT_LOAD_COLOR) != 0) {
-        return false;
-    }
-
-    FT_GlyphSlot slot = face->glyph;
-    const FT_Bitmap& bitmap = slot->bitmap;
-    if (bitmap.width == 0 || bitmap.rows == 0 || !bitmap.buffer) return false;
-
-    const int srcW = static_cast<int>(bitmap.width);
-    const int srcH = static_cast<int>(bitmap.rows);
-    const int pitch = static_cast<int>(bitmap.pitch);
-
-    // Limits arrive in logical pixels; the bitmap is in device pixels.
-    const int limitW = maxWidthPx > 0 ? scaleRound(maxWidthPx, scale) : 0;
-    const int limitH =
-        maxHeightPx > 0 ? scaleRound(maxHeightPx, scale) : 0;
-
-    double fit = 1.0;
-    // Grid-designed glyphs (Powerline separators, box drawing) deliberately
-    // overshoot their advance and line box by a pixel or two so adjacent
-    // cells tile seamlessly. Only shrink genuinely oversized glyphs (a
-    // full-width fallback in a narrow cell, a fixed-size emoji strike).
-    constexpr double kOvershoot = 1.25;
-    if (limitW > 0 && srcW > limitW * kOvershoot) {
-        fit = std::min(fit, static_cast<double>(limitW) / srcW);
-    }
-    if (limitH > 0 && srcH > limitH * kOvershoot) {
-        fit = std::min(fit, static_cast<double>(limitH) / srcH);
-    }
-    const int dstW = std::max(1, scaleRound(srcW, fit));
-    const int dstH = std::max(1, scaleRound(srcH, fit));
-
-    if (bitmap.pixel_mode == FT_PIXEL_MODE_GRAY) {
-        out->pixels =
-            resampleGray(bitmap.buffer, srcW, srcH, pitch, dstW, dstH);
-        if (synthesizeBold) {
-            applySyntheticBold(out->pixels.data(), dstW, dstH);
-        }
-    } else if (bitmap.pixel_mode == FT_PIXEL_MODE_BGRA) {
-        out->rgba = resampleBGRA(bitmap.buffer, srcW, srcH, pitch, dstW, dstH);
-        out->color = true;
-    } else if (bitmap.pixel_mode == FT_PIXEL_MODE_MONO) {
-        std::vector<uint8_t> mono(
-            static_cast<size_t>(srcW) * static_cast<size_t>(srcH), 0);
-        for (int y = 0; y < srcH; ++y) {
-            const uint8_t* row =
-                bitmap.buffer + static_cast<std::ptrdiff_t>(y) * pitch;
-            for (int x = 0; x < srcW; ++x) {
-                const bool on = (row[x >> 3] >> (7 - (x & 7))) & 1;
-                mono[static_cast<size_t>(y) * srcW + x] = on ? 255 : 0;
-            }
-        }
-        out->pixels = resampleGray(mono.data(), srcW, srcH, srcW, dstW, dstH);
-        if (synthesizeBold) {
-            applySyntheticBold(out->pixels.data(), dstW, dstH);
-        }
-    } else {
-        return false;  // unsupported format
-    }
-
-    out->w = dstW;
-    out->h = dstH;
-    out->bearingX = scaleRound(slot->bitmap_left, fit);
-    out->bearingY = scaleRound(slot->bitmap_top, fit);
-    out->advance =
-        scaleRound(static_cast<int>((slot->advance.x + 32) >> 6), fit);
-    return true;
-}
-
-bool rasterizeFace(FT_Face face, uint32_t cp, int maxWidthPx, int maxHeightPx,
-                   bool synthesizeBold, GlyphBitmap* out) const {
-    return rasterizeIndex(face, FT_Get_Char_Index(face, static_cast<FT_ULong>(cp)),
-                          maxWidthPx, maxHeightPx, synthesizeBold, out);
-}
-
-    const FaceEntry* faceFor(uint32_t cp) const {
-        // Emoji first: DejaVu Sans has monochrome outlines for 😀 and friends
-        // and sits before the colour face in the Linux fallback chain.
-        if (prefersColorGlyph(cp)) {
-            for (const FaceEntry& entry : faces) {
-                if (entry.color &&
-                    FT_Get_Char_Index(entry.face, static_cast<FT_ULong>(cp)) !=
-                        0) {
-                    return &entry;
-                }
-            }
-        }
-        for (const FaceEntry& entry : faces) {
-            if (FT_Get_Char_Index(entry.face, static_cast<FT_ULong>(cp)) != 0) {
-                return &entry;
-            }
-        }
-        return nullptr;
-    }
-
-    // The face rasterize() resolves `cp` to with `style`: an exact style match
-    // first, otherwise any face that has the glyph (drawn emboldened by hand
-    // when bold was requested). Shaping and glyph-index rasterisation both go
-    // through this, so a glyph id always lands on the face that shaped it.
-    const FaceEntry* styleFace(uint32_t cp, uint32_t style) const {
-        // A colour emoji has no bold/italic faces: for emoji codepoints the
-        // colour face wins and the caller synthesises the style.
-        if (prefersColorGlyph(cp)) {
-            for (const FaceEntry& entry : faces) {
-                if (entry.color &&
-                    FT_Get_Char_Index(entry.face, static_cast<FT_ULong>(cp)) !=
-                        0) {
-                    return &entry;
-                }
-            }
-        }
-        const FaceEntry* fallback = nullptr;
-        for (const FaceEntry& entry : faces) {
-            if (!entry.face) continue;
-            if (FT_Get_Char_Index(entry.face, static_cast<FT_ULong>(cp)) == 0) {
-                continue;
-            }
-            if ((entry.style & 3u) == (style & 3u)) return &entry;
-            if (!fallback) fallback = &entry;
-        }
-        return fallback;
     }
 };
 
@@ -663,6 +1284,9 @@ Result<void> FontProvider::init(const FontSpec& spec) {
     if (impl_->spec.px < 1) impl_->spec.px = 14;
     impl_->scale = spec.rasterScale > 0.0f ? spec.rasterScale : 1.0;
     impl_->spec.rasterScale = static_cast<float>(impl_->scale);
+    impl_->language = spec.language.empty()
+                          ? systemUiLanguage()
+                          : resolveUiLanguage(spec.language);
 
     FT_Error e = FT_Init_FreeType(&impl_->library);
     if (e) {
@@ -673,10 +1297,16 @@ Result<void> FontProvider::init(const FontSpec& spec) {
 
     bool opened = false;
     if (!spec.path.empty()) {
-        opened = impl_->openFace(spec.path);
-    } else {
+        opened = impl_->openPrimaryPath(spec.path);
+        if (!opened) {
+            logWarn("font: cannot open configured font {}; trying system "
+                    "monospace",
+                    spec.path.c_str());
+        }
+    }
+    if (!opened) {
         for (const char* path : kDefaultFontPaths) {
-            if (impl_->openFace(path)) {
+            if (impl_->openPrimaryPath(path)) {
                 opened = true;
                 break;
             }
@@ -686,31 +1316,18 @@ Result<void> FontProvider::init(const FontSpec& spec) {
     if (!opened) {
         impl_->release();
         if (!spec.path.empty()) {
-            return fail("cannot open font: " + spec.path);
+            return fail("cannot open font: " + spec.path +
+                        " and no usable system monospace font found");
         }
         return fail("no usable system monospace font found");
     }
 
-    // Fallback chain: explicit paths win, otherwise Nerd Fonts (for the icons
-    // shells print) followed by the platform CJK/symbol/emoji fonts.
-    const std::vector<std::string> explicitFallbacks = spec.fallbackPaths;
-    if (!explicitFallbacks.empty()) {
-        for (const std::string& path : explicitFallbacks) {
-            impl_->openFace(path);
-        }
-    } else {
-        const std::vector<std::string> nerdFonts = discoverNerdFonts();
-        for (const std::string& path : nerdFonts) {
-            impl_->openFace(path);
-        }
-        for (const char* path : kFallbackFontPaths) {
-            impl_->openFace(path);
-        }
-        if (!nerdFonts.empty()) {
-            logInfo("font: {} Nerd Font fallback(s), first {}",
-                    nerdFonts.size(), nerdFonts.front().c_str());
-        }
-    }
+    // Fallback chain: explicit paths win; otherwise platform defaults plus
+    // Nerd Fonts discovered on the first missing glyph. Only one language-
+    // selected CJK face opens now, everything else waits for a codepoint it
+    // supplies.
+    impl_->configureFallbackSources(spec.fallbackPaths);
+    impl_->preloadCjkFace();
 
     std::string error;
     if (!impl_->applySize(impl_->spec.px, &error)) {
@@ -718,21 +1335,22 @@ Result<void> FontProvider::init(const FontSpec& spec) {
         return fail(std::move(error));
     }
 
-    const char* faceName = nullptr;
-    if (!impl_->faces.empty() && impl_->faces[0].face) {
-        faceName = FT_Get_Postscript_Name(impl_->faces[0].face);
-    }
+    size_t loadedFaces = 0;
     size_t boldFaces = 0;
     size_t italicFaces = 0;
-    for (const Impl::FaceEntry& entry : impl_->faces) {
+    impl_->forEachFace([&](const Impl::FaceEntry& entry) {
+        ++loadedFaces;
         if (entry.style & 1u) ++boldFaces;
         if (entry.style & 2u) ++italicFaces;
-    }
+        return false;
+    });
+    const std::string primaryName = faceName(impl_->primary.faces[0].face);
     logInfo("font: {} at {}px -> cell {}x{}, ascent {:.1f} "
-            "(raster {:.2f}x, {} faces, {} bold, {} italic)",
-            faceName ? faceName : "unknown", impl_->px, impl_->cw, impl_->ch,
-            static_cast<double>(impl_->asc), impl_->scale, impl_->faces.size(),
-            boldFaces, italicFaces);
+            "(raster {:.2f}x, {} loaded faces, {} bold, {} italic, CJK {})",
+            primaryName.c_str(), impl_->px, impl_->cw, impl_->ch,
+            static_cast<double>(impl_->asc), impl_->scale, loadedFaces,
+            boldFaces, italicFaces,
+            impl_->cjkFaceName.empty() ? "none" : impl_->cjkFaceName.c_str());
     return {};
 }
 
@@ -741,7 +1359,7 @@ void FontProvider::shutdown() {
 }
 
 Result<void> FontProvider::setSize(int px) {
-    if (!impl_ || impl_->faces.empty()) {
+    if (!impl_ || impl_->primary.faces.empty()) {
         return fail("font provider is not initialised");
     }
     std::string error;
@@ -749,59 +1367,79 @@ Result<void> FontProvider::setSize(int px) {
     return {};
 }
 
-int FontProvider::cellWidth() const { return impl_ ? impl_->cw : 0; }
+int FontProvider::cellWidth() const {
+    return impl_ ? impl_->cw : 0;
+}
 
-int FontProvider::cellHeight() const { return impl_ ? impl_->ch : 0; }
+int FontProvider::cellHeight() const {
+    return impl_ ? impl_->ch : 0;
+}
 
-float FontProvider::ascent() const { return impl_ ? impl_->asc : 0.0f; }
+float FontProvider::ascent() const {
+    return impl_ ? impl_->asc : 0.0f;
+}
 
-int FontProvider::pxSize() const { return impl_ ? impl_->px : 0; }
+int FontProvider::pxSize() const {
+    return impl_ ? impl_->px : 0;
+}
 
 bool FontProvider::hasGlyph(uint32_t cp) const {
-    return impl_ && impl_->faceFor(cp) != nullptr;
+    return impl_ && !impl_->primary.faces.empty() &&
+           impl_->faceFor(cp) != nullptr;
 }
 
 uint32_t FontProvider::glyphIndex(uint32_t cp) const {
-    if (!impl_ || impl_->faces.empty()) return 0;
-    return static_cast<uint32_t>(
-        FT_Get_Char_Index(impl_->faces[0].face, static_cast<FT_ULong>(cp)));
+    if (!impl_ || impl_->primary.faces.empty()) return 0;
+    return static_cast<uint32_t>(FT_Get_Char_Index(
+        impl_->primary.faces[0].face, static_cast<FT_ULong>(cp)));
 }
 
 bool FontProvider::rasterize(uint32_t cp, uint32_t style, int maxWidthPx,
                              int maxHeightPx, GlyphBitmap* out) const {
     if (!out) return false;
     *out = GlyphBitmap{};
-    if (!impl_ || impl_->faces.empty()) return false;
+    if (!impl_ || impl_->primary.faces.empty()) return false;
+    Impl& d = *impl_;
+    d.ensurePrimaryStyle(style);
+    d.ensureGlyphCandidate(cp);
 
     // Colour emoji first for emoji codepoints: DejaVu Sans has monochrome
     // outlines for some pictographs and would otherwise shadow the colour
     // glyph when it comes earlier in the fallback chain.
     if (prefersColorGlyph(cp)) {
-        for (const Impl::FaceEntry& entry : impl_->faces) {
-            if (!entry.face || !entry.color) continue;
-            const bool synthesizeBold = (style & 1u) && !(entry.style & 1u);
-            if (impl_->rasterizeFace(entry.face, cp, maxWidthPx, maxHeightPx,
+        const bool done = d.forEachFace(
+            [&](const Impl::FaceEntry& entry) -> bool {
+                if (!entry.face || !entry.color) return false;
+                const bool synthesizeBold =
+                    (style & 1u) && !(entry.style & 1u);
+                if (!d.rasterizeFace(entry.face, cp, maxWidthPx, maxHeightPx,
                                      synthesizeBold, out)) {
+                    return false;
+                }
                 return true;
-            }
-        }
+            });
+        if (done) return true;
     }
 
     // Two passes: an exact style match first (the bold face of a .ttc renders
     // bold properly), then any face that has the glyph, emboldened by hand.
     for (int pass = 0; pass < 2; ++pass) {
-        for (const Impl::FaceEntry& entry : impl_->faces) {
-            if (!entry.face) continue;
-            const uint32_t entryStyle = entry.style & 3u;
-            if (pass == 0 && entryStyle != (style & 3u)) continue;
-            if (pass == 1 && entryStyle == (style & 3u)) continue;
+        const bool done =
+            d.forEachFace([&](const Impl::FaceEntry& entry) -> bool {
+                if (!entry.face) return false;
+                const uint32_t entryStyle = entry.style & 3u;
+                if (pass == 0 && entryStyle != (style & 3u)) return false;
+                if (pass == 1 && entryStyle == (style & 3u)) return false;
 
-            const bool synthesizeBold = (style & 1u) && !(entryStyle & 1u);
-            if (impl_->rasterizeFace(entry.face, cp, maxWidthPx,
-                                     maxHeightPx, synthesizeBold, out)) {
+                const bool synthesizeBold =
+                    (style & 1u) && !(entryStyle & 1u);
+                if (!d.rasterizeFace(entry.face, cp, maxWidthPx, maxHeightPx,
+                                     synthesizeBold, out)) {
+                    return false;
+                }
                 return true;
-            }
-        }
+            });
+        if (done) return true;
     }
     *out = GlyphBitmap{};
     return false;
@@ -809,10 +1447,11 @@ bool FontProvider::rasterize(uint32_t cp, uint32_t style, int maxWidthPx,
 
 bool FontProvider::rasterizeGlyphIndex(uint32_t baseCp, uint32_t glyph,
                                        uint32_t style, int maxWidthPx,
-                                       int maxHeightPx, GlyphBitmap* out) const {
+                                       int maxHeightPx,
+                                       GlyphBitmap* out) const {
     if (!out) return false;
     *out = GlyphBitmap{};
-    if (!impl_ || impl_->faces.empty() || glyph == 0) return false;
+    if (!impl_ || impl_->primary.faces.empty() || glyph == 0) return false;
 
     const Impl::FaceEntry* entry = impl_->styleFace(baseCp, style);
     if (!entry || !entry->face) return false;
@@ -830,7 +1469,7 @@ bool FontProvider::shapeCluster(std::span<const uint32_t> cps, uint32_t style,
     (void)style;
     return false;
 #else
-    if (!impl_ || impl_->faces.empty() || cps.empty()) return false;
+    if (!impl_ || impl_->primary.faces.empty() || cps.empty()) return false;
     Impl& d = *impl_;
     const Impl::FaceEntry* entry = d.styleFace(cps[0], style);
     if (!entry) return false;

@@ -81,7 +81,7 @@ tools/bench-startup.sh --keep-logs /tmp/popterm-bench-logs
 | `spawn at` | 从 `App::run()` 到调用拉起 shell 的绝对时间 |
 | `sdl-init` | `SDL_Init(SDL_INIT_VIDEO \| SDL_INIT_EVENTS)`；macOS 上这一步会建 `NSApplication` 和 Cocoa 视频驱动 |
 | `window+gfx` | 隐藏的无边框窗口（只有配置了才置顶）、文本输入、`SDL_CreateRenderer`、vsync、像素密度 |
-| `font+atlas` | 字体发现、FreeType 字面、字形图集、渲染器初始化 |
+| `font+atlas` | 打开主字面和当前语言选定的一个 CJK 字面（共享只读映射）、FreeType 初始化、字形图集与渲染器初始化；其余字面、emoji 和 Nerd Font 在首次缺字时加载 |
 | `engine` | 网格几何、逻辑呈现尺寸、把 prewarm 的 tab 调到真实网格 |
 | `ipc+hotkey` | 平台层、窗口控制器与窗口装饰、全局热键、单实例 socket。托盘**不在**这个阶段 |
 | `tray setup` | `NSStatusItem` 加菜单构建；现在放在首帧呈现之后（隐藏启动时放在第一个空闲回合） |
@@ -130,30 +130,55 @@ tools/bench-startup.sh --config /tmp/popterm-bench-linux.toml --warmup 1 --runs 
 
 | 阶段 | min (ms) | median (ms) | max (ms) |
 |---|---:|---:|---:|
-| process -> run | 0.2 | 0.2 | 0.3 |
+| process -> run | 0.2 | 0.3 | 0.3 |
 | config.load | 0.1 | 0.2 | 0.2 |
 | config.paths | 0.0 | 0.0 | 0.0 |
 | config.lang | 0.0 | 0.0 | 0.0 |
 | config.keys | 0.0 | 0.0 | 0.0 |
-| pty | 3.3 | 3.6 | 4.5 |
-| spawn at (绝对值) | 0.1 | 0.2 | 0.2 |
-| sdl-init | 70.1 | 73.3 | 81.4 |
-| window+gfx | 28.7 | 29.1 | 37.5 |
-| font+atlas | 4.9 | 6.6 | 8.9 |
-| engine | 0.1 | 0.1 | 0.2 |
-| ipc+hotkey | 1.2 | 1.4 | 2.1 |
-| tray setup（首帧之后） | 3.5 | 5.0 | 10.4 |
-| shell prompt | 112.5 | 114.7 | 120.8 |
-| **process -> first frame** | **126.5** | **129.1** | **136.8** |
-| first frame (App::run) | 126.2 | 128.9 | 136.6 |
-| show -> first frame | 10.9 | 12.4 | 15.0 |
-| show -> fully visible | 224.3 | 226.8 | 233.5 |
+| pty | 3.7 | 4.4 | 5.2 |
+| spawn at (绝对值) | 0.2 | 0.2 | 0.2 |
+| sdl-init | 76.0 | 78.3 | 83.5 |
+| window+gfx | 31.8 | 34.8 | 36.9 |
+| font+atlas | 1.2 | 1.3 | 1.6 |
+| engine | 0.1 | 0.1 | 0.1 |
+| ipc+hotkey | 1.0 | 1.1 | 4.0 |
+| tray setup（首帧之后） | 3.5 | 4.9 | 5.6 |
+| shell prompt | 115.4 | 118.8 | 123.8 |
+| **process -> first frame** | **127.8** | **130.4** | **139.8** |
+| first frame (App::run) | 127.5 | 130.2 | 139.6 |
+| show -> first frame | 10.1 | 11.0 | 11.7 |
+| show -> fully visible | 220.8 | 227.0 | 235.2 |
 
-默认配置（本机 `/bin/zsh`）的中位数是：`process -> first frame` 124.6ms
-（123.7-128.8ms）、`shell prompt` 112.9ms、`show -> first frame` 10.2ms、
-`show -> fully visible` 232.8ms。Linux 上冷启动的大头是 `sdl-init`（约 73ms）
-和窗口/渲染器创建（约 29ms）；popterm 自身的配置、PTY、字体与字形图集合计约
-12ms。
+默认配置（本机 `/bin/zsh`）在同机复测中：`process -> first frame` 162.1ms
+（144.0-184.3ms）、`shell prompt` 140.7ms、`show -> first frame` 14.4ms、
+`show -> fully visible` 225.0ms；默认 shell 启动受机器负载影响比快速提示符大。
+Linux 上冷启动的大头仍是 `sdl-init`（约 78ms）和窗口/渲染器创建（约 35ms）；
+popterm 自身的配置、PTY、字体与字形图集合计约 6ms，其中字体阶段约 1.3ms。
+
+### 字体延迟加载前后对比
+
+同一台机器、同一会话、同一份配置和命令：改动前是提交 `e150be8` 的构建，改动后
+是本分支；快速提示符各跑 5 次并丢弃 1 次预热，唤醒与内存各跑 20 次并丢弃 2 次
+预热。改动后启动只打开主字面和一个按当前语言选定的 CJK 字面，Nerd Font 目录
+扫描与其余回退字面移出启动路径（首次缺字时加载并缓存），同一字体文件共享一次
+只读映射。
+
+| 快速提示符 `font+atlas`（ms） | min | median | max |
+|---|---:|---:|---:|
+| 改动前 | 5.9 | 6.6 | 8.9 |
+| 改动后 | 1.2 | 1.3 | 1.6 |
+
+| 内存检查点 RSS（MiB） | 改动前 | 改动后 | 差值 |
+|---|---:|---:|---:|
+| 隐藏启动（`hidden startup`） | 135.4 | 117.5 | -17.9 |
+| show/hide 之后隐藏（`hidden after show/hide`） | 144.8 | 125.8 | -19.0 |
+| 设置面板打开（`settings open`） | 169.6 | 151.1 | -18.5 |
+| 关闭设置后隐藏（`hidden after settings close`） | 149.4 | 131.0 | -18.4 |
+
+同一轮隐藏启动的 PSS 从 43.1 降到 35.9 MiB，Anonymous 从 33.1 降到 24.7 MiB，
+Private Dirty 从 35.0 降到 24.9 MiB。首次普通输入（ASCII、当前语言中文）命中的
+主字面或预加载 CJK 字面已经打开，不触发额外加载；首次 emoji、符号或 Nerd 图标
+触发对应字面或目录扫描一次，之后命中缓存。下表是改动后的实测明细。
 
 ### 唤醒与常驻内存
 
@@ -192,20 +217,20 @@ tools/bench-startup.sh --config /tmp/popterm-bench-linux.toml --warmup 1 --runs 
 
 | 唤醒指标 (ms) | min | median | max |
 |---|---:|---:|---:|
-| 命令行客户端端到端（`client --show end-to-end`） | 65.36 | 91.59 | 110.86 |
-| 命令行客户端内部 show 到首帧（`client --show internal show->frame`） | 5.92 | 7.12 | 8.23 |
-| 命令行客户端处理前开销（`client --show pre-handler overhead`） | 57.90 | 84.39 | 104.66 |
-| 原始 IPC 端到端（`raw IPC show end-to-end`） | 7.25 | 17.42 | 56.15 |
-| 原始 IPC 内部 show 到首帧（`raw IPC show internal show->frame`） | 5.47 | 7.39 | 35.47 |
-| 原始 IPC 处理前开销（`raw IPC show pre-handler overhead`） | 0.25 | 10.96 | 49.12 |
-| 原始 IPC 命令应答（`raw IPC show command ack`） | 6.71 | 16.78 | 55.62 |
+| 命令行客户端端到端（`client --show end-to-end`） | 63.45 | 93.67 | 112.13 |
+| 命令行客户端内部 show 到首帧（`client --show internal show->frame`） | 6.22 | 7.55 | 17.39 |
+| 命令行客户端处理前开销（`client --show pre-handler overhead`） | 55.52 | 85.21 | 105.13 |
+| 原始 IPC 端到端（`raw IPC show end-to-end`） | 6.26 | 21.07 | 56.42 |
+| 原始 IPC 内部 show 到首帧（`raw IPC show internal show->frame`） | 5.11 | 6.54 | 9.83 |
+| 原始 IPC 处理前开销（`raw IPC show pre-handler overhead`） | 1.10 | 13.39 | 49.68 |
+| 原始 IPC 命令应答（`raw IPC show command ack`） | 5.70 | 20.64 | 55.88 |
 
 | 内存检查点 (MiB) | RSS | PSS | Anonymous | Private Dirty |
 |---|---:|---:|---:|---:|
-| 隐藏启动（`hidden startup`） | 135.3 | 45.6 | 33.1 | 33.3 |
-| show/hide 之后隐藏（`hidden after show/hide`） | 144.7 | 49.0 | 35.6 | 35.8 |
-| 设置面板打开（`settings open`） | 169.4 | 73.8 | 59.5 | 59.7 |
-| 关闭设置后隐藏（`hidden after settings close`） | 149.3 | 53.6 | 39.4 | 39.6 |
+| 隐藏启动（`hidden startup`） | 117.5 | 35.9 | 24.7 | 24.9 |
+| show/hide 之后隐藏（`hidden after show/hide`） | 125.8 | 36.4 | 26.5 | 26.7 |
+| 设置面板打开（`settings open`） | 151.1 | 61.5 | 50.8 | 51.1 |
+| 关闭设置后隐藏（`hidden after settings close`） | 131.0 | 41.4 | 30.7 | 30.9 |
 
 这里的“唤醒到首帧”必须分清口径：常驻进程内部 `show -> first frame` 只有约 7ms，
 而用户触发 `popterm --show` 的端到端中位约 92ms，差距来自客户端进程启动、兼容性

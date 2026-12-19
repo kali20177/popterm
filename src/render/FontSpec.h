@@ -22,6 +22,10 @@ struct FontSpec {
     // Fonts consulted when the primary face has no glyph (CJK, symbols,
     // emoji). Empty -> platform defaults.
     std::vector<std::string> fallbackPaths;
+    // Resolved UI language ("zh"/"en"; empty -> the system language) used to
+    // pick the one CJK collection face opened at startup and to order the
+    // remaining faces. Not a config key.
+    std::string language;
 };
 
 // Settings-panel font. Path empty -> platform UI sans; px is the body text
