@@ -1,6 +1,7 @@
 #include "ui/SettingsWindow.h"
 
 #include <imgui.h>
+#include <imgui_internal.h>
 #include <backends/imgui_impl_sdl3.h>
 #include <backends/imgui_impl_sdlrenderer3.h>
 
@@ -41,11 +42,51 @@ void copyTo(char* dst, size_t cap, const std::string& src) {
     dst[n] = '\0';
 }
 
+// ImGui 1.93 keeps its baked anti-aliased line and rounded-corner textures in
+// the same font atlas as glyphs. Only glyph vertices should be snapped;
+// snapping the 9-slice corner or line-strip vertices too would distort those
+// shapes. Returns true for any UV that belongs to one of the baked textures.
+bool isBakedShapeUv(const ImVec2& uv) {
+    const ImDrawListSharedData* shared = ImGui::GetDrawListSharedData();
+    if (!shared) return false;
+    if (const ImVec4* corners = shared->TexUvCorners) {
+        constexpr int kCornerCount =
+            IM_DRAWLIST_TEX_CORNERS_ROUNDING_MAX *
+            IM_DRAWLIST_TEX_CORNERS_THICKNESS_MAX;
+        for (int i = 0; i < kCornerCount; ++i) {
+            const ImVec4& r = corners[i];
+            if (r.x == 0.0f && r.y == 0.0f && r.z == 0.0f && r.w == 0.0f) {
+                continue;
+            }
+            if ((uv.x == r.x || uv.x == r.z) &&
+                (uv.y == r.y || uv.y == r.w)) {
+                return true;
+            }
+        }
+    }
+    if (const ImVec4* lines = shared->TexUvLines) {
+        constexpr int kLineCount =
+            IM_DRAWLIST_TEX_LINES_WIDTH_MAX + 1 +
+            IM_DRAWLIST_TEX_LINES_DETAILED_WIDTH_COUNT;
+        for (int i = 0; i < kLineCount; ++i) {
+            const ImVec4& line = lines[i];
+            if (line.x == 0.0f && line.y == 0.0f && line.z == 0.0f &&
+                line.w == 0.0f) {
+                continue;
+            }
+            const float lo = std::min(line.x, line.y);
+            const float hi = std::max(line.x, line.y);
+            if (uv.y == line.z && uv.x >= lo && uv.x <= hi) return true;
+        }
+    }
+    return false;
+}
+
 // ImGui lays glyphs out in window points and SDL multiplies every vertex by
 // the backing ratio. At fractional scales (125%, 150%) glyph quads therefore
 // land between backing pixels, and the atlas's linear filter smears thin
-// strokes. Snap glyph vertices (everything not sampling the atlas white
-// texel) to the backing pixel grid; solid shapes keep their exact layout.
+// strokes. Snap glyph vertices (non-white, non-baked-shape UVs) to the backing
+// pixel grid; solid shapes keep their exact layout.
 void snapGlyphVerticesToPixels(ImDrawData* data, float scaleX, float scaleY) {
     if (!data) return;
     const ImVec2 white = ImGui::GetFontTexUvWhitePixel();
@@ -55,6 +96,7 @@ void snapGlyphVerticesToPixels(ImDrawData* data, float scaleX, float scaleY) {
         for (int i = 0; i < count; ++i) {
             ImDrawVert& v = verts[i];
             if (v.uv.x == white.x && v.uv.y == white.y) continue;
+            if (isBakedShapeUv(v.uv)) continue;
             v.pos.x = snapToPixelGrid(v.pos.x, scaleX);
             v.pos.y = snapToPixelGrid(v.pos.y, scaleY);
         }
@@ -258,6 +300,13 @@ struct SettingsWindow::Impl {
     float renderScaleY = 1.0f;
     SettingsCapabilities capabilities;
     bool nativePlacementSupported = true;
+    // Stable font-density scale for ImGui's font atlas. The measured backing
+    // ratio wobbles with integer window sizes on fractional-scale compositors;
+    // smoothing it with the same deadband as the terminal keeps the atlas from
+    // re-baking on every size change. The actual render scale above stays
+    // exact for geometry and snapping.
+    StablePixelDensity fontDensityX;
+    StablePixelDensity fontDensityY;
     // Esc is latched from processEvent() before ImGui sees the key, so an
     // active text field cannot swallow it. An open combo popup consumes the
     // first Esc itself, so the panel only closes on the next one.
@@ -437,6 +486,8 @@ struct SettingsWindow::Impl {
         windowTitle = "popterm Settings";
         SDL_SetWindowTitle(window, windowTitle.c_str());
         renderScaleValid = false;
+        fontDensityX = {};
+        fontDensityY = {};
 
         renderer = SDL_CreateRenderer(window, nullptr);
         if (!renderer) {
@@ -462,6 +513,32 @@ struct SettingsWindow::Impl {
             SDL_DestroyWindow(window);
             window = nullptr;
         }
+    }
+
+    // ImGui_ImplSDL3_NewFrame() fills io.DisplayFramebufferScale with the raw
+    // pixels/points ratio every frame, and ImGui 1.93 keys baked fonts on that
+    // exact float. Keep the font density on the resolved display scale while
+    // leaving the measured ratio available in syncRenderScale() for geometry.
+    void stabilizeFramebufferScale() {
+        ImGuiIO& io = ImGui::GetIO();
+        // A minimized window reports DisplaySize 0 and a 1x scale; keep the
+        // resolved density of the display it will return to.
+        if (io.DisplaySize.x > 0.0f && io.DisplaySize.y > 0.0f) {
+            const float measuredX = io.DisplayFramebufferScale.x;
+            const float measuredY = io.DisplayFramebufferScale.y;
+            const bool changedX = fontDensityX.update(measuredX);
+            const bool changedY = fontDensityY.update(measuredY);
+            if (changedX || changedY) {
+                logDebug("settings: font density {:.2f}x{:.2f} (backing "
+                         "{:.3f}x{:.3f})",
+                         static_cast<double>(fontDensityX.density),
+                         static_cast<double>(fontDensityY.density),
+                         static_cast<double>(measuredX),
+                         static_cast<double>(measuredY));
+            }
+        }
+        io.DisplayFramebufferScale =
+            ImVec2(fontDensityX.density, fontDensityY.density);
     }
 
     // ImGui's draw data is in window points; the SDL renderer addresses
@@ -1914,6 +1991,7 @@ SettingsWindow::FrameResult SettingsWindow::frame(
 
     ImGui_ImplSDL3_NewFrame();
     ImGui_ImplSDLRenderer3_NewFrame();
+    impl_->stabilizeFramebufferScale();
     ImGui::NewFrame();
 
     const FrameResult result = impl_->draw(draft, configPath);

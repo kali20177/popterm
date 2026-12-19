@@ -2,6 +2,7 @@
 // pixels-per-point ratio that wobbles with integer window sizes: on a 125%
 // display 900x600 points is exactly 1.25, but 898x584 points is 1.250557.
 // Treating that as a display change re-rasterises the whole font atlas.
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -131,6 +132,141 @@ void testSnapToPixelGrid() {
     expectSnap(7.3f, NAN, 7.3f, "NaN scale fallback");
 }
 
+void expectSpan(float length, float scale, float minPixels, float expected,
+                const char* what) {
+    const float got = snapSpanToPixelGrid(length, scale, minPixels);
+    if (std::fabs(got - expected) > 1e-5f) {
+        std::fprintf(stderr,
+                     "%s: snapSpanToPixelGrid(%.4f, %.4f, %.1f) = %.6f, "
+                     "expected %.6f\n",
+                     what, static_cast<double>(length),
+                     static_cast<double>(scale),
+                     static_cast<double>(minPixels),
+                     static_cast<double>(got),
+                     static_cast<double>(expected));
+        ++gFailures;
+    }
+}
+
+void testSnapSpanToPixelGrid() {
+    // A 9-pixel bitmap is 7.2 pt at 1.25x and stays 7.2 pt; snapping the
+    // extent as a length keeps that physical width instead of letting the
+    // left and right corners round independently.
+    expectSpan(7.2f, 1.25f, 1.0f, 7.2f, "125% exact glyph width");
+    expectSpan(8.1f, 1.25f, 1.0f, 8.0f, "125% rounds 10.125px to 10px");
+    expectSpan(0.2f, 1.25f, 1.0f, 0.8f, "1px minimum");
+    expectSpan(0.0f, 1.25f, 1.0f, 0.0f, "zero stays zero");
+    expectSpan(8.0f, 1.0f, 1.0f, 8.0f, "100% integer");
+    expectSpan(9.0f, 2.0f, 1.0f, 9.0f, "200% integer");
+    expectSpan(5.5f, 0.0f, 1.0f, 5.5f, "zero scale disabled");
+    expectSpan(5.5f, NAN, 1.0f, 5.5f, "NaN scale disabled");
+}
+
+void testPixelSnapGridBoundaries() {
+    const PixelSnap snap{1.25f, 1.25f};
+    const int origin = 3;
+    const int cell = 7;
+    const int count = 9;
+    float previousRight = snap.gridX(origin, cell, 0);
+    for (int i = 0; i < count; ++i) {
+        const float left = snap.gridX(origin, cell, i);
+        const float right = snap.gridX(origin, cell, i + 1);
+        if (std::fabs(left - previousRight) > 1e-5f || !(right > left)) {
+            std::fprintf(stderr,
+                         "grid boundary %d: left %.5f previous right %.5f "
+                         "right %.5f\n",
+                         i, static_cast<double>(left),
+                         static_cast<double>(previousRight),
+                         static_cast<double>(right));
+            ++gFailures;
+        }
+        const float width = snap.gridWidth(origin, cell, i, 1);
+        if (std::fabs((left + width) - right) > 1e-5f) {
+            std::fprintf(stderr,
+                         "grid width %d: left %.5f + width %.5f != right "
+                         "%.5f\n",
+                         i, static_cast<double>(left),
+                         static_cast<double>(width),
+                         static_cast<double>(right));
+            ++gFailures;
+        }
+        const float pixelLeft = left * 1.25f;
+        const float pixelRight = right * 1.25f;
+        if (std::fabs(pixelLeft - std::round(pixelLeft)) > 1e-4f ||
+            std::fabs(pixelRight - std::round(pixelRight)) > 1e-4f) {
+            std::fprintf(stderr,
+                         "grid boundary %d not on backing pixels: %.4f..%.4f px\n",
+                         i, static_cast<double>(pixelLeft),
+                         static_cast<double>(pixelRight));
+            ++gFailures;
+        }
+        previousRight = right;
+    }
+
+    // Disabled snapping and integer scales keep the raw logical boundaries.
+    const PixelSnap disabled{};
+    const PixelSnap twice{2.0f, 2.0f};
+    for (int i = 0; i <= count; ++i) {
+        const float raw = static_cast<float>(origin + i * cell);
+        if (snapToPixelGrid(raw, 0.0f) != disabled.gridX(origin, cell, i) ||
+            disabled.gridX(origin, cell, i) != raw ||
+            twice.gridX(origin, cell, i) != raw) {
+            std::fprintf(stderr,
+                         "grid boundary %d changed at disabled/2x scale\n", i);
+            ++gFailures;
+        }
+    }
+}
+
+void expectStableSequence(float scale, const int* widths, size_t count,
+                          const char* what) {
+    StablePixelDensity stable;
+    int changes = 0;
+    for (size_t i = 0; i < count; ++i) {
+        const int points = widths[i];
+        const int pixels = static_cast<int>(
+            std::lround(static_cast<double>(points) * scale));
+        if (stable.update(pixelsPerPoint(points, pixels))) ++changes;
+    }
+    if (changes != 1 || std::fabs(stable.density - scale) > 1e-4f) {
+        std::fprintf(stderr,
+                     "%s: %d change(s), final density %.6f, expected 1 "
+                     "change at %.3f\n",
+                     what, changes, static_cast<double>(stable.density),
+                     static_cast<double>(scale));
+        ++gFailures;
+    }
+}
+
+void testStableDensityAcrossWindowSizes() {
+    // Integer window sizes on each fractional display produce slightly
+    // different pixels/points ratios (SDL rounds the backing store to whole
+    // pixels). The settings font density must settle once and stay put while
+    // the user resizes or moves the window on the same display.
+    const int widths[] = {900, 898, 899, 901, 902, 897, 900};
+    expectStableSequence(1.25f, widths, std::size(widths),
+                         "125% resize sequence");
+    expectStableSequence(1.5f, widths, std::size(widths),
+                         "150% resize sequence");
+    expectStableSequence(2.0f, widths, std::size(widths),
+                         "200% resize sequence");
+
+    // A real display change still updates the density once.
+    StablePixelDensity stable;
+    int changes = 0;
+    if (stable.update(1.25f)) ++changes;
+    if (stable.update(1.250557f)) ++changes;
+    if (stable.update(1.5f)) ++changes;
+    if (stable.update(1.500556f)) ++changes;
+    if (changes != 2 || std::fabs(stable.density - 1.5f) > 1e-6f) {
+        std::fprintf(stderr,
+                     "scale change: %d change(s), final density %.6f; "
+                     "expected 2 changes and 1.5\n",
+                     changes, static_cast<double>(stable.density));
+        ++gFailures;
+    }
+}
+
 void testSummonSequenceRebuildsOnce() {
     // The ratios a 900x600 popup can report while it settles on a 125%
     // compositor. The atlas must be rebuilt once, at startup, not per frame.
@@ -164,6 +300,9 @@ int main() {
     testToleranceBoundary();
     testPixelsPerPoint();
     testSnapToPixelGrid();
+    testSnapSpanToPixelGrid();
+    testPixelSnapGridBoundaries();
+    testStableDensityAcrossWindowSizes();
     testSummonSequenceRebuildsOnce();
 
     if (gFailures) {

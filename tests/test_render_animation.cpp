@@ -6,6 +6,8 @@
 // so overlays and the placeholder after the scene stay inside the reveal.
 #include <SDL3/SDL.h>
 
+#include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -272,6 +274,180 @@ void testWindowEffectsCapability(SDL_Renderer* renderer) {
     CHECK(!render.windowEffectsSupported());
 }
 
+// Solid cell backgrounds selected by a checkerboard so every neighbouring
+// cell has a distinct colour; this is the simplest way to see one-pixel gaps
+// or overlaps between snapped cell boundaries in readback.
+class CheckerScreen final : public ScreenView {
+public:
+    CheckerScreen(int cols, int rows) : cols_(cols), rows_(rows) {}
+    int cols() const override { return cols_; }
+    int rows() const override { return rows_; }
+    Cell cell(int x, int y) const override {
+        static constexpr uint32_t kColors[4] = {0xFF0000u, 0x00FF00u,
+                                                0x0000FFu, 0xFFFF00u};
+        const uint32_t rgb = kColors[(x + y * 2) & 3];
+        Cell c;
+        c.bg = Color::rgb(static_cast<uint8_t>((rgb >> 16) & 0xFFu),
+                          static_cast<uint8_t>((rgb >> 8) & 0xFFu),
+                          static_cast<uint8_t>(rgb & 0xFFu));
+        return c;
+    }
+    CursorState cursor() const override {
+        CursorState c;
+        c.visible = false;
+        return c;
+    }
+    int historyLines() const override { return 0; }
+    int scrollOffset() const override { return 0; }
+    void scrollUp(int) override {}
+    void scrollDown(int) override {}
+    void scrollToBottom() override {}
+    bool rowWrapped(int) const override { return false; }
+    std::string toUtf8(int, int, int, int) const override { return {}; }
+    bool rowDirty(int) const override { return false; }
+    bool anyDirty() const override { return false; }
+    void clearDamage() override {}
+    void markAllDirty() override {}
+    uint64_t damageGeneration() const override { return 0; }
+
+private:
+    int cols_;
+    int rows_;
+};
+
+void checkCellColor(const std::vector<uint8_t>& pixels, int width, int x,
+                    int y, int cell, int row, const char* what) {
+    static constexpr uint8_t kColors[4][3] = {
+        {255, 0, 0}, {0, 255, 0}, {0, 0, 255}, {255, 255, 0}};
+    const int idx = (cell + row * 2) & 3;
+    const size_t offset =
+        (static_cast<size_t>(y) * static_cast<size_t>(width) +
+         static_cast<size_t>(x)) * 4u;
+    if (offset + 4u > pixels.size()) {
+        std::fprintf(stderr, "%s: pixel(%d,%d) outside readback\n", what, x,
+                     y);
+        ++gFailures;
+        return;
+    }
+    const uint8_t* p = &pixels[offset];
+    if (p[0] != kColors[idx][0] || p[1] != kColors[idx][1] ||
+        p[2] != kColors[idx][2]) {
+        std::fprintf(stderr,
+                     "%s: pixel(%d,%d) cell %d row %d expected %u,%u,%u got "
+                     "%u,%u,%u\n",
+                     what, x, y, cell, row, kColors[idx][0], kColors[idx][1],
+                     kColors[idx][2], p[0], p[1], p[2]);
+        ++gFailures;
+    }
+}
+
+void testFractionalScaleGridAlignment(SDL_Renderer* renderer) {
+    constexpr int kLogicalW = 160;
+    constexpr int kLogicalH = 80;
+    constexpr int kTargetW = 200;
+    constexpr int kTargetH = 100;
+    constexpr float kScale = 1.25f;
+
+    SDL_Texture* target =
+        SDL_CreateTexture(renderer, SDL_PIXELFORMAT_RGBA32,
+                          SDL_TEXTUREACCESS_TARGET, kTargetW, kTargetH);
+    CHECK(target != nullptr);
+    if (!target) return;
+
+    Renderer render;
+    const Theme theme = makeDefaultTheme();
+    if (auto init = render.init(renderer, FontSpec{}, theme); !init) {
+        std::fprintf(stderr, "Renderer::init failed: %s\n",
+                     init.error().message.c_str());
+        ++gFailures;
+        SDL_DestroyTexture(target);
+        return;
+    }
+
+    const int cw = render.cellWidth();
+    const int ch = render.cellHeight();
+    CHECK(cw > 0 && ch > 0);
+    if (cw <= 0 || ch <= 0) {
+        render.shutdown();
+        SDL_DestroyTexture(target);
+        return;
+    }
+    const int cols = std::max(1, std::min(8, (kLogicalW - 6) / cw));
+    const int rows = std::max(1, std::min(3, (kLogicalH - 4) / ch));
+    const Rect paneRect{3, 2, cols * cw, rows * ch};
+
+    CheckerScreen screen(cols, rows);
+    PaneScene pane;
+    pane.screen = &screen;
+    pane.rect = paneRect;
+    pane.cols = cols;
+    pane.rows = rows;
+    std::vector<PaneScene> panes{pane};
+
+    FrameScene scene;
+    scene.windowW = kLogicalW;
+    scene.windowH = kLogicalH;
+    scene.pixelScaleX = kScale;
+    scene.pixelScaleY = kScale;
+    scene.panes = std::span<const PaneScene>(panes);
+
+    CHECK(SDL_SetRenderTarget(renderer, target));
+    CHECK(SDL_SetRenderLogicalPresentation(
+        renderer, kLogicalW, kLogicalH, SDL_LOGICAL_PRESENTATION_LETTERBOX));
+    SDL_FRect dst{};
+    CHECK(SDL_GetRenderLogicalPresentationRect(renderer, &dst));
+    CHECK(std::fabs(dst.w / kLogicalW - kScale) < 1e-4f);
+    CHECK(std::fabs(dst.h / kLogicalH - kScale) < 1e-4f);
+
+    // SDL's software renderer takes a rectangle shortcut for uniform textured
+    // quads that computes the width as (right - left) in float and truncates
+    // it; at 1.25x that can drop a pixel from the snapped right edge before
+    // our geometry is checked. Wrapping forces the generic geometry path (the
+    // same per-vertex transform the GPU renderers use) while sampling the same
+    // in-range atlas pixel.
+    CHECK(SDL_SetRenderTextureAddressMode(
+        renderer, SDL_TEXTURE_ADDRESS_WRAP, SDL_TEXTURE_ADDRESS_WRAP));
+    SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255);
+    SDL_RenderClear(renderer);
+    render.draw(scene);
+    CHECK(SDL_SetRenderTextureAddressMode(
+        renderer, SDL_TEXTURE_ADDRESS_AUTO, SDL_TEXTURE_ADDRESS_AUTO));
+
+    const std::vector<uint8_t> pixels =
+        readTarget(renderer, kTargetW, kTargetH);
+
+    const auto boundaryX = [&](int col) {
+        return static_cast<int>(
+            std::lround(static_cast<double>(paneRect.x + col * cw) * kScale));
+    };
+    const auto boundaryY = [&](int row) {
+        return static_cast<int>(
+            std::lround(static_cast<double>(paneRect.y + row * ch) * kScale));
+    };
+    for (int row = 0; row < rows; ++row) {
+        for (int col = 0; col < cols; ++col) {
+            const int x0 = boundaryX(col);
+            const int x1 = boundaryX(col + 1);
+            const int y0 = boundaryY(row);
+            const int y1 = boundaryY(row + 1);
+            // Every backing pixel inside the snapped cell must belong to that
+            // cell: a gap reads the base background, an overlap reads the
+            // later neighbour.
+            for (int y = y0; y < y1; ++y) {
+                for (int x = x0; x < x1; ++x) {
+                    checkCellColor(pixels, kTargetW, x, y, col, row,
+                                   "fractional grid");
+                }
+            }
+        }
+    }
+
+    SDL_SetRenderClipRect(renderer, nullptr);
+    CHECK(SDL_SetRenderTarget(renderer, nullptr));
+    render.shutdown();
+    SDL_DestroyTexture(target);
+}
+
 }  // namespace
 
 int main() {
@@ -310,6 +486,7 @@ int main() {
     testOuterClipSurvivesPanes(renderer);
     testAttentionBorderPaints(renderer);
     testWindowEffectsCapability(renderer);
+    testFractionalScaleGridAlignment(renderer);
 
     SDL_DestroyRenderer(renderer);
     SDL_DestroyWindow(window);

@@ -8,6 +8,7 @@
 #pragma once
 
 #include "core/GridGeometry.h"
+#include "core/PixelDensity.h"
 #include "render/Painter.h"
 
 namespace pt {
@@ -27,7 +28,8 @@ public:
     // overlays always sit on top. `windowFocused` gates the cursor: a pane
     // cursor is only drawn when its pane owns focus and the window is focused.
     void paint(QuadBatch& batch, const PaneScene& pane,
-               const GridGeometry& grid, bool windowFocused) const;
+               const GridGeometry& grid, bool windowFocused,
+               const PixelSnap& snap) const;
 
 private:
     TextPainter& text_;

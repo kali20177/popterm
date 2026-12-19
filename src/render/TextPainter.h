@@ -41,6 +41,10 @@ public:
     // Logical pixels from the top of a cell to the glyph baseline.
     float ascent() const;
 
+    // Backing pixels per logical pixel for glyph quad snapping. A non-positive
+    // scale disables snapping (logical coordinates pass through unchanged).
+    void setPixelScale(float scaleX, float scaleY);
+
     // Where solid quads sample the atlas. Changes when the atlas re-packs.
     const AtlasRect& white() const;
 

@@ -35,6 +35,51 @@ inline float snapToPixelGrid(float logical, float scale) {
     return std::round(logical * scale) / scale;
 }
 
+// Snap a logical length to a whole number of backing pixels (at least
+// `minPixels` when positive). Snapping both endpoints independently would let
+// a glyph bitmap or a 1 pt rule change its physical width from cell to cell;
+// snapping the length itself keeps it constant.
+inline float snapSpanToPixelGrid(float length, float scale,
+                                 float minPixels = 0.0f) {
+    if (!(length > 0.0f) || !(scale > 0.0f)) return length;
+    float pixels = std::round(length * scale);
+    if (pixels < minPixels) pixels = minPixels;
+    return pixels / scale;
+}
+
+// Shared logical-to-backing-pixel snapping for the painters. A non-positive
+// scale disables snapping on that axis, which keeps the default (unscaled)
+// paths byte-for-byte identical to the unsnapped coordinates. Grid helpers
+// round the same boundary index for adjacent cells, so neighbouring origins
+// and spans meet exactly instead of leaving a gap or overlap.
+struct PixelSnap {
+    float scaleX = 0.0f;
+    float scaleY = 0.0f;
+
+    float x(float logical) const { return snapToPixelGrid(logical, scaleX); }
+    float y(float logical) const { return snapToPixelGrid(logical, scaleY); }
+    float width(float logical) const {
+        return snapSpanToPixelGrid(logical, scaleX, 1.0f);
+    }
+    float height(float logical) const {
+        return snapSpanToPixelGrid(logical, scaleY, 1.0f);
+    }
+    float gridX(int origin, int cellSize, int index) const {
+        return x(static_cast<float>(origin + index * cellSize));
+    }
+    float gridY(int origin, int cellSize, int index) const {
+        return y(static_cast<float>(origin + index * cellSize));
+    }
+    float gridWidth(int origin, int cellSize, int start, int count) const {
+        return gridX(origin, cellSize, start + count) -
+               gridX(origin, cellSize, start);
+    }
+    float gridHeight(int origin, int cellSize, int start, int count) const {
+        return gridY(origin, cellSize, start + count) -
+               gridY(origin, cellSize, start);
+    }
+};
+
 // `current` is the density already applied to the font atlas; `measured` is
 // pixels-per-point from the window's backing store. A non-positive
 // measurement falls back to 1x, matching the previous behaviour. The value is
@@ -49,5 +94,20 @@ inline PixelDensityUpdate resolvePixelDensity(float current, float measured) {
     }
     return PixelDensityUpdate{clamped, true};
 }
+
+// One axis of a window whose backing ratio is measured every frame. During a
+// resize the raw ratio moves by a fraction of a thousandth while the display
+// scale is unchanged, so keeping the resolved density here stops the settings
+// panel's ImGui atlas from re-baking on every integer size change.
+struct StablePixelDensity {
+    float density = 1.0f;
+
+    bool update(float measured) {
+        const PixelDensityUpdate next = resolvePixelDensity(density, measured);
+        if (!next.changed) return false;
+        density = next.density;
+        return true;
+    }
+};
 
 }  // namespace pt

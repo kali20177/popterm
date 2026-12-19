@@ -644,6 +644,9 @@ struct App::Impl {
     void setupTray();
     void updateLogicalPresentation(int windowW, int windowH);
     void syncLogicalPresentation();
+    // Logical-to-backing-pixel scale of the current framebuffer, for physical
+    // pixel snapping. False when no logical presentation or output size exists.
+    bool renderPixelScale(float* scaleX, float* scaleY) const;
     void registerHotkey();
     void onWindowResized(int eventW, int eventH);
     void handleEvent(const SDL_Event& event);
@@ -2629,6 +2632,35 @@ void App::Impl::updateLogicalPresentation(int windowW, int windowH) {
                                           SDL_LOGICAL_PRESENTATION_LETTERBOX)) {
         logWarn("SDL_SetRenderLogicalPresentation failed: {}", SDL_GetError());
     }
+}
+
+bool App::Impl::renderPixelScale(float* scaleX, float* scaleY) const {
+    if (!sdlRenderer_ || !scaleX || !scaleY) return false;
+    int logicalW = 0;
+    int logicalH = 0;
+    if (!SDL_GetRenderLogicalPresentation(sdlRenderer_, &logicalW, &logicalH,
+                                          nullptr) ||
+        logicalW <= 0 || logicalH <= 0) {
+        return false;
+    }
+    SDL_FRect dst{};
+    if (!SDL_GetRenderLogicalPresentationRect(sdlRenderer_, &dst) ||
+        !(dst.w > 0.0f) || !(dst.h > 0.0f)) {
+        return false;
+    }
+    float renderScaleX = 1.0f;
+    float renderScaleY = 1.0f;
+    if (!SDL_GetRenderScale(sdlRenderer_, &renderScaleX, &renderScaleY)) {
+        return false;
+    }
+    // The logical presentation rect is in output pixels and SDL applies the
+    // renderer scale before it, so the physical pixel size of one logical
+    // coordinate is their product. Snapping uses this actual mapping rather
+    // than the nominal backing ratio: letterbox rounding can differ by a
+    // fraction of a pixel and shifts the phase of every cell boundary.
+    *scaleX = (dst.w / static_cast<float>(logicalW)) * renderScaleX;
+    *scaleY = (dst.h / static_cast<float>(logicalH)) * renderScaleY;
+    return true;
 }
 
 // A settled window must render 1:1, otherwise SDL rescales the whole frame
@@ -6060,6 +6092,10 @@ void App::Impl::renderFrame() {
         FrameScene scene;
         scene.windowW = w;
         scene.windowH = h;
+        if (!renderPixelScale(&scene.pixelScaleX, &scene.pixelScaleY)) {
+            scene.pixelScaleX = 0.0f;
+            scene.pixelScaleY = 0.0f;
+        }
         scene.focused = focused_;
         scene.panes = std::span<const PaneScene>(panes);
         scene.dividers = dividers;

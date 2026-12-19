@@ -4,6 +4,7 @@
 #include <string>
 
 #include "core/GridGeometry.h"
+#include "core/PixelDensity.h"
 #include "core/TabBarLayout.h"
 #include "core/Types.h"
 #include "render/PaintMath.h"
@@ -341,6 +342,66 @@ void testSearchBarGeometry() {
     CHECK(tiny.searchBarRect(0).w == tiny.cellW);
 }
 
+void testPixelSnapGridLayout() {
+    const GridGeometry grid =
+        GridGeometry::forPane(3, 1, 7, 13, 12, 5);
+    for (const float scale : {1.25f, 1.5f, 2.0f}) {
+        const PixelSnap snap{scale, scale};
+        float previous = snap.gridX(grid.gridLeft(), grid.cellW, 0);
+        for (int col = 0; col < grid.cols; ++col) {
+            const float left = snap.gridX(grid.gridLeft(), grid.cellW, col);
+            const float right =
+                snap.gridX(grid.gridLeft(), grid.cellW, col + 1);
+            const float physical = left * scale;
+            CHECK(std::fabs(left - previous) < 1e-4f);
+            CHECK(right > left);
+            if (scale == 2.0f) {
+                // Integer scales keep the logical integer boundaries.
+                CHECK(std::fabs(left - (grid.gridLeft() + col * grid.cellW)) <
+                      1e-4f);
+            } else {
+                // Fractional scales land the shared boundary on a physical
+                // pixel, never between two.
+                CHECK(std::fabs(physical - std::round(physical)) < 1e-3f);
+            }
+            previous = right;
+        }
+        previous = snap.gridY(grid.gridTop(), grid.cellH, 0);
+        for (int row = 0; row < grid.rows; ++row) {
+            const float top = snap.gridY(grid.gridTop(), grid.cellH, row);
+            const float bottom =
+                snap.gridY(grid.gridTop(), grid.cellH, row + 1);
+            CHECK(std::fabs(top - previous) < 1e-4f);
+            CHECK(bottom > top);
+            previous = bottom;
+        }
+        // A disabled snap is the identity, so 1x/unscaled paths stay exact.
+        const PixelSnap off{};
+        CHECK(off.gridX(grid.gridLeft(), grid.cellW, 5) ==
+              static_cast<float>(grid.gridLeft() + 5 * grid.cellW));
+    }
+}
+
+void testPixelSnapGlyphSize() {
+    const PixelSnap snap{1.25f, 1.25f};
+    // 10.1 pt is 12.625 px -> 10.4 pt; the 7.2 pt (9 px) bitmap keeps its
+    // width instead of the two corners rounding to 8 or 10 px.
+    const float left = snap.x(10.1f);
+    const float width = snap.width(7.2f);
+    CHECK(std::fabs(left - 10.4f) < 1e-4f);
+    CHECK(std::fabs(width - 7.2f) < 1e-4f);
+    const float right = left + width;
+    CHECK(std::fabs(right * 1.25f - std::round(right * 1.25f)) < 1e-3f);
+    // A clipped glyph's visible extent is snapped as its own length.
+    CHECK(std::fabs(snap.width(5.7f) - 5.6f) < 1e-4f);
+    // Height snapping likewise keeps integer logical sizes at 1x/2x intact.
+    const PixelSnap once{1.0f, 1.0f};
+    const PixelSnap twice{2.0f, 2.0f};
+    CHECK(once.height(17.0f) == 17.0f);
+    CHECK(twice.height(17.0f) == 17.0f);
+    CHECK(snap.height(13.6f) == 13.6f);
+}
+
 void testCornerRadiusClamp() {
     CHECK(effectiveCornerRadius(400, 300, 30) == 30);
     CHECK(effectiveCornerRadius(400, 300, 0) == 0);
@@ -451,6 +512,8 @@ int main() {
     testMenuRowsNineItems();
     testMenuStateShape();
     testSearchBarGeometry();
+    testPixelSnapGridLayout();
+    testPixelSnapGlyphSize();
     testCornerRadiusClamp();
     testCornerMaskCoverage();
     testClipIntersection();

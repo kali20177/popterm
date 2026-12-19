@@ -12,6 +12,7 @@
 
 #include "core/GridGeometry.h"
 #include "core/Log.h"
+#include "core/PixelDensity.h"
 #include "core/Types.h"
 #include "render/FontSpec.h"
 #include "render/GridPainter.h"
@@ -281,12 +282,17 @@ void Renderer::draw(const FrameScene& scene) {
         SDL_ClearError();
     }
 
+    const PixelSnap snap{scene.pixelScaleX, scene.pixelScaleY};
+
     // Order is output: base fill, then every pane clipped to its own grid,
     // then dividers and the focused pane's border, then the UI overlays. Each
     // pane flushes its own batch before the clip changes; images are separate
     // SDL draw calls and must see the same clip.
     d.grid.paintBase(d.renderer, scene);
 
+    // Glyph snapping is scoped to the terminal grid: overlays keep their
+    // logical layout and the default (unscaled) path is unchanged.
+    d.text.setPixelScale(snap.scaleX, snap.scaleY);
     for (const PaneScene& pane : scene.panes) {
         if (!pane.screen) continue;
         const int cols = pane.screen->cols();
@@ -301,9 +307,33 @@ void Renderer::draw(const FrameScene& scene) {
             visible = intersectRect(
                 Rect{baseClip.x, baseClip.y, baseClip.w, baseClip.h}, visible);
         }
-        const SDL_Rect clip{visible.x, visible.y, visible.w, visible.h};
+        // SDL converts a logical clip rect to pixels with floor(left) and
+        // ceil(size). At a fractional scale the snapped last cell can reach
+        // one physical pixel past round(right)-floor(left), which ceil(size)
+        // would cut off; widen the logical clip just enough to cover the
+        // snapped grid edge. Disabled/integer scales leave the clip intact.
+        int clipW = visible.w;
+        int clipH = visible.h;
+        if (!hasBaseClip && snap.scaleX > 0.0f && snap.scaleY > 0.0f) {
+            const auto coverRight = [](int start, int length, float scale) {
+                const int pixelStart =
+                    static_cast<int>(std::floor(start * scale));
+                const int pixelEnd =
+                    static_cast<int>(std::lround((start + length) * scale));
+                const int needed = pixelEnd - pixelStart;
+                if (needed <= 0) return length;
+                const int cover = static_cast<int>(
+                    std::ceil(static_cast<double>(needed) /
+                                  static_cast<double>(scale) -
+                              1e-6));
+                return std::max(length, cover);
+            };
+            clipW = coverRight(visible.x, visible.w, snap.scaleX);
+            clipH = coverRight(visible.y, visible.h, snap.scaleY);
+        }
+        const SDL_Rect clip{visible.x, visible.y, clipW, clipH};
         SDL_SetRenderClipRect(d.renderer, &clip);
-        d.grid.paint(d.batch, pane, grid, scene.focused);
+        d.grid.paint(d.batch, pane, grid, scene.focused, snap);
         if (!pane.graphics.empty()) d.batch.flush();
         d.images.paint(d.renderer, pane, grid);
         d.batch.flush();
@@ -313,6 +343,7 @@ void Renderer::draw(const FrameScene& scene) {
             SDL_SetRenderClipRect(d.renderer, nullptr);
         }
     }
+    d.text.setPixelScale(0.0f, 0.0f);
 
     // Dividers first, then the focus border: on a shared edge the focused
     // pane's 1 px frame wins over the divider's line. Each divider paints its

@@ -26,7 +26,8 @@ void GridPainter::paintBase(SDL_Renderer* renderer,
 }
 
 void GridPainter::paint(QuadBatch& batch, const PaneScene& pane,
-                        const GridGeometry& grid, bool windowFocused) const {
+                        const GridGeometry& grid, bool windowFocused,
+                        const PixelSnap& snap) const {
     const ScreenView& screen = *pane.screen;
     const int cw = text_.cellWidth();
     const int ch = text_.cellHeight();
@@ -34,12 +35,19 @@ void GridPainter::paint(QuadBatch& batch, const PaneScene& pane,
     const int cols = screen.cols();
     const int rows = screen.rows();
     const int left = grid.gridLeft();
+    const int top = grid.gridTop();
+    // Adjacent cells and rows ask for the snapped boundary of the same
+    // boundary index, so their backgrounds meet on one physical pixel edge
+    // instead of leaving a gap or overlapping by a pixel.
+    const auto gridX = [&](int col) { return snap.gridX(left, cw, col); };
+    const auto gridY = [&](int row) { return snap.gridY(top, ch, row); };
     // Search highlights are sorted by display row; the cursor advances once per
     // row so painting stays O(rows + highlights), not O(rows * matches).
     size_t nextHighlight = 0;
 
     for (int y = 0; y < rows; ++y) {
-        const float rowTop = static_cast<float>(grid.gridTop() + y * ch);
+        const float rowTop = gridY(y);
+        const float rowBottom = gridY(y + 1);
 
         // Prefer the backend's contiguous row view: it removes the per-cell
         // bounds check and the libvterm lookup from both passes below. The
@@ -62,11 +70,8 @@ void GridPainter::paint(QuadBatch& batch, const PaneScene& pane,
 
             if (visible && runStart >= 0 && rgb == runRgb) continue;
             if (runStart >= 0) {
-                batch.addSolidQuad(static_cast<float>(left + runStart * cw),
-                                   rowTop,
-                                   static_cast<float>(left + x * cw),
-                                   rowTop + static_cast<float>(ch),
-                                   toFColor(runRgb));
+                batch.addSolidQuad(gridX(runStart), rowTop, gridX(x),
+                                   rowBottom, toFColor(runRgb));
                 runStart = -1;
             }
             if (visible) {
@@ -75,11 +80,8 @@ void GridPainter::paint(QuadBatch& batch, const PaneScene& pane,
             }
         }
         if (runStart >= 0) {
-            batch.addSolidQuad(static_cast<float>(left + runStart * cw),
-                               rowTop,
-                               static_cast<float>(left + cols * cw),
-                               rowTop + static_cast<float>(ch),
-                               toFColor(runRgb));
+            batch.addSolidQuad(gridX(runStart), rowTop, gridX(cols),
+                               rowBottom, toFColor(runRgb));
         }
 
         // Selection highlight sits between the background and the glyphs, so
@@ -95,10 +97,8 @@ void GridPainter::paint(QuadBatch& batch, const PaneScene& pane,
             if (x0 <= x1) {
                 SDL_FColor sel = toFColor(theme_.resolve(theme_.selection));
                 sel.a = 0.45f;
-                batch.addSolidQuad(
-                    static_cast<float>(left + x0 * cw), rowTop,
-                    static_cast<float>(left + (x1 + 1) * cw),
-                    rowTop + static_cast<float>(ch), sel);
+                batch.addSolidQuad(gridX(x0), rowTop, gridX(x1 + 1),
+                                   rowBottom, sel);
             }
         }
 
@@ -119,9 +119,8 @@ void GridPainter::paint(QuadBatch& batch, const PaneScene& pane,
             if (x0 > x1) continue;
             SDL_FColor tint = toFColor(theme_.resolve(theme_.selection));
             tint.a = hl.current ? 0.62f : 0.30f;
-            batch.addSolidQuad(static_cast<float>(left + x0 * cw), rowTop,
-                               static_cast<float>(left + (x1 + 1) * cw),
-                               rowTop + static_cast<float>(ch), tint);
+            batch.addSolidQuad(gridX(x0), rowTop, gridX(x1 + 1), rowBottom,
+                               tint);
         }
 
         // Hovered link: an underline only. It sits below the glyphs, so the
@@ -134,13 +133,14 @@ void GridPainter::paint(QuadBatch& batch, const PaneScene& pane,
             if (x0 <= x1) {
                 const SDL_FColor linkColor =
                     toFColor(theme_.resolve(theme_.defaultFg));
-                const float linkLeft = static_cast<float>(left + x0 * cw);
-                const float linkRight =
-                    static_cast<float>(left + (x1 + 1) * cw);
+                const float linkLeft = gridX(x0);
+                const float linkRight = gridX(x1 + 1);
                 const int thickness = ch >= 20 ? 2 : 1;
-                const float underlineY = rowTop + ascent + 2.0f;
+                const float underlineY = snap.y(rowTop + ascent + 2.0f);
+                const float thicknessPx =
+                    snap.height(static_cast<float>(thickness));
                 batch.addSolidQuad(linkLeft, underlineY, linkRight,
-                                   underlineY + thickness, linkColor);
+                                   underlineY + thicknessPx, linkColor);
             }
         }
 
@@ -157,9 +157,10 @@ void GridPainter::paint(QuadBatch& batch, const PaneScene& pane,
 
             const uint32_t style = ((cell.flags & kCellBold) ? 1u : 0u) |
                                    ((cell.flags & kCellItalic) ? 2u : 0u);
-            const float cellLeft = static_cast<float>(left + x * cw);
-            const int spanPx = (cell.width() >= 2 ? 2 : 1) * cw;
-            const float span = static_cast<float>(spanPx);
+            const int spanCols = cell.width() >= 2 ? 2 : 1;
+            const float cellLeft = gridX(x);
+            const float cellRight = gridX(x + spanCols);
+            const int spanPx = spanCols * cw;
 
             // A cell libvterm filled with a base plus combining / ZWJ
             // codepoints is drawn as one cluster; everything else keeps the
@@ -175,14 +176,16 @@ void GridPainter::paint(QuadBatch& batch, const PaneScene& pane,
 
             if (cell.flags & kCellUnderline) {
                 const int thickness = ch >= 20 ? 2 : 1;
-                const float uy = rowTop + ascent + 2.0f;
-                batch.addSolidQuad(cellLeft, uy, cellLeft + span,
-                                   uy + thickness, fg);
+                const float uy = snap.y(rowTop + ascent + 2.0f);
+                batch.addSolidQuad(cellLeft, uy, cellRight,
+                                   uy + snap.height(static_cast<float>(
+                                            thickness)),
+                                   fg);
             }
             if (cell.flags & kCellStrike) {
-                const float sy = rowTop + static_cast<float>(ch / 2);
-                batch.addSolidQuad(cellLeft, sy, cellLeft + span, sy + 1.0f,
-                                   fg);
+                const float sy = snap.y(rowTop + static_cast<float>(ch / 2));
+                batch.addSolidQuad(cellLeft, sy, cellRight,
+                                   sy + snap.height(1.0f), fg);
             }
         }
     }
@@ -192,15 +195,15 @@ void GridPainter::paint(QuadBatch& batch, const PaneScene& pane,
     if (pane.preedit && !pane.preedit->text.empty()) {
         const int startX = std::clamp(pane.preedit->x, 0, cols - 1);
         const int startY = std::clamp(pane.preedit->y, 0, rows - 1);
-        const float rowTop =
-            static_cast<float>(grid.gridTop() + startY * ch);
-        const float underlineY =
-            rowTop + std::min(static_cast<float>(ch - 1), ascent + 2.0f);
+        const float rowTop = gridY(startY);
+        const float underlineY = snap.y(
+            rowTop + std::min(static_cast<float>(ch - 1), ascent + 2.0f));
+        const float underlineH = snap.height(1.0f);
         const SDL_FColor preeditColor =
             toFColor(theme_.resolve(theme_.defaultFg));
 
         int cellX = startX;
-        float px = static_cast<float>(left + startX * cw);
+        float px = gridX(startX);
         const char* p = pane.preedit->text.data();
         size_t remaining = pane.preedit->text.size();
         // Group a base with the zero-width marks that follow it, exactly like
@@ -238,9 +241,10 @@ void GridPainter::paint(QuadBatch& batch, const PaneScene& pane,
                                    preeditColor);
                 }
             }
-            batch.addSolidQuad(px, underlineY, px + static_cast<float>(span),
-                               underlineY + 1.0f, preeditColor);
-            px += static_cast<float>(span);
+            const float nextPx = gridX(cellX + width);
+            batch.addSolidQuad(px, underlineY, nextPx,
+                               underlineY + underlineH, preeditColor);
+            px = nextPx;
             cellX += width;
         }
     }
@@ -253,19 +257,20 @@ void GridPainter::paint(QuadBatch& batch, const PaneScene& pane,
         cur.x >= 0 && cur.x < cols && cur.y >= 0 && cur.y < rows) {
         const Cell cell = screen.cell(cur.x, cur.y);
         const int wide = (cell.width() >= 2 && cur.x + 1 < cols) ? 2 : 1;
-        const float x0 = static_cast<float>(left + cur.x * cw);
-        const float y0 = static_cast<float>(grid.gridTop() + cur.y * ch);
-        const float cursorRight = x0 + static_cast<float>(wide * cw);
-        const float cursorBottom = y0 + static_cast<float>(ch);
+        const float x0 = gridX(cur.x);
+        const float y0 = gridY(cur.y);
+        const float cursorRight = gridX(cur.x + wide);
+        const float cursorBottom = gridY(cur.y + 1);
         const SDL_FColor cursorColor =
             toFColor(theme_.resolve(theme_.cursor));
 
         const int shape = cur.shape;
         if (shape == 3) {  // bar
-            batch.addSolidQuad(x0, y0, x0 + 2.0f, cursorBottom, cursorColor);
+            batch.addSolidQuad(x0, y0, x0 + snap.width(2.0f), cursorBottom,
+                               cursorColor);
         } else if (shape == 2) {  // underline
-            batch.addSolidQuad(x0, cursorBottom - 2.0f, cursorRight,
-                               cursorBottom, cursorColor);
+            batch.addSolidQuad(x0, cursorBottom - snap.height(2.0f),
+                               cursorRight, cursorBottom, cursorColor);
         } else {
             batch.addSolidQuad(x0, y0, cursorRight, cursorBottom, cursorColor);
 

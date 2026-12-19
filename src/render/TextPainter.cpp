@@ -9,6 +9,7 @@
 #include <utility>
 #include <vector>
 
+#include "core/PixelDensity.h"
 #include "core/Types.h"
 #include "render/FontProvider.h"
 #include "render/GlyphAtlas.h"
@@ -61,6 +62,8 @@ struct TextPainter::Impl {
     GlyphAtlas atlas;
     int atlasSize = 0;
     float rasterScale = 1.0f;
+    float pixelScaleX = 0.0f;
+    float pixelScaleY = 0.0f;
     AtlasRect white;
     std::unordered_map<uint64_t, CachedGlyph> cache;
     // Shaped / layered clusters keyed by clusterKey(cps, style, span). Always
@@ -227,8 +230,20 @@ struct TextPainter::Impl {
         if (clip.cut > 0.0f) {
             u0 += (u1 - u0) * (clip.cut / gw);
         }
-        batch.addQuad(clip.left, gy, clip.left + (gw - clip.cut), gy + gh,
-                      tint, u0, v0, u1, v1);
+
+        // Snap the drawing origin and the visible size to the backing pixel
+        // grid. Snapping the size as a length (rather than snapping both
+        // corners) keeps the glyph's original raster width, so thin strokes do
+        // not alternate between N and N+1 pixels from cell to cell. The UV
+        // slice still describes the clipped fraction of the original bitmap.
+        const PixelSnap snap{pixelScaleX, pixelScaleY};
+        const float drawX = snap.x(clip.left);
+        const float drawY = snap.y(gy);
+        const float drawW = snap.width(gw - clip.cut);
+        const float drawH = snap.height(gh);
+        if (drawW <= 0.0f || drawH <= 0.0f) return;
+        batch.addQuad(drawX, drawY, drawX + drawW, drawY + drawH, tint, u0,
+                      v0, u1, v1);
     }
 
     // Shapes the cluster with HarfBuzz and resolves the glyph ids. Returns
@@ -409,6 +424,12 @@ int TextPainter::cellHeight() const {
 
 float TextPainter::ascent() const {
     return impl_ ? impl_->font.ascent() : 0.0f;
+}
+
+void TextPainter::setPixelScale(float scaleX, float scaleY) {
+    if (!impl_) return;
+    impl_->pixelScaleX = scaleX;
+    impl_->pixelScaleY = scaleY;
 }
 
 const AtlasRect& TextPainter::white() const {

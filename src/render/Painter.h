@@ -49,6 +49,12 @@ struct PaneScene {
 struct FrameScene {
     int windowW = 0;
     int windowH = 0;
+    // Logical-to-backing-pixel scale of the render target. 0 disables pixel
+    // snapping, keeping default/test scenes identical to unsnapped drawing;
+    // the app fills in the measured scale so fractional displays can align
+    // the terminal grid and glyphs to physical pixels.
+    float pixelScaleX = 0.0f;
+    float pixelScaleY = 0.0f;
     bool focused = false;
     // Visible panes of the active tab, in tree order. The renderer clips each
     // one to its own grid rect.
