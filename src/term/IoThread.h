@@ -74,7 +74,8 @@ public:
     // stops polling it and closes the dup. A null/foreign channel is a no-op.
     void removeSession(const ChannelPtr& channel);
 
-    // Main loop integration: poll() this fd to know when data is available.
+    // Main-loop integration: poll() this fd to know when output or an exit is
+    // queued for pump(). The I/O thread never drains this notification pipe.
     int wakeFd() const { return wakeRead_; }
     void drainWake();
 

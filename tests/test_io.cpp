@@ -2,6 +2,7 @@
 // removed session must never receive data that arrives afterwards. Sessions are
 // keyed by their Channel handle, so a re-used numeric id cannot alias the old
 // registration.
+#include <poll.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <sys/wait.h>
@@ -420,6 +421,44 @@ void testHangupDrainsLargeBacklog() {
     io.stop();
 }
 
+
+// The I/O thread's own poll loop wakes itself via a private pipe; data and
+// exits for the main loop must use a separate notification descriptor that the
+// I/O thread never drains. Otherwise the main loop's event waiter can miss a
+// wake when the I/O thread drains the shared pipe first.
+void testMainWakeIsNotDrainedByIoLoop() {
+    IoThread io;
+    CHECK(io.start());
+    CHECK(io.wakeFd() >= 0);
+
+    int fds[2] = {-1, -1};
+    CHECK(makePipe(fds));
+    const IoThread::ChannelPtr channel = addChannel(io, 41, fds[0]);
+    CHECK(channel != nullptr);
+    CHECK(::write(fds[1], "wake", 4) == 4);
+    const auto deadline = std::chrono::steady_clock::now() +
+                          std::chrono::milliseconds(2000);
+    while (io.pendingChunks() == 0 &&
+           std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    CHECK(io.pendingChunks() > 0);
+    // Give the I/O loop several turns to poll and (incorrectly) drain a shared
+    // wake pipe before we check the main-loop notification descriptor.
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+
+    pollfd pfd{io.wakeFd(), POLLIN, 0};
+    CHECK(::poll(&pfd, 1, 0) == 1);
+    CHECK((pfd.revents & POLLIN) != 0);
+    io.drainWake();
+    pfd.revents = 0;
+    CHECK(::poll(&pfd, 1, 0) == 0);
+
+    ::close(fds[0]);
+    ::close(fds[1]);
+    io.stop();
+}
+
 }  // namespace
 
 int main() {
@@ -431,6 +470,7 @@ int main() {
     testIdReuseCreatesDistinctChannel();
     testExitForRemovedChannelIsDropped();
     testHangupDrainsLargeBacklog();
+    testMainWakeIsNotDrainedByIoLoop();
 
     if (gFailures != 0) {
         std::fprintf(stderr, "%d io check(s) failed\n", gFailures);

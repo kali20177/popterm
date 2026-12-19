@@ -69,30 +69,41 @@ struct Core {
     // channel is no longer live (removed or replaced by a re-used id).
     std::deque<Chunk> chunks;
     std::deque<Exit> exits;
+    // Internal wake pipe for addSession/removeSession/stop and ioLoop.
     UniqueFd wakeRead;
     UniqueFd wakeWrite;
+    // Main-loop notification pipe. Only enqueueChunk/enqueueExit write here;
+    // ioLoop never drains it, so a data wake cannot be cancelled by the I/O
+    // thread's own poll loop before the main thread sees it.
+    UniqueFd notifyRead;
+    UniqueFd notifyWrite;
 };
 
-void wakeCore(Core& c) {
-    if (!c.wakeWrite) return;
+void writeWakeByte(UniqueFd& writeFd) {
+    if (!writeFd) return;
     const char byte = 1;
     ssize_t n = 0;
     do {
-        n = ::write(c.wakeWrite.get(), &byte, 1);
+        n = ::write(writeFd.get(), &byte, 1);
     } while (n < 0 && errno == EINTR);
     // EAGAIN just means a wake-up is already pending.
 }
 
-void drainCore(Core& c) {
-    if (!c.wakeRead) return;
+void wakeCore(Core& c) { writeWakeByte(c.wakeWrite); }
+void notifyCore(Core& c) { writeWakeByte(c.notifyWrite); }
+
+void drainFd(UniqueFd& readFd) {
+    if (!readFd) return;
     char scratch[256];
     for (;;) {
-        const ssize_t n = ::read(c.wakeRead.get(), scratch, sizeof(scratch));
+        const ssize_t n = ::read(readFd.get(), scratch, sizeof(scratch));
         if (n > 0) continue;
         if (n < 0 && errno == EINTR) continue;
         break;  // EAGAIN: pipe drained
     }
 }
+
+void drainCore(Core& c) { drainFd(c.wakeRead); }
 
 void enqueueChunk(Core& c, const IoThread::ChannelPtr& channel,
                   const char* data, size_t len) {
@@ -103,7 +114,7 @@ void enqueueChunk(Core& c, const IoThread::ChannelPtr& channel,
         chunk.data.assign(data, len);
         c.chunks.push_back(std::move(chunk));
     }
-    wakeCore(c);
+    notifyCore(c);
 }
 
 bool isLiveLocked(const Core& c, const IoThread::ChannelPtr& channel, int fd) {
@@ -135,7 +146,7 @@ void enqueueExit(Core& c, const PollTarget& session) {
         if (found) c.exits.push_back(Exit{session.channel, -1});
     }
     // fd closes here, after the lock is released.
-    if (found) wakeCore(c);
+    if (found) notifyCore(c);
 }
 
 void ioLoop(Core& c, std::stop_token token) {
@@ -256,37 +267,50 @@ Result<void> IoThread::start() {
     if (c.active.load(std::memory_order_relaxed)) return {};
     if (c.thread.joinable()) c.thread.join();  // previous stop()
 
-    int fds[2] = {-1, -1};
-    if (::pipe(fds) != 0) {
-        return fail(std::string("pipe: ") + std::strerror(errno));
-    }
-    UniqueFd read(fds[0]);
-    UniqueFd write(fds[1]);
-    for (const int fd : {read.get(), write.get()}) {
-        const int status = ::fcntl(fd, F_GETFL, 0);
-        if (status < 0 ||
-            ::fcntl(fd, F_SETFL, status | O_NONBLOCK) != 0) {
-            return fail(std::string("fcntl(F_SETFL): ") +
-                        std::strerror(errno));
+    auto makePipe = [](UniqueFd* read, UniqueFd* write) -> Result<void> {
+        int fds[2] = {-1, -1};
+        if (::pipe(fds) != 0) {
+            return fail(std::string("pipe: ") + std::strerror(errno));
         }
-        const int fdFlags = ::fcntl(fd, F_GETFD, 0);
-        if (fdFlags < 0 ||
-            ::fcntl(fd, F_SETFD, fdFlags | FD_CLOEXEC) != 0) {
-            return fail(std::string("fcntl(F_SETFD): ") +
-                        std::strerror(errno));
+        UniqueFd readEnd(fds[0]);
+        UniqueFd writeEnd(fds[1]);
+        for (const int fd : {readEnd.get(), writeEnd.get()}) {
+            const int status = ::fcntl(fd, F_GETFL, 0);
+            if (status < 0 ||
+                ::fcntl(fd, F_SETFL, status | O_NONBLOCK) != 0) {
+                return fail(std::string("fcntl(F_SETFL): ") +
+                            std::strerror(errno));
+            }
+            const int fdFlags = ::fcntl(fd, F_GETFD, 0);
+            if (fdFlags < 0 ||
+                ::fcntl(fd, F_SETFD, fdFlags | FD_CLOEXEC) != 0) {
+                return fail(std::string("fcntl(F_SETFD): ") +
+                            std::strerror(errno));
+            }
         }
-    }
+        *read = std::move(readEnd);
+        *write = std::move(writeEnd);
+        return {};
+    };
+    UniqueFd read;
+    UniqueFd write;
+    if (auto made = makePipe(&read, &write); !made) return made;
+    UniqueFd notifyRead;
+    UniqueFd notifyWrite;
+    if (auto made = makePipe(&notifyRead, &notifyWrite); !made) return made;
 
     std::lock_guard<std::mutex> lock(c.mutex);
     if (c.active.load(std::memory_order_relaxed)) return {};
     c.wakeRead = std::move(read);
     c.wakeWrite = std::move(write);
+    c.notifyRead = std::move(notifyRead);
+    c.notifyWrite = std::move(notifyWrite);
     c.active.store(true, std::memory_order_relaxed);
     c.thread = std::jthread([this](std::stop_token token) {
         setCurrentThreadName("popterm:io");
         ioLoop(*impl_, token);
     });
-    wakeRead_ = c.wakeRead.get();
+    wakeRead_ = c.notifyRead.get();
     logDebug("io: thread started");
     return {};
 }
@@ -308,6 +332,8 @@ void IoThread::stop() {
     }
     c.wakeRead.reset();
     c.wakeWrite.reset();
+    c.notifyRead.reset();
+    c.notifyWrite.reset();
     c.sessions.clear();
     wakeRead_ = -1;
     logDebug("io: thread stopped");
@@ -378,8 +404,8 @@ void IoThread::removeSession(const ChannelPtr& channel) {
 }
 
 void IoThread::drainWake() {
-    if (!impl_ || !impl_->wakeRead) return;
-    drainCore(*impl_);
+    if (!impl_) return;
+    drainFd(impl_->notifyRead);
 }
 
 size_t IoThread::pendingChunks() const {
