@@ -6,6 +6,7 @@
 
 #include <SDL3/SDL.h>
 
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
@@ -529,6 +530,94 @@ void testXWaylandHintPrefersX11ThenWayland() {
     CHECK(hint != nullptr && std::string_view(hint) == "x11,wayland");
     unsetenv("POPTERM_XWAYLAND");
 }
+
+void testLibdecorPluginSkipScope() {
+    const char* original = std::getenv("LIBDECOR_PLUGIN_DIR");
+    const bool hadOriginal = original != nullptr;
+    const std::string saved = hadOriginal ? std::string(original)
+                                          : std::string();
+
+    // An existing caller value is temporarily replaced, then restored.
+    CHECK(::setenv("LIBDECOR_PLUGIN_DIR", "/keep/plugin/dir", 1) == 0);
+    bool applied = false;
+    bool duringIsDevNull = false;
+    {
+        PlatformStartupScope scope;
+        applied = scope.applied();
+        const char* during = std::getenv("LIBDECOR_PLUGIN_DIR");
+        duringIsDevNull =
+            during != nullptr && std::string_view(during) == "/dev/null";
+    }
+    CHECK(applied);
+    CHECK(duringIsDevNull);
+    const char* restored = std::getenv("LIBDECOR_PLUGIN_DIR");
+    CHECK(restored != nullptr &&
+          std::string_view(restored) == "/keep/plugin/dir");
+
+    // An originally absent variable is left absent again.
+    CHECK(::unsetenv("LIBDECOR_PLUGIN_DIR") == 0);
+    bool unsetApplied = false;
+    bool unsetDuringIsDevNull = false;
+    {
+        PlatformStartupScope scope;
+        unsetApplied = scope.applied();
+        const char* during = std::getenv("LIBDECOR_PLUGIN_DIR");
+        unsetDuringIsDevNull =
+            during != nullptr && std::string_view(during) == "/dev/null";
+    }
+    CHECK(unsetApplied);
+    CHECK(unsetDuringIsDevNull);
+    CHECK(std::getenv("LIBDECOR_PLUGIN_DIR") == nullptr);
+
+    if (hadOriginal) {
+        CHECK(::setenv("LIBDECOR_PLUGIN_DIR", saved.c_str(), 1) == 0);
+    } else {
+        CHECK(::unsetenv("LIBDECOR_PLUGIN_DIR") == 0);
+    }
+}
+
+void testLibdecorNoiseIsFilteredFromStderr() {
+    int fds[2];
+    CHECK(::pipe(fds) == 0);
+    const int savedStderr = ::dup(STDERR_FILENO);
+    CHECK(savedStderr >= 0);
+    CHECK(::dup2(fds[1], STDERR_FILENO) >= 0);
+    ::close(fds[1]);
+
+    bool applied = false;
+    {
+        PlatformStartupScope scope;
+        applied = scope.applied();
+        // What libdecor writes with LIBDECOR_PLUGIN_DIR pointing at a
+        // non-directory, followed by an unrelated diagnostic that must pass
+        // through untouched.
+        std::fputs("No plugins found, falling back on no decorations\n",
+                   stderr);
+        std::fputs("Couldn't open plugin directory: Not a directory\n",
+                   stderr);
+        std::fputs("SDL warning: keep me\n", stderr);
+    }
+    CHECK(::dup2(savedStderr, STDERR_FILENO) >= 0);
+    ::close(savedStderr);
+
+    char buffer[256];
+    size_t total = 0;
+    for (;;) {
+        const ssize_t n =
+            ::read(fds[0], buffer + total, sizeof(buffer) - 1 - total);
+        if (n > 0) {
+            total += static_cast<size_t>(n);
+            if (total >= sizeof(buffer) - 1) break;
+            continue;
+        }
+        if (n < 0 && errno == EINTR) continue;
+        break;
+    }
+    ::close(fds[0]);
+    buffer[total] = '\0';
+    CHECK(applied);
+    CHECK(std::string_view(buffer) == "SDL warning: keep me\n");
+}
 #endif
 
 }  // namespace
@@ -599,6 +688,8 @@ int main() {
     testStartupHintIsSafeToCall();
 #if defined(__linux__)
     testXWaylandHintPrefersX11ThenWayland();
+    testLibdecorPluginSkipScope();
+    testLibdecorNoiseIsFilteredFromStderr();
 #endif
 
     if (gFailures) {

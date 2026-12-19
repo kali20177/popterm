@@ -1,10 +1,24 @@
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE 1
+#endif
+
 #include "platform/PlatformStartup.h"
 
 #include <SDL3/SDL.h>
 
+#if defined(__linux__)
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
+
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
+#include <cstdio>
 #include <cstdlib>
+#include <string>
+#include <string_view>
 
 #include "core/AppIdentity.h"
 #include "core/Log.h"
@@ -24,6 +38,62 @@ bool equalsIgnoreCase(std::string_view a, std::string_view b) {
                           return lowerAscii(x) == lowerAscii(y);
                       });
 }
+
+#if defined(__linux__)
+// libdecor emits these lines when plugin discovery finds nothing; they are
+// the expected result of the scoped plugin-directory override, not a
+// diagnostic the user needs on stderr.
+bool isLibdecorPluginNoise(std::string_view line) {
+    while (!line.empty() &&
+           (line.back() == '\n' || line.back() == '\r')) {
+        line.remove_suffix(1);
+    }
+    constexpr std::string_view kNoPlugins =
+        "No plugins found, falling back on no decorations";
+    constexpr std::string_view kOpenDirectory =
+        "Couldn't open plugin directory:";
+    return line.starts_with(kNoPlugins) || line.starts_with(kOpenDirectory);
+}
+
+void writeStderr(std::string_view bytes) {
+    size_t offset = 0;
+    while (offset < bytes.size()) {
+        const ssize_t n = ::write(STDERR_FILENO, bytes.data() + offset,
+                                  bytes.size() - offset);
+        if (n > 0) {
+            offset += static_cast<size_t>(n);
+            continue;
+        }
+        if (n < 0 && errno == EINTR) continue;
+        break;
+    }
+}
+
+void forwardFilteredStderr(int fd) {
+    if (::lseek(fd, 0, SEEK_SET) < 0) return;
+    char buffer[4096];
+    std::string pending;
+    for (;;) {
+        const ssize_t n = ::read(fd, buffer, sizeof(buffer));
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        pending.append(buffer, static_cast<size_t>(n));
+        size_t start = 0;
+        for (;;) {
+            const size_t newline = pending.find('\n', start);
+            if (newline == std::string::npos) break;
+            const std::string_view line =
+                std::string_view(pending).substr(start, newline - start + 1);
+            if (!isLibdecorPluginNoise(line)) writeStderr(line);
+            start = newline + 1;
+        }
+        if (start > 0) pending.erase(0, start);
+    }
+    if (!pending.empty() && !isLibdecorPluginNoise(pending)) {
+        writeStderr(pending);
+    }
+}
+#endif
 
 }  // namespace
 
@@ -164,6 +234,62 @@ void applyPlatformStartupHints() {
     }
 #else
     // No-op outside Linux: macOS always uses Cocoa and has no XWayland.
+#endif
+}
+
+PlatformStartupScope::PlatformStartupScope() {
+#if defined(__linux__)
+    if (const char* original = std::getenv("LIBDECOR_PLUGIN_DIR");
+        original != nullptr) {
+        hadPluginDir_ = true;
+        savedPluginDir_ = original;
+    }
+    // /dev/null is always a non-directory: libdecor's opendir() fails and no
+    // plugin is loaded. The original value (or its absence) is restored in
+    // the destructor as soon as SDL_Init has finished plugin discovery.
+    if (::setenv("LIBDECOR_PLUGIN_DIR", "/dev/null", 1) != 0) return;
+    applied_ = true;
+
+    savedStderr_ = ::fcntl(STDERR_FILENO, F_DUPFD_CLOEXEC, 3);
+    if (savedStderr_ < 0) return;
+    captureFd_ = ::memfd_create("popterm-sdl-init-stderr", MFD_CLOEXEC);
+    if (captureFd_ < 0) {
+        ::close(savedStderr_);
+        savedStderr_ = -1;
+        return;
+    }
+    if (::dup2(captureFd_, STDERR_FILENO) < 0) {
+        ::close(captureFd_);
+        captureFd_ = -1;
+        ::close(savedStderr_);
+        savedStderr_ = -1;
+    }
+#endif
+}
+
+PlatformStartupScope::~PlatformStartupScope() {
+#if defined(__linux__)
+    if (savedStderr_ >= 0) {
+        // Push anything already buffered in stderr into the capture before
+        // restoring the original descriptor.
+        (void)std::fflush(stderr);
+        if (::dup2(savedStderr_, STDERR_FILENO) >= 0 && captureFd_ >= 0) {
+            forwardFilteredStderr(captureFd_);
+        }
+        ::close(savedStderr_);
+        savedStderr_ = -1;
+    }
+    if (captureFd_ >= 0) {
+        ::close(captureFd_);
+        captureFd_ = -1;
+    }
+    if (applied_) {
+        if (hadPluginDir_) {
+            (void)::setenv("LIBDECOR_PLUGIN_DIR", savedPluginDir_.c_str(), 1);
+        } else {
+            (void)::unsetenv("LIBDECOR_PLUGIN_DIR");
+        }
+    }
 #endif
 }
 

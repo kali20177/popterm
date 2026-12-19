@@ -39,6 +39,24 @@
   改为直接让主选区读写回退到普通剪贴板（中键粘贴、`[term] copy_on_select` 和
   OSC 52 的 `p`/`q` 共用这条路径），不会把进程内副本当成系统主选区。X11/XWayland
   始终有主选区；macOS 没有主选区，主选区目标直接映射到普通剪贴板。
+- Linux Wayland 启动会跳过 libdecor 的 GTK 装饰插件。实测本机 SDL 3.4.2 上，
+  即使按文档在 `SDL_Init` 前设置 `SDL_HINT_VIDEO_WAYLAND_ALLOW_LIBDECOR` 和
+  `SDL_HINT_VIDEO_WAYLAND_PREFER_LIBDECOR`，`SDL_Init` 仍会加载 `libdecor-gtk`
+  及其拉起的 GTK/cairo/pango 依赖栈，拖慢启动并增加约 25 MiB 常驻内存；popterm
+  的窗口本身是无边框的，不需要这些装饰。现在的做法是在 Linux 的 `SDL_Init` 调用
+  期间把 `LIBDECOR_PLUGIN_DIR` 临时指向 `/dev/null`，让 libdecor 找不到插件并走
+  无装饰回退，同时在这段时间捕获 stderr、丢掉 libdecor 因此打印的
+  `No plugins found, falling back on no decorations` 和
+  `Couldn't open plugin directory:` 两行，其他诊断照常输出。`SDL_Init` 返回后立即
+  恢复原来的环境变量值和 stderr，同一个作用域内不会拉起 shell（预热 shell 在
+  `SDL_Init` 前，其他 tab 在之后），所以子 shell 看不到这个临时值。兼容边界：
+  该做法依赖 SDL 在 `SDL_Init` 内完成 libdecor 插件探测、libdecor 遵守
+  `LIBDECOR_PLUGIN_DIR` 且上述提示文本不变；本机验证组合是 SDL 3.4.2 +
+  libdecor 0.2.5（Ubuntu 26.04.1 系统包）。升级 SDL 或 libdecor 后要检查启动
+  日志和 `/proc/<pid>/maps` 是否仍无 `libdecor-gtk`/GTK 映射，并注意 stderr 是否
+  出现新的插件提示；如果 SDL 修复了官方 hints 或把探测推迟到第一次建窗，需要改用
+  官方 hint，或把隔离范围移到对应调用并重新确认子进程环境。`POPTERM_XWAYLAND=1`
+  选 X11 驱动时不涉及 libdecor，这个隔离只是短暂设置后恢复，无副作用。
 - 托盘按构建和平台可选。macOS 始终带 NSStatusItem（bundle 是 `LSUIElement`，
   菜单栏是它唯一的入口）。Linux 上只有 `pkg-config` 找到 `dbus-1` 时才编译
   StatusNotifierItem 后端；libdbus-1 从不是必需依赖。没有它的构建会在第一次要
