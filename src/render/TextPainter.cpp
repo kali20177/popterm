@@ -2,7 +2,9 @@
 #include "render/TextPainter.h"
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
+#include <list>
 #include <span>
 #include <string>
 #include <unordered_map>
@@ -18,11 +20,6 @@
 namespace pt {
 
 namespace {
-
-// Bound on the shaped-cluster cache. Accented text reuses a handful of
-// clusters; this only stops a pathological screen from growing the side cache
-// forever. Hitting it drops every entry (they are cheap to rebuild).
-constexpr size_t kMaxCachedClusters = 1024;
 
 // Glyph-index cache keys live in their own namespace, so a codepoint entry
 // (cp << 10 | style << 8 | span) can never collide with one.
@@ -46,16 +43,20 @@ struct TextPainter::Impl {
         bool color = false;
     };
 
-    struct ClusterPiece {
-        CachedGlyph glyph;
-        // Logical-pixel offset from the cluster origin. `dy` points up, so the
-        // draw position is baseline - dy (HarfBuzz's y axis).
-        float dx = 0.0f;
-        float dy = 0.0f;
+    struct CachedCluster {
+        struct Piece {
+            CachedGlyph glyph;
+            // Logical-pixel offset from the cluster origin. `dy` points up, so
+            // the draw position is baseline - dy (HarfBuzz's y axis).
+            float dx = 0.0f;
+            float dy = 0.0f;
+        };
+        std::vector<Piece> pieces;
     };
 
-    struct CachedCluster {
-        std::vector<ClusterPiece> pieces;
+    struct GlyphCacheEntry {
+        CachedGlyph glyph;
+        std::list<uint64_t>::iterator lru;
     };
 
     FontProvider font;
@@ -65,57 +66,81 @@ struct TextPainter::Impl {
     float pixelScaleX = 0.0f;
     float pixelScaleY = 0.0f;
     AtlasRect white;
-    std::unordered_map<uint64_t, CachedGlyph> cache;
+    // Bounded LRU over atlas rects. Pixels of evicted entries stay in the
+    // atlas until the next re-pack, so cluster entries that still hold a copy
+    // of the old rect remain valid.
+    std::unordered_map<uint64_t, GlyphCacheEntry> cache;
+    std::list<uint64_t> glyphLru;  // most recently used at the front
     // Shaped / layered clusters keyed by clusterKey(cps, style, span). Always
     // cleared together with `cache`: a re-pack moves every atlas rect.
     std::unordered_map<uint64_t, CachedCluster> clusterCache;
     // Reused by the shaping path; one buffer per TextPainter, not per cluster.
     std::vector<ShapedGlyph> shapeScratch;
+    // Set when an insertion failed because the texture was full. While set,
+    // the frame is doomed and further glyphs are skipped; Renderer grows or
+    // resets the atlas and redraws after rebindAtlas().
+    bool overflowed = false;
 
     ~Impl() { shutdown(); }
+
+    void clearGlyphCache() {
+        cache.clear();
+        glyphLru.clear();
+    }
 
     void shutdown() {
         atlas.shutdown();
         font.shutdown();
         atlasSize = 0;
-        cache.clear();
+        clearGlyphCache();
         clusterCache.clear();
         white = AtlasRect{};
+        overflowed = false;
     }
 
     void detachAtlas() {
         atlas.shutdown();
-        cache.clear();
+        clearGlyphCache();
         clusterCache.clear();
         white = AtlasRect{};
+        overflowed = false;
     }
 
     bool insertWhiteTexel() {
         uint8_t alpha = 255;
         white = AtlasRect{};
-        return atlas.insert(1, 1, &alpha, 1, &white);
+        if (atlas.insert(1, 1, &alpha, 1, &white)) return true;
+        white = AtlasRect{};
+        return false;
     }
 
-    // Drops every cached rect (glyphs and clusters) and re-seeds the white
-    // texel. Used when the atlas is full and re-packs.
-    void resetAtlas() {
-        atlas.reset();
-        cache.clear();
-        clusterCache.clear();
-        white = AtlasRect{};
-        insertWhiteTexel();
+    void storeGlyph(uint64_t key, const CachedGlyph& glyph) {
+        while (cache.size() >= kMaxGlyphCacheEntries) {
+            if (glyphLru.empty()) {
+                cache.clear();
+                break;
+            }
+            const uint64_t oldest = glyphLru.back();
+            glyphLru.pop_back();
+            cache.erase(oldest);
+        }
+        const auto pos = glyphLru.insert(glyphLru.begin(), key);
+        cache.emplace(key, GlyphCacheEntry{glyph, pos});
     }
 
     // Shared cache + pack path for codepoint and glyph-index rasterisation.
     // `load` fills a GlyphBitmap and reports whether it produced one.
     template <typename Load>
-    bool cacheGlyph(uint64_t key, Load&& load, CachedGlyph* out,
-                    bool* repacked) {
-        *repacked = false;
+    bool cacheGlyph(uint64_t key, Load&& load, CachedGlyph* out) {
         const auto it = cache.find(key);
         if (it != cache.end()) {
-            *out = it->second;
-            return it->second.valid;
+            glyphLru.splice(glyphLru.begin(), glyphLru, it->second.lru);
+            *out = it->second.glyph;
+            return it->second.glyph.valid;
+        }
+        if (overflowed) {
+            *out = CachedGlyph{};
+            return false;
         }
 
         CachedGlyph glyph;
@@ -128,42 +153,32 @@ struct TextPainter::Impl {
             glyph.advance = bitmap.advance;
             glyph.color = bitmap.color;
             if (bitmap.w > 0 && bitmap.h > 0) {
-                auto pack = [&]() -> bool {
-                    if (bitmap.color) {
-                        return atlas.insertRGBA(bitmap.w, bitmap.h,
-                                                bitmap.rgba.data(),
-                                                bitmap.w * 4, &glyph.rect);
-                    }
-                    return atlas.insert(bitmap.w, bitmap.h,
-                                        bitmap.pixels.data(), bitmap.w,
-                                        &glyph.rect);
-                };
-                bool inserted = pack();
+                const bool inserted =
+                    bitmap.color
+                        ? atlas.insertRGBA(bitmap.w, bitmap.h,
+                                           bitmap.rgba.data(), bitmap.w * 4,
+                                           &glyph.rect)
+                        : atlas.insert(bitmap.w, bitmap.h,
+                                       bitmap.pixels.data(), bitmap.w,
+                                       &glyph.rect);
                 if (!inserted) {
-                    // Atlas full: drop everything and re-pack this frame.
-                    resetAtlas();
-                    *repacked = true;
-                    inserted = pack();
-                }
-                if (!inserted) {
-                    glyph.rect = AtlasRect{};
-                    glyph.w = 0;
-                    glyph.h = 0;
-                    glyph.color = false;
+                    // The caller discards this frame, grows or resets the
+                    // texture, and redraws from scratch.
+                    overflowed = true;
+                    *out = CachedGlyph{};
+                    return false;
                 }
             }
             glyph.valid = glyph.rect.valid();
         }
 
-        cache.emplace(key, glyph);
+        storeGlyph(key, glyph);
         *out = glyph;
         return glyph.valid;
     }
 
-    // Returns whether the glyph can be drawn. `repacked` is set when the atlas
-    // was full and reset, so the caller can refresh the batch's white texel.
-    bool getGlyph(uint32_t cp, uint32_t style, int spanPx, CachedGlyph* out,
-                  bool* repacked) {
+    // Returns whether the glyph can be drawn.
+    bool getGlyph(uint32_t cp, uint32_t style, int spanPx, CachedGlyph* out) {
         // The sprite depends on the cell span: a fallback glyph that is too
         // wide for its cell is scaled to fit, so width-1 and width-2 uses of
         // the same codepoint need separate entries.
@@ -176,14 +191,14 @@ struct TextPainter::Impl {
                 return font.rasterize(cp, style, spanPx, font.cellHeight(),
                                       bitmap);
             },
-            out, repacked);
+            out);
     }
 
     // Glyph-id variant used by the shaped path. The face is selected from
     // `baseCp` + `style` exactly like getGlyph(), so the id resolved during
     // shaping is rasterised from the face that produced it.
     bool getGlyphIndex(uint32_t baseCp, uint32_t glyph, uint32_t style,
-                       int spanPx, CachedGlyph* out, bool* repacked) {
+                       int spanPx, CachedGlyph* out) {
         const uint64_t key =
             kGlyphIndexKeyFlag |
             (static_cast<uint64_t>(baseCp & 0x1FFFFFu) << 40) |
@@ -196,7 +211,7 @@ struct TextPainter::Impl {
                 return font.rasterizeGlyphIndex(baseCp, glyph, style, spanPx,
                                                 font.cellHeight(), bitmap);
             },
-            out, repacked);
+            out);
     }
 
     // Emits one cached glyph with its bearing applied at (x, baseline).
@@ -250,12 +265,13 @@ struct TextPainter::Impl {
     // false when shaping is unavailable, the face has none of the codepoints,
     // or the result is empty -- the caller then layers with FreeType.
     bool buildShapedCluster(std::span<const uint32_t> cps, uint32_t style,
-                            int spanPx, CachedCluster* out, bool* repacked) {
+                            int spanPx, CachedCluster* out) {
         if (!font.shapeCluster(cps, style, &shapeScratch)) return false;
 
         const float span = static_cast<float>(spanPx);
         float pen = 0.0f;
         for (const ShapedGlyph& shaped : shapeScratch) {
+            if (overflowed) return false;
             // .notdef: the shaping face has no glyph for this codepoint. Skip
             // it instead of painting a box; the base still renders.
             if (shaped.glyph == 0) {
@@ -275,13 +291,12 @@ struct TextPainter::Impl {
             }
 
             CachedGlyph glyph;
-            bool glyphRepacked = false;
-            if (getGlyphIndex(cps[0], shaped.glyph, style, spanPx, &glyph,
-                              &glyphRepacked)) {
+            if (getGlyphIndex(cps[0], shaped.glyph, style, spanPx, &glyph)) {
                 out->pieces.push_back(
-                    ClusterPiece{glyph, pen + shaped.xOffset, shaped.yOffset});
+                    CachedCluster::Piece{glyph, pen + shaped.xOffset,
+                                         shaped.yOffset});
             }
-            if (glyphRepacked) *repacked = true;
+            if (overflowed) return false;
             pen += shaped.xAdvance;
         }
         return !out->pieces.empty();
@@ -292,11 +307,12 @@ struct TextPainter::Impl {
     // base (the parts of a ZWJ sequence the font did not ligate) placed one
     // cell to the right -- but only while it still fits inside the cell.
     bool buildLayeredCluster(std::span<const uint32_t> cps, uint32_t style,
-                             int spanPx, CachedCluster* out, bool* repacked) {
+                             int spanPx, CachedCluster* out) {
         const float span = static_cast<float>(spanPx);
         const float cell = static_cast<float>(font.cellWidth());
         float baseAdvance = 0.0f;
         for (size_t i = 0; i < cps.size(); ++i) {
+            if (overflowed) return false;
             const uint32_t cp = cps[i];
             if (cp == 0 || cp == kZeroWidthJoiner) continue;
 
@@ -305,13 +321,11 @@ struct TextPainter::Impl {
             if (i > 0 && !mark && x + cell > span) break;
 
             CachedGlyph glyph;
-            bool glyphRepacked = false;
-            const bool valid =
-                getGlyph(cp, style, spanPx, &glyph, &glyphRepacked);
-            if (glyphRepacked) *repacked = true;
+            const bool valid = getGlyph(cp, style, spanPx, &glyph);
+            if (overflowed) return false;
             if (!valid) continue;  // a mark without a glyph: keep the base
 
-            out->pieces.push_back(ClusterPiece{glyph, x, 0.0f});
+            out->pieces.push_back(CachedCluster::Piece{glyph, x, 0.0f});
             if (i == 0) {
                 baseAdvance = static_cast<float>(glyph.advance) / rasterScale;
             }
@@ -319,27 +333,21 @@ struct TextPainter::Impl {
         return !out->pieces.empty();
     }
 
-    // Builds one cluster entry into the atlas. A re-pack in the middle of the
-    // build invalidates the rects collected so far, so the build is retried
-    // once against the freshly packed atlas.
+    // Builds one cluster entry into the atlas. There is no mid-build re-pack:
+    // an overflow aborts the frame and the caller redraws it after rebinding.
     void buildCluster(std::span<const uint32_t> cps, uint32_t style,
-                      int spanPx, CachedCluster* out, bool* repacked) {
-        *repacked = false;
-        for (int attempt = 0; attempt < 2; ++attempt) {
-            bool localRepack = false;
-            out->pieces.clear();
-            bool built = false;
+                      int spanPx, CachedCluster* out) {
+        out->pieces.clear();
+        bool built = false;
 #if defined(POPTERM_HAVE_HARFBUZZ)
-            built = buildShapedCluster(cps, style, spanPx, out, &localRepack);
-            if (!built) out->pieces.clear();
+        built = buildShapedCluster(cps, style, spanPx, out);
+        if (overflowed) return;
+        if (!built) out->pieces.clear();
 #endif
-            if (!built) {
-                built = buildLayeredCluster(cps, style, spanPx, out,
-                                            &localRepack);
-            }
-            if (localRepack) *repacked = true;
-            if (!localRepack || !built) break;
+        if (!built) {
+            built = buildLayeredCluster(cps, style, spanPx, out);
         }
+        (void)built;
     }
 };
 
@@ -366,8 +374,9 @@ Result<void> TextPainter::init(SDL_Texture* atlasTexture, int atlasSize,
 
     d.atlasSize = atlasSize;
     d.rasterScale = font.rasterScale > 0.0f ? font.rasterScale : 1.0f;
-    d.cache.clear();
+    d.clearGlyphCache();
     d.clusterCache.clear();
+    d.overflowed = false;
     d.insertWhiteTexel();
     return {};
 }
@@ -393,15 +402,17 @@ Result<void> TextPainter::setFont(SDL_Texture* atlasTexture, int atlasSize,
     d.font.shutdown();
     d.rasterScale = font.rasterScale > 0.0f ? font.rasterScale : 1.0f;
     if (auto fontResult = d.font.init(font); !fontResult) {
-        d.cache.clear();
+        d.clearGlyphCache();
         d.clusterCache.clear();
         d.atlas.reset();
+        d.overflowed = false;
         return fail(fontResult.error().message, fontResult.error().code);
     }
 
-    d.cache.clear();
+    d.clearGlyphCache();
     d.clusterCache.clear();
     d.atlas.reset();
+    d.overflowed = false;
     d.insertWhiteTexel();
     return {};
 }
@@ -412,6 +423,48 @@ void TextPainter::detachAtlas() {
 
 void TextPainter::shutdown() {
     if (impl_) impl_->shutdown();
+}
+
+void TextPainter::beginFrame() {
+    if (impl_) impl_->overflowed = false;
+}
+
+bool TextPainter::atlasOverflowed() const {
+    return impl_ && impl_->overflowed;
+}
+
+Result<void> TextPainter::rebindAtlas(SDL_Texture* atlasTexture,
+                                      int atlasSize) {
+    if (!impl_) {
+        return fail("TextPainter::rebindAtlas: painter is not initialised");
+    }
+    Impl& d = *impl_;
+    if (!atlasTexture || atlasSize <= 0) {
+        return fail("TextPainter::rebindAtlas: no atlas texture");
+    }
+    d.atlas.shutdown();
+    if (!d.atlas.init(atlasTexture, atlasSize)) {
+        return fail("glyph atlas initialisation failed");
+    }
+    d.atlasSize = atlasSize;
+    d.clearGlyphCache();
+    d.clusterCache.clear();
+    d.white = AtlasRect{};
+    d.overflowed = false;
+    if (!d.insertWhiteTexel()) {
+        return fail("glyph atlas white texel insertion failed");
+    }
+    return {};
+}
+
+int TextPainter::atlasSize() const { return impl_ ? impl_->atlasSize : 0; }
+
+std::size_t TextPainter::glyphCacheSize() const {
+    return impl_ ? impl_->cache.size() : 0;
+}
+
+std::size_t TextPainter::clusterCacheSize() const {
+    return impl_ ? impl_->clusterCache.size() : 0;
 }
 
 int TextPainter::cellWidth() const {
@@ -442,14 +495,10 @@ void TextPainter::addGlyph(QuadBatch& batch, float left, float baseline,
                            const SDL_FColor& color, float clipLeft) {
     if (!impl_) return;
     Impl& d = *impl_;
+    if (d.overflowed) return;
 
     Impl::CachedGlyph glyph;
-    bool repacked = false;
-    const bool valid = d.getGlyph(cp, style, spanPx, &glyph, &repacked);
-    // A re-pack moves the white texel; solid quads drawn after it must sample
-    // the new location.
-    if (repacked) batch.setWhite(d.white, d.atlasSize);
-    if (!valid) return;
+    if (!d.getGlyph(cp, style, spanPx, &glyph)) return;
     d.place(batch, left, baseline, glyph, color, clipLeft);
 }
 
@@ -464,18 +513,20 @@ void TextPainter::addCluster(QuadBatch& batch, float left, float baseline,
         return;
     }
     Impl& d = *impl_;
+    if (d.overflowed) return;
 
     const uint64_t key = clusterKey(cps, style, spanPx);
     auto it = d.clusterCache.find(key);
     if (it == d.clusterCache.end()) {
         Impl::CachedCluster entry;
-        bool repacked = false;
-        d.buildCluster(cps, style, spanPx, &entry, &repacked);
-        if (repacked) batch.setWhite(d.white, d.atlasSize);
-        if (d.clusterCache.size() >= kMaxCachedClusters) d.clusterCache.clear();
+        d.buildCluster(cps, style, spanPx, &entry);
+        if (d.overflowed) return;  // frame will be redrawn against new atlas
+        if (d.clusterCache.size() >= kMaxClusterCacheEntries) {
+            d.clusterCache.clear();
+        }
         it = d.clusterCache.emplace(key, std::move(entry)).first;
     }
-    for (const Impl::ClusterPiece& piece : it->second.pieces) {
+    for (const Impl::CachedCluster::Piece& piece : it->second.pieces) {
         d.place(batch, left + piece.dx, baseline - piece.dy, piece.glyph,
                 color, clipLeft);
     }
@@ -484,7 +535,7 @@ void TextPainter::addCluster(QuadBatch& batch, float left, float baseline,
 void TextPainter::drawText(QuadBatch& batch, const std::string& utf8,
                            float left, float baseline, float rightLimit,
                            const SDL_FColor& color, float clipLeft) {
-    if (!impl_) return;
+    if (!impl_ || impl_->overflowed) return;
     const int cellW = impl_->font.cellWidth();
     const int maxW = static_cast<int>(rightLimit - left);
     const LabelFit fit = fitLabel(utf8, cellW, maxW);
@@ -499,6 +550,7 @@ void TextPainter::drawText(QuadBatch& batch, const std::string& utf8,
     // (they take no cell, so a per-codepoint loop used to skip them).
     std::array<uint32_t, 6> cluster{};
     while (remaining > 0) {
+        if (impl_->overflowed) return;
         const Uint32 first = SDL_StepUTF8(&p, &remaining);
         if (first == 0) break;
 
@@ -526,6 +578,7 @@ void TextPainter::drawText(QuadBatch& batch, const std::string& utf8,
         }
         px += advance;
     }
+    if (impl_->overflowed) return;
     if (fit.truncated && px + static_cast<float>(cellW) <= rightLimit &&
         px + static_cast<float>(cellW) > clipLeft) {
         addGlyph(batch, px, baseline, 0x2026u, 0, cellW, color, clipLeft);

@@ -21,10 +21,14 @@ struct GlyphAtlas::Impl {
     int size = 0;
     int usedY = 0;
     std::vector<Shelf> shelves;
+    // Reused by insert() to expand A8 coverage to RGBA without a fresh
+    // allocation per glyph.
+    std::vector<uint8_t> scratch;
 
     void reset() {
         shelves.clear();
         usedY = 0;
+        scratch.clear();
     }
 
     // Shelf-packs a w x h rect. Returns false when the atlas is full.
@@ -86,18 +90,19 @@ bool GlyphAtlas::insert(int w, int h, const uint8_t* pixels, int pitch,
     int y = 0;
     if (!impl_->place(w, h, &x, &y)) return false;
 
-    std::vector<uint8_t> rgba(static_cast<size_t>(w) * static_cast<size_t>(h) *
-                              4u);
-    std::fill(rgba.begin(), rgba.end(), 255);
+    const size_t bytes =
+        static_cast<size_t>(w) * static_cast<size_t>(h) * 4u;
+    impl_->scratch.assign(bytes, 255);
+    uint8_t* rgba = impl_->scratch.data();
     for (int row = 0; row < h; ++row) {
         const uint8_t* src =
             pixels + static_cast<size_t>(row) * static_cast<size_t>(pitch);
         uint8_t* dst =
-            rgba.data() + static_cast<size_t>(row) * static_cast<size_t>(w) * 4u;
+            rgba + static_cast<size_t>(row) * static_cast<size_t>(w) * 4u;
         for (int col = 0; col < w; ++col) dst[col * 4 + 3] = src[col];
     }
 
-    if (!impl_->upload(rgba.data(), w, h, x, y)) return false;
+    if (!impl_->upload(rgba, w, h, x, y)) return false;
 
     out->x = x;
     out->y = y;

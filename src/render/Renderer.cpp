@@ -30,13 +30,21 @@
 namespace pt {
 namespace {
 
-// HiDPI bakes scale^2 more texels per glyph, so a shelf-packed 1024 atlas
-// fills much sooner; give the extra density room before re-packing kicks in.
-int effectiveAtlasSize(const FontSpec& font) {
-    int size = font.atlasSize;
-    if (size < 2) size = 1024;
-    if (font.rasterScale > 1.5f && size < 2048) size = 2048;
-    return size;
+constexpr int kDefaultInitialAtlasSize = 256;
+constexpr int kDefaultMaxAtlasSize = 2048;
+
+// The atlas starts small for every density and grows only when the glyphs on
+// screen actually need more room. A 2x display therefore no longer pays for a
+// 2048-square texture up front; it grows from the same 256-square texture as
+// 1x/1.25x when its larger glyphs fill it.
+int initialAtlasSize(const FontSpec& font) {
+    return font.atlasSize > 0 ? font.atlasSize : kDefaultInitialAtlasSize;
+}
+
+int maxAtlasSize(const FontSpec& font, int initial) {
+    const int maxSize =
+        font.maxAtlasSize > 0 ? font.maxAtlasSize : kDefaultMaxAtlasSize;
+    return std::max(maxSize, initial);
 }
 
 }  // namespace
@@ -45,6 +53,11 @@ struct Renderer::Impl {
     SDL_Renderer* renderer = nullptr;
     SDL_Texture* atlasTexture = nullptr;
     int atlasSize = 0;
+    int atlasMaxSize = 0;
+    // Growth happens inside draw() while the previous batch may already have
+    // been flushed; keep the old texture alive until the next frame instead of
+    // destroying a resource the renderer could still be sampling.
+    std::vector<SDL_Texture*> retiredAtlasTextures;
     Theme theme{};
     // Custom ADD blend: dstRGB = dstRGB * srcA, dstA = dstA * srcA. Used with
     // a solid rect for frame opacity and with coverage tiles for corner masks.
@@ -70,10 +83,14 @@ struct Renderer::Impl {
 
     ~Impl() { shutdown(); }
 
+    bool paintFrame(const FrameScene& scene, const PixelSnap& snap,
+                    bool hasBaseClip, const SDL_Rect& baseClip);
+
     void shutdown() {
         // Textures must die before the SDL_Renderer does.
         images.shutdown();
         destroyCornerMasks();
+        reapRetiredAtlasTextures();
         // The atlas only wraps the texture; drop its reference first.
         text.shutdown();
         if (atlasTexture) {
@@ -81,11 +98,21 @@ struct Renderer::Impl {
             atlasTexture = nullptr;
         }
         atlasSize = 0;
+        atlasMaxSize = 0;
         batch.clear();
         renderer = nullptr;
         multiplyAlpha = SDL_BLENDMODE_INVALID;
         multiplySupported = false;
         warnedWindowEffects = false;
+    }
+
+    void reapRetiredAtlasTextures() {
+        if (retiredAtlasTextures.empty()) return;
+        if (renderer) SDL_FlushRenderer(renderer);
+        for (SDL_Texture* texture : retiredAtlasTextures) {
+            if (texture) SDL_DestroyTexture(texture);
+        }
+        retiredAtlasTextures.clear();
     }
 
     void destroyCornerMasks() {
@@ -146,25 +173,59 @@ struct Renderer::Impl {
                 error && *error ? error : "unknown error");
     }
 
-    bool createAtlasTexture(int size, std::string* err) {
+    SDL_Texture* makeAtlasTexture(int size, std::string* err) {
         // RGBA32 == R,G,B,A byte order on disk; the atlas stores white +
         // alpha for coverage glyphs and real RGBA for colour emoji.
-        atlasTexture = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_RGBA32,
-                                         SDL_TEXTUREACCESS_STATIC, size, size);
-        if (!atlasTexture) {
+        SDL_Texture* texture = SDL_CreateTexture(
+            renderer, SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_STATIC, size,
+            size);
+        if (!texture) {
             if (err) *err = std::string("SDL_CreateTexture failed: ") +
                             SDL_GetError();
-            return false;
+            return nullptr;
         }
-        if (!SDL_SetTextureBlendMode(atlasTexture, SDL_BLENDMODE_BLEND) ||
-            !SDL_SetTextureScaleMode(atlasTexture, SDL_SCALEMODE_NEAREST)) {
+        if (!SDL_SetTextureBlendMode(texture, SDL_BLENDMODE_BLEND) ||
+            !SDL_SetTextureScaleMode(texture, SDL_SCALEMODE_NEAREST)) {
             if (err) *err = std::string("SDL texture setup failed: ") +
                             SDL_GetError();
-            SDL_DestroyTexture(atlasTexture);
-            atlasTexture = nullptr;
+            SDL_DestroyTexture(texture);
+            return nullptr;
+        }
+        return texture;
+    }
+
+    // Called after an attempted frame overflowed. Grows the texture while
+    // below the cap, or re-packs the existing texture once at the cap so dead
+    // glyph rects from evicted cache entries can be reclaimed. Returns false
+    // only when the SDL texture itself could not be created or reset.
+    bool growOrRepackAtlas() {
+        if (atlasSize < atlasMaxSize) {
+            const int next =
+                atlasSize >= atlasMaxSize / 2 ? atlasMaxSize : atlasSize * 2;
+            std::string error;
+            SDL_Texture* nextTexture = makeAtlasTexture(next, &error);
+            if (!nextTexture) {
+                logWarn("renderer: glyph atlas growth to {} failed: {}", next,
+                        error);
+                return false;
+            }
+            if (auto bound = text.rebindAtlas(nextTexture, next); !bound) {
+                logWarn("renderer: glyph atlas growth failed: {}",
+                        bound.error().message);
+                SDL_DestroyTexture(nextTexture);
+                return false;
+            }
+            SDL_Texture* old = atlasTexture;
+            atlasTexture = nextTexture;
+            atlasSize = next;
+            if (old) retiredAtlasTextures.push_back(old);
+            return true;
+        }
+        if (auto bound = text.rebindAtlas(atlasTexture, atlasSize); !bound) {
+            logWarn("renderer: glyph atlas repack failed: {}",
+                    bound.error().message);
             return false;
         }
-        atlasSize = size;
         return true;
     }
 };
@@ -183,13 +244,16 @@ Result<void> Renderer::init(SDL_Renderer* renderer, const FontSpec& font,
     impl_->renderer = renderer;
     impl_->theme = theme;
 
-    const int size = effectiveAtlasSize(font);
+    const int size = initialAtlasSize(font);
+    impl_->atlasMaxSize = maxAtlasSize(font, size);
 
     std::string error;
-    if (!impl_->createAtlasTexture(size, &error)) {
+    impl_->atlasTexture = impl_->makeAtlasTexture(size, &error);
+    if (!impl_->atlasTexture) {
         impl_->shutdown();
         return fail(std::move(error));
     }
+    impl_->atlasSize = size;
     if (auto textResult = impl_->text.init(impl_->atlasTexture, size, font);
         !textResult) {
         impl_->shutdown();
@@ -230,7 +294,9 @@ Result<void> Renderer::setFont(const FontSpec& font) {
     }
 
     Impl& d = *impl_;
-    const int size = effectiveAtlasSize(font);
+    d.reapRetiredAtlasTextures();
+    const int size = initialAtlasSize(font);
+    const int maxSize = maxAtlasSize(font, size);
 
     if (!d.atlasTexture || size != d.atlasSize) {
         d.text.detachAtlas();
@@ -240,10 +306,13 @@ Result<void> Renderer::setFont(const FontSpec& font) {
         }
         d.atlasSize = 0;
         std::string error;
-        if (!d.createAtlasTexture(size, &error)) {
+        d.atlasTexture = d.makeAtlasTexture(size, &error);
+        if (!d.atlasTexture) {
             return fail(std::move(error));
         }
+        d.atlasSize = size;
     }
+    d.atlasMaxSize = maxSize;
 
     return d.text.setFont(d.atlasTexture, d.atlasSize, font);
 }
@@ -260,39 +329,25 @@ int Renderer::cellHeight() const {
     return impl_ ? impl_->text.cellHeight() : 0;
 }
 
-void Renderer::draw(const FrameScene& scene) {
-    if (!impl_) return;
-    Impl& d = *impl_;
-    if (!d.renderer || !d.atlasTexture) return;
+int Renderer::atlasSize() const { return impl_ ? impl_->atlasSize : 0; }
 
-    const int cw = d.text.cellWidth();
-    const int ch = d.text.cellHeight();
-    if (cw <= 0 || ch <= 0) return;
-
-    d.batch.begin(d.renderer, d.atlasTexture, d.atlasSize, d.text.white());
-
-    // The app may already have set a whole-frame clip (wipe reveal or crt
-    // tube band). Keep it as the base clip: each pane uses the intersection
-    // with its own rect and restores the base clip instead of clearing it, so
-    // later panes and every overlay stay inside the transition's reveal.
-    SDL_Rect baseClip{};
-    bool hasBaseClip = SDL_RenderClipEnabled(d.renderer);
-    if (hasBaseClip && !SDL_GetRenderClipRect(d.renderer, &baseClip)) {
-        hasBaseClip = false;
-        SDL_ClearError();
-    }
-
-    const PixelSnap snap{scene.pixelScaleX, scene.pixelScaleY};
+bool Renderer::Impl::paintFrame(const FrameScene& scene,
+                                const PixelSnap& snap, bool hasBaseClip,
+                                const SDL_Rect& baseClip) {
+    const int cw = text.cellWidth();
+    const int ch = text.cellHeight();
+    batch.begin(renderer, atlasTexture, atlasSize, text.white());
+    text.beginFrame();
 
     // Order is output: base fill, then every pane clipped to its own grid,
     // then dividers and the focused pane's border, then the UI overlays. Each
     // pane flushes its own batch before the clip changes; images are separate
     // SDL draw calls and must see the same clip.
-    d.grid.paintBase(d.renderer, scene);
+    grid.paintBase(renderer, scene);
 
     // Glyph snapping is scoped to the terminal grid: overlays keep their
     // logical layout and the default (unscaled) path is unchanged.
-    d.text.setPixelScale(snap.scaleX, snap.scaleY);
+    text.setPixelScale(snap.scaleX, snap.scaleY);
     for (const PaneScene& pane : scene.panes) {
         if (!pane.screen) continue;
         const int cols = pane.screen->cols();
@@ -332,30 +387,30 @@ void Renderer::draw(const FrameScene& scene) {
             clipH = coverRight(visible.y, visible.h, snap.scaleY);
         }
         const SDL_Rect clip{visible.x, visible.y, clipW, clipH};
-        SDL_SetRenderClipRect(d.renderer, &clip);
-        d.grid.paint(d.batch, pane, grid, scene.focused, snap);
-        if (!pane.graphics.empty()) d.batch.flush();
-        d.images.paint(d.renderer, pane, grid);
-        d.batch.flush();
+        SDL_SetRenderClipRect(renderer, &clip);
+        this->grid.paint(batch, pane, grid, scene.focused, snap);
+        if (!pane.graphics.empty()) batch.flush();
+        images.paint(renderer, pane, grid);
+        batch.flush();
         if (hasBaseClip) {
-            SDL_SetRenderClipRect(d.renderer, &baseClip);
+            SDL_SetRenderClipRect(renderer, &baseClip);
         } else {
-            SDL_SetRenderClipRect(d.renderer, nullptr);
+            SDL_SetRenderClipRect(renderer, nullptr);
         }
     }
-    d.text.setPixelScale(0.0f, 0.0f);
+    text.setPixelScale(0.0f, 0.0f);
 
     // Dividers first, then the focus border: on a shared edge the focused
     // pane's 1 px frame wins over the divider's line. Each divider paints its
     // whole gutter as a faint band (the draggable area) and the 1 px line in
     // the middle, so the pane text stays clear of the line.
     if (!scene.dividers.empty()) {
-        const SDL_FColor bg = toFColor(d.theme.resolve(d.theme.defaultBg));
-        const SDL_FColor fg = toFColor(d.theme.resolve(d.theme.defaultFg));
+        const SDL_FColor bg = toFColor(theme.resolve(theme.defaultBg));
+        const SDL_FColor fg = toFColor(theme.resolve(theme.defaultFg));
         for (const PaneDivider& divider : scene.dividers) {
             const bool hovered = divider.splitId == scene.hoveredDivider;
             if (divider.band.w > 0 && divider.band.h > 0) {
-                d.batch.addSolidQuad(
+                batch.addSolidQuad(
                     static_cast<float>(divider.band.x),
                     static_cast<float>(divider.band.y),
                     static_cast<float>(divider.band.x + divider.band.w),
@@ -363,7 +418,7 @@ void Renderer::draw(const FrameScene& scene) {
                     mixColor(bg, fg, hovered ? 0.16f : 0.06f));
             }
             if (divider.rect.w <= 0 || divider.rect.h <= 0) continue;
-            d.batch.addSolidQuad(
+            batch.addSolidQuad(
                 static_cast<float>(divider.rect.x),
                 static_cast<float>(divider.rect.y),
                 static_cast<float>(divider.rect.x + divider.rect.w),
@@ -372,26 +427,26 @@ void Renderer::draw(const FrameScene& scene) {
         }
     }
     if (scene.focusBorder) {
-        const SDL_FColor color = toFColor(d.theme.resolve(d.theme.cursor));
+        const SDL_FColor color = toFColor(theme.resolve(theme.cursor));
         const Rect* segments[4] = {&scene.focusBorder->left,
                                    &scene.focusBorder->top,
                                    &scene.focusBorder->right,
                                    &scene.focusBorder->bottom};
         for (const Rect* r : segments) {
             if (r->w <= 0 || r->h <= 0) continue;
-            d.batch.addSolidQuad(static_cast<float>(r->x),
+            batch.addSolidQuad(static_cast<float>(r->x),
                                  static_cast<float>(r->y),
                                  static_cast<float>(r->x + r->w),
                                  static_cast<float>(r->y + r->h), color);
         }
     }
 
-    if (scene.search) d.search.paint(d.batch, *scene.search);
-    if (scene.scrollbar) d.scrollbar.paint(d.batch, *scene.scrollbar);
-    if (scene.markerRail) d.markerRail.paint(d.batch, *scene.markerRail);
-    if (scene.tabBar) d.tabBar.paint(d.batch, *scene.tabBar, scene.windowW);
-    if (scene.menu) d.menu.paint(d.batch, *scene.menu);
-    if (scene.railTooltip) d.railTooltip.paint(d.batch, *scene.railTooltip);
+    if (scene.search) search.paint(batch, *scene.search);
+    if (scene.scrollbar) scrollbar.paint(batch, *scene.scrollbar);
+    if (scene.markerRail) markerRail.paint(batch, *scene.markerRail);
+    if (scene.tabBar) tabBar.paint(batch, *scene.tabBar, scene.windowW);
+    if (scene.menu) menu.paint(batch, *scene.menu);
+    if (scene.railTooltip) railTooltip.paint(batch, *scene.railTooltip);
 
     if (scene.attention > 0.0f) {
         // The app-internal reminder: a bright inset border on every edge,
@@ -399,19 +454,69 @@ void Renderer::draw(const FrameScene& scene) {
         // or chrome. The cursor colour contrasts with the theme background,
         // matching the existing focus border.
         const float strength = std::clamp(scene.attention, 0.0f, 1.0f);
-        SDL_FColor color = toFColor(d.theme.resolve(d.theme.cursor));
+        SDL_FColor color = toFColor(theme.resolve(theme.cursor));
         color.a = strength;
         const float w = static_cast<float>(scene.windowW);
         const float h = static_cast<float>(scene.windowH);
         const float thickness = std::clamp(
             std::min(w, h) * 0.018f, 3.0f, 6.0f);
-        d.batch.addSolidQuad(0.0f, 0.0f, w, thickness, color);
-        d.batch.addSolidQuad(0.0f, h - thickness, w, h, color);
-        d.batch.addSolidQuad(0.0f, 0.0f, thickness, h, color);
-        d.batch.addSolidQuad(w - thickness, 0.0f, w, h, color);
+        batch.addSolidQuad(0.0f, 0.0f, w, thickness, color);
+        batch.addSolidQuad(0.0f, h - thickness, w, h, color);
+        batch.addSolidQuad(0.0f, 0.0f, thickness, h, color);
+        batch.addSolidQuad(w - thickness, 0.0f, w, h, color);
     }
 
-    d.batch.flush();
+    return !text.atlasOverflowed();
+
+}
+
+void Renderer::draw(const FrameScene& scene) {
+    if (!impl_) return;
+    Impl& d = *impl_;
+    if (!d.renderer || !d.atlasTexture) return;
+
+    if (!d.text.cellWidth() || !d.text.cellHeight()) return;
+
+    d.reapRetiredAtlasTextures();
+
+    // The app may already have set a whole-frame clip (wipe reveal or crt
+    // tube band). Keep it as the base clip: each pane uses the intersection
+    // with its own rect and restores the base clip instead of clearing it, so
+    // later panes and every overlay stay inside the transition's reveal.
+    SDL_Rect baseClip{};
+    bool hasBaseClip = SDL_RenderClipEnabled(d.renderer);
+    if (hasBaseClip && !SDL_GetRenderClipRect(d.renderer, &baseClip)) {
+        hasBaseClip = false;
+        SDL_ClearError();
+    }
+
+    const PixelSnap snap{scene.pixelScaleX, scene.pixelScaleY};
+    bool repackedAtMax = false;
+    for (int attempt = 0;; ++attempt) {
+        if (attempt > 0) {
+            SDL_SetRenderClipRect(d.renderer,
+                                  hasBaseClip ? &baseClip : nullptr);
+        }
+        if (d.paintFrame(scene, snap, hasBaseClip, baseClip)) {
+            d.batch.flush();
+            return;
+        }
+
+        // A glyph did not fit: the partial frame is unusable. Grow or re-pack
+        // and redraw the whole scene so every quad sees the new atlas layout.
+        const bool canRetry =
+            d.atlasSize < d.atlasMaxSize || !repackedAtMax;
+        if (!canRetry) {
+            // Extreme case: a single frame needs more glyph pixels than the
+            // maximum atlas holds. Keep the valid part of the frame rather
+            // than looping forever.
+            d.batch.flush();
+            return;
+        }
+        if (d.atlasSize >= d.atlasMaxSize) repackedAtMax = true;
+        d.batch.clear();
+        if (!d.growOrRepackAtlas()) return;
+    }
 }
 
 bool Renderer::windowEffectsSupported() const {

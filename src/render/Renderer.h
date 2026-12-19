@@ -36,6 +36,8 @@ public:
 
     int cellWidth() const;
     int cellHeight() const;
+    // Edge length of the live glyph atlas texture (grows on demand).
+    int atlasSize() const;
 
     // Draws one whole frame into the current render target. Paint order:
     // base fill -> background runs -> selection -> search highlights -> cell

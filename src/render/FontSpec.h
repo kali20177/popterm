@@ -14,7 +14,11 @@ struct FontSpec {
     std::string path;      // empty -> platform default monospace
     int px = 14;           // logical pixels (window points)
     float lineHeight = 1.0f;
-    int atlasSize = 1024;
+    // Edge length of the initial glyph atlas texture. The renderer grows it
+    // geometrically up to maxAtlasSize when the visible glyph working set no
+    // longer fits, so common sessions do not reserve a large texture up front.
+    int atlasSize = 256;
+    int maxAtlasSize = 2048;
     // Device pixels per logical pixel. Glyphs are rasterised at px *
     // rasterScale so a HiDPI output samples the atlas 1:1; layout and all
     // drawing coordinates stay in logical pixels.

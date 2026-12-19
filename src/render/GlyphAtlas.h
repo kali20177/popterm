@@ -33,8 +33,8 @@ public:
     void shutdown();
 
     // Copies an A8 coverage bitmap into the atlas (expanded to RGBA) and
-    // uploads only that rect. Returns false when the atlas is full (caller
-    // resets and retries).
+    // uploads only that rect. Returns false when the atlas is full; the
+    // caller discards its frame, grows or resets the texture, and redraws.
     bool insert(int w, int h, const uint8_t* pixels, int pitch, AtlasRect* out);
 
     // Copies a straight-alpha RGBA8888 image (colour glyphs / emoji).

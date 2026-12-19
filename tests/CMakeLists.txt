@@ -113,6 +113,9 @@ target_link_libraries(popterm_railpainter_tests PRIVATE popterm_render)
 popterm_add_test(popterm_render_animation_tests test_render_animation.cpp)
 target_link_libraries(popterm_render_animation_tests PRIVATE popterm_render)
 
+popterm_add_test(popterm_atlas_tests test_atlas.cpp)
+target_link_libraries(popterm_atlas_tests PRIVATE popterm_render)
+
 # --- application / platform ------------------------------------------------
 popterm_add_test(popterm_input_tests test_input.cpp)
 target_link_libraries(popterm_input_tests PRIVATE

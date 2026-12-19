@@ -1,10 +1,12 @@
 // Glyph cache and text runs: FreeType rasterisation -> A8 atlas -> batch quads.
 //
 // Owns the FontProvider, the GlyphAtlas and the per-codepoint sprite cache, but
-// not the SDL texture: Renderer creates and destroys that and hands it in, so
-// the SDL resource stays with its owner. The atlas only wraps the texture.
+// not the SDL texture: Renderer creates, grows and destroys that and hands it
+// in, so the SDL resource stays with its owner. The atlas only wraps the
+// texture.
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <span>
@@ -35,6 +37,27 @@ public:
     // Drops the atlas reference before the caller destroys its texture.
     void detachAtlas();
     void shutdown();
+
+    // Frame protocol used by Renderer::draw. beginFrame() clears a previous
+    // overflow flag. When a glyph does not fit, atlasOverflowed() becomes true
+    // and the painter stops inserting until rebindAtlas(); the caller discards
+    // the frame, grows or resets the texture, and redraws it from scratch.
+    void beginFrame();
+    bool atlasOverflowed() const;
+    // Re-attaches to a texture of the given edge length, drops every cached
+    // glyph and cluster rect, clears the overflow flag, and re-seeds the white
+    // texel. The font and its metrics stay as they are.
+    Result<void> rebindAtlas(SDL_Texture* atlasTexture, int atlasSize);
+
+    int atlasSize() const;
+    std::size_t glyphCacheSize() const;
+    std::size_t clusterCacheSize() const;
+
+    // Upper bounds on the per-painter side caches. The glyph cache evicts the
+    // least recently used entry; the cluster cache drops all entries once it
+    // is full (clusters are cheap to rebuild from the glyph cache).
+    static constexpr std::size_t kMaxGlyphCacheEntries = 2048;
+    static constexpr std::size_t kMaxClusterCacheEntries = 1024;
 
     int cellWidth() const;
     int cellHeight() const;

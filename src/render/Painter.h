@@ -102,8 +102,8 @@ public:
     void begin(SDL_Renderer* renderer, SDL_Texture* atlasTexture, int atlasSize,
                const AtlasRect& white);
 
-    // The glyph atlas re-packs itself when full; its new white texel must be
-    // picked up by the solid quads drawn after the re-pack.
+    // Updates the white-texel sample after the glyph atlas was rebound or
+    // re-packed between draws (Renderer::draw does this in begin()).
     void setWhite(const AtlasRect& white, int atlasSize);
 
     void addQuad(float x0, float y0, float x1, float y1,
