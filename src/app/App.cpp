@@ -5173,7 +5173,7 @@ void App::Impl::closeSettings(bool focusTerminal) {
     settingsFocused_ = false;
     focusHidePending_ = false;
     logDebug("settings window closed");
-    // Free the ImGui context, its (CJK-sized) font atlas and the host window
+    // Free the ImGui context, its (curated) font atlas and the host window
     // now rather than keeping them resident for the whole process. The next
     // open lazily builds fresh ones; the SDL3 backend supports init/shutdown
     // cycling.

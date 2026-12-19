@@ -17,6 +17,7 @@
 #include "core/Log.h"
 #include "render/FontSpec.h"
 #include "ui/FontMappings.h"
+#include "ui/SettingsGlyphs.h"
 
 namespace pt {
 namespace {
@@ -445,11 +446,42 @@ void uiApplyStyle(const UiPalette& palette) {
     c[ImGuiCol_ModalWindowDimBg] = ImVec4(0, 0, 0, 0.45f);
 }
 
+namespace {
+
+// Contiguous runs over the panel's exact glyph set. ImGui 1.93's dynamic
+// atlas still loads any glyph on demand from the merged CJK source, so this
+// range is the preload/coverage set for non-dynamic backends and documents
+// the baked UI copy instead of preloading a generic common-Chinese table.
+const ImWchar* uiGlyphRanges() {
+    static const std::vector<ImWchar> ranges = [] {
+        const std::vector<std::uint32_t>& codepoints =
+            settingsUiGlyphCodepoints();
+        std::vector<ImWchar> out;
+        for (std::size_t i = 0; i < codepoints.size();) {
+            const std::uint32_t first = codepoints[i];
+            std::uint32_t last = first;
+            while (i + 1 < codepoints.size() &&
+                   codepoints[i + 1] == last + 1) {
+                ++i;
+                last = codepoints[i];
+            }
+            out.push_back(static_cast<ImWchar>(first));
+            out.push_back(static_cast<ImWchar>(last));
+            ++i;
+        }
+        out.push_back(0);
+        return out;
+    }();
+    return ranges.data();
+}
+
+}  // namespace
+
 bool uiLoadFonts(UiFonts* fonts, const UiFontSpec& spec,
                  FontMappings* mappings) {
     if (!fonts || !mappings) return false;
     ImGuiIO& io = ImGui::GetIO();
-    const ImWchar* cjk = io.Fonts->GetGlyphRangesChineseSimplifiedCommon();
+    const ImWchar* cjk = uiGlyphRanges();
     // Keep the candidate vectors alive for the whole function: pointers into
     // them are used while loading.
     const std::vector<FaceSpec> cjkCandidates = cjkFaceCandidates();
@@ -880,6 +912,47 @@ void uiTooltip(const char* text) {
     ImGui::PopTextWrapPos();
     ImGui::EndTooltip();
     ImGui::PopStyleVar();
+}
+
+namespace {
+
+ImFontBaked* bodyBaked() {
+    if (!ImGui::GetCurrentContext()) return nullptr;
+    ImGuiIO& io = ImGui::GetIO();
+    if (!io.Fonts || io.Fonts->Fonts.Size == 0) return nullptr;
+    ImFont* font = io.Fonts->Fonts[0];
+    if (!font || font->LegacySize <= 0.0f) return nullptr;
+    return font->GetFontBaked(font->LegacySize);
+}
+
+}  // namespace
+
+bool uiFontRendersGlyph(std::uint32_t codepoint) {
+    if (codepoint > 0xFFFFu) return false;
+    ImFontBaked* baked = bodyBaked();
+    if (!baked) return false;
+    const ImWchar c = static_cast<ImWchar>(codepoint);
+    if (static_cast<std::uint32_t>(c) != codepoint) return false;
+    return baked->FindGlyphNoFallback(c) != nullptr;
+}
+
+std::size_t uiLoadedGlyphCount() {
+    ImFontBaked* baked = bodyBaked();
+    return baked ? static_cast<std::size_t>(baked->Glyphs.Size) : 0;
+}
+
+std::size_t uiAtlasTextureWidth() {
+    if (!ImGui::GetCurrentContext()) return 0;
+    ImFontAtlas* atlas = ImGui::GetIO().Fonts;
+    if (!atlas || !atlas->TexData) return 0;
+    return static_cast<std::size_t>(atlas->TexData->Width);
+}
+
+std::size_t uiAtlasTextureHeight() {
+    if (!ImGui::GetCurrentContext()) return 0;
+    ImFontAtlas* atlas = ImGui::GetIO().Fonts;
+    if (!atlas || !atlas->TexData) return 0;
+    return static_cast<std::size_t>(atlas->TexData->Height);
 }
 
 }  // namespace pt

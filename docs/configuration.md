@@ -292,7 +292,8 @@ popterm --import-theme ~/Downloads/settings.json --scheme "One Half Dark"
 - `[font]` 只作用于终端网格（路径、字号、行高）。
 - `[ui_font]` 只作用于设置面板（路径、正文字号）。`path` 留空时按平台探测
   界面字体（macOS 用 SFNS / Helvetica，Linux 用 DejaVu Sans / Noto Sans 等），
-  设置面板的 CJK 回退照常合并；`size` 默认 17，小字、标题和数值用的等宽字号
+  设置面板的 CJK 回退照常合并，字形范围只覆盖当前界面文案和配置描述用到的中英文；
+  输入框和字体路径里的任意中文按需加载；`size` 默认 17，小字、标题和数值用的等宽字号
   按正文 17、小字 14、标题 23、等宽 13 的比例推算。面板里的下拉框扫描的字体
   目录与终端相同。
 
@@ -356,4 +357,6 @@ size = 17
 `[ui_font] path` 和 `[font] path` 是两条独立的路径，改一个不会动另一个。
 `[ui_font] size` 是面板正文的字号，设置面板里改完会立即重建字体图集；字体文件
 不存在时设置面板会拒绝提交，启动或 `--reload` 时遇到找不到的路径则退回系统界面
-字体并记一条警告。界面字体同样会合并 CJK 回退，中文标签不会变成方块。
+字体并记一条警告。界面字体同样会合并 CJK 回退，中文标签不会变成方块；字形范围
+只覆盖当前面板文案和配置描述，输入框里的任意中文按需加载，见
+[limitations.md](limitations.md) 和 [performance.md](performance.md#设置面板字形范围)。

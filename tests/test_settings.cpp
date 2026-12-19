@@ -5,6 +5,7 @@
 #include <SDL3/SDL.h>
 
 #include <cstdio>
+#include <cstdint>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -12,8 +13,10 @@
 #include <string_view>
 
 #include "app/ConfigSchema.h"
+#include "app/ThemeSelection.h"
 #include "ui/FontMappings.h"
 #include "ui/SettingsCapabilities.h"
+#include "ui/SettingsGlyphs.h"
 #include "ui/SettingsWindow.h"
 
 using namespace pt;
@@ -69,6 +72,15 @@ public:
         CHECK(!result.close);
     }
 
+    void textInput(const char* utf8) {
+        SDL_Event event{};
+        event.type = SDL_EVENT_TEXT_INPUT;
+        event.text.windowID = windowId_;
+        event.text.text = utf8;
+        settings_.processEvent(event);
+        settle();
+    }
+
     void settle() {
         frame();
         frame();
@@ -81,6 +93,67 @@ private:
     Uint32 windowId_;
     Config draft_ = defaultConfig();
 };
+
+std::vector<std::uint32_t> decodeUtf8(std::string_view text) {
+    std::vector<std::uint32_t> out;
+    std::size_t i = 0;
+    while (i < text.size()) {
+        const unsigned char lead = static_cast<unsigned char>(text[i]);
+        std::uint32_t cp = 0;
+        std::size_t extra = 0;
+        if (lead < 0x80) {
+            cp = lead;
+        } else if ((lead & 0xE0) == 0xC0) {
+            cp = lead & 0x1Fu;
+            extra = 1;
+        } else if ((lead & 0xF0) == 0xE0) {
+            cp = lead & 0x0Fu;
+            extra = 2;
+        } else if ((lead & 0xF8) == 0xF0) {
+            cp = lead & 0x07u;
+            extra = 3;
+        } else {
+            ++i;
+            continue;
+        }
+        bool valid = i + extra < text.size();
+        for (std::size_t j = 1; valid && j <= extra; ++j) {
+            const unsigned char cont =
+                static_cast<unsigned char>(text[i + j]);
+            if ((cont & 0xC0) != 0x80) {
+                valid = false;
+                break;
+            }
+            cp = (cp << 6) | (cont & 0x3Fu);
+        }
+        if (!valid) {
+            ++i;
+            continue;
+        }
+        i += extra + 1;
+        out.push_back(cp);
+    }
+    return out;
+}
+
+std::string encodeUtf8(std::uint32_t cp) {
+    std::string out;
+    if (cp < 0x80) {
+        out.push_back(static_cast<char>(cp));
+    } else if (cp < 0x800) {
+        out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    } else {
+        out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
+        out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    }
+    return out;
+}
+
+bool isWhitespace(std::uint32_t cp) {
+    return cp <= 0x20 || cp == 0x7F;
+}
 
 constexpr float kHeaderX = 400.0f;
 constexpr float kHeaderY = 30.0f;
@@ -646,6 +719,231 @@ void testCapabilitiesBeforeInit() {
     settings.shutdown();
 }
 
+// The curated glyph set follows the schema/panel copy instead of a generic
+// simplified-Chinese table, and still covers every character it contains.
+void testGlyphRangeSource() {
+    const std::string& text = settingsUiGlyphText();
+    CHECK(!text.empty());
+    const std::vector<std::uint32_t>& codepoints =
+        settingsUiGlyphCodepoints();
+    CHECK(codepoints.size() > 300);
+    // The generic common-Chinese table is 2500 ideographs; this set only
+    // contains the panel's copy.
+    CHECK(codepoints.size() < 1200);
+    for (const std::uint32_t cp : {0x20u, 0x41u, 0x7Eu}) {
+        CHECK(settingsUiGlyphInRange(cp));
+    }
+    int missing = 0;
+    for (const std::uint32_t cp : decodeUtf8(text)) {
+        if (isWhitespace(cp)) continue;
+        if (!settingsUiGlyphInRange(cp)) {
+            if (missing < 5) {
+                std::fprintf(stderr, "glyph range misses U+%04X\n",
+                             static_cast<unsigned>(cp));
+            }
+            ++missing;
+        }
+    }
+    CHECK(missing == 0);
+
+    // Every schema label, tooltip and enum choice is part of the source set.
+    for (const ConfigKey& key : configKeys()) {
+        for (const char* item :
+             {key.labelEn, key.labelZh, key.tooltipEn, key.tooltipZh}) {
+            if (!item) continue;
+            for (const std::uint32_t cp : decodeUtf8(item)) {
+                if (!isWhitespace(cp)) CHECK(settingsUiGlyphInRange(cp));
+            }
+        }
+        for (int i = 0; i < key.enumCount; ++i) {
+            for (const char* item : {key.enumValues[i].labelEn,
+                                     key.enumValues[i].labelZh}) {
+                if (!item) continue;
+                for (const std::uint32_t cp : decodeUtf8(item)) {
+                    if (!isWhitespace(cp)) CHECK(settingsUiGlyphInRange(cp));
+                }
+            }
+        }
+    }
+
+    // Validation and status messages the panel can show are covered too.
+    Config bad = defaultConfig();
+    bad.font.path = "/tmp/popterm-missing-font.ttf";
+    for (bool chinese : {false, true}) {
+        for (const std::uint32_t cp : decodeUtf8(
+                 validateSettings(bad, chinese))) {
+            if (!isWhitespace(cp)) CHECK(settingsUiGlyphInRange(cp));
+        }
+    }
+    bad = defaultConfig();
+    bad.uiFont.path = "/tmp/popterm-missing-ui-font.ttf";
+    for (bool chinese : {false, true}) {
+        for (const std::uint32_t cp : decodeUtf8(
+                 validateSettings(bad, chinese))) {
+            if (!isWhitespace(cp)) CHECK(settingsUiGlyphInRange(cp));
+        }
+    }
+    bad = defaultConfig();
+    bad.themeName = "no-such-preset";
+    for (bool chinese : {false, true}) {
+        for (const std::uint32_t cp : decodeUtf8(
+                 validateSettings(bad, chinese))) {
+            if (!isWhitespace(cp)) CHECK(settingsUiGlyphInRange(cp));
+        }
+    }
+
+    // A character outside the panel copy (also outside the common set is not
+    // required) is deliberately not preloaded.
+    std::uint32_t outside = 0;
+    for (std::uint32_t cp = 0x4E00; cp <= 0x9FFF; ++cp) {
+        if (!settingsUiGlyphInRange(cp)) {
+            outside = cp;
+            break;
+        }
+    }
+    CHECK(outside != 0);
+}
+
+// The atlas covers every panel/schema string in both languages without tofu,
+// stays smaller than the generic CJK table, and still resolves arbitrary
+// Chinese typed by the user on demand.
+void testGlyphCoverageAndUserText() {
+    SettingsWindow settings;
+    Config cfg = defaultConfig();
+    if (!settings.init(cfg, Rect{0, 0, 1536, 960},
+                       Rect{0, 0, 1536, 960}, false)) {
+        CHECK(false);
+        return;
+    }
+    settings.open(cfg);
+    Harness h(settings);
+    h.frame();
+    CHECK(uiAtlasTextureWidth() > 0);
+    CHECK(uiAtlasTextureHeight() > 0);
+    CHECK(uiLoadedGlyphCount() > 0);
+    CHECK(uiLoadedGlyphCount() < 1200);
+
+    int missing = 0;
+    for (const std::uint32_t cp : decodeUtf8(settingsUiGlyphText())) {
+        if (isWhitespace(cp)) continue;
+        if (!uiFontRendersGlyph(cp)) {
+            if (missing < 10) {
+                std::fprintf(stderr, "no glyph for U+%04X\n",
+                             static_cast<unsigned>(cp));
+            }
+            ++missing;
+        }
+    }
+    CHECK(missing == 0);
+    CHECK(uiLoadedGlyphCount() < 1200);
+    std::printf("glyph set: %zu codepoints, atlas %zux%zu, loaded %zu\n",
+                settingsUiGlyphCodepoints().size(), uiAtlasTextureWidth(),
+                uiAtlasTextureHeight(), uiLoadedGlyphCount());
+
+    // Arbitrary Chinese text that is not in the curated set still renders
+    // through the merged CJK fallback face on demand; typing it into the
+    // search field exercises the real text-input path.
+    std::uint32_t outside = 0;
+    std::uint32_t outside2 = 0;
+    for (std::uint32_t cp = 0x9F00; cp <= 0x9FFF; ++cp) {
+        if (settingsUiGlyphInRange(cp)) continue;
+        if (outside == 0) {
+            outside = cp;
+        } else {
+            outside2 = cp;
+            break;
+        }
+    }
+    CHECK(outside != 0);
+    CHECK(outside2 != 0);
+    if (outside != 0 && outside2 != 0) {
+        const std::size_t before = uiLoadedGlyphCount();
+        h.motion(100.0f, 83.0f);
+        h.button(100.0f, 83.0f, true);
+        h.button(100.0f, 83.0f, false);
+        const std::string typed = encodeUtf8(outside);
+        h.textInput(typed.c_str());
+        CHECK(uiLoadedGlyphCount() > before);
+        CHECK(uiFontRendersGlyph(outside));
+
+        // Font-path-like status text shown in the footer uses the same
+        // on-demand path for user-entered Chinese.
+        settings.setStatus("找不到字体文件：/tmp/" + encodeUtf8(outside2) +
+                           ".ttf");
+        h.frame();
+        h.frame();
+        CHECK(uiFontRendersGlyph(outside2));
+    }
+
+    settings.shutdown();
+    CHECK(!uiFontRendersGlyph(0x41));
+}
+
+// Switching languages, rebuilding the atlas for a new size/path and reopening
+// the panel after shutdown keep both languages covered.
+void testGlyphSwitchReloadAndReopen() {
+    SettingsWindow settings;
+    Config cfg = defaultConfig();
+    constexpr Rect kScreen{0, 0, 1536, 960};
+    if (!settings.init(cfg, kScreen, kScreen, false)) {
+        CHECK(false);
+        return;
+    }
+    settings.open(cfg);
+    Harness h(settings);
+    h.draft().language = "zh";
+    h.frame();
+    CHECK(uiFontRendersGlyph(0x8BBE));  // 设
+    CHECK(uiFontRendersGlyph(0x7F6E));  // 置
+    CHECK(uiLoadedGlyphCount() < 1200);
+
+    h.draft().language = "en";
+    h.frame();
+    CHECK(uiFontRendersGlyph('S'));
+    CHECK(uiFontRendersGlyph('g'));
+    CHECK(uiFontRendersGlyph(0x8BBE));
+
+    // Reload with a new size rebuilds the fonts and still resolves both
+    // languages.
+    cfg.uiFont.px = 20;
+    settings.reloadFonts(cfg.uiFont);
+    h.draft().language = "zh";
+    h.frame();
+    h.frame();
+    CHECK(uiFontRendersGlyph(0x8BBE));
+    h.draft().language = "en";
+    h.frame();
+    CHECK(uiFontRendersGlyph('A'));
+
+    // A missing path falls back to the platform UI face plus CJK fallback.
+    cfg.uiFont.path = "/tmp/popterm-no-such-ui-font.ttf";
+    settings.reloadFonts(cfg.uiFont);
+    h.draft().language = "zh";
+    h.frame();
+    CHECK(uiFontRendersGlyph(0x8BBE));
+    CHECK(uiFontRendersGlyph(0x9F98));
+
+    // Close, reopen and check fresh mappings and fresh atlas coverage.
+    settings.shutdown();
+    CHECK(!uiFontRendersGlyph(0x8BBE));
+    cfg.uiFont = defaultConfig().uiFont;
+    if (!settings.init(cfg, kScreen, kScreen, false)) {
+        CHECK(false);
+        return;
+    }
+    settings.open(cfg);
+    Harness h2(settings);
+    h2.draft().language = "en";
+    h2.frame();
+    CHECK(uiAtlasTextureWidth() > 0);
+    CHECK(uiFontRendersGlyph('A'));
+    h2.draft().language = "zh";
+    h2.frame();
+    CHECK(uiFontRendersGlyph(0x8BBE));
+    CHECK(uiFontRendersGlyph(0x9F98));
+    settings.shutdown();
+}
+
 }  // namespace
 
 int main() {
@@ -674,6 +972,9 @@ int main() {
     testBilingualUi();
     testCapabilityGating();
     testCapabilitiesBeforeInit();
+    testGlyphRangeSource();
+    testGlyphCoverageAndUserText();
+    testGlyphSwitchReloadAndReopen();
     SDL_Quit();
 
     if (gFailures) {
