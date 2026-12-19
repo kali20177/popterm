@@ -4,6 +4,9 @@
 // never an extension: the rasterizer already loads Bold/Italic faces next to
 // the selected file.
 #include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <string>
 #include <vector>
 
@@ -41,6 +44,47 @@ void checkFamily(const FontFamily& family, const std::string& name,
                      name.c_str(), path.c_str());
         ++gFailures;
     }
+}
+
+// Repeated calls reuse one directory scan; a fresh catalog sees later changes.
+void testCatalogCachesScan() {
+    namespace fs = std::filesystem;
+    char dirTemplate[] = "/tmp/popterm-fontcatalog-XXXXXX";
+    const char* dir = ::mkdtemp(dirTemplate);
+    CHECK(dir != nullptr);
+    if (!dir) return;
+    const fs::path root(dir);
+
+    std::ofstream(root / "Alpha-Regular.otf").put('a');
+    FontCatalog catalog({root.string()});
+    const std::vector<FontFamily>& first = catalog.families();
+    CHECK(first.size() == 1);
+    if (first.size() == 1) {
+        checkFamily(first[0], "Alpha", (root / "Alpha-Regular.otf").string());
+    }
+
+    // A file added after the first scan is not picked up by the same catalog.
+    std::ofstream(root / "Beta-Bold.ttf").put('b');
+    const std::vector<FontFamily>& cached = catalog.families();
+    CHECK(cached.size() == 1);
+    if (cached.size() == 1) {
+        checkFamily(cached[0], "Alpha",
+                    (root / "Alpha-Regular.otf").string());
+    }
+
+    // A fresh catalog performs a new scan and sees both families.
+    FontCatalog fresh({root.string()});
+    const std::vector<FontFamily>& rescanned = fresh.families();
+    CHECK(rescanned.size() == 2);
+    if (rescanned.size() == 2) {
+        checkFamily(rescanned[0], "Alpha",
+                    (root / "Alpha-Regular.otf").string());
+        checkFamily(rescanned[1], "Beta",
+                    (root / "Beta-Bold.ttf").string());
+    }
+
+    std::error_code ec;
+    fs::remove_all(root, ec);
 }
 
 }  // namespace
@@ -118,6 +162,8 @@ int main() {
             CHECK(family.family.find('.') == std::string::npos);
         }
     }
+
+    testCatalogCachesScan();
 
     return gFailures == 0 ? 0 : 1;
 }

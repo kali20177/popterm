@@ -31,4 +31,21 @@ std::vector<FontFamily> groupFontFamilies(const std::vector<std::string>& files)
 // found there.
 std::vector<FontFamily> discoverFontFamilies();
 
+// Caches one directory scan for callers that reopen the settings panel. The
+// first families() call walks the directories; later calls return the same
+// result without touching the filesystem. The directory list is supplied in
+// the constructor so tests can scan a private tree.
+class FontCatalog {
+public:
+    FontCatalog();
+    explicit FontCatalog(std::vector<std::string> directories);
+
+    const std::vector<FontFamily>& families();
+
+private:
+    std::vector<std::string> directories_;
+    std::vector<FontFamily> families_;
+    bool scanned_ = false;
+};
+
 }  // namespace pt

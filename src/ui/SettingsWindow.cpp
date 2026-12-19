@@ -29,6 +29,7 @@
 #include "core/Log.h"
 #include "core/PixelDensity.h"
 #include "core/WindowHitTest.h"
+#include "ui/FontMappings.h"
 #include "ui/SettingsCapabilities.h"
 #include "ui/SettingsUi.h"
 
@@ -319,10 +320,15 @@ struct SettingsWindow::Impl {
     int capturedIndex = -1;
     std::string capturedText;
 
-    // Candidate font families, scanned once per panel open, and the filter
-    // text of the font dropdown.
+    // Candidate font families, scanned once per process and reused across
+    // panel opens, and the filter text of the font dropdown.
+    FontCatalog fontCatalog;
+    bool fontsScanned = false;
     std::vector<FontRow> fontFiles;
     std::array<char, 128> fontFilter{};
+    // Read-only mappings backing the current ImGui font atlas. They must
+    // outlive the context; clear only after DestroyContext()/ClearFonts().
+    FontMappings fontMappings;
 
     // Text edits live in fixed buffers (ImGui owns the editing state). One
     // buffer per string descriptor keeps seed()/writeBack() table loops
@@ -356,12 +362,23 @@ struct SettingsWindow::Impl {
             return;
         }
         UiFonts fonts;
-        ImGui::GetIO().Fonts->ClearFonts();
-        if (!uiLoadFonts(&fonts, spec)) {
+        ImGuiIO& io = ImGui::GetIO();
+        io.Fonts->ClearFonts();
+        fontMappings.clear();
+        if (!uiLoadFonts(&fonts, spec, &fontMappings)) {
             logWarn("settings: UI fonts fell back to the built-in face");
         }
         style.fonts = fonts;
         loadedUiFont = spec;
+    }
+
+    // Destroys the ImGui context and only then releases the font mappings:
+    // the atlas reads its font bytes until the context is gone.
+    void destroyImGui() {
+        ImGui::DestroyContext();
+        fontMappings.clear();
+        style.fonts = UiFonts{};
+        loadedUiFont = {};
     }
 
     // The panel's own top-level window. It is created hidden and only shown
@@ -769,7 +786,9 @@ struct SettingsWindow::Impl {
     }
 
     void scanFonts() {
-        const std::vector<FontFamily> families = discoverFontFamilies();
+        if (fontsScanned) return;
+        fontsScanned = true;
+        const std::vector<FontFamily>& families = fontCatalog.families();
         fontFiles.clear();
         fontFiles.reserve(families.size());
         for (const FontFamily& family : families) {
@@ -1911,7 +1930,9 @@ Result<void> SettingsWindow::init(const Config& cfg, const Rect& screenBounds,
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
     ImGui::StyleColorsDark();
     impl_->loadedUiFont = cfg.uiFont;
-    if (!uiLoadFonts(&impl_->style.fonts, cfg.uiFont)) {
+    impl_->fontMappings.clear();
+    if (!uiLoadFonts(&impl_->style.fonts, cfg.uiFont,
+                     &impl_->fontMappings)) {
         logWarn("settings: UI fonts fell back to the built-in face");
     }
     impl_->style.palette = uiPaletteFromTheme(cfg.theme);
@@ -1919,13 +1940,13 @@ Result<void> SettingsWindow::init(const Config& cfg, const Rect& screenBounds,
     impl_->scanFonts();
 
     if (!ImGui_ImplSDL3_InitForSDLRenderer(impl_->window, impl_->renderer)) {
-        ImGui::DestroyContext();
+        impl_->destroyImGui();
         impl_->destroyHost();
         return fail("ImGui SDL3 backend init failed");
     }
     if (!ImGui_ImplSDLRenderer3_Init(impl_->renderer)) {
         ImGui_ImplSDL3_Shutdown();
-        ImGui::DestroyContext();
+        impl_->destroyImGui();
         impl_->destroyHost();
         return fail("ImGui SDLRenderer3 backend init failed");
     }
@@ -1938,7 +1959,7 @@ void SettingsWindow::shutdown() {
     if (impl_->initialized) {
         ImGui_ImplSDLRenderer3_Shutdown();
         ImGui_ImplSDL3_Shutdown();
-        ImGui::DestroyContext();
+        impl_->destroyImGui();
         impl_->initialized = false;
     }
     impl_->destroyHost();
