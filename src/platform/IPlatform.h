@@ -13,6 +13,18 @@ struct SDL_Window;
 
 namespace pt {
 
+// Observable state of a global hotkey registration. Synchronous backends use
+// Idle/Bound; the asynchronous Wayland GlobalShortcuts portal also reports
+// Pending, Retrying and Failed so callers, logs and tests can see automatic
+// retry progress without guessing from a single boolean.
+enum class HotkeyState {
+    Idle,      // no registration active (initial or unregistered)
+    Pending,   // registration requested; waiting for async confirmation
+    Bound,     // active and ready to fire
+    Retrying,  // failed; an automatic retry is scheduled or in flight
+    Failed,    // gave up (bounded retries exhausted or a non-retryable error)
+};
+
 class IHotkey {
 public:
     virtual ~IHotkey() = default;
@@ -22,7 +34,9 @@ public:
     // receives the activation token supplied by the compositor for this press
     // (Wayland GlobalShortcuts portals provide one), or an empty string when
     // the backend has none. A backend may finish registration asynchronously;
-    // pollEvents() drives that work and logs the eventual outcome.
+    // pollEvents() drives that work and logs the eventual outcome. Calling
+    // registerHotkey() again cancels any pending retry and starts a fresh
+    // registration cycle.
     virtual bool registerHotkey(const HotkeySpec& spec,
                                 std::function<void(std::string_view)> cb,
                                 std::string* err) = 0;
@@ -32,6 +46,12 @@ public:
     // while a session is pending confirmation or already bound, and false
     // after a failure or cancellation so callers can retry.
     virtual bool isRegistered() const { return false; }
+
+    // Fetch the observable registration state (see HotkeyState). The default
+    // maps isRegistered() to Bound/Idle; asynchronous backends override it.
+    virtual HotkeyState state() const {
+        return isRegistered() ? HotkeyState::Bound : HotkeyState::Idle;
+    }
 };
 
 // What the tray menu can ask the application to do. The app installs these

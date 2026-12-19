@@ -95,13 +95,13 @@ std::string startupGuidanceMessage(const StartupDecision& decision) {
                    "bind `popterm --toggle` in desktop settings; set "
                    "POPTERM_XWAYLAND=1 to force the XWayland fallback";
         case StartupGuidance::XWaylandUnavailable:
-            return "wayland: POPTERM_XWAYLAND=1 was requested but SDL selected "
-                   "the wayland driver (is XWayland running?); hotkeys use the "
-                   "GlobalShortcuts portal when available, otherwise bind "
-                   "`popterm --toggle` in desktop settings";
+            return "wayland: POPTERM_XWAYLAND=1 was requested but XWayland is "
+                   "unavailable, so SDL fell back to the wayland driver; "
+                   "hotkeys use the GlobalShortcuts portal when available, "
+                   "otherwise bind `popterm --toggle` in desktop settings";
         case StartupGuidance::XWaylandActive:
-            return "x11: POPTERM_XWAYLAND=1 requested; the x11 (XWayland) "
-                   "driver is selected, so native placement and XGrabKey "
+            return "x11: POPTERM_XWAYLAND=1 requested; SDL selected the x11 "
+                   "(XWayland) driver, so native placement and XGrabKey "
                    "hotkeys are enabled; IME uses XIM";
         case StartupGuidance::None:
             break;
@@ -115,15 +115,19 @@ void applyPlatformStartupHints() {
     if (!envFlagEnabled(value ? value : "")) return;
 
     // Must be in place before SDL_Init. Override priority beats a value the
-    // user may already have in SDL_VIDEO_DRIVER: POPTERM_XWAYLAND is the
-    // explicit popterm-level request.
-    if (SDL_SetHintWithPriority(SDL_HINT_VIDEO_DRIVER, "x11",
+    // user may already have in SDL_VIDEO_DRIVER. SDL accepts a comma-separated
+    // driver list and falls back left to right, so XWayland is preferred but
+    // an unavailable XWayland does not make SDL_Init fail: SDL selects
+    // wayland and createPlatform() reports XWaylandUnavailable from the real
+    // driver.
+    if (SDL_SetHintWithPriority(SDL_HINT_VIDEO_DRIVER, "x11,wayland",
                                 SDL_HINT_OVERRIDE)) {
         logInfo("startup: POPTERM_XWAYLAND=1 -> requesting the x11 (XWayland) "
-                "SDL video driver");
+                "SDL video driver, falling back to wayland if unavailable");
     } else {
         logWarn("startup: POPTERM_XWAYLAND=1 could not set "
-                "SDL_HINT_VIDEO_DRIVER; set SDL_VIDEO_DRIVER=x11 manually");
+                "SDL_HINT_VIDEO_DRIVER; set SDL_VIDEO_DRIVER=x11,wayland "
+                "manually");
     }
 #else
     // No-op outside Linux: macOS always uses Cocoa and has no XWayland.

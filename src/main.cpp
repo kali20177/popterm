@@ -52,8 +52,9 @@ void printUsage() {
         "                   ${XDG_STATE_HOME:-~/.local/state}/popterm/"
         "popterm.log\n"
         "                   on Linux\n"
-        "  POPTERM_XWAYLAND  Linux only: set to 1 to force the X11\n"
-        "                   (XWayland) driver for placement + hotkeys\n");
+        "  POPTERM_XWAYLAND  Linux only: set to 1 to prefer the X11\n"
+        "                   (XWayland) driver, falling back to Wayland\n"
+        "                   when XWayland is unavailable\n");
 }
 
 // Opens the persistent sink for the long-lived paths (the resident instance

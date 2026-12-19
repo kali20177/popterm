@@ -62,7 +62,14 @@ struct Config {
     std::string themeName = "catppuccin-mocha";
     std::string themeFile;
 
+    // Global show/hide hotkey. Linux uses ctrl+alt+grave because GNOME 50
+    // already binds Super+grave (switch-group); macOS keeps Cmd+grave. The
+    // example config uses the same Linux chord on both platforms.
+#if defined(__APPLE__)
     std::string hotkey = "super+grave";
+#else
+    std::string hotkey = "ctrl+alt+grave";
+#endif
     bool hideOnFocusLoss = false;
     int hideDelayMs = 0;  // 0 = hide as soon as focus is lost
     bool prewarm = true;
@@ -145,10 +152,12 @@ struct Config {
     std::string keySearch = "ctrl+shift+f";
     // Same action as macOS Cmd+K; Ctrl+L stays with the shell.
     std::string keyClearScreen = "ctrl+shift+k";
-    // Classic WM conventions: Alt+F10 maximize/restore, Alt+F9 minimize.
-    // Linux has no app-hide convention, so hide stays unbound. Ctrl+Shift+Q
-    // is the common "quit" chord (Ctrl+Q would take XON from the terminal).
-    std::string keyToggleZoom = "alt+f10";
+    // Classic WM conventions: Alt+F9 minimize, but GNOME 50 already binds
+    // Alt+F10 to toggle-maximized, so zoom uses Ctrl+Alt+F10 to avoid fighting
+    // the desktop shortcut. Linux has no app-hide convention, so hide stays
+    // unbound. Ctrl+Shift+Q is the common "quit" chord (Ctrl+Q would take XON
+    // from the terminal).
+    std::string keyToggleZoom = "ctrl+alt+f10";
     std::string keyMinimizeWindow = "alt+f9";
     std::string keyHideWindow;
     std::string keyQuitApp = "ctrl+shift+q";

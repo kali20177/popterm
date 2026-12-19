@@ -142,6 +142,8 @@ public:
             kill(daemonPid_, SIGTERM);
             daemonPid_ = -1;
         }
+        if (!socketPath_.empty()) ::unlink(socketPath_.c_str());
+        if (!tempDir_.empty()) ::rmdir(tempDir_.c_str());
     }
 
     FakePortal(const FakePortal&) = delete;
@@ -150,42 +152,38 @@ public:
     bool start() {
         if (!startDaemon()) return false;
         setenv("DBUS_SESSION_BUS_ADDRESS", address_.c_str(), 1);
+        return connectService();
+    }
 
-        DBusError error;
-        dbus_error_init(&error);
-        connection_ = dbus_connection_open_private(address_.c_str(), &error);
-        if (connection_ == nullptr) {
-            dbus_error_free(&error);
-            return false;
+    // Kills the private daemon and starts a fresh one on a new address,
+    // reconnecting the fake portal so the client observes a real session-bus
+    // disconnect and can only recover by reconnecting to the new address.
+    bool restartBus() {
+        clearPendingCreateReply();
+        if (connection_ != nullptr) {
+            dbus_connection_close(connection_);
+            dbus_connection_unref(connection_);
+            connection_ = nullptr;
         }
-        dbus_connection_set_exit_on_disconnect(connection_, FALSE);
-        if (!dbus_bus_register(connection_, &error)) {
-            dbus_error_free(&error);
-            return false;
+        if (daemonPid_ > 0) {
+            kill(daemonPid_, SIGTERM);
+            // Wait briefly for the old daemon to release the fixed socket path
+            // so the replacement can bind the same address the client caches.
+            for (int i = 0; i < 500; ++i) {
+                if (kill(daemonPid_, 0) != 0) break;
+                usleep(1000);
+            }
+            daemonPid_ = -1;
         }
-        const int reply = dbus_bus_request_name(
-            connection_, "org.freedesktop.portal.Desktop",
-            DBUS_NAME_FLAG_DO_NOT_QUEUE, &error);
-        if (reply != DBUS_REQUEST_NAME_REPLY_PRIMARY_OWNER) {
-            dbus_error_free(&error);
-            return false;
-        }
-        if (!dbus_connection_register_object_path(
-                connection_, "/org/freedesktop/portal/desktop", &rootVtable_,
-                this)) {
-            return false;
-        }
-        if (!dbus_connection_register_fallback(
-                connection_, "/org/freedesktop/portal/desktop/session",
-                &sessionVtable_, this)) {
-            return false;
-        }
-        return true;
+        if (!startDaemon()) return false;
+        setenv("DBUS_SESSION_BUS_ADDRESS", address_.c_str(), 1);
+        return connectService();
     }
 
     void reset() {
         clearPendingCreateReply();
         createCalled = false;
+        createCalls = 0;
         bindCalled = false;
         bindResponse = 0;
         errorCreate = false;
@@ -273,6 +271,7 @@ public:
     }
 
     bool createCalled = false;
+    int createCalls = 0;
     bool bindCalled = false;
     dbus_uint32_t bindResponse = 0;
     bool errorCreate = false;
@@ -296,6 +295,39 @@ public:
     std::string boundTriggerDescription = "<Super>Return";
 
 private:
+    bool connectService() {
+        DBusError error;
+        dbus_error_init(&error);
+        connection_ = dbus_connection_open_private(address_.c_str(), &error);
+        if (connection_ == nullptr) {
+            dbus_error_free(&error);
+            return false;
+        }
+        dbus_connection_set_exit_on_disconnect(connection_, FALSE);
+        if (!dbus_bus_register(connection_, &error)) {
+            dbus_error_free(&error);
+            return false;
+        }
+        const int reply = dbus_bus_request_name(
+            connection_, "org.freedesktop.portal.Desktop",
+            DBUS_NAME_FLAG_DO_NOT_QUEUE, &error);
+        if (reply != DBUS_REQUEST_NAME_REPLY_PRIMARY_OWNER) {
+            dbus_error_free(&error);
+            return false;
+        }
+        if (!dbus_connection_register_object_path(
+                connection_, "/org/freedesktop/portal/desktop", &rootVtable_,
+                this)) {
+            return false;
+        }
+        if (!dbus_connection_register_fallback(
+                connection_, "/org/freedesktop/portal/desktop/session",
+                &sessionVtable_, this)) {
+            return false;
+        }
+        return true;
+    }
+
     static DBusHandlerResult rootThunk(DBusConnection* connection,
                                        DBusMessage* message, void* data) {
         return static_cast<FakePortal*>(data)->handleRoot(connection, message);
@@ -308,6 +340,16 @@ private:
     }
 
     bool startDaemon() {
+        if (socketPath_.empty()) {
+            char tmpl[] = "/tmp/popterm-portal-XXXXXX";
+            char* dir = ::mkdtemp(tmpl);
+            if (dir == nullptr) return false;
+            tempDir_ = dir;
+            socketPath_ = tempDir_ + "/bus";
+            address_ = "unix:path=" + socketPath_;
+        }
+        ::unlink(socketPath_.c_str());
+        const std::string addressArg = "--address=" + address_;
         int fds[2];
         if (pipe(fds) != 0) return false;
         UniqueFd readEnd(fds[0]);
@@ -319,7 +361,7 @@ private:
             if (dup2(writeEnd.get(), STDOUT_FILENO) < 0) _exit(127);
             writeEnd.reset();
             execlp("dbus-daemon", "dbus-daemon", "--session", "--fork",
-                   "--print-address=1", "--print-pid=1",
+                   "--print-address=1", "--print-pid=1", addressArg.c_str(),
                    static_cast<char*>(nullptr));
             _exit(127);
         }
@@ -338,7 +380,9 @@ private:
         if (newline == std::string::npos) return false;
         const size_t second = output.find('\n', newline + 1);
         if (second == std::string::npos) return false;
-        address_ = output.substr(0, newline);
+        // Keep the fixed unix:path address without the daemon's per-run guid:
+        // the client caches the bus address, and a restarted daemon must be
+        // reachable at the same address.
         daemonPid_ = static_cast<pid_t>(
             std::strtol(output.substr(newline + 1, second - newline - 1).c_str(),
                         nullptr, 10));
@@ -362,6 +406,7 @@ private:
                 message, "org.freedesktop.portal.GlobalShortcuts",
                 "CreateSession")) {
             createCalled = true;
+            ++createCalls;
             DBusMessageIter args;
             const bool hasArgs =
                 dbus_message_iter_init(message, &args) &&
@@ -604,6 +649,8 @@ private:
     }
 
     std::string address_;
+    std::string tempDir_;
+    std::string socketPath_;
     pid_t daemonPid_ = -1;
     DBusConnection* connection_ = nullptr;
     DBusMessage* pendingCreateReply_ = nullptr;
@@ -794,6 +841,280 @@ void testReregistrationClosesOldSession(FakePortal& fake) {
     portal.unregister();
 }
 
+void testRetryPolicy() {
+    CHECK(kPortalMaxAttempts == 6);
+    CHECK(portalRetryDelayMs(0) == 3000);
+    CHECK(portalRetryDelayMs(1) == 6000);
+    CHECK(portalRetryDelayMs(2) == 12000);
+    CHECK(portalRetryDelayMs(3) == 24000);
+    CHECK(portalRetryDelayMs(4) == 30000);
+    // The backoff is bounded even for out-of-range indices.
+    CHECK(portalRetryDelayMs(5) == 30000);
+    CHECK(portalRetryDelayMs(-1) == 3000);
+}
+
+void testAutoRetryAfterAsyncFailure(FakePortal& fake) {
+    fake.reset();
+    fake.errorCreate = true;
+    int64_t nowMs = 0;
+    LinuxPortalHotkey portal([&nowMs]() { return nowMs; });
+    int activations = 0;
+    std::string lastToken;
+    HotkeySpec spec;
+    std::string err;
+    CHECK(parseHotkey("super+return", &spec, &err));
+    CHECK(portal.state() == HotkeyState::Idle);
+    CHECK(portal.registerHotkey(
+        spec,
+        [&activations, &lastToken](std::string_view token) {
+            ++activations;
+            lastToken.assign(token);
+        },
+        &err));
+    CHECK(portal.state() == HotkeyState::Pending);
+    CHECK(portal.status().attemptsMade == 1);
+    CHECK(portal.status().maxAttempts == kPortalMaxAttempts);
+    CHECK(pumpUntil(portal, fake, [&portal]() {
+        return portal.state() == HotkeyState::Retrying;
+    }));
+    CHECK(!portal.isRegistered());
+    CHECK(fake.createCalls == 1);
+    CHECK(portal.status().attemptsMade == 1);
+
+    // The retry waits for the first backoff slot.
+    nowMs = portalRetryDelayMs(0) - 1;
+    pumpFor(portal, fake, 20);
+    CHECK(fake.createCalls == 1);
+    CHECK(portal.state() == HotkeyState::Retrying);
+
+    // Let the retry succeed; the same callback and spec are still alive.
+    fake.errorCreate = false;
+    fake.bindCalled = false;
+    nowMs = portalRetryDelayMs(0);
+    CHECK(pumpUntil(portal, fake, [&portal]() {
+        return portal.state() == HotkeyState::Bound;
+    }));
+    CHECK(portal.isRegistered());
+    CHECK(fake.createCalls == 2);
+    CHECK(fake.bindCalled);
+    CHECK(portal.status().attemptsMade == 2);
+    CHECK(fake.registeredAppId == "popterm");
+    fake.emitActivated("toggle", nullptr, "retry-token");
+    CHECK(pumpUntil(portal, fake, [&activations]() {
+        return activations == 1;
+    }));
+    CHECK(lastToken == "retry-token");
+    portal.unregister();
+    CHECK(pumpUntil(portal, fake, [&fake]() { return fake.sessionClosed; }));
+}
+
+void testAutoRetryAfterUserCancel(FakePortal& fake) {
+    fake.reset();
+    fake.bindResponse = 1;
+    int64_t nowMs = 0;
+    LinuxPortalHotkey portal([&nowMs]() { return nowMs; });
+    int activations = 0;
+    HotkeySpec spec;
+    std::string err;
+    CHECK(parseHotkey("ctrl+alt+space", &spec, &err));
+    CHECK(portal.registerHotkey(
+        spec, [&activations](std::string_view) { ++activations; }, &err));
+    CHECK(pumpUntil(portal, fake, [&portal]() {
+        return portal.state() == HotkeyState::Retrying;
+    }));
+    CHECK(fake.bindCalled);
+    CHECK(fake.createCalls == 1);
+    CHECK(!portal.isRegistered());
+    CHECK(portal.status().attemptsMade == 1);
+
+    fake.bindResponse = 0;
+    fake.bindCalled = false;
+    nowMs = portalRetryDelayMs(0);
+    CHECK(pumpUntil(portal, fake, [&portal]() {
+        return portal.state() == HotkeyState::Bound;
+    }));
+    CHECK(portal.isRegistered());
+    CHECK(fake.createCalls == 2);
+    CHECK(fake.bindCalled);
+    CHECK(portal.status().attemptsMade == 2);
+    fake.emitActivated();
+    CHECK(pumpUntil(portal, fake, [&activations]() {
+        return activations == 1;
+    }));
+    portal.unregister();
+    CHECK(pumpUntil(portal, fake, [&fake]() { return fake.sessionClosed; }));
+}
+
+void testRetryExhaustionAndManualReload(FakePortal& fake) {
+    fake.reset();
+    fake.errorCreate = true;
+    int64_t nowMs = 0;
+    LinuxPortalHotkey portal([&nowMs]() { return nowMs; });
+    int activations = 0;
+    HotkeySpec spec;
+    std::string err;
+    CHECK(parseHotkey("super+return", &spec, &err));
+    CHECK(portal.registerHotkey(
+        spec, [&activations](std::string_view) { ++activations; }, &err));
+
+    for (int attempt = 1; attempt <= kPortalMaxAttempts; ++attempt) {
+        CHECK(pumpUntil(portal, fake, [&fake, attempt]() {
+            return fake.createCalls == attempt;
+        }));
+        if (attempt == kPortalMaxAttempts) {
+            CHECK(pumpUntil(portal, fake, [&portal]() {
+                return portal.state() == HotkeyState::Failed;
+            }));
+        } else {
+            CHECK(pumpUntil(portal, fake, [&portal]() {
+                return portal.state() == HotkeyState::Retrying;
+            }));
+            CHECK(!portal.isRegistered());
+            nowMs += portalRetryDelayMs(attempt - 1) - 1;
+            pumpFor(portal, fake, 5);
+            CHECK(fake.createCalls == attempt);
+            nowMs += 1;
+        }
+    }
+    CHECK(fake.createCalls == kPortalMaxAttempts);
+    CHECK(portal.state() == HotkeyState::Failed);
+    CHECK(!portal.isRegistered());
+    CHECK(portal.status().attemptsMade == kPortalMaxAttempts);
+
+    // Exhaustion is terminal: advancing the clock does not spawn more tries.
+    nowMs += 1000000;
+    pumpFor(portal, fake, 30);
+    CHECK(fake.createCalls == kPortalMaxAttempts);
+    CHECK(portal.state() == HotkeyState::Failed);
+
+    // Manual reload/re-register starts a fresh cycle.
+    fake.errorCreate = false;
+    fake.reset();
+    CHECK(portal.registerHotkey(
+        spec, [&activations](std::string_view) { ++activations; }, &err));
+    CHECK(portal.state() == HotkeyState::Pending);
+    CHECK(portal.status().attemptsMade == 1);
+    CHECK(pumpUntil(portal, fake, [&portal]() {
+        return portal.state() == HotkeyState::Bound;
+    }));
+    CHECK(portal.isRegistered());
+    fake.emitActivated();
+    CHECK(pumpUntil(portal, fake, [&activations]() {
+        return activations == 1;
+    }));
+    portal.unregister();
+    CHECK(pumpUntil(portal, fake, [&fake]() { return fake.sessionClosed; }));
+}
+
+void testUnregisterAndReregisterCancelRetry(FakePortal& fake) {
+    fake.reset();
+    fake.errorCreate = true;
+    int64_t nowMs = 0;
+    LinuxPortalHotkey portal([&nowMs]() { return nowMs; });
+    int activations = 0;
+    HotkeySpec spec;
+    std::string err;
+    CHECK(parseHotkey("super+return", &spec, &err));
+    CHECK(portal.registerHotkey(
+        spec, [&activations](std::string_view) { ++activations; }, &err));
+    CHECK(pumpUntil(portal, fake, [&portal]() {
+        return portal.state() == HotkeyState::Retrying;
+    }));
+    CHECK(fake.createCalls == 1);
+
+    portal.unregister();
+    CHECK(portal.state() == HotkeyState::Idle);
+    CHECK(portal.status().attemptsMade == 0);
+    CHECK(portal.status().maxAttempts == 0);
+    nowMs += 1000000;
+    pumpFor(portal, fake, 20);
+    CHECK(fake.createCalls == 1);
+    CHECK(portal.state() == HotkeyState::Idle);
+
+    // Re-registering with a changed hotkey cancels the old retry timer and
+    // starts a clean cycle for the new spec.
+    fake.reset();
+    fake.errorCreate = true;
+    nowMs = 0;
+    CHECK(portal.registerHotkey(
+        spec, [&activations](std::string_view) { ++activations; }, &err));
+    CHECK(pumpUntil(portal, fake, [&portal]() {
+        return portal.state() == HotkeyState::Retrying;
+    }));
+    CHECK(fake.createCalls == 1);
+
+    fake.errorCreate = false;
+    fake.bindCalled = false;
+    HotkeySpec changed;
+    CHECK(parseHotkey("ctrl+alt+grave", &changed, &err));
+    CHECK(portal.registerHotkey(
+        changed, [&activations](std::string_view) { ++activations; }, &err));
+    CHECK(portal.state() == HotkeyState::Pending);
+    CHECK(portal.status().attemptsMade == 1);
+    CHECK(portal.status().maxAttempts == kPortalMaxAttempts);
+    CHECK(pumpUntil(portal, fake, [&portal]() {
+        return portal.state() == HotkeyState::Bound;
+    }));
+    CHECK(fake.preferredTrigger == "<Control><Alt>grave");
+    CHECK(fake.createCalls == 2);
+
+    // The cancelled retry timer does not fire after the new registration.
+    nowMs += 1000000;
+    pumpFor(portal, fake, 20);
+    CHECK(fake.createCalls == 2);
+    CHECK(portal.state() == HotkeyState::Bound);
+    portal.unregister();
+    CHECK(pumpUntil(portal, fake, [&fake]() { return fake.sessionClosed; }));
+}
+
+void testAutoRetryAfterBusDisconnect(FakePortal& fake) {
+    fake.reset();
+    int64_t nowMs = 0;
+    LinuxPortalHotkey portal([&nowMs]() { return nowMs; });
+    int activations = 0;
+    std::string lastToken;
+    HotkeySpec spec;
+    std::string err;
+    CHECK(parseHotkey("super+return", &spec, &err));
+    CHECK(portal.registerHotkey(
+        spec,
+        [&activations, &lastToken](std::string_view token) {
+            ++activations;
+            lastToken.assign(token);
+        },
+        &err));
+    CHECK(pumpUntil(portal, fake, [&portal]() {
+        return portal.state() == HotkeyState::Bound;
+    }));
+    fake.emitActivated("toggle", nullptr, "before-disconnect");
+    CHECK(pumpUntil(portal, fake, [&activations]() {
+        return activations == 1;
+    }));
+
+    CHECK(fake.restartBus());
+    fake.reset();
+    CHECK(pumpUntil(portal, fake, [&portal]() {
+        return portal.state() == HotkeyState::Retrying;
+    }));
+    CHECK(!portal.isRegistered());
+    CHECK(portal.status().attemptsMade == 1);
+
+    nowMs = portalRetryDelayMs(0);
+    CHECK(pumpUntil(portal, fake, [&portal]() {
+        return portal.state() == HotkeyState::Bound;
+    }));
+    CHECK(portal.isRegistered());
+    CHECK(fake.bindCalled);
+    CHECK(fake.createCalls == 1);
+    fake.emitActivated("toggle", nullptr, "after-reconnect");
+    CHECK(pumpUntil(portal, fake, [&activations]() {
+        return activations == 2;
+    }));
+    CHECK(lastToken == "after-reconnect");
+    portal.unregister();
+    CHECK(pumpUntil(portal, fake, [&fake]() { return fake.sessionClosed; }));
+}
+
 }  // namespace
 
 void testBindResultValidation(FakePortal& fake) {
@@ -966,6 +1287,7 @@ void testBindResultWithReboundTrigger(FakePortal& fake) {
 
 int main() {
     testTriggerFormatting();
+    testRetryPolicy();
 
     FakePortal fake;
     if (!fake.start()) {
@@ -980,6 +1302,11 @@ int main() {
     testActivatedActivationToken(fake);
     testBindResultValidation(fake);
     testBindResultWithReboundTrigger(fake);
+    testAutoRetryAfterAsyncFailure(fake);
+    testAutoRetryAfterUserCancel(fake);
+    testRetryExhaustionAndManualReload(fake);
+    testUnregisterAndReregisterCancelRetry(fake);
+    testAutoRetryAfterBusDisconnect(fake);
 
     if (gFailures) {
         std::fprintf(stderr, "%d test(s) failed\n", gFailures);

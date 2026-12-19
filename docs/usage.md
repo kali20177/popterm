@@ -35,7 +35,7 @@
 | `POPTERM_CONFIG` | 配置文件路径，作用同 `--config` |
 | `POPTERM_LOG` | 日志级别：0 错误、1 警告、2 信息、3 调试 |
 | `POPTERM_LOG_FILE` | 日志文件路径；设为 `none` 或 `0` 关闭。默认位置见下文 |
-| `POPTERM_XWAYLAND` | 仅 Linux：设为 `1` 强制走 X11 驱动，见 [Wayland](#wayland-linux) |
+| `POPTERM_XWAYLAND` | 仅 Linux：设为 `1` 先请求 X11（XWayland）驱动，XWayland 不可用时退回 Wayland，见 [Wayland](#wayland-linux) |
 | `POPTERM_BENCH` | 设为 `1` 打印各阶段耗时，见 [performance.md](performance.md) |
 
 日志写到 stderr，格式是 `12:34:56 [ERROR] [pid 1234 tid 5678] 内容`，每行带
@@ -61,9 +61,11 @@ bundle/可执行文件名决定，公开接口改不了，所以 `ps`/活动监�
 
 热键由程序自己抓取或向桌面申请：macOS 用 Carbon `RegisterEventHotKey`，X11 用
 `XGrabKey`，纯 Wayland 用 desktop portal 的
-`org.freedesktop.portal.GlobalShortcuts`。macOS 上不需要辅助功能权限。默认绑定是
-`super+grave`（macOS 上就是 Cmd 加 Tab 上方那个键），示例配置里用的是
-`ctrl+alt+grave`。见 [configuration.md](configuration.md) 的 `[keys] hotkey`。
+`org.freedesktop.portal.GlobalShortcuts`。macOS 上不需要辅助功能权限。默认绑定
+分平台：macOS 是 `super+grave`（Cmd 加 Tab 上方那个键），Linux 是
+`ctrl+alt+grave`，避开 GNOME 50 已经占用的 `Super+grave`（switch-group）；示例
+配置在两边都用 `ctrl+alt+grave`。见 [configuration.md](configuration.md) 的
+`[keys] hotkey`。
 
 ## 终端按键
 
@@ -96,7 +98,7 @@ bundle/可执行文件名决定，公开接口改不了，所以 `ps`/活动监�
 | `Cmd+=` / `Cmd+-` / `Cmd+0`（macOS） | 本次进程内放大 / 缩小 / 重置字号（`font_zoom_in` / `font_zoom_out` / `font_zoom_reset`） |
 | `Ctrl+Shift+=` / `Ctrl+Shift+-` / `Ctrl+Shift+0`（Linux） | 同上，放大 / 缩小 / 重置字号 |
 | 双击 tab 栏（标签或空白处） | 铺满当前显示器的可用区域，再双击恢复；不是 macOS 全屏 |
-| `Cmd+Ctrl+M` / `Alt+F10` | 最大化 / 还原窗口（`toggle_zoom`），等同双击 tab 栏 |
+| `Cmd+Ctrl+M` / `Ctrl+Alt+F10` | 最大化 / 还原窗口（`toggle_zoom`），等同双击 tab 栏；Linux 避开 GNOME 50 的 `Alt+F10` |
 | `Cmd+M` / `Alt+F9` | 最小化窗口（`minimize_window`）：收起弹窗，全局热键再召出 |
 | `Cmd+H` | 隐藏窗口（`hide_window`，macOS 惯例；Linux 默认不绑定） |
 | `Cmd+Q` / `Ctrl+Shift+Q` | 退出常驻进程（`quit_app`），关闭所有 shell |
@@ -420,8 +422,8 @@ Dock/任务栏之外，类似 macOS 绿色按钮或标题栏双击缩放——�
 隐藏规则也不变。标签上的关闭叉和右侧的加号/齿轮不参与双击缩放；Wayland 下
 合成器可能忽略窗口位置，只保证尺寸铺满当前显示器。
 
-键盘等价物：`toggle_zoom`（macOS 默认 `Cmd+Ctrl+M`，Linux `Alt+F10`）与双击
-等价；`minimize_window`（`Cmd+M` / `Alt+F9`）和 `hide_window`（`Cmd+H`，
+键盘等价物：`toggle_zoom`（macOS 默认 `Cmd+Ctrl+M`，Linux `Ctrl+Alt+F10`）
+与双击等价；`minimize_window`（`Cmd+M` / `Alt+F9`）和 `hide_window`（`Cmd+H`，
 Linux 默认不绑定）都会收起弹窗，因为 popterm 没有 Dock 图标，再用全局热键
 召出；`quit_app`（`Cmd+Q` / `Ctrl+Shift+Q`）退出常驻进程并关闭所有 shell。
 这些绑定都能在设置面板的“窗口”分组里改或清空。
@@ -448,9 +450,13 @@ Wayland 没有核心的全局热键协议，普通 toplevel 也不能自己决�
    带有 `activation_token`，popterm 会在构建链接 `wayland-client` 时用它经
    `xdg_activation_v1` 激活目标窗口（设置窗口也是激活目标），否则退回普通的
    `SDL_RaiseWindow`。GNOME 50 第一次绑定会弹出「Add Keyboard Shortcuts（添加
-   键盘快捷键）」确认框，里面预填配置里的首选触发键（默认 `Super+grave`），点
-   Add 后才生效；之后绑定由桌面保存，也可在系统设置里修改。portal 不可用、构建
-   没带 libdbus-1 或用户取消确认时，日志会给出可操作的兜底提示。
+   键盘快捷键）」确认框，里面预填配置里的首选触发键（Linux 默认
+   `Ctrl+Alt+grave`），点 Add 后才生效；之后绑定由桌面保存，也可在系统设置里
+   修改。portal 返回错误、用户取消确认框或者会话总线断开时，popterm 不会把热键
+   永久停在未注册状态：它会在 3、6、12、24、30 秒后自动重试，一轮最多尝试 6 次
+   （初次加 5 次重试），日志会写明重试次数和下次状态；重试用尽后日志会提示运行
+   `popterm --reload` 立即开始新一轮。portal 不可用或构建没带 libdbus-1 时，
+   日志会给出可操作的兜底提示。
 3. **桌面快捷键加 IPC**（始终可用）。在桌面的自定义快捷键里绑定
    `popterm --toggle`；GNOME 的位置是「设置 → 键盘 → 自定义快捷键」。从这类
    快捷键启动的客户端会把环境里的非空 `XDG_ACTIVATION_TOKEN` 随 IPC 命令交给
@@ -461,13 +467,18 @@ Wayland 没有核心的全局热键协议，普通 toplevel 也不能自己决�
    POPTERM_XWAYLAND=1 popterm
    ```
 
-   在启动前设置，它会把 `SDL_HINT_VIDEO_DRIVER` 强制成 `x11`（XWayland），
-   恢复原生落点和 `XGrabKey` 热键。代价是输入法从 Wayland text-input-v3 退回
-   XIM。这个变量在 Linux 以外会被忽略，且只影响新启动的常驻实例；要替换正在
-   跑的实例，用 `POPTERM_XWAYLAND=1 popterm --restart`。
+   在启动前设置，它会把 `SDL_HINT_VIDEO_DRIVER` 设成 `x11,wayland`，让 SDL
+   优先选 X11（XWayland）；XWayland 不可用时 SDL 会退回 Wayland 驱动并继续
+   启动，启动日志里的实际驱动和提示会对应真实选中的驱动。走 x11 时恢复原生
+   落点和 `XGrabKey` 热键，代价是输入法从 Wayland text-input-v3 退回 XIM。
+   注意 XWayland 下的 `XGrabKey` 只在某个 X11/XWayland 窗口持有键盘焦点时可靠，
+   焦点在原生 Wayland 窗口上时抓取收不到按键，所以更推荐优先用 GlobalShortcuts
+   portal 或桌面快捷键；详见 [limitations.md](limitations.md)。这个变量在
+   Linux 以外会被忽略，且只影响新启动的常驻实例；要替换正在跑的实例，用
+   `POPTERM_XWAYLAND=1 popterm --restart`。
 
 纯 Wayland 下，启动日志会有一行可操作的提示，说明这些兜底路径；已经走 X11
-兜底时，日志会改为打印选中的 X11 驱动。
+兜底时，日志会改为打印选中的 X11 驱动并标明 XGrabKey 已启用。
 
 纯 Wayland 下，弹窗的 tab 条和设置窗口的标题区都可以拖动窗口：按下事件先进入
 应用，跨过 4pt 阈值后才移动。tab 条越过阈值后调用合成器的 `xdg_toplevel.move`，

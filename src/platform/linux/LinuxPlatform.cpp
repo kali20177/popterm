@@ -16,8 +16,11 @@
 //   1. wlr-layer-shell placement (deferred, not implemented here);
 //   2. GlobalShortcuts portal hotkeys (implemented when dbus-1 is found);
 //   3. a desktop shortcut bound to `popterm --toggle` (always works);
-//   4. POPTERM_XWAYLAND=1, which forces SDL_HINT_VIDEO_DRIVER=x11 before
-//      SDL_Init and then uses the normal X11 placement/hotkey path.
+//   4. POPTERM_XWAYLAND=1, which sets SDL_HINT_VIDEO_DRIVER=x11,wayland
+//      before SDL_Init: XWayland is preferred, but SDL still starts on the
+//      Wayland driver when XWayland is unavailable. When x11 is selected the
+//      normal X11 placement/hotkey path is used; under XWayland XGrabKey is
+//      only reliable while an X11/XWayland window has keyboard focus.
 //
 // This file does not depend on D-Bus or generated Wayland protocol headers.
 // The optional D-Bus backends live in LinuxTray.cpp (StatusNotifierItem tray),

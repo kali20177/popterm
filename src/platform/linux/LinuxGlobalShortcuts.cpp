@@ -18,6 +18,7 @@
 
 #include <SDL3/SDL.h>
 
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <functional>
@@ -88,6 +89,12 @@ void setError(std::string* err, std::string message) {
 }
 
 #if defined(POPTERM_HAVE_DBUS)
+
+int64_t steadyClockMs() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
 
 constexpr char kPortalService[] = "org.freedesktop.portal.Desktop";
 constexpr char kPortalPath[] = "/org/freedesktop/portal/desktop";
@@ -310,6 +317,14 @@ bool linuxGlobalShortcutsCompiledIn() {
 #endif
 }
 
+int64_t portalRetryDelayMs(int retryIndex) {
+    static constexpr int64_t kDelays[] = {3000, 6000, 12000, 24000, 30000};
+    constexpr int kCount = static_cast<int>(sizeof(kDelays) / sizeof(kDelays[0]));
+    if (retryIndex < 0) retryIndex = 0;
+    if (retryIndex >= kCount) return kDelays[kCount - 1];
+    return kDelays[retryIndex];
+}
+
 Result<std::string> portalTriggerFromHotkey(const HotkeySpec& spec) {
     if (spec.key == 0) return fail("hotkey has no key");
     std::string key;
@@ -336,8 +351,12 @@ struct LinuxPortalHotkey::Impl {
         CreatingSession,
         BindingShortcuts,
         Bound,
+        WaitingRetry,
         Failed,
     };
+
+    explicit Impl(std::function<int64_t()> clock)
+        : clock_(std::move(clock)) {}
 
     ~Impl() { release(); }
 
@@ -351,15 +370,103 @@ struct LinuxPortalHotkey::Impl {
             setError(err, trigger.error().message);
             return false;
         }
-        Result<void> connected = ensureConnected();
-        if (!connected) {
-            setError(err, connected.error().message);
-            return false;
-        }
 
         callback_ = std::move(cb);
         spec_ = spec;
         trigger_ = std::move(*trigger);
+        attemptsMade_ = 0;
+        maxAttempts_ = kPortalMaxAttempts;
+        nextRetryAtMs_ = 0;
+
+        Result<void> started = startAttempt();
+        if (!started) {
+            setError(err, started.error().message);
+            release();
+            return false;
+        }
+        return true;
+    }
+
+    void unregister() { release(); }
+
+    bool active() const {
+        return phase_ == Phase::CreatingSession ||
+               phase_ == Phase::BindingShortcuts || phase_ == Phase::Bound;
+    }
+
+    PortalHotkeyStatus status() const {
+        PortalHotkeyStatus out;
+        out.attemptsMade = attemptsMade_;
+        out.maxAttempts = maxAttempts_;
+        switch (phase_) {
+            case Phase::Idle: out.state = HotkeyState::Idle; break;
+            case Phase::CreatingSession:
+            case Phase::BindingShortcuts:
+                out.state = HotkeyState::Pending;
+                break;
+            case Phase::Bound: out.state = HotkeyState::Bound; break;
+            case Phase::WaitingRetry: out.state = HotkeyState::Retrying; break;
+            case Phase::Failed: out.state = HotkeyState::Failed; break;
+        }
+        return out;
+    }
+
+    void poll() {
+        if (phase_ == Phase::WaitingRetry) {
+            // A kept connection can still drop while the retry timer waits;
+            // close it before the next attempt reconnects.
+            if (connection_ != nullptr &&
+                !dbus_connection_get_is_connected(connection_)) {
+                closeTransport();
+            }
+            if (nowMs() >= nextRetryAtMs_) {
+                logDebug("hotkey: retrying GlobalShortcuts registration "
+                         "(attempt {}/{})",
+                         attemptsMade_ + 1, kPortalMaxAttempts);
+                if (auto started = startAttempt(); !started) {
+                    scheduleRetry(started.error().message);
+                    if (closeTransportPending_) {
+                        closeTransportPending_ = false;
+                        closeTransport();
+                    }
+                }
+            }
+            return;
+        }
+        if (connection_ == nullptr) return;
+        if (!dbus_connection_get_is_connected(connection_)) {
+            handleBusDisconnected();
+            return;
+        }
+        if (!dbus_connection_read_write(connection_, 0)) {
+            handleBusDisconnected();
+            return;
+        }
+        while (dbus_connection_dispatch(connection_) ==
+               DBUS_DISPATCH_DATA_REMAINS) {
+        }
+        // Closing the bus connection from inside a filter callback is not
+        // safe; defer the teardown until dispatch has returned.
+        if (closeTransportPending_) {
+            closeTransportPending_ = false;
+            closeTransport();
+        }
+    }
+
+private:
+    int64_t nowMs() const { return clock_ ? clock_() : steadyClockMs(); }
+
+    // Starts one CreateSession attempt. Used both by registerHotkey() (where
+    // a failure is synchronous and returned to the caller) and by the retry
+    // timer (where a failure schedules the next bounded retry).
+    Result<void> startAttempt() {
+        if (attemptsMade_ >= kPortalMaxAttempts) {
+            return fail("GlobalShortcuts portal retry limit reached");
+        }
+        ++attemptsMade_;
+
+        Result<void> connected = ensureConnected();
+        if (!connected) return fail(connected.error().message);
 
         const std::string createToken = nextToken("create");
         const std::string sessionToken = nextToken("session");
@@ -370,9 +477,7 @@ struct LinuxPortalHotkey::Impl {
             kPortalService, kPortalPath, kGlobalShortcutsInterface,
             "CreateSession");
         if (message == nullptr) {
-            setError(err, "cannot allocate the CreateSession message");
-            release();
-            return false;
+            return fail("cannot allocate the CreateSession message");
         }
         DBusMessageIter args;
         dbus_message_iter_init_append(message, &args);
@@ -396,44 +501,62 @@ struct LinuxPortalHotkey::Impl {
         }
         dbus_message_unref(message);
         if (!ok) {
-            setError(err, "cannot send CreateSession to the GlobalShortcuts "
-                          "portal");
-            release();
-            return false;
+            return fail("cannot send CreateSession to the GlobalShortcuts "
+                        "portal");
         }
         createSerial_ = serial;
         phase_ = Phase::CreatingSession;
         dbus_connection_flush(connection_);
-        logDebug("hotkey: GlobalShortcuts CreateSession requested for {}",
-                 hotkeyToString(spec_).c_str());
-        return true;
+        logDebug("hotkey: GlobalShortcuts CreateSession requested for {} "
+                 "(attempt {}/{})",
+                 hotkeyToString(spec_).c_str(), attemptsMade_,
+                 kPortalMaxAttempts);
+        return {};
     }
 
-    void unregister() { release(); }
+    // Async failure path: keep the registration parameters and callback, close
+    // the failed session, and either schedule the next bounded retry or report
+    // Failed once the cycle is exhausted. Manual reload/register starts a new
+    // cycle.
+    void scheduleRetry(const std::string& message) {
+        closeSession();
+        createRequestPath_.clear();
+        createReplyPath_.clear();
+        bindRequestPath_.clear();
+        bindReplyPath_.clear();
+        createSerial_ = 0;
+        bindSerial_ = 0;
 
-    bool active() const {
-        return phase_ == Phase::CreatingSession ||
-               phase_ == Phase::BindingShortcuts || phase_ == Phase::Bound;
-    }
-
-    void poll() {
-        if (connection_ == nullptr) return;
-        if (!dbus_connection_get_is_connected(connection_)) {
-            logWarn("hotkey: session bus connection closed; {}", kFallbackHint);
-            release();
+        if (attemptsMade_ >= kPortalMaxAttempts) {
+            phase_ = Phase::Failed;
+            callback_ = nullptr;
+            closeTransportPending_ = connection_ != nullptr;
+            logWarn("hotkey: {}; giving up after {} attempts (run `popterm "
+                    "--reload` to retry); {}",
+                    message.c_str(), attemptsMade_, kFallbackHint);
             return;
         }
-        if (!dbus_connection_read_write(connection_, 0)) {
-            logWarn("hotkey: session bus connection closed; {}", kFallbackHint);
-            release();
-            return;
-        }
-        while (dbus_connection_dispatch(connection_) ==
-               DBUS_DISPATCH_DATA_REMAINS) {
-        }
+
+        const int64_t delayMs = portalRetryDelayMs(attemptsMade_ - 1);
+        nextRetryAtMs_ = nowMs() + delayMs;
+        phase_ = Phase::WaitingRetry;
+        logWarn("hotkey: {}; retrying in {} ms (attempt {}/{})", message.c_str(),
+                delayMs, attemptsMade_ + 1, kPortalMaxAttempts);
     }
 
-private:
+    void handleBusDisconnected() {
+        if (phase_ == Phase::Idle || phase_ == Phase::Failed) {
+            closeTransport();
+            return;
+        }
+        if (phase_ == Phase::WaitingRetry) {
+            closeTransport();
+            return;
+        }
+        closeTransport();
+        scheduleRetry("session bus connection closed");
+    }
+
     static DBusHandlerResult filterThunk(DBusConnection* /*connection*/,
                                          DBusMessage* message, void* data) {
         return static_cast<Impl*>(data)->handleMessage(message);
@@ -478,7 +601,16 @@ private:
     }
 
     Result<void> ensureConnected() {
-        if (connection_ != nullptr) return {};
+        if (connection_ != nullptr) {
+            // Drain pending reads so a kept connection that lost the bus while
+            // the retry timer waited is detected before the next attempt.
+            if (dbus_connection_get_is_connected(connection_) &&
+                dbus_connection_read_write(connection_, 0) &&
+                dbus_connection_get_is_connected(connection_)) {
+                return {};
+            }
+            closeTransport();
+        }
 
         // libdbus is thread-aware; initialize its locks once before the first
         // connection, like LinuxTray.cpp does. All calls stay on the main
@@ -504,32 +636,32 @@ private:
                 std::string("cannot register on the session bus (") +
                 (error.message ? error.message : "unknown error") + ")";
             dbus_error_free(&error);
-            release();
+            closeTransport();
             return fail(std::move(message));
         }
         const char* unique = dbus_bus_get_unique_name(connection_);
         if (unique == nullptr || *unique == '\0') {
-            release();
+            closeTransport();
             return fail("session bus did not assign a unique name");
         }
         sender_ = sanitizeSender(unique);
 
         if (dbus_connection_add_filter(connection_, &Impl::filterThunk, this,
                                        nullptr) == FALSE) {
-            release();
+            closeTransport();
             return fail("cannot install the GlobalShortcuts portal filter");
         }
         filterInstalled_ = true;
         Result<void> responseRule = addMatchRule(connection_, kResponseRule);
         if (!responseRule) {
             std::string message = responseRule.error().message;
-            release();
+            closeTransport();
             return fail(std::move(message));
         }
         Result<void> activatedRule = addMatchRule(connection_, kActivatedRule);
         if (!activatedRule) {
             std::string message = activatedRule.error().message;
-            release();
+            closeTransport();
             return fail(std::move(message));
         }
         registerHostAppId();
@@ -554,7 +686,10 @@ private:
         sessionPath_.clear();
     }
 
-    void release() {
+    // Closes the bus connection and session without touching the pending
+    // registration parameters/callback (used by retries and ensureConnected
+    // failures).
+    void closeTransport() {
         if (connection_ != nullptr) {
             closeSession();
             if (dbus_connection_get_is_connected(connection_)) {
@@ -569,9 +704,6 @@ private:
             dbus_connection_unref(connection_);
             connection_ = nullptr;
         }
-        callback_ = nullptr;
-        spec_ = HotkeySpec{};
-        trigger_.clear();
         sender_.clear();
         sessionPath_.clear();
         createRequestPath_.clear();
@@ -580,15 +712,21 @@ private:
         bindReplyPath_.clear();
         createSerial_ = 0;
         bindSerial_ = 0;
+        closeTransportPending_ = false;
+    }
+
+    void release() {
+        closeTransport();
+        callback_ = nullptr;
+        spec_ = HotkeySpec{};
+        trigger_.clear();
+        attemptsMade_ = 0;
+        maxAttempts_ = 0;
+        nextRetryAtMs_ = 0;
         phase_ = Phase::Idle;
     }
 
-    void failAsync(const std::string& message) {
-        logWarn("hotkey: {}; {}", message.c_str(), kFallbackHint);
-        closeSession();
-        callback_ = nullptr;
-        phase_ = Phase::Failed;
-    }
+    void failAsync(const std::string& message) { scheduleRetry(message); }
 
     void failResponse(dbus_uint32_t response, const char* stage) {
         std::string detail;
@@ -869,17 +1007,25 @@ private:
     dbus_uint32_t createSerial_ = 0;
     dbus_uint32_t bindSerial_ = 0;
     uint64_t tokenCounter_ = 0;
+    int attemptsMade_ = 0;
+    int maxAttempts_ = 0;
+    int64_t nextRetryAtMs_ = 0;
     Phase phase_ = Phase::Idle;
     bool filterInstalled_ = false;
+    bool closeTransportPending_ = false;
+    std::function<int64_t()> clock_;
 };
 
 #else  // !defined(POPTERM_HAVE_DBUS)
 
-struct LinuxPortalHotkey::Impl {};
+struct LinuxPortalHotkey::Impl {
+    PortalHotkeyStatus status() const { return {}; }
+};
 
 #endif  // defined(POPTERM_HAVE_DBUS)
 
-LinuxPortalHotkey::LinuxPortalHotkey() : impl_(std::make_unique<Impl>()) {}
+LinuxPortalHotkey::LinuxPortalHotkey(std::function<int64_t()> clockMs)
+    : impl_(std::make_unique<Impl>(std::move(clockMs))) {}
 
 LinuxPortalHotkey::~LinuxPortalHotkey() = default;
 
@@ -908,6 +1054,22 @@ bool LinuxPortalHotkey::isRegistered() const {
     return impl_->active();
 #else
     return false;
+#endif
+}
+
+HotkeyState LinuxPortalHotkey::state() const {
+#if defined(POPTERM_HAVE_DBUS)
+    return impl_->status().state;
+#else
+    return HotkeyState::Idle;
+#endif
+}
+
+PortalHotkeyStatus LinuxPortalHotkey::status() const {
+#if defined(POPTERM_HAVE_DBUS)
+    return impl_->status();
+#else
+    return impl_->status();
 #endif
 }
 

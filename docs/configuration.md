@@ -87,13 +87,13 @@ IPC 的 reload 命令会让常驻实例重新读取文件；没有文件监听�
 | `[term] notifications` | `true` / `false` | 应用未聚焦（终端和设置窗口都没有焦点）时显示 OSC 9 / OSC 777 桌面通知（默认 `true`）；没有通知能力、没有权限、守护进程不可达或发送失败时退回应用内提醒边框并尝试平台闪窗；关闭后完全静默 |
 | `[input] mac_option_as_meta` | `true` / `false` | 仅 macOS：`true` 时 Option 是 Meta 键，`Option+字母` 发 ESC 前缀；默认 `false`，保留键盘布局合成的字符（见下文「macOS 的 Option 键」） |
 | `[misc] padding` | 0..10000 | 终端网格四周的内边距，单位 pt（默认 8） |
-| `[keys] hotkey` | 组合键 | 全局显隐热键（默认 `super+grave`）；纯 Wayland 下作为 GlobalShortcuts portal 的首选触发键，首次绑定时由桌面确认 |
+| `[keys] hotkey` | 组合键 | 全局显隐热键（macOS 默认 `super+grave`，Linux 默认 `ctrl+alt+grave`，避开 GNOME 50 的 `Super+grave`）；纯 Wayland 下作为 GlobalShortcuts portal 的首选触发键，首次绑定时由桌面确认；portal 失败或取消后自动按有界退避重试，见 [usage.md](usage.md#wayland-linux) |
 | `[keys] clear_screen` | 组合键或 `""` | 清空本地回滚历史和选区，再向 shell 发送 `Ctrl+L` 重画屏幕（macOS 默认 `super+k`，Linux 默认 `ctrl+shift+k`；空即关闭） |
 | `[keys] scroll_up`、`scroll_down`、`page_up`、`page_down`、`scroll_top`、`scroll_bottom`、`copy`、`paste`、`search`、`settings`、`new_tab`、`close_tab`、`next_tab`、`prev_tab` | 组合键或 `""` | 终端快捷键（空即关闭） |
 | `[keys] split_vertical`、`split_horizontal`、`focus_pane_left`、`focus_pane_right`、`focus_pane_up`、`focus_pane_down`、`resize_pane_left`、`resize_pane_right`、`resize_pane_up`、`resize_pane_down` | 组合键或 `""` | 窗格分屏、焦点和大小（分屏和调整大小默认跟 Windows Terminal；焦点在 macOS 默认 `super+alt+方向键`，Linux 默认 `alt+方向键`；`split_vertical` = 新窗格在右，`split_horizontal` = 新窗格在下；空即关闭） |
 | `[keys] toggle_pane_zoom` | 组合键或 `""` | 放大 / 恢复聚焦窗格（默认 `alt+shift+z`）；单窗格 tab 不放大 |
 | `[keys] font_zoom_in`、`font_zoom_out`、`font_zoom_reset` | 组合键或 `""` | 本次进程内放大 / 缩小 / 重置字号（macOS 默认 `super+equal`、`super+minus`、`super+0`；Linux 默认 `ctrl+shift+equal`、`ctrl+shift+minus`、`ctrl+shift+0`；空即关闭） |
-| `[keys] toggle_zoom`、`minimize_window`、`hide_window`、`quit_app` | 组合键或 `""` | 窗口管理：最大化/还原、最小化、隐藏、退出（macOS 默认 `super+ctrl+m`、`super+m`、`super+h`、`super+q`；Linux 默认 `alt+f10`、`alt+f9`、空、`ctrl+shift+q`；最小化和隐藏都收起弹窗，全局热键再次召出） |
+| `[keys] toggle_zoom`、`minimize_window`、`hide_window`、`quit_app` | 组合键或 `""` | 窗口管理：最大化/还原、最小化、隐藏、退出（macOS 默认 `super+ctrl+m`、`super+m`、`super+h`、`super+q`；Linux 默认 `ctrl+alt+f10`、`alt+f9`、空、`ctrl+shift+q`，其中缩放避开 GNOME 50 的 `Alt+F10`；最小化和隐藏都收起弹窗，全局热键再次召出） |
 | `[tabs] show` | `true` / `false` | 显示 tab 条；右端带设置齿轮，整条也是应用内拖动手柄。关闭后两者一起去掉，设置仍可用 `Cmd/Ctrl+,`、右键菜单、`popterm --settings` 或托盘菜单打开 |
 | `[tabs] height` | 0..200 | 条带高度，单位 pt；0 表示按字体行高 |
 | `[rail] show` | `true` / `false` | 滚动条旁的命令标记条，配合 OSC 133 shell 集成；固定行距的阶梯，失败命令标红 |

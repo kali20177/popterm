@@ -32,8 +32,8 @@ bool envFlagEnabled(std::string_view value);
 enum class StartupGuidance {
     None,                // X11/macOS/other: nothing to warn about
     WaylandFallback,     // plain Wayland: desktop shortcut or portal
-    XWaylandUnavailable, // fallback requested but SDL still chose Wayland
-    XWaylandActive,      // fallback requested and SDL selected x11
+    XWaylandUnavailable, // fallback requested but XWayland was unavailable
+    XWaylandActive,      // fallback requested and SDL selected x11 first
 };
 
 struct StartupDecision {
@@ -47,8 +47,9 @@ struct StartupDecision {
 
 // Pure resolver. `waylandDisplay` is the WAYLAND_DISPLAY value (empty when
 // unset); `xwaylandValue` is the POPTERM_XWAYLAND value. An unknown driver
-// plus a requested fallback is treated as the intended x11 path, because
-// applyPlatformStartupHints() runs before SDL_Init.
+// plus a requested fallback is treated as the intended x11-first path, because
+// applyPlatformStartupHints() runs before SDL_Init and lists x11 before
+// wayland; once SDL_Init runs, the actual driver decides the guidance.
 StartupDecision decideStartup(std::string_view sdlVideoDriver,
                               std::string_view waylandDisplay,
                               std::string_view xwaylandValue);
@@ -67,8 +68,9 @@ bool backendSupportsAlwaysOnTop(const StartupDecision& decision);
 std::string startupGuidanceMessage(const StartupDecision& decision);
 
 // Applies hints that must be set before SDL_Init(). On Linux,
-// POPTERM_XWAYLAND=1 forces SDL_HINT_VIDEO_DRIVER=x11 (the XWayland fallback);
-// on every other platform this is a no-op.
+// POPTERM_XWAYLAND=1 sets SDL_HINT_VIDEO_DRIVER="x11,wayland": XWayland is
+// preferred, but SDL falls back to the Wayland driver when XWayland is not
+// available. On every other platform this is a no-op.
 void applyPlatformStartupHints();
 
 }  // namespace pt

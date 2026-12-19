@@ -295,6 +295,7 @@ void testDefaults() {
     CHECK(defaultConfig().window.widthPx == Config{}.window.widthPx);
     CHECK(defaultConfig().keyCopy == Config{}.keyCopy);
 #if defined(__APPLE__)
+    CHECK(defaultConfig().hotkey == "super+grave");
     CHECK(defaultConfig().keySearch == "super+f");
     CHECK(defaultConfig().keyClearScreen == "super+k");
     CHECK(defaultConfig().keyToggleZoom == "super+ctrl+m");
@@ -302,9 +303,10 @@ void testDefaults() {
     CHECK(defaultConfig().keyHideWindow == "super+h");
     CHECK(defaultConfig().keyQuitApp == "super+q");
 #else
+    CHECK(defaultConfig().hotkey == "ctrl+alt+grave");
     CHECK(defaultConfig().keySearch == "ctrl+shift+f");
     CHECK(defaultConfig().keyClearScreen == "ctrl+shift+k");
-    CHECK(defaultConfig().keyToggleZoom == "alt+f10");
+    CHECK(defaultConfig().keyToggleZoom == "ctrl+alt+f10");
     CHECK(defaultConfig().keyMinimizeWindow == "alt+f9");
     CHECK(defaultConfig().keyHideWindow.empty());
     CHECK(defaultConfig().keyQuitApp == "ctrl+shift+q");

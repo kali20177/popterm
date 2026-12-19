@@ -432,6 +432,8 @@ void testGuidanceMessages() {
         startupGuidanceMessage(decideStartup("wayland", "", "1"));
     CHECK(failed.find("XWayland") != std::string::npos);
     CHECK(failed.find("POPTERM_XWAYLAND=1") != std::string::npos);
+    CHECK(failed.find("fell back to the wayland driver") !=
+          std::string::npos);
 
     const std::string active =
         startupGuidanceMessage(decideStartup("x11", "", "1"));
@@ -450,14 +452,16 @@ void testStartupHintIsSafeToCall() {
 }
 
 #if defined(__linux__)
-void testXWaylandHintSelectsX11() {
-    // Linux-only: the fallback must reach SDL as SDL_VIDEO_DRIVER=x11 before
-    // SDL_Init. No SDL subsystem is initialized by this test.
+void testXWaylandHintPrefersX11ThenWayland() {
+    // Linux-only: the fallback must reach SDL before SDL_Init as a driver
+    // preference list, so XWayland is tried first and Wayland is still
+    // available when XWayland is missing. No SDL subsystem is initialized by
+    // this test.
     setenv("POPTERM_XWAYLAND", "1", 1);
     applyPlatformStartupHints();
     const char* hint = SDL_GetHint(SDL_HINT_VIDEO_DRIVER);
     CHECK(hint != nullptr);
-    CHECK(hint != nullptr && std::string_view(hint) == "x11");
+    CHECK(hint != nullptr && std::string_view(hint) == "x11,wayland");
     unsetenv("POPTERM_XWAYLAND");
 }
 #endif
@@ -499,7 +503,7 @@ int main() {
     testGuidanceMessages();
     testStartupHintIsSafeToCall();
 #if defined(__linux__)
-    testXWaylandHintSelectsX11();
+    testXWaylandHintPrefersX11ThenWayland();
 #endif
 
     if (gFailures) {
