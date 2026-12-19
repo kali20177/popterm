@@ -102,7 +102,7 @@ struct ChildReaper::Impl {
     void wake() {
         if (!wakeWrite) return;
         const char byte = 1;
-        ssize_t n;
+        ssize_t n = 0;
         do {
             n = ::write(wakeWrite.get(), &byte, 1);
         } while (n < 0 && errno == EINTR);
@@ -190,13 +190,13 @@ struct ChildReaper::Impl {
         const int tick = hasPendingWork() ? kBusyTickMs : kIdleTickMs;
         if (wakeRead) {
             struct pollfd pfd {wakeRead.get(), POLLIN, 0};
-            int r;
+            int r = 0;
             do {
                 r = ::poll(&pfd, 1, tick);
             } while (r < 0 && errno == EINTR);
             return;
         }
-        int r;
+        int r = 0;
         do {
             r = ::poll(nullptr, 0, tick);
         } while (r < 0 && errno == EINTR);
@@ -304,7 +304,7 @@ void ChildReaper::terminate(int pid) {
         }
 
         int status = 0;
-        pid_t r;
+        pid_t r = 0;
         do {
             r = ::waitpid(pid, &status, WNOHANG);
         } while (r < 0 && errno == EINTR);
@@ -340,7 +340,7 @@ int ChildReaper::takeStatus(int pid) {
     // reaper's next tick, and the exit log wants the real status. The reaper
     // thread remains the primary waiter; this path never blocks.
     int status = 0;
-    pid_t r;
+    pid_t r = 0;
     do {
         r = ::waitpid(pid, &status, WNOHANG);
     } while (r < 0 && errno == EINTR);

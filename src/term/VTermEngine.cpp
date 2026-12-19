@@ -1296,7 +1296,7 @@ constexpr size_t kMaxOsc133Payload = 4096;
 // unknown final letter, non-digit codes, junk after the event letter -- is
 // rejected so a malformed sequence cannot fabricate a mark.
 struct Osc133Event {
-    MarkEvent event;
+    MarkEvent event = MarkEvent::PromptStart;
     int exitCode = 0;
 };
 

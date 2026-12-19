@@ -220,7 +220,7 @@ bool logEnabled(int level) noexcept {
 void logEmit(int level, std::string_view message) noexcept {
     try {
         logEmitImpl(level, message);
-    } catch (...) {
+    } catch (...) {  // NOLINT(bugprone-empty-catch)
         // Logging is best-effort: allocation or I/O failures must not crash
         // the terminal.
     }

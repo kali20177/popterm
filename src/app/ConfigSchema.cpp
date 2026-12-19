@@ -146,7 +146,14 @@ int* intTarget(Config& cfg, const ConfigKey& key) {
 }
 
 const int* intTarget(const Config& cfg, const ConfigKey& key) {
-    return intTarget(const_cast<Config&>(cfg), key);
+    if (key.intField) return &(cfg.*(key.intField));
+    if (key.windowIntField) return &(cfg.window.*(key.windowIntField));
+    if (key.animationIntField) {
+        return &(cfg.window.animation.*(key.animationIntField));
+    }
+    if (key.fontIntField) return &(cfg.font.*(key.fontIntField));
+    if (key.uiFontIntField) return &(cfg.uiFont.*(key.uiFontIntField));
+    return nullptr;
 }
 
 float* floatTarget(Config& cfg, const ConfigKey& key) {
@@ -157,7 +164,10 @@ float* floatTarget(Config& cfg, const ConfigKey& key) {
 }
 
 const float* floatTarget(const Config& cfg, const ConfigKey& key) {
-    return floatTarget(const_cast<Config&>(cfg), key);
+    if (key.floatField) return &(cfg.*(key.floatField));
+    if (key.windowFloatField) return &(cfg.window.*(key.windowFloatField));
+    if (key.fontFloatField) return &(cfg.font.*(key.fontFloatField));
+    return nullptr;
 }
 
 bool* boolTarget(Config& cfg, const ConfigKey& key) {
@@ -170,7 +180,12 @@ bool* boolTarget(Config& cfg, const ConfigKey& key) {
 }
 
 const bool* boolTarget(const Config& cfg, const ConfigKey& key) {
-    return boolTarget(const_cast<Config&>(cfg), key);
+    if (key.boolField) return &(cfg.*(key.boolField));
+    if (key.windowBoolField) return &(cfg.window.*(key.windowBoolField));
+    if (key.animationBoolField) {
+        return &(cfg.window.animation.*(key.animationBoolField));
+    }
+    return nullptr;
 }
 
 std::string* stringTarget(Config& cfg, const ConfigKey& key) {
@@ -183,7 +198,12 @@ std::string* stringTarget(Config& cfg, const ConfigKey& key) {
 }
 
 const std::string* stringTarget(const Config& cfg, const ConfigKey& key) {
-    return stringTarget(const_cast<Config&>(cfg), key);
+    if (key.stringField) return &(cfg.*(key.stringField));
+    if (key.fontStringField) return &(cfg.font.*(key.fontStringField));
+    if (key.uiFontStringField) {
+        return &(cfg.uiFont.*(key.uiFontStringField));
+    }
+    return nullptr;
 }
 
 Color* colorTarget(Config& cfg, const ConfigKey& key) {
@@ -193,7 +213,9 @@ Color* colorTarget(Config& cfg, const ConfigKey& key) {
 }
 
 const Color* colorTarget(const Config& cfg, const ConfigKey& key) {
-    return colorTarget(const_cast<Config&>(cfg), key);
+    if (key.colorField) return &(cfg.theme.*(key.colorField));
+    if (key.paletteIndex >= 0) return &cfg.theme.palette[key.paletteIndex];
+    return nullptr;
 }
 
 // ---------------------------------------------------------------------------

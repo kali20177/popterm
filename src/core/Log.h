@@ -44,7 +44,7 @@ void logAt(int level, fmt::format_string<Args...> format,
     if (!logEnabled(level)) return;
     try {
         logEmit(level, fmt::format(format, std::forward<Args>(args)...));
-    } catch (...) {
+    } catch (...) {  // NOLINT(bugprone-empty-catch)
     }
 }
 

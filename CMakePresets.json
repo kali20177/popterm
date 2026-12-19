@@ -47,6 +47,17 @@
         "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
         "POPTERM_SANITIZE": "undefined"
       }
+    },
+    {
+      "name": "tidy",
+      "displayName": "Clang-Tidy (Debug)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build-tidy",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
+        "CMAKE_CXX_CLANG_TIDY": "clang-tidy"
+      }
     }
   ],
   "buildPresets": [
@@ -65,6 +76,10 @@
     {
       "name": "ubsan",
       "configurePreset": "ubsan"
+    },
+    {
+      "name": "tidy",
+      "configurePreset": "tidy"
     }
   ],
   "testPresets": [

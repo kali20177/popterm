@@ -981,6 +981,8 @@ private:
         // Activated(o session, s shortcut_id, t timestamp, a{sv} options).
         // The timestamp and options are optional from the client's point of
         // view: a missing or malformed tail still lets the hotkey fire.
+        // Advances past timestamp and options.
+        // NOLINTNEXTLINE(misc-redundant-expression)
         if (dbus_message_iter_next(&args) &&
             dbus_message_iter_next(&args)) {
             activationToken = readActivationToken(&args);

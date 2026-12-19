@@ -76,7 +76,7 @@ struct Core {
 void wakeCore(Core& c) {
     if (!c.wakeWrite) return;
     const char byte = 1;
-    ssize_t n;
+    ssize_t n = 0;
     do {
         n = ::write(c.wakeWrite.get(), &byte, 1);
     } while (n < 0 && errno == EINTR);

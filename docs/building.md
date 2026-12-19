@@ -46,7 +46,7 @@ cmake --build build
 
 ## preset
 
-`CMakePresets.json` 里有开发期间用的四套配置：
+`CMakePresets.json` 里有开发期间用的五套配置：
 
 ```bash
 cmake --preset debug            # build-debug/
@@ -59,11 +59,22 @@ ctest --preset release
 
 cmake --preset asan             # build-asan/，ASan + UBSan
 cmake --preset ubsan            # build-ubsan/
+
+cmake --preset tidy             # build-tidy/，clang-tidy 静态检查
+cmake --build --preset tidy
 ```
 
 `-DPOPTERM_SANITIZE=address,undefined` 可以在任意构建目录打开同样的插桩，vendored
 的 C 代码也会一起插桩。`-DBUILD_TESTING=OFF` 跳过测试程序，但仍然构建
 `popterm_bench_pty`。
+
+`tidy` preset 在编译时对第一方 C++ 目标运行 `clang-tidy`，规则在仓库根目录的
+`.clang-tidy`；头文件过滤只覆盖 `src/` 和 `tests/`，`third_party/` 下的 ImGui
+目标显式关闭。编译命令来自 CMake 生成的 `compile_commands.json`，所以检查按
+`-std=c++23` 解析。需要 PATH 里有 `clang-tidy`（Debian/Ubuntu 装 `clang-tidy`；
+macOS 可装 `llvm` 后把它加入 PATH，或用
+`-DCMAKE_CXX_CLANG_TIDY=/path/to/clang-tidy` 指定）。诊断按编译警告输出，
+不改变构建退出码；要重跑某个目标用 `cmake --build --preset tidy --target ...`。
 
 ## CI
 

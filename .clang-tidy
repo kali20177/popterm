@@ -1,0 +1,74 @@
+# clang-tidy checks for popterm (C++23).
+#
+# Run through the tidy preset:
+#   cmake --preset tidy
+#   cmake --build --preset tidy
+#
+# Checks focus on correctness (analyzer, bugprone) plus selected modernization,
+# performance and clarity rules. Vendored code under third_party/ is excluded
+# by the header filter and by the target setup in third_party/CMakeLists.txt.
+Checks: >
+  -*,
+  clang-analyzer-*,
+  -clang-analyzer-optin.core.EnumCastOutOfRange,
+  -clang-analyzer-optin.performance.Padding,
+  bugprone-*,
+  -bugprone-command-processor,
+  -bugprone-easily-swappable-parameters,
+  -bugprone-implicit-widening-of-multiplication-result,
+  -bugprone-multi-level-implicit-pointer-conversion,
+  -bugprone-narrowing-conversions,
+  -bugprone-reserved-identifier,
+  performance-*,
+  -performance-enum-size,
+  -performance-unnecessary-value-param,
+  portability-*,
+  -portability-avoid-pragma-once,
+  modernize-make-shared,
+  modernize-make-unique,
+  modernize-redundant-void-arg,
+  modernize-type-traits,
+  modernize-use-bool-literals,
+  modernize-use-constraints,
+  modernize-use-equals-default,
+  modernize-use-nullptr,
+  modernize-use-override,
+  modernize-use-transparent-functors,
+  readability-avoid-unconditional-preprocessor-if,
+  readability-inconsistent-declaration-parameter-name,
+  readability-misleading-indentation,
+  readability-suspicious-call-argument,
+  misc-header-include-cycle,
+  misc-misplaced-const,
+  misc-redundant-expression,
+  misc-unused-using-decls,
+  cppcoreguidelines-avoid-capturing-lambda-coroutines,
+  cppcoreguidelines-avoid-goto,
+  cppcoreguidelines-avoid-reference-coroutine-parameters,
+  cppcoreguidelines-c-copy-assignment-signature,
+  cppcoreguidelines-explicit-virtual-functions,
+  cppcoreguidelines-init-variables,
+  cppcoreguidelines-misleading-capture-default-by-value,
+  cppcoreguidelines-missing-std-forward,
+  cppcoreguidelines-no-malloc,
+  cppcoreguidelines-no-suspend-with-lock,
+  cppcoreguidelines-noexcept-destructor,
+  cppcoreguidelines-noexcept-move-operations,
+  cppcoreguidelines-noexcept-swap,
+  cppcoreguidelines-prefer-member-initializer,
+  cppcoreguidelines-pro-type-const-cast,
+  cppcoreguidelines-pro-type-cstyle-cast,
+  cppcoreguidelines-pro-type-member-init,
+  cppcoreguidelines-pro-type-static-cast-downcast,
+  cppcoreguidelines-pro-type-union-access,
+  cppcoreguidelines-rvalue-reference-param-not-moved,
+  cppcoreguidelines-slicing,
+  cppcoreguidelines-use-default-member-init,
+  cppcoreguidelines-virtual-class-destructor
+WarningsAsErrors: ''
+HeaderFilterRegex: '.*/(src|tests)/.*'
+ExtraArgs:
+  # fmt 9/10 marks the format-string constructor consteval in a way newer
+  # clang-tidy parses as a hard error under C++23; the real GCC/Clang build
+  # still uses consteval.
+  - -DFMT_CONSTEVAL=

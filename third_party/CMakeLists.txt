@@ -108,5 +108,6 @@ target_link_libraries(popterm_imgui PUBLIC ${POPTERM_SDL3_TARGET})
 set_target_properties(popterm_imgui PROPERTIES
     CXX_STANDARD 17
     CXX_STANDARD_REQUIRED ON
-    CXX_EXTENSIONS OFF)
+    CXX_EXTENSIONS OFF
+    CXX_CLANG_TIDY "")
 target_compile_options(popterm_imgui PRIVATE -w)

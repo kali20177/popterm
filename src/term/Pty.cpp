@@ -219,7 +219,7 @@ std::string resolveExecutable(const std::string& shell,
 }
 
 void helperReport(int fd, char message) {
-    ssize_t n;
+    ssize_t n = 0;
     do {
         n = ::write(fd, &message, 1);
     } while (n < 0 && errno == EINTR);
@@ -275,7 +275,7 @@ int pollByte(int fd, char* out,
             continue;
         }
         if (ready <= 0) return -1;
-        ssize_t n;
+        ssize_t n = 0;
         do {
             n = ::read(fd, out, 1);
         } while (n < 0 && errno == EINTR);

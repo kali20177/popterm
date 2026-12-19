@@ -120,7 +120,7 @@ struct TextPainter::Impl {
 
         CachedGlyph glyph;
         GlyphBitmap bitmap;
-        if (load(&bitmap)) {
+        if (std::forward<Load>(load)(&bitmap)) {
             glyph.w = bitmap.w;
             glyph.h = bitmap.h;
             glyph.bx = bitmap.bearingX;
