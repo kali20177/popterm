@@ -130,9 +130,10 @@ std::vector<std::string> fontDirectories() {
     return dirs;
 }
 
-std::vector<std::string> discoverFontFiles() {
+std::vector<std::string> discoverFontFiles(
+    const std::vector<std::string>& directories) {
     std::vector<std::string> files;
-    for (const std::string& dir : fontDirectories()) {
+    for (const std::string& dir : directories) {
         std::error_code ec;
         std::filesystem::recursive_directory_iterator it(
             dir, std::filesystem::directory_options::skip_permission_denied,
@@ -209,8 +210,22 @@ std::vector<FontFamily> groupFontFamilies(
     return out;
 }
 
+FontCatalog::FontCatalog() : directories_(fontDirectories()) {}
+
+FontCatalog::FontCatalog(std::vector<std::string> directories)
+    : directories_(std::move(directories)) {}
+
+const std::vector<FontFamily>& FontCatalog::families() {
+    if (!scanned_) {
+        families_ = groupFontFamilies(discoverFontFiles(directories_));
+        scanned_ = true;
+    }
+    return families_;
+}
+
 std::vector<FontFamily> discoverFontFamilies() {
-    return groupFontFamilies(discoverFontFiles());
+    FontCatalog catalog;
+    return catalog.families();
 }
 
 }  // namespace pt

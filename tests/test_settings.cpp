@@ -5,10 +5,14 @@
 #include <SDL3/SDL.h>
 
 #include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <string>
 #include <string_view>
 
 #include "app/ConfigSchema.h"
+#include "ui/FontMappings.h"
 #include "ui/SettingsCapabilities.h"
 #include "ui/SettingsWindow.h"
 
@@ -69,6 +73,8 @@ public:
         frame();
         frame();
     }
+
+    Config& draft() { return draft_; }
 
 private:
     SettingsWindow& settings_;
@@ -300,6 +306,201 @@ void testUiFontReload() {
     settings.shutdown();
 }
 
+struct TempDir {
+    std::string path;
+
+    TempDir() {
+        char tmpl[] = "/tmp/popterm-settings-XXXXXX";
+        if (char* dir = ::mkdtemp(tmpl)) path = dir;
+    }
+    ~TempDir() {
+        if (!path.empty()) {
+            std::error_code ec;
+            std::filesystem::remove_all(path, ec);
+        }
+    }
+    TempDir(const TempDir&) = delete;
+    TempDir& operator=(const TempDir&) = delete;
+};
+
+bool writeFile(const std::string& path, std::string_view data) {
+    std::ofstream out(path, std::ios::binary);
+    out.write(data.data(), static_cast<std::streamsize>(data.size()));
+    return static_cast<bool>(out);
+}
+
+#if defined(__linux__)
+bool procMapsContain(std::string_view needle) {
+    std::ifstream maps("/proc/self/maps");
+    std::string line;
+    while (std::getline(maps, line)) {
+        if (line.find(needle) != std::string::npos) return true;
+    }
+    return false;
+}
+#endif
+
+std::string systemUiFontForTest() {
+    const char* const candidates[] = {
+#if defined(__APPLE__)
+        "/System/Library/Fonts/SFNS.ttf",
+        "/System/Library/Fonts/HelveticaNeue.ttc",
+#else
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+#endif
+    };
+    for (const char* candidate : candidates) {
+        if (std::filesystem::is_regular_file(candidate)) return candidate;
+    }
+    return {};
+}
+
+void testFontMappingsLifetime() {
+    TempDir dir;
+    CHECK(!dir.path.empty());
+    if (dir.path.empty()) return;
+    const std::filesystem::path font = std::filesystem::path(dir.path) / "a.ttf";
+    CHECK(writeFile(font.string(), "mapped button font bytes"));
+
+    FontMappings mappings;
+    auto first = mappings.map(font.string());
+    CHECK(first.has_value());
+    if (first) {
+        CHECK((*first)->size() == 24);
+        CHECK(mappings.size() == 1);
+#if defined(__linux__)
+        CHECK(procMapsContain(font.string()));
+#endif
+    }
+
+    // The same path reuses one mapping; failures are not cached.
+    auto again = mappings.map(font.string());
+    CHECK(again.has_value());
+    if (first && again) CHECK(*first == *again);
+    auto missing = mappings.map((std::filesystem::path(dir.path) / "missing.ttf")
+                                    .string());
+    CHECK(!missing.has_value());
+    CHECK(mappings.size() == 1);
+
+    mappings.clear();
+    CHECK(mappings.empty());
+#if defined(__linux__)
+    CHECK(!procMapsContain(font.string()));
+#endif
+}
+
+// The font files mapped for the ImGui atlas stay mapped for as long as that
+// context lives, are replaced on reloadFonts(), and are released by shutdown.
+void testSettingsFontMappings() {
+    const std::string source = systemUiFontForTest();
+    if (source.empty()) {
+        std::printf("skip: no system UI font for mapping lifecycle test\n");
+        return;
+    }
+    TempDir dir;
+    CHECK(!dir.path.empty());
+    if (dir.path.empty()) return;
+    const std::filesystem::path fontA =
+        std::filesystem::path(dir.path) / "popterm-ui-a.ttf";
+    const std::filesystem::path fontB =
+        std::filesystem::path(dir.path) / "popterm-ui-b.ttf";
+    std::error_code ec;
+    std::filesystem::copy_file(source, fontA,
+                               std::filesystem::copy_options::overwrite_existing,
+                               ec);
+    CHECK(!ec);
+    std::filesystem::copy_file(source, fontB,
+                               std::filesystem::copy_options::overwrite_existing,
+                               ec);
+    CHECK(!ec);
+    if (ec) return;
+
+    SettingsWindow settings;
+    Config cfg = defaultConfig();
+    cfg.uiFont.path = fontA.string();
+    constexpr Rect kScreen{0, 0, 1536, 960};
+    if (!settings.init(cfg, kScreen, kScreen, false)) {
+        CHECK(false);
+        return;
+    }
+    settings.open(cfg);
+    {
+        Harness h(settings);
+        h.frame();
+#if defined(__linux__)
+        CHECK(procMapsContain(fontA.string()));
+        CHECK(!procMapsContain(fontB.string()));
+#endif
+    }
+
+    cfg.uiFont.path = fontB.string();
+    settings.reloadFonts(cfg.uiFont);
+    {
+        Harness h(settings);
+        h.frame();
+#if defined(__linux__)
+        CHECK(!procMapsContain(fontA.string()));
+        CHECK(procMapsContain(fontB.string()));
+#endif
+    }
+
+    settings.shutdown();
+#if defined(__linux__)
+    CHECK(!procMapsContain(fontA.string()));
+    CHECK(!procMapsContain(fontB.string()));
+#endif
+
+    // A repeated open reuses the same SettingsWindow and builds fresh
+    // mappings for the still-configured face.
+    if (!settings.init(cfg, kScreen, kScreen, false)) {
+        CHECK(false);
+        return;
+    }
+    settings.open(cfg);
+    {
+        Harness h(settings);
+        h.frame();
+#if defined(__linux__)
+        CHECK(procMapsContain(fontB.string()));
+#endif
+    }
+    settings.shutdown();
+#if defined(__linux__)
+    CHECK(!procMapsContain(fontB.string()));
+#endif
+}
+
+void testBilingualUi() {
+    SettingsWindow settings;
+    Config cfg = defaultConfig();
+    if (!settings.init(cfg, Rect{0, 0, 1536, 960},
+                       Rect{0, 0, 1536, 960}, false)) {
+        CHECK(false);
+        return;
+    }
+    settings.open(cfg);
+    Harness h(settings);
+    h.draft().language = "zh";
+    h.frame();
+    SDL_Window* window = settings.window();
+    CHECK(window != nullptr);
+    if (window) {
+        const char* title = SDL_GetWindowTitle(window);
+        CHECK(title != nullptr);
+        if (title) CHECK(std::string_view(title) == "popterm 设置");
+    }
+    h.draft().language = "en";
+    h.frame();
+    if (window) {
+        const char* title = SDL_GetWindowTitle(window);
+        CHECK(title != nullptr);
+        if (title) CHECK(std::string_view(title) == "popterm Settings");
+    }
+    settings.shutdown();
+}
+
 bool hasText(const std::string& haystack, std::string_view needle) {
     return haystack.find(needle) != std::string::npos;
 }
@@ -468,6 +669,9 @@ int main() {
     testCreateHostSkipsPositionWithoutNativePlacement();
     testCreateHostPositionsWithNativePlacement();
     testUiFontReload();
+    testFontMappingsLifetime();
+    testSettingsFontMappings();
+    testBilingualUi();
     testCapabilityGating();
     testCapabilitiesBeforeInit();
     SDL_Quit();

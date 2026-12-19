@@ -13,7 +13,7 @@ macOS 本机 Release 基线；Linux Wayland 的实测见
 |---|---|
 | 唤醒到首帧 | 约 12-23ms |
 | 唤出到完全可见 | 约 235-245ms，其中动画按 `examples/config.toml` 的 220ms |
-| 打开设置（`--settings` 或齿轮） | 约 30ms（热缓存，2026-12-05 在本机测得 25-37ms），含创建独立设置窗口与 renderer、建 ImGui 上下文并载入字体，以及面板首帧；每次打开都付，因为关闭时这些都销毁。字体目录第一次扫描受磁盘缓存影响，可能明显更慢 |
+| 打开设置（`--settings` 或齿轮） | 约 30ms（热缓存，2026-12-05 在本机测得 25-37ms），含创建独立设置窗口与 renderer、建 ImGui 上下文并载入字体，以及面板首帧；每次打开都付，因为关闭时这些都销毁。字体文件以只读映射读取，字体目录只在进程内第一次打开时扫描，之后复用缓存 |
 | 冷启动，默认配置 | 见下面的基线 |
 
 ## 内存与二进制体积（macOS）
@@ -21,7 +21,7 @@ macOS 本机 Release 基线；Linux Wayland 的实测见
 | 指标 | 数值 |
 |---|---|
 | 二进制 | 约 1.4MB（SDL3 和 FreeType 是动态库；ImGui 静态链接） |
-| 物理占用 | 从未打开设置面板时约 23MB；带满 8MB 滚动历史和回退字体约 27MB。面板打开期间额外占用约 50MB 的 ImGui 字体数据与图集，关闭即释放 |
+| 物理占用 | 从未打开设置面板时约 23MB；带满 8MB 滚动历史和回退字体约 27MB。面板打开期间额外占用 ImGui 字体映射与图集（字体文件不再整份复制进堆），关闭即释放；Linux Wayland 本机的实测见下 |
 | 线程 | 3 个（主线程、I/O、子进程回收） |
 
 内存数字取自同一份 Release 构建的物理占用（`footprint`，与活动监视器的「内存」
@@ -204,8 +204,8 @@ tools/bench-startup.sh --config /tmp/popterm-bench-linux.toml --warmup 1 --runs 
 |---|---:|---:|---:|---:|
 | 隐藏启动（`hidden startup`） | 135.3 | 45.6 | 33.1 | 33.3 |
 | show/hide 之后隐藏（`hidden after show/hide`） | 144.7 | 49.0 | 35.6 | 35.8 |
-| 设置面板打开（`settings open`） | 169.4 | 73.8 | 59.5 | 59.7 |
-| 关闭设置后隐藏（`hidden after settings close`） | 149.3 | 53.6 | 39.4 | 39.6 |
+| 设置面板打开（`settings open`） | 154.2 | 54.5 | 39.8 | 42.5 |
+| 关闭设置后隐藏（`hidden after settings close`） | 149.1 | 53.3 | 39.0 | 41.7 |
 
 这里的“唤醒到首帧”必须分清口径：常驻进程内部 `show -> first frame` 只有约 7ms，
 而用户触发 `popterm --show` 的端到端中位约 92ms，差距来自客户端进程启动、兼容性
@@ -249,6 +249,34 @@ RSS（PSS 45.2、Anonymous 32.7、Private Dirty 32.9），四个检查点都下�
 Wayland 默认的 opengl 渲染器把纹理放在驱动侧，进程 RSS 基本不变（隐藏启动 135.3 →
 135.1 MiB），选软件渲染器时上表的差值才体现在进程内存里。图集最大 2048²
 （16 MiB）只在真正需要时才分配，继续显示更多不同字符时缓存不会无界增长。
+
+### 设置面板字体映射与扫描缓存
+
+2026-12-20 在同一台开发机上用同一份配置（`/tmp/popterm-bench-linux.toml`）、
+`--fast-prompt --warmup 2 --runs 10` 在改动前后各跑了一遍
+`popterm_bench_wake`。内存是各检查点的单次采样：
+
+| 检查点 (MiB) | RSS | PSS | Anonymous | Private Dirty |
+|---|---:|---:|---:|---:|
+| show/hide 之后隐藏（改动前） | 144.7 | 49.0 | 35.5 | 37.5 |
+| 设置面板打开（改动前） | 169.5 | 73.8 | 59.4 | 62.2 |
+| show/hide 之后隐藏（改动后） | 144.6 | 48.9 | 35.5 | 37.4 |
+| 设置面板打开（改动后） | 154.2 | 54.5 | 39.8 | 42.5 |
+
+改动后，设置面板打开的额外 Anonymous 和 Private Dirty 从约 24MB 降到约 4-5MB，
+少了约 19MB 的整份 CJK TTC 堆复制。RSS 的差值约 15MB，因为字体文件改成只读
+映射后，已读过的映射页仍计入 RSS，但不再复制成堆内存，也不占匿名页；PSS 在这台
+共享开发机上会随并行运行的进程波动，看匿名页和私有脏页更稳。面板关闭后映射随
+ImGui 上下文销毁一起释放，内存回到隐藏状态。
+
+字体文件由 `FontMappings` 按路径去重并持有只读映射，生命周期覆盖整个 ImGui
+上下文：`SettingsWindow` 只在 `ImGui::DestroyContext()` 或 `ClearFonts()` 之后
+清理映射。字体目录扫描由 `FontCatalog` 缓存，进程内第一次打开设置时扫描一次，
+后续重复打开直接复用结果，不再递归遍历字体目录。同一台机器上用
+`popterm_bench_wake --keep-logs` 读日志里的 `bench: settings-ui init`：改动前
+12.7ms，改动后 5.6ms（另一轮 20 次循环为 5.8ms）。重复打开由单元测试覆盖扫描
+只发生一次；新装的字体要重启 popterm 后才会出现在下拉框里，见
+[limitations.md](limitations.md)。
 
 ## macOS 冷启动基线
 

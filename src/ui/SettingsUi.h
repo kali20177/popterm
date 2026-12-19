@@ -14,6 +14,7 @@
 namespace pt {
 
 struct UiFontSpec;
+class FontMappings;
 
 // One system UI face used at three sizes (ImGui's dynamic font atlas bakes a
 // requested size from the same data) plus a monospace face for values and
@@ -75,9 +76,11 @@ void uiApplyStyle(const UiPalette& palette);
 
 // Loads the UI faces into the current ImGui context for the configured UI
 // font. Sizes derive from UiFontSpec::px so the default 17 reproduces the
-// historical 17/14/23/13 point set. Returns false when no UI face was found
-// and the built-in font was used instead.
-bool uiLoadFonts(UiFonts* fonts, const UiFontSpec& spec);
+// historical 17/14/23/13 point set. Font files are read through read-only
+// mappings held by `mappings`, which must outlive the ImGui context. Returns
+// false when no UI face was found and the built-in font was used instead.
+bool uiLoadFonts(UiFonts* fonts, const UiFontSpec& spec,
+                 FontMappings* mappings);
 
 enum class UiIcon {
     Appearance,

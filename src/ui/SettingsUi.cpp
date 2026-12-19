@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <cfloat>
+#include <climits>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -15,6 +16,7 @@
 #include "core/Hotkey.h"
 #include "core/Log.h"
 #include "render/FontSpec.h"
+#include "ui/FontMappings.h"
 
 namespace pt {
 namespace {
@@ -94,7 +96,13 @@ const FaceSpec* firstExisting(const std::vector<FaceSpec>& candidates) {
 }
 
 ImFont* addFace(const FaceSpec& face, float px, bool merge,
-                const ImWchar* ranges) {
+                const ImWchar* ranges, FontMappings* mappings) {
+    if (!mappings) return nullptr;
+    auto mapped = mappings->map(face.path);
+    if (!mapped) return nullptr;
+    const MappedFile& file = **mapped;
+    if (file.size() > static_cast<std::size_t>(INT_MAX)) return nullptr;
+
     ImFontConfig config;
     config.FontNo = face.face;
     config.MergeMode = merge;
@@ -104,8 +112,16 @@ ImFont* addFace(const FaceSpec& face, float px, bool merge,
     // linear minification broke thin CJK strokes on fractional scales.
     config.OversampleH = 1;
     config.OversampleV = 1;
-    return ImGui::GetIO().Fonts->AddFontFromFileTTF(face.path.c_str(), px,
-                                                    &config, ranges);
+    // The font atlas keeps this pointer for its entire lifetime (cleared only
+    // by ClearFonts()/DestroyContext()). The mapping is owned by the caller's
+    // FontMappings and unmapped after the context is gone.
+    config.FontDataOwnedByAtlas = false;
+    // ImGui's API predates const-correctness and only reads the font bytes;
+    // the mapping itself is PROT_READ.
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-const-cast)
+    void* data = const_cast<void*>(file.data());
+    return ImGui::GetIO().Fonts->AddFontFromMemoryTTF(
+        data, static_cast<int>(file.size()), px, &config, ranges);
 }
 
 // Slider geometry: the value sits in the last 68 px of the control.
@@ -429,8 +445,9 @@ void uiApplyStyle(const UiPalette& palette) {
     c[ImGuiCol_ModalWindowDimBg] = ImVec4(0, 0, 0, 0.45f);
 }
 
-bool uiLoadFonts(UiFonts* fonts, const UiFontSpec& spec) {
-    if (!fonts) return false;
+bool uiLoadFonts(UiFonts* fonts, const UiFontSpec& spec,
+                 FontMappings* mappings) {
+    if (!fonts || !mappings) return false;
     ImGuiIO& io = ImGui::GetIO();
     const ImWchar* cjk = io.Fonts->GetGlyphRangesChineseSimplifiedCommon();
     // Keep the candidate vectors alive for the whole function: pointers into
@@ -466,7 +483,7 @@ bool uiLoadFonts(UiFonts* fonts, const UiFontSpec& spec) {
     ImFont* body = nullptr;
     const FaceSpec* uiFace = nullptr;
     for (const FaceSpec& face : uiCandidates) {
-        body = addFace(face, bodyPx, false, nullptr);
+        body = addFace(face, bodyPx, false, nullptr, mappings);
         if (body) {
             uiFace = &face;
             break;
@@ -488,7 +505,7 @@ bool uiLoadFonts(UiFonts* fonts, const UiFontSpec& spec) {
     const FaceSpec* cjkFace = firstExisting(cjkCandidates);
     if (!cjkFace) {
         logWarn("settings: no CJK font found; Chinese labels may be missing");
-    } else if (!addFace(*cjkFace, bodyPx, true, cjk)) {
+    } else if (!addFace(*cjkFace, bodyPx, true, cjk, mappings)) {
         logWarn("settings: could not merge CJK font {}",
                 cjkFace->path.c_str());
     }
@@ -496,9 +513,10 @@ bool uiLoadFonts(UiFonts* fonts, const UiFontSpec& spec) {
     fonts->title = body;
 
     const FaceSpec* monoFace = firstExisting(monoCandidates);
-    fonts->mono = monoFace
-                      ? addFace(*monoFace, fonts->monoSize, false, nullptr)
-                      : nullptr;
+    fonts->mono =
+        monoFace
+            ? addFace(*monoFace, fonts->monoSize, false, nullptr, mappings)
+            : nullptr;
     if (!fonts->mono) {
         fonts->mono = fonts->body;
         fonts->monoSize = fonts->bodySize;
