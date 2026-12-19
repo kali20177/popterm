@@ -181,6 +181,13 @@ std::string cutAtCells(std::string_view text, int maxCells) {
 }  // namespace
 
 std::vector<RailCommand> pairRailCommands(std::span<const CommandMark> marks) {
+    std::vector<RailCommand> commands;
+    pairRailCommandsInto(marks, commands);
+    return commands;
+}
+
+void pairRailCommandsInto(std::span<const CommandMark> marks,
+                          std::vector<RailCommand>& commands) {
     // Commands anchor on C (command start), not A: real shells commonly run
     // two emitters side by side (our snippet plus an omz/IDE termsupport),
     // so A and D arrive in duplicated, interleaved clusters around each real
@@ -190,7 +197,7 @@ std::vector<RailCommand> pairRailCommands(std::span<const CommandMark> marks) {
     // anchors it (still the spec's PromptStart anchor), the first D closes
     // it, and anything else -- orphan D, C with no prompt context, a prompt
     // that never reaches a C -- stays invisible.
-    std::vector<RailCommand> commands;
+    commands.clear();
     int anchorRow = -1;
     bool haveAnchor = false;
     bool open = false;
@@ -221,7 +228,6 @@ std::vector<RailCommand> pairRailCommands(std::span<const CommandMark> marks) {
         }
     }
     if (open) commands.push_back(command);  // still running: no D yet
-    return commands;
 }
 
 bool railVisible(bool altScreen, int historyLines, int viewportRows,
@@ -319,8 +325,24 @@ MarkerRailOverlay layoutMarkerRail(Rect track, int currentRow,
                                    std::span<const RailCommand> commands,
                                    int scrollPx) {
     MarkerRailOverlay overlay;
+    layoutMarkerRailInto(overlay, track, currentRow, commands, scrollPx);
+    return overlay;
+}
+
+void layoutMarkerRailInto(MarkerRailOverlay& overlay, Rect track,
+                          int currentRow,
+                          std::span<const RailCommand> commands,
+                          int scrollPx) {
     overlay.track = track;
-    if (track.w <= 0 || track.h <= 0 || commands.size() < 2) return overlay;
+    overlay.frame = Rect{};
+    overlay.dashes.clear();
+    overlay.contentHeight = 0;
+    overlay.scrollPx = 0;
+    overlay.maxScrollPx = 0;
+    overlay.activeAnchorRow = 0;
+    overlay.historyLines = 0;
+    overlay.hoveredDash = -1;
+    if (track.w <= 0 || track.h <= 0 || commands.size() < 2) return;
 
     const int count = static_cast<int>(commands.size());
     // Content geometry: one kRailPitchPx row per command plus the inset at
@@ -339,10 +361,10 @@ MarkerRailOverlay layoutMarkerRail(Rect track, int currentRow,
     // a navigator. This is the short-pane case in a split layout; the full
     // content height for two commands is 2*inset + pitch. A one-command list
     // keeps its single row here: the visibility predicate hides it anyway.
-    if (frameHeight <= 0) return overlay;
+    if (frameHeight <= 0) return;
     if (commands.size() >= 2 &&
         frameHeight < 2 * kRailInsetPx + kRailPitchPx) {
-        return overlay;
+        return;
     }
 
     const int frameTop = track.y + (track.h - frameHeight) / 2;
@@ -389,7 +411,7 @@ MarkerRailOverlay layoutMarkerRail(Rect track, int currentRow,
         dash.current = i == active;
         overlay.dashes.push_back(dash);
     }
-    return overlay;
+    return;
 }
 
 Rect railHotZone(Rect track) {

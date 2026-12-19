@@ -7,7 +7,8 @@
 // `bench: show -> first frame` log line plus the daemon's internal
 // `show -> first frame` stage, so IPC and event-loop overhead stay visible.
 // It also samples RSS/PSS/Anonymous/Private Dirty at hidden and post-operation
-// checkpoints on Linux.
+// checkpoints on Linux, and on Linux reports the resident CPU time consumed
+// from the show request until the reveal animation finishes.
 #include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
@@ -131,8 +132,9 @@ void printUsage() {
         "(the deep idle reclaim revisit). With --heavy-output it also samples\n"
         "a hidden heavy-output peak, the post-burst reclaim, and clearing\n"
         "scrollback via config reload. On Linux the memory columns come from\n"
-        "/proc/<pid>/status and smaps_rollup; the resident pid is sampled, not\n"
-        "its shell child.\n");
+        "/proc/<pid>/status and smaps_rollup, and animation CPU is the sum of\n"
+        "the resident threads' schedstat run time between show and fully\n"
+        "visible; the resident pid is sampled, not its shell child.\n");
 }
 
 Result<int> parseIntOption(const char* text, int minValue, int maxValue) {
@@ -313,6 +315,32 @@ MemValues readMemory(pid_t pid) {
     return values;
 }
 
+// Sum of every thread's CPU time (nanoseconds from schedstat) in the resident
+// process, converted to milliseconds. Used to compare the animation's own
+// rendering cost without wall-clock sleeps dominating the number.
+std::optional<double> readProcessCpuMs(pid_t pid) {
+#if defined(__linux__)
+    const std::filesystem::path taskDir =
+        "/proc/" + std::to_string(pid) + "/task";
+    std::error_code ec;
+    std::filesystem::directory_iterator it(taskDir, ec);
+    if (ec) return std::nullopt;
+    const std::filesystem::directory_iterator end;
+    double totalNs = 0.0;
+    for (; it != end; it.increment(ec)) {
+        if (ec) break;
+        std::ifstream in(it->path() / "schedstat");
+        unsigned long long runNs = 0;
+        if (in >> runNs) totalNs += static_cast<double>(runNs);
+    }
+    if (ec || totalNs <= 0.0) return std::nullopt;
+    return totalNs / 1e6;
+#else
+    (void)pid;
+    return std::nullopt;
+#endif
+}
+
 struct Stats {
     double min = 0.0;
     double median = 0.0;
@@ -357,6 +385,7 @@ struct WakeSample {
     double internalMs = 0.0;
     double overheadMs = 0.0;
     double ackMs = 0.0;
+    std::optional<double> animationCpuMs;
 };
 
 enum class WakeMode { ClientShow, RawIpcShow };
@@ -877,6 +906,7 @@ private:
 
         const size_t mark = events_.size();
         const int64_t start = nowNs();
+        const std::optional<double> cpuBefore = readProcessCpuMs(daemonPid_);
         WakeSample sample;
         LogEvent frameEvent;
         if (mode == WakeMode::ClientShow) {
@@ -946,6 +976,13 @@ private:
             !visible) {
             return std::unexpected(std::move(visible.error()));
         }
+        if (cpuBefore) {
+            if (const std::optional<double> cpuAfter =
+                    readProcessCpuMs(daemonPid_);
+                cpuAfter && *cpuAfter >= *cpuBefore) {
+                sample.animationCpuMs = *cpuAfter - *cpuBefore;
+            }
+        }
         const size_t hideMark = events_.size();
         if (auto hiddenCommand = socketCommand("hide"); !hiddenCommand) {
             return std::unexpected(std::move(hiddenCommand.error()));
@@ -964,6 +1001,7 @@ private:
             std::vector<double> internal;
             std::vector<double> overhead;
             std::vector<double> ack;
+            std::vector<double> animationCpu;
         } samples;
         const bool recordAck = mode == WakeMode::RawIpcShow;
         const int total = opt_.warmup + opt_.runs;
@@ -975,6 +1013,9 @@ private:
             samples.internal.push_back(sample->internalMs);
             samples.overhead.push_back(sample->overheadMs);
             if (recordAck) samples.ack.push_back(sample->ackMs);
+            if (sample->animationCpuMs) {
+                samples.animationCpu.push_back(*sample->animationCpuMs);
+            }
         }
         const std::string prefix = std::string(label) + " ";
         wakeRows_.push_back(
@@ -988,6 +1029,11 @@ private:
         if (recordAck) {
             wakeRows_.push_back(
                 WakeRow{prefix + "command ack", computeStats(samples.ack)});
+        }
+        if (!samples.animationCpu.empty()) {
+            wakeRows_.push_back(
+                WakeRow{prefix + "animation CPU",
+                        computeStats(samples.animationCpu)});
         }
         return {};
     }

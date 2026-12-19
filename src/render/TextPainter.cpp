@@ -72,6 +72,8 @@ struct TextPainter::Impl {
     // of the old rect remain valid.
     std::unordered_map<uint64_t, GlyphCacheEntry> cache;
     std::list<uint64_t> glyphLru;  // most recently used at the front
+    // Incremented whenever cached glyph rects or the white texel move.
+    uint64_t atlasRevision = 0;
     // Shaped / layered clusters keyed by clusterKey(cps, style, span). Always
     // cleared together with `cache`: a re-pack moves every atlas rect.
     std::unordered_map<uint64_t, CachedCluster> clusterCache;
@@ -97,6 +99,7 @@ struct TextPainter::Impl {
         clusterCache.clear();
         white = AtlasRect{};
         overflowed = false;
+        ++atlasRevision;
     }
 
     void detachAtlas() {
@@ -105,6 +108,7 @@ struct TextPainter::Impl {
         clusterCache.clear();
         white = AtlasRect{};
         overflowed = false;
+        ++atlasRevision;
     }
 
     bool insertWhiteTexel() {
@@ -127,6 +131,17 @@ struct TextPainter::Impl {
         }
         const auto pos = glyphLru.insert(glyphLru.begin(), key);
         cache.emplace(key, GlyphCacheEntry{glyph, pos});
+    }
+
+    // Drops every cached rect (glyphs and clusters) and re-seeds the white
+    // texel. Used when the atlas is full and re-packs.
+    void resetAtlas() {
+        atlas.reset();
+        clearGlyphCache();
+        clusterCache.clear();
+        white = AtlasRect{};
+        insertWhiteTexel();
+        ++atlasRevision;
     }
 
     // Shared cache + pack path for codepoint and glyph-index rasterisation.
@@ -379,6 +394,7 @@ Result<void> TextPainter::init(SDL_Texture* atlasTexture, int atlasSize,
     d.clusterCache.clear();
     d.overflowed = false;
     d.insertWhiteTexel();
+    ++d.atlasRevision;
     return {};
 }
 
@@ -407,6 +423,7 @@ Result<void> TextPainter::setFont(SDL_Texture* atlasTexture, int atlasSize,
         d.clusterCache.clear();
         d.atlas.reset();
         d.overflowed = false;
+        ++d.atlasRevision;
         return fail(fontResult.error().message, fontResult.error().code);
     }
 
@@ -415,6 +432,7 @@ Result<void> TextPainter::setFont(SDL_Texture* atlasTexture, int atlasSize,
     d.atlas.reset();
     d.overflowed = false;
     d.insertWhiteTexel();
+    ++d.atlasRevision;
     return {};
 }
 
@@ -455,6 +473,7 @@ Result<void> TextPainter::rebindAtlas(SDL_Texture* atlasTexture,
     if (!d.insertWhiteTexel()) {
         return fail("glyph atlas white texel insertion failed");
     }
+    ++d.atlasRevision;
     return {};
 }
 
@@ -503,6 +522,10 @@ void TextPainter::setPixelScale(float scaleX, float scaleY) {
 const AtlasRect& TextPainter::white() const {
     static const AtlasRect kEmpty{};
     return impl_ ? impl_->white : kEmpty;
+}
+
+uint64_t TextPainter::atlasGeneration() const {
+    return impl_ ? impl_->atlasRevision : 0;
 }
 
 void TextPainter::addGlyph(QuadBatch& batch, float left, float baseline,

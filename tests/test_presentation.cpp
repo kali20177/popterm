@@ -1385,6 +1385,46 @@ void testSteadyStateNoOps() {
     CHECK(!f.apply);
 }
 
+// Every animation style's first presented frame hides the terminal scene
+// behind transparency, a zero reveal, a fully-off viewport or opaque cover;
+// the reveal frame contributes pixels again. This is what lets the first
+// frame skip the grid without flickering when the content appears.
+void testAnimationFirstFrameVisibility() {
+    for (AnimationStyle style :
+         {AnimationStyle::Auto, AnimationStyle::Fade, AnimationStyle::Scale,
+          AnimationStyle::Slide, AnimationStyle::Wipe, AnimationStyle::Crt}) {
+        for (bool nativeAlpha : {true, false}) {
+            WindowSpec spec = makeSpec();
+            spec.animation.style = style;
+            spec.opacity = 0.7f;
+            PresentationController pc;
+            pc.setScreenBounds(kScreen);
+            pc.setContentSize(960, 480, 0);
+            pc.reset(spec);
+            PresentationCapabilities caps;
+            caps.windowAlpha = nativeAlpha;
+            caps.windowPosition = true;
+            pc.setCapabilities(caps);
+
+            pc.requestShow(1000, true);
+            PresentationFrame first = pc.tick(1000, true);
+            CHECK(pc.isAnimating());
+            CHECK(!presentationContentVisible(first));
+
+            // 90% through the 100ms linear transition: past every extreme.
+            PresentationFrame reveal = pc.tick(1090, true);
+            CHECK(pc.isAnimating());
+            CHECK(presentationContentVisible(reveal));
+
+            // Settled frame stays fully visible at the configured opacity.
+            PresentationFrame settled = pc.tick(1100, true);
+            CHECK(pc.isVisible());
+            CHECK(presentationContentVisible(settled));
+            CHECK(near(settled.opacity, 0.7f));
+        }
+    }
+}
+
 // Alert policy: either popterm window counts as app focus, visual bells stay
 // silent while focused, and an unavailable audible path falls back to the
 // visible alert instead of failing silently.
@@ -1427,6 +1467,7 @@ void testAlertPolicy() {
 
 int main() {
     testAlertPolicy();
+    testAnimationFirstFrameVisibility();
     testToggleReversesMidShow();
     testToggleReversesMidHide();
     testShowWaitsForPromptOutput();

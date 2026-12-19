@@ -139,4 +139,14 @@ WindowOpacityPlan windowOpacityPlan(bool nativeWindowAlpha,
     return plan;
 }
 
+bool sceneContentVisible(float opacity, float reveal, float slideX,
+                         float slideY, float contentCover, float crtCover) {
+    if (!(opacity > 0.0f)) return false;
+    if (!(reveal > 0.0f)) return false;
+    if (std::fabs(slideX) >= 1.0f || std::fabs(slideY) >= 1.0f) return false;
+    if (contentCover >= 1.0f) return false;
+    if (crtCover >= 1.0f) return false;
+    return true;
+}
+
 }  // namespace pt

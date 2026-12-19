@@ -101,4 +101,14 @@ struct WindowOpacityPlan {
 WindowOpacityPlan windowOpacityPlan(bool nativeWindowAlpha,
                                     float configuredOpacity);
 
+// Whether any scene content (terminal grids, chrome, images) can contribute
+// visible pixels before the final window-opacity pass. False when the frame
+// is wholly transparent (opacity <= 0), the wipe clip has no width
+// (reveal <= 0), the slide viewport is fully off the logical window
+// (|slideX| >= 1 or |slideY| >= 1), the opaque content cover hides the scene
+// (contentCover >= 1), or an opaque CRT placeholder covers it
+// (crtCover >= 1). Callers draw only the base background on such a frame.
+bool sceneContentVisible(float opacity, float reveal, float slideX,
+                         float slideY, float contentCover, float crtCover);
+
 }  // namespace pt

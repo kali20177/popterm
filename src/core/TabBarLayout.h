@@ -93,6 +93,15 @@ TabBarOverlay layoutTabBar(int windowW, int barHeight, int cellWidth,
                            bool hoveredPlus, bool hoveredGear,
                            int scrollOffset = 0);
 
+// Same layout, written into a caller-owned overlay. `items` keeps its vector
+// capacity and per-item title buffers across calls so an animation frame
+// rebuilds the strip without reallocating containers.
+void layoutTabBarInto(TabBarOverlay& out, int windowW, int barHeight,
+                      int cellWidth, int cellHeight,
+                      const std::vector<TabInfo>& tabs, int hoveredTabId,
+                      int hoveredCloseId, bool hoveredPlus, bool hoveredGear,
+                      int scrollOffset = 0);
+
 // Scroll offset that brings `tabId` fully into the viewport with the least
 // movement from `currentScroll` (left when the tab is left of the view, right
 // when it is right of it). Returns the clamped currentScroll when the id is

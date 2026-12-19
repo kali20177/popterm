@@ -187,6 +187,15 @@ void testOuterClipSurvivesPanes(SDL_Renderer* renderer) {
     checkPixel(pixels, kWidth, 20, 20, 0, 255, 0);
     checkPixel(pixels, kWidth, 140, 40, 0, 0, 255);
 
+    // Revealing the full clip on a later frame replays the cached pane
+    // geometry under the new clip, so the previously clipped half appears.
+    const SDL_Rect fullClip{0, 0, kWidth, kHeight};
+    CHECK(SDL_SetRenderClipRect(renderer, &fullClip));
+    render.draw(scene);
+    pixels = readTarget(renderer, kWidth, kHeight);
+    checkPixel(pixels, kWidth, 20, 20, 255, 0, 0);
+    checkPixel(pixels, kWidth, 140, 95, 255, 0, 0);
+
     SDL_SetRenderClipRect(renderer, nullptr);
     CHECK(SDL_SetRenderTarget(renderer, nullptr));
     SDL_DestroyTexture(target);
@@ -318,6 +327,209 @@ private:
     int rows_;
 };
 
+// Records cell reads so a test can tell a geometry rebuild from a cached
+// replay, and lets the test change content + damage generation between frames.
+class CountingScreen final : public ScreenView {
+public:
+    CountingScreen(int cols, int rows) : cols_(cols), rows_(rows) {}
+    int cols() const override { return cols_; }
+    int rows() const override { return rows_; }
+    Cell cell(int, int) const override {
+        ++cellReads;
+        Cell c;
+        c.bg = background;
+        return c;
+    }
+    CursorState cursor() const override {
+        CursorState c;
+        c.visible = cursorVisible;
+        c.shape = 1;
+        return c;
+    }
+    int historyLines() const override { return 0; }
+    int scrollOffset() const override { return 0; }
+    void scrollUp(int) override {}
+    void scrollDown(int) override {}
+    void scrollToBottom() override {}
+    bool rowWrapped(int) const override { return false; }
+    std::string toUtf8(int, int, int, int) const override { return {}; }
+    bool rowDirty(int) const override { return false; }
+    bool anyDirty() const override { return false; }
+    void clearDamage() override {}
+    void markAllDirty() override {}
+    uint64_t damageGeneration() const override { return generation; }
+
+    Color background = Color::rgb(255, 0, 0);
+    bool cursorVisible = false;
+    mutable int cellReads = 0;
+    mutable uint64_t generation = 1;
+
+private:
+    int cols_;
+    int rows_;
+};
+
+void testContentHiddenAndLayerReuse(SDL_Renderer* renderer) {
+    constexpr int kWidth = 200;
+    constexpr int kHeight = 100;
+    SDL_Texture* target =
+        SDL_CreateTexture(renderer, SDL_PIXELFORMAT_RGBA32,
+                          SDL_TEXTUREACCESS_TARGET, kWidth, kHeight);
+    CHECK(target != nullptr);
+    if (!target) return;
+
+    Renderer render;
+    Theme theme = makeDefaultTheme();
+    if (auto init = render.init(renderer, FontSpec{}, theme); !init) {
+        std::fprintf(stderr, "Renderer::init failed: %s\n",
+                     init.error().message.c_str());
+        ++gFailures;
+        SDL_DestroyTexture(target);
+        return;
+    }
+    const int cw = render.cellWidth();
+    const int ch = render.cellHeight();
+    CHECK(cw > 0 && ch > 0);
+    if (cw <= 0 || ch <= 0) {
+        render.shutdown();
+        SDL_DestroyTexture(target);
+        return;
+    }
+    const int cols = std::max(1, std::min(4, kWidth / cw));
+    const int rows = std::max(1, std::min(3, kHeight / ch));
+    CountingScreen screen(cols, rows);
+    PaneScene pane;
+    pane.screen = &screen;
+    pane.rect = Rect{0, 0, cols * cw, rows * ch};
+    pane.cols = cols;
+    pane.rows = rows;
+    pane.focused = true;
+    pane.cursorVisible = true;
+    std::vector<PaneScene> panes{pane};
+
+    FrameScene scene;
+    scene.windowW = kWidth;
+    scene.windowH = kHeight;
+    scene.focused = true;
+    scene.panes = std::span<const PaneScene>(panes);
+
+    const uint32_t bgRgb = theme.resolve(theme.defaultBg);
+    const auto bgRed = static_cast<uint8_t>((bgRgb >> 16) & 0xFFu);
+    const auto bgGreen = static_cast<uint8_t>((bgRgb >> 8) & 0xFFu);
+    const auto bgBlue = static_cast<uint8_t>(bgRgb & 0xFFu);
+
+    CHECK(SDL_SetRenderTarget(renderer, target));
+    // A covered first frame paints the base background and performs no cell
+    // reads or glyph lookups at all.
+    SDL_SetRenderDrawColor(renderer, 0, 0, 255, 255);
+    SDL_RenderClear(renderer);
+    scene.contentHidden = true;
+    screen.cellReads = 0;
+    render.draw(scene);
+    CHECK(screen.cellReads == 0);
+    std::vector<uint8_t> pixels = readTarget(renderer, kWidth, kHeight);
+    checkPixel(pixels, kWidth, kWidth / 2, kHeight / 2, bgRed, bgGreen,
+               bgBlue);
+
+    // The reveal frame draws the whole grid, then the following identical
+    // frame replays cached geometry with no cell reads and identical pixels.
+    scene.contentHidden = false;
+    screen.cellReads = 0;
+    render.draw(scene);
+    CHECK(screen.cellReads > 0);
+    const int firstReads = screen.cellReads;
+    pixels = readTarget(renderer, kWidth, kHeight);
+    for (int row = 0; row < rows; ++row) {
+        for (int col = 0; col < cols; ++col) {
+            checkPixel(pixels, kWidth, col * cw + cw / 2,
+                       row * ch + ch / 2, 255, 0, 0);
+        }
+    }
+
+    screen.cellReads = 0;
+    render.draw(scene);
+    CHECK(screen.cellReads == 0);
+    pixels = readTarget(renderer, kWidth, kHeight);
+    checkPixel(pixels, kWidth, (cols - 1) * cw + cw / 2,
+               (rows - 1) * ch + ch / 2, 255, 0, 0);
+
+    // Changing only the backing scale (window-size animation) keeps the
+    // scale-independent plan: no cell scan, geometry re-snapped and cached.
+    scene.pixelScaleX = 1.25f;
+    scene.pixelScaleY = 1.25f;
+    screen.cellReads = 0;
+    render.draw(scene);
+    CHECK(screen.cellReads == 0);
+    pixels = readTarget(renderer, kWidth, kHeight);
+    checkPixel(pixels, kWidth,
+               static_cast<int>(std::lround(cw * 1.25f)) + cw / 2,
+               static_cast<int>(std::lround(ch * 1.25f)) + ch / 2, 255, 0, 0);
+    render.draw(scene);
+    CHECK(screen.cellReads == 0);
+    scene.pixelScaleX = 0.0f;
+    scene.pixelScaleY = 0.0f;
+    render.draw(scene);
+    CHECK(screen.cellReads == 0);
+
+    // A covered animation frame between two visible ones leaves the cached
+    // terminal geometry valid: reveal after first frame costs no rebuild.
+    scene.contentHidden = true;
+    screen.cellReads = 0;
+    render.draw(scene);
+    CHECK(screen.cellReads == 0);
+    scene.contentHidden = false;
+    render.draw(scene);
+    CHECK(screen.cellReads == 0);
+
+    // A screen mutation advances the damage generation and rebuilds once; the
+    // next identical frame is a cache hit again.
+    screen.background = Color::rgb(0, 255, 0);
+    ++screen.generation;
+    screen.cellReads = 0;
+    render.draw(scene);
+    CHECK(screen.cellReads > 0);
+    CHECK(screen.cellReads == firstReads);
+    pixels = readTarget(renderer, kWidth, kHeight);
+    checkPixel(pixels, kWidth, cw / 2, ch / 2, 0, 255, 0);
+    screen.cellReads = 0;
+    render.draw(scene);
+    CHECK(screen.cellReads == 0);
+
+    // Cursor visibility and theme changes invalidate the cached geometry too.
+    const uint32_t cursorRgb = theme.resolve(theme.cursor);
+    screen.cursorVisible = true;
+    ++screen.generation;
+    screen.cellReads = 0;
+    render.draw(scene);
+    CHECK(screen.cellReads > 0);
+    pixels = readTarget(renderer, kWidth, kHeight);
+    checkPixel(pixels, kWidth, cw / 2, ch / 2,
+               static_cast<uint8_t>((cursorRgb >> 16) & 0xFFu),
+               static_cast<uint8_t>((cursorRgb >> 8) & 0xFFu),
+               static_cast<uint8_t>(cursorRgb & 0xFFu));
+    pane.cursorVisible = false;
+    panes[0] = pane;
+    screen.cellReads = 0;
+    render.draw(scene);
+    CHECK(screen.cellReads > 0);
+    pixels = readTarget(renderer, kWidth, kHeight);
+    checkPixel(pixels, kWidth, cw / 2, ch / 2, 0, 255, 0);
+
+    Theme changed = theme;
+    changed.defaultBg = Color::rgb(10, 20, 30);
+    render.setTheme(changed);
+    screen.cellReads = 0;
+    render.draw(scene);
+    CHECK(screen.cellReads > 0);
+    pixels = readTarget(renderer, kWidth, kHeight);
+    checkPixel(pixels, kWidth, kWidth - 1, kHeight - 1, 10, 20, 30);
+
+    SDL_SetRenderClipRect(renderer, nullptr);
+    CHECK(SDL_SetRenderTarget(renderer, nullptr));
+    render.shutdown();
+    SDL_DestroyTexture(target);
+}
+
 void checkCellColor(const std::vector<uint8_t>& pixels, int width, int x,
                     int y, int cell, int row, const char* what) {
     static constexpr uint8_t kColors[4][3] = {
@@ -413,6 +625,7 @@ void testFractionalScaleGridAlignment(SDL_Renderer* renderer) {
     SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255);
     SDL_RenderClear(renderer);
     render.draw(scene);
+    render.draw(scene);  // second frame replays the cached snapped geometry
     CHECK(SDL_SetRenderTextureAddressMode(
         renderer, SDL_TEXTURE_ADDRESS_AUTO, SDL_TEXTURE_ADDRESS_AUTO));
 
@@ -489,6 +702,7 @@ int main() {
     testOuterClipSurvivesPanes(renderer);
     testAttentionBorderPaints(renderer);
     testWindowEffectsCapability(renderer);
+    testContentHiddenAndLayerReuse(renderer);
     testFractionalScaleGridAlignment(renderer);
 
     SDL_DestroyRenderer(renderer);

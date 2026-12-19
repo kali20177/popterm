@@ -131,11 +131,11 @@ inline std::pair<std::size_t, std::size_t> visibleSearchMatchRange(
 // because GridPainter walks it with a forward cursor; stable sorting keeps
 // match order within a row. `currentIndex` marks the selected match (-1 when
 // there is none).
-inline std::vector<SearchHighlight> visibleSearchHighlights(
+inline void visibleSearchHighlightsInto(
     std::span<const SearchMatch> matches, int firstRow, int rowCount, int cols,
-    int currentIndex, int spanRows) {
-    std::vector<SearchHighlight> highlights;
-    if (matches.empty() || rowCount <= 0 || cols <= 0) return highlights;
+    int currentIndex, int spanRows, std::vector<SearchHighlight>& highlights) {
+    highlights.clear();
+    if (matches.empty() || rowCount <= 0 || cols <= 0) return;
 
     const auto [first, last] =
         visibleSearchMatchRange(matches, firstRow, rowCount, spanRows);
@@ -158,6 +158,14 @@ inline std::vector<SearchHighlight> visibleSearchHighlights(
                      [](const SearchHighlight& a, const SearchHighlight& b) {
                          return a.row < b.row;
                      });
+}
+
+inline std::vector<SearchHighlight> visibleSearchHighlights(
+    std::span<const SearchMatch> matches, int firstRow, int rowCount, int cols,
+    int currentIndex, int spanRows) {
+    std::vector<SearchHighlight> highlights;
+    visibleSearchHighlightsInto(matches, firstRow, rowCount, cols,
+                                currentIndex, spanRows, highlights);
     return highlights;
 }
 
