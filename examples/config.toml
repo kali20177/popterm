@@ -18,9 +18,17 @@ language = "auto"
 [window]
 # A centred 1000x620 window: a normal terminal aspect rather than a wide,
 # short strip, and large enough to contain the default settings window.
+# Placement positions the popup where the app may place its own toplevel; on
+# plain Wayland the compositor chooses the position and `placement` only picks
+# the `slide` animation direction (the `auto` edge move also does nothing).
 placement = "center"
+# `width`/`height` are read when the process creates the window, so changes
+# take effect on next launch (the settings panel labels them "next launch").
+# Resize the window by its edges to change the current size immediately.
 width = 1000
 height = 620
+# Edge distance for drop-down/side placements. Ignored on plain Wayland and
+# not shown as a settings row there.
 margin = 8
 screen_padding = 16
 # Whole-window opacity, 0 to 1; text fades with it. The settings slider starts
@@ -28,6 +36,8 @@ screen_padding = 16
 opacity = 1.0
 # Keep the popup above other applications (default false). The popup still
 # comes to the front when summoned; with false it sinks when you click away.
+# Plain Wayland's xdg-shell has no always-on-top request: the key is ignored
+# there and the settings panel disables it with an explanation.
 always_on_top = false
 animate = true
 # How the popup appears: auto | fade | scale | slide | wipe | crt.
@@ -42,8 +52,10 @@ animation = "auto"
 duration_ms = 220
 ease = "outcubic"
 # Rounded corners: macOS clips the native window layer, Linux masks the four
-# corners in the renderer (both need a compositing transparent window).
-# Shadow is macOS only.
+# corners in the renderer (both need a compositing transparent window). The
+# SDL software renderer cannot blend the corner mask, so the settings panel
+# disables opacity/corner radius there. Shadow is macOS only and disabled in
+# the settings panel on Linux (the compositor decides the shadow there).
 corner_radius = 10
 shadow = true
 
@@ -122,8 +134,10 @@ font_zoom_out = "super+minus"      # Linux: ctrl+shift+minus
 font_zoom_reset = "super+0"        # Linux: ctrl+shift+0
 
 [tabs]
-# Thin strip above the grid with one entry per shell and a gear icon (top
-# right) that opens the settings panel.
+# Thin strip above the grid with one entry per shell. Its right end has the
+# gear icon that opens settings, and the strip is also the in-app drag handle;
+# show = false removes both. Settings stays reachable via Ctrl/Cmd+, the
+# context menu, `popterm --settings`, or the tray menu when available.
 show = true
 # 0 = derived from the font's line height.
 height = 0

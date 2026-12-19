@@ -5,9 +5,11 @@
 #include <SDL3/SDL.h>
 
 #include <cstdio>
+#include <string>
 #include <string_view>
 
 #include "app/ConfigSchema.h"
+#include "ui/SettingsCapabilities.h"
 #include "ui/SettingsWindow.h"
 
 using namespace pt;
@@ -241,6 +243,151 @@ void testUiFontReload() {
     settings.shutdown();
 }
 
+bool hasText(const std::string& haystack, std::string_view needle) {
+    return haystack.find(needle) != std::string::npos;
+}
+
+// Pure capability gating: every row has a bilingual reason when disabled and
+// default capabilities keep every row enabled.
+void testCapabilityGating() {
+    auto keyOf = [](const char* name) -> const ConfigKey* {
+        const ConfigKey* key = findConfigKey(name);
+        CHECK(key != nullptr);
+        return key;
+    };
+    const ConfigKey* placement = keyOf("window.placement");
+    const ConfigKey* width = keyOf("window.width");
+    const ConfigKey* height = keyOf("window.height");
+    const ConfigKey* alwaysOnTop = keyOf("window.always_on_top");
+    const ConfigKey* shadow = keyOf("window.shadow");
+    const ConfigKey* corner = keyOf("window.corner_radius");
+    const ConfigKey* opacity = keyOf("window.opacity");
+    const ConfigKey* notifications = keyOf("term.notifications");
+    const ConfigKey* bell = keyOf("term.bell");
+    const ConfigKey* tabsShow = keyOf("tabs.show");
+    if (!placement || !width || !height || !alwaysOnTop || !shadow ||
+        !corner || !opacity || !notifications || !bell || !tabsShow) {
+        return;
+    }
+
+    const SettingsCapabilities desktop;
+    for (const ConfigKey& key : configKeys()) {
+        CHECK(settingsRowGate(key, desktop).enabled);
+    }
+    // Width/height are always next-launch rows; their explanation is static.
+    CHECK(hasText(settingsRowGate(*width, desktop).tooltipEn, "process startup"));
+    CHECK(hasText(settingsRowGate(*height, desktop).tooltipZh, "下次启动"));
+
+    // Plain Wayland: always-on-top is disabled, placement stays editable but
+    // explains that only the slide direction remains; margin is not a row.
+    SettingsCapabilities wayland = desktop;
+    wayland.nativePlacement = false;
+    wayland.alwaysOnTop = false;
+    const SettingsRowGate placementGate = settingsRowGate(*placement, wayland);
+    CHECK(placementGate.enabled);
+    CHECK(hasText(placementGate.tooltipEn, "Wayland"));
+    CHECK(hasText(placementGate.tooltipEn, "slide"));
+    CHECK(hasText(placementGate.tooltipZh, "合成器"));
+    CHECK(hasText(placementGate.tooltipZh, "滑入"));
+    const SettingsRowGate topGate = settingsRowGate(*alwaysOnTop, wayland);
+    CHECK(!topGate.enabled);
+    CHECK(hasText(topGate.tooltipEn, "xdg-shell"));
+    CHECK(hasText(topGate.tooltipZh, "纯 Wayland"));
+    const ConfigKey* margin = keyOf("window.margin");
+    CHECK(margin != nullptr);
+    if (margin) CHECK(margin->widget == SettingsWidget::None);
+    for (const ConfigKey* row : settingsKeys(SettingsTab::Window)) {
+        CHECK(configKeyName(*row) != "window.margin");
+    }
+
+    // Linux has no native window chrome: shadow is disabled, while
+    // opacity/corner stay available through the renderer blend pass.
+    SettingsCapabilities linux = desktop;
+    linux.windowChrome = false;
+    const SettingsRowGate shadowGate = settingsRowGate(*shadow, linux);
+    CHECK(!shadowGate.enabled);
+    CHECK(hasText(shadowGate.tooltipEn, "macOS"));
+    CHECK(hasText(shadowGate.tooltipEn, "Linux"));
+    CHECK(hasText(shadowGate.tooltipZh, "macOS"));
+    CHECK(hasText(shadowGate.tooltipZh, "Linux"));
+    CHECK(settingsRowGate(*opacity, linux).enabled);
+    CHECK(settingsRowGate(*corner, linux).enabled);
+
+    // Software renderer without compositor alpha: both opacity and rounded
+    // corners cannot take effect and are disabled with a reason.
+    SettingsCapabilities software = linux;
+    software.windowAlpha = false;
+    software.rendererWindowEffects = false;
+    const SettingsRowGate opacityGate = settingsRowGate(*opacity, software);
+    CHECK(!opacityGate.enabled);
+    CHECK(hasText(opacityGate.tooltipEn, "per-window alpha"));
+    CHECK(hasText(opacityGate.tooltipEn, "custom blend"));
+    CHECK(hasText(opacityGate.tooltipZh, "合成器"));
+    CHECK(hasText(opacityGate.tooltipZh, "混合模式"));
+    const SettingsRowGate cornerGate = settingsRowGate(*corner, software);
+    CHECK(!cornerGate.enabled);
+    CHECK(hasText(cornerGate.tooltipEn, "software renderer"));
+    CHECK(hasText(cornerGate.tooltipZh, "软件"));
+    CHECK(!settingsRowGate(*shadow, software).enabled);
+
+    // Notifications and bell stay editable when their backends are missing,
+    // and their tooltips state the in-app fallback in both languages.
+    SettingsCapabilities noAlerts = desktop;
+    noAlerts.notifications = false;
+    noAlerts.audibleBell = false;
+    const SettingsRowGate notifyGate =
+        settingsRowGate(*notifications, noAlerts);
+    CHECK(notifyGate.enabled);
+    CHECK(hasText(notifyGate.tooltipEn, "No notification backend"));
+    CHECK(hasText(notifyGate.tooltipEn, "attention border"));
+    CHECK(hasText(notifyGate.tooltipZh, "没有通知后端"));
+    CHECK(hasText(notifyGate.tooltipZh, "提醒边框"));
+    const SettingsRowGate bellGate = settingsRowGate(*bell, noAlerts);
+    CHECK(bellGate.enabled);
+    CHECK(hasText(bellGate.tooltipEn, "No audible bell path"));
+    CHECK(hasText(bellGate.tooltipEn, "attention border"));
+    CHECK(hasText(bellGate.tooltipZh, "声音路径"));
+    CHECK(hasText(bellGate.tooltipZh, "提醒边框"));
+
+    // Disabling the tab bar removes the drag handle and settings gear; the
+    // tooltip names the remaining ways into settings in both languages.
+    const SettingsRowGate tabsGate = settingsRowGate(*tabsShow, desktop);
+    CHECK(tabsGate.enabled);
+    CHECK(hasText(tabsGate.tooltipEn, "gear"));
+    CHECK(hasText(tabsGate.tooltipEn, "drag handle"));
+    CHECK(hasText(tabsGate.tooltipEn, "popterm --settings"));
+    CHECK(hasText(tabsGate.tooltipZh, "齿轮"));
+    CHECK(hasText(tabsGate.tooltipZh, "拖动手柄"));
+    CHECK(hasText(tabsGate.tooltipZh, "popterm --settings"));
+}
+
+// Setting the full capability set before init must be safe and the panel
+// still renders with the most restrictive combination.
+void testCapabilitiesBeforeInit() {
+    SettingsWindow settings;
+    SettingsCapabilities caps;
+    caps.alwaysOnTop = false;
+    caps.nativePlacement = false;
+    caps.windowChrome = false;
+    caps.windowAlpha = false;
+    caps.rendererWindowEffects = false;
+    caps.notifications = false;
+    caps.audibleBell = false;
+    settings.setCapabilities(caps);
+
+    const Config cfg = defaultConfig();
+    if (!settings.init(cfg, Rect{0, 0, 1536, 960},
+                       Rect{0, 0, 1536, 960}, false)) {
+        CHECK(false);
+        return;
+    }
+    settings.open(cfg);
+    Harness h(settings);
+    h.frame();
+    h.frame();
+    settings.shutdown();
+}
+
 }  // namespace
 
 int main() {
@@ -262,6 +409,8 @@ int main() {
     testCompositorMoveResetsImGuiMouse();
     testInitFollowsCurrentDisplayBounds();
     testUiFontReload();
+    testCapabilityGating();
+    testCapabilitiesBeforeInit();
     SDL_Quit();
 
     if (gFailures) {

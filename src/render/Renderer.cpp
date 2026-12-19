@@ -383,6 +383,10 @@ void Renderer::draw(const FrameScene& scene) {
     d.batch.flush();
 }
 
+bool Renderer::windowEffectsSupported() const {
+    return impl_ && impl_->renderer && impl_->multiplySupported;
+}
+
 bool Renderer::applyWindowEffects(int w, int h, float opacity,
                                   int cornerRadius) {
     if (!impl_ || !impl_->renderer) return false;

@@ -53,6 +53,13 @@ public:
     // lacks custom blend modes (the software renderer).
     bool applyWindowEffects(int w, int h, float opacity, int cornerRadius);
 
+    // Whether this renderer can run the in-app opacity/rounded-corner pass
+    // above: true after a successful init() when SDL accepts the custom blend
+    // mode, false before init()/after shutdown() and for the software renderer.
+    // The settings panel reads this to disable opacity/corner controls that
+    // cannot take effect.
+    bool windowEffectsSupported() const;
+
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

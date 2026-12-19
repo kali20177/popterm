@@ -548,6 +548,45 @@ void testNotificationsRow() {
     std::remove((path + ".bak").c_str());
 }
 
+// Rows whose behavior depends on where/when they apply carry bilingual labels
+// and tooltips: width/height are next-launch only, and tabs.show explains the
+// removed drag handle and gear plus the alternative settings entries.
+void testCapabilityRowText() {
+    const ConfigKey* width = findConfigKey("window.width");
+    const ConfigKey* height = findConfigKey("window.height");
+    const ConfigKey* tabsShow = findConfigKey("tabs.show");
+    CHECK(width && height && tabsShow);
+    if (!width || !height || !tabsShow) return;
+    CHECK(contains(width->labelEn, "next launch"));
+    CHECK(contains(width->labelZh, "下次启动生效"));
+    CHECK(contains(height->labelEn, "next launch"));
+    CHECK(contains(height->labelZh, "下次启动生效"));
+    CHECK(width->tooltipEn != nullptr && width->tooltipZh != nullptr);
+    CHECK(height->tooltipEn != nullptr && height->tooltipZh != nullptr);
+    CHECK(contains(width->tooltipEn, "startup"));
+    CHECK(contains(width->tooltipZh, "启动"));
+    CHECK(contains(height->tooltipEn, "current window"));
+    CHECK(contains(height->tooltipZh, "当前窗口"));
+
+    CHECK(tabsShow->tooltipEn != nullptr && tabsShow->tooltipZh != nullptr);
+    CHECK(contains(tabsShow->tooltipEn, "gear"));
+    CHECK(contains(tabsShow->tooltipEn, "drag handle"));
+    CHECK(contains(tabsShow->tooltipEn, "popterm --settings"));
+    CHECK(contains(tabsShow->tooltipZh, "齿轮"));
+    CHECK(contains(tabsShow->tooltipZh, "拖动手柄"));
+    CHECK(contains(tabsShow->tooltipZh, "popterm --settings"));
+
+    for (const char* name :
+         {"window.placement", "window.always_on_top", "window.shadow",
+          "window.corner_radius", "window.opacity"}) {
+        const ConfigKey* key = findConfigKey(name);
+        CHECK(key != nullptr);
+        if (!key) continue;
+        CHECK(key->tooltipEn != nullptr && key->tooltipZh != nullptr);
+        CHECK(key->tooltipEn[0] != '\0' && key->tooltipZh[0] != '\0');
+    }
+}
+
 // The three font-zoom bindings are ordinary Shortcuts rows at the end of the
 // tab. Their defaults are platform-specific; load/diff still accept them on
 // both hosts so one config file stays portable.
@@ -966,6 +1005,7 @@ int main() {
     testOsc52Row();
     testCopyOnSelectRow();
     testNotificationsRow();
+    testCapabilityRowText();
     testFontZoomRows();
     testUiFontRows();
     testPaneZoomRow();

@@ -18,13 +18,13 @@ IPC 的 reload 命令会让常驻实例重新读取文件；没有文件监听�
 
 | 键 | 取值 | 含义 |
 |---|---|---|
-| `placement` | `center`、`cursor-screen`、`dropdown-top`、`bottom`、`left`、`right` | 窗口落在哪 |
+| `placement` | `center`、`cursor-screen`、`dropdown-top`、`bottom`、`left`、`right` | 窗口落在哪；纯 Wayland 下由合成器决定位置，这里只影响 `slide` 动画的滑入方向（`auto` 的窗口移动也不生效） |
 | `animate` | `true` / `false` | 总开关；`false` 时忽略风格 |
 | `animation` | `auto`、`fade`、`scale`、`slide`、`wipe`、`crt` | 怎么出现（默认 `auto`） |
 | `duration_ms` | int | 0 表示瞬间 |
 | `ease` | `linear`、`outcubic`、`outquint`、`inoutcubic`、`outback` | 缓动曲线 |
-| `margin` | int | 距屏幕边缘的距离（下拉用） |
-| `opacity` | 0..1 | 窗口透明度；设置面板的滑块只覆盖 0.30..1.00；拿不到逐窗口 alpha 时由渲染器合成，见 [limitations.md](limitations.md) |
+| `margin` | int | 距屏幕边缘的距离（下拉/侧边落点用）；只在应用能自行摆放窗口的平台生效，纯 Wayland 下不生效，设置面板不显示此项 |
+| `opacity` | 0..1 | 窗口透明度；设置面板的滑块只覆盖 0.30..1.00；拿不到逐窗口 alpha 时由渲染器合成，两者都不可用时设置面板禁用此项，见 [limitations.md](limitations.md) |
 
 `placement` 决定窗口停在哪，`animation` 决定它怎么到那儿。`auto` 保持历来的
 按落点动作，所以不改配置的话观感与从前一致。
@@ -73,10 +73,10 @@ IPC 的 reload 命令会让常驻实例重新读取文件；没有文件监听�
 | `[app] quit_on_shell_exit` | `true` / `false` | `true` 时 shell 退出就退出整个程序；`false`（默认）只收起窗口，保留热键和常驻进程 |
 | `[app] config_version` | int | 迁移时写入的版本号，不要手改 |
 | `[window] always_on_top` | `true` / `false` | 让窗口压在其他应用上面（默认 `false`；被唤出时仍会到前台；纯 Wayland 的 xdg-shell 不支持，这个键会被忽略） |
-| `[window] width`、`height` | int | 初始窗口大小，单位 pt；首次绘制时网格会重新吸附 |
+| `[window] width`、`height` | int | 初始窗口大小，单位 pt；只在下次启动创建窗口时生效，首次绘制时网格重新吸附；设置面板标注为「下次启动生效」，当前窗口尺寸可直接拖动边缘调整 |
 | `[window] screen_padding` | int | 窗口四周保留多少可用屏幕空间 |
-| `[window] corner_radius` | 0..64 | 圆角（macOS 原生窗口层；Linux 由渲染器遮罩四角；需要透明窗口，超出短边一半按一半算） |
-| `[window] shadow` | `true` / `false` | 投影（macOS） |
+| `[window] corner_radius` | 0..64 | 圆角（macOS 原生窗口层；Linux 由渲染器遮罩四角；需要透明窗口，超出短边一半按一半算）；当前渲染器不支持自定义混合时设置面板会禁用 |
+| `[window] shadow` | `true` / `false` | 投影（仅 macOS）；Linux 上由合成器决定，设置面板会禁用此项 |
 | `[term] shell` | 命令或 `""` | 要拉起的 shell；空则用 `$SHELL` |
 | `[term] scrollback_bytes` | int | 历史预算，默认 8 MiB；0 关闭滚动历史 |
 | `[term] cursor_style` | `block` / `underline` / `bar` | 默认光标；应用发的 DECSCUSR 优先 |
@@ -94,7 +94,7 @@ IPC 的 reload 命令会让常驻实例重新读取文件；没有文件监听�
 | `[keys] toggle_pane_zoom` | 组合键或 `""` | 放大 / 恢复聚焦窗格（默认 `alt+shift+z`）；单窗格 tab 不放大 |
 | `[keys] font_zoom_in`、`font_zoom_out`、`font_zoom_reset` | 组合键或 `""` | 本次进程内放大 / 缩小 / 重置字号（macOS 默认 `super+equal`、`super+minus`、`super+0`；Linux 默认 `ctrl+shift+equal`、`ctrl+shift+minus`、`ctrl+shift+0`；空即关闭） |
 | `[keys] toggle_zoom`、`minimize_window`、`hide_window`、`quit_app` | 组合键或 `""` | 窗口管理：最大化/还原、最小化、隐藏、退出（macOS 默认 `super+ctrl+m`、`super+m`、`super+h`、`super+q`；Linux 默认 `alt+f10`、`alt+f9`、空、`ctrl+shift+q`；最小化和隐藏都收起弹窗，全局热键再次召出） |
-| `[tabs] show` | `true` / `false` | 显示 tab 条（右端就是设置齿轮） |
+| `[tabs] show` | `true` / `false` | 显示 tab 条；右端带设置齿轮，整条也是应用内拖动手柄。关闭后两者一起去掉，设置仍可用 `Cmd/Ctrl+,`、右键菜单、`popterm --settings` 或托盘菜单打开 |
 | `[tabs] height` | 0..200 | 条带高度，单位 pt；0 表示按字体行高 |
 | `[rail] show` | `true` / `false` | 滚动条旁的命令标记条，配合 OSC 133 shell 集成；固定行距的阶梯，失败命令标红 |
 | `[font] path` | 文件路径 | 终端字体文件；为空使用系统等宽字体，字体不在标准目录里或要让 Nerd Font 当主字体时才需要 |

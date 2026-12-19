@@ -246,6 +246,32 @@ void testAttentionBorderPaints(SDL_Renderer* renderer) {
     SDL_DestroyTexture(target);
 }
 
+// The renderer exposes the same capability that decides whether the in-app
+// opacity/corner pass can run, so the settings panel can gate those rows
+// without guessing from a renderer name.
+void testWindowEffectsCapability(SDL_Renderer* renderer) {
+    Renderer uninitialized;
+    CHECK(!uninitialized.windowEffectsSupported());
+
+    Renderer render;
+    if (auto init = render.init(renderer, FontSpec{}, makeDefaultTheme());
+        !init) {
+        std::fprintf(stderr, "Renderer::init failed: %s\n",
+                     init.error().message.c_str());
+        ++gFailures;
+        return;
+    }
+    const bool supported = render.windowEffectsSupported();
+    CHECK(render.windowEffectsSupported() == supported);
+    // Asking for an effect must agree with the advertised capability.
+    const bool effect = render.applyWindowEffects(64, 32, 0.5f, 8);
+    CHECK(effect == supported);
+    // No-op requests succeed even without custom blend support.
+    CHECK(render.applyWindowEffects(64, 32, 1.0f, 0));
+    render.shutdown();
+    CHECK(!render.windowEffectsSupported());
+}
+
 }  // namespace
 
 int main() {
@@ -283,6 +309,7 @@ int main() {
 
     testOuterClipSurvivesPanes(renderer);
     testAttentionBorderPaints(renderer);
+    testWindowEffectsCapability(renderer);
 
     SDL_DestroyRenderer(renderer);
     SDL_DestroyWindow(window);

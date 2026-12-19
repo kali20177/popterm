@@ -24,6 +24,7 @@
 #include "app/Config.h"
 #include "core/Result.h"
 #include "core/Types.h"
+#include "ui/SettingsCapabilities.h"
 
 struct SDL_Window;
 struct SDL_Renderer;
@@ -82,9 +83,11 @@ public:
     void show();
 
     void setStatus(std::string text);
-    // Whether the platform can honor always-on-top. When false, creation and
-    // setAlwaysOnTop() skip SDL_SetWindowAlwaysOnTop entirely (plain Wayland).
-    void setAlwaysOnTopSupported(bool supported);
+    // Platform/renderer capabilities for the rows and the host window. Rows
+    // that cannot take effect are disabled or annotated with a localized
+    // reason; alwaysOnTop=false also makes creation and setAlwaysOnTop() skip
+    // SDL_SetWindowAlwaysOnTop entirely (plain Wayland).
+    void setCapabilities(const SettingsCapabilities& capabilities);
     void setAlwaysOnTop(bool onTop);
 
     // Where a title-area drag goes once it crosses the 4 pt threshold.

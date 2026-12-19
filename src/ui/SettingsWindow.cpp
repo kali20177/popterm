@@ -28,6 +28,7 @@
 #include "core/Log.h"
 #include "core/PixelDensity.h"
 #include "core/WindowHitTest.h"
+#include "ui/SettingsCapabilities.h"
 #include "ui/SettingsUi.h"
 
 namespace pt {
@@ -204,6 +205,22 @@ constexpr float kRowGap = 24.0f;
 constexpr float kControlWidth = 280.0f;
 constexpr ImVec4 kTransparentField(0.0f, 0.0f, 0.0f, 0.0f);
 
+// Disabled controls keep their shape but fade toward the card background.
+UiStyle dimmedStyle(const UiStyle& style) {
+    UiStyle out = style;
+    const ImVec4 bg = style.palette.windowBg;
+    auto dim = [&bg](const ImVec4& color) { return uiMix(color, bg, 0.55f); };
+    out.palette.text = dim(style.palette.text);
+    out.palette.textDim = dim(style.palette.textDim);
+    out.palette.textFaint = dim(style.palette.textFaint);
+    out.palette.accent = dim(style.palette.accent);
+    out.palette.accentText = dim(style.palette.accentText);
+    out.palette.fieldBg = uiMix(style.palette.fieldBg, bg, 0.35f);
+    out.palette.fieldHover = out.palette.fieldBg;
+    out.palette.fieldBorder = dim(style.palette.fieldBorder);
+    return out;
+}
+
 }  // namespace
 
 struct SettingsWindow::Impl {
@@ -239,7 +256,7 @@ struct SettingsWindow::Impl {
     bool renderScaleValid = false;
     float renderScaleX = 1.0f;
     float renderScaleY = 1.0f;
-    bool alwaysOnTopSupported = true;
+    SettingsCapabilities capabilities;
     // Esc is latched from processEvent() before ImGui sees the key, so an
     // active text field cannot swallow it. An open combo popup consumes the
     // first Esc itself, so the panel only closes on the next one.
@@ -405,7 +422,7 @@ struct SettingsWindow::Impl {
         // Mirror the terminal's stacking: an always-on-top popup would
         // otherwise cover its own settings window whenever it takes focus.
         // Plain Wayland cannot honor this; skip the no-op SDL call.
-        if (alwaysOnTopSupported &&
+        if (capabilities.alwaysOnTop &&
             !SDL_SetWindowAlwaysOnTop(window, alwaysOnTop)) {
             logWarn("settings: SDL_SetWindowAlwaysOnTop failed: {}",
                     SDL_GetError());
@@ -1038,8 +1055,13 @@ struct SettingsWindow::Impl {
             return false;
         }
 
+        const SettingsRowGate gate = settingsRowGate(key, capabilities);
+        const bool enabled = gate.enabled;
         const char* label = chinese ? key.labelZh : key.labelEn;
-        const char* tooltip = chinese ? key.tooltipZh : key.tooltipEn;
+        const std::string& tooltipText =
+            chinese ? gate.tooltipZh : gate.tooltipEn;
+        const char* tooltip =
+            tooltipText.empty() ? nullptr : tooltipText.c_str();
         const std::string id = "##" + configKeyName(key);
         const SettingsWidget widget = key.widget;
         const bool toggleRow = widget == SettingsWidget::Checkbox;
@@ -1052,9 +1074,13 @@ struct SettingsWindow::Impl {
         const float labelH = metrics.labelH;
         const float controlH = metrics.controlH;
         const float rowH = metrics.rowH;
+        const UiStyle rowStyle = enabled ? style : dimmedStyle(style);
 
         bool changed = false;
-        bool rowHovered = false;
+        bool rowHovered =
+            ImGui::IsWindowHovered() &&
+            ImGui::IsMouseHoveringRect(
+                rowPos, ImVec2(rowPos.x + avail, rowPos.y + rowH));
         if (toggleRow) {
             ImGui::SetCursorScreenPos(rowPos);
             const bool pressed =
@@ -1062,13 +1088,13 @@ struct SettingsWindow::Impl {
             rowHovered = ImGui::IsItemHovered();
             const bool focused = ImGui::IsItemFocused();
             const ImGuiID switchId = ImGui::GetItemID();
-            if (pressed) {
+            if (pressed && enabled) {
                 if (bool* value = configBoolField(cfg, key)) {
                     *value = !*value;
                     changed = true;
                 }
             }
-            if (rowHovered || focused) {
+            if (enabled && (rowHovered || focused)) {
                 uiRowBackdrop(ImGui::GetWindowDrawList(), rowPos,
                               ImVec2(rowPos.x + avail, rowPos.y + rowH),
                               style, rowHovered, focused && !rowHovered);
@@ -1079,13 +1105,14 @@ struct SettingsWindow::Impl {
             uiToggleSwitch(ImGui::GetWindowDrawList(), switchId,
                            ImVec2(rowPos.x + avail - 38.0f,
                                   rowPos.y + (rowH - 22.0f) * 0.5f),
-                           on, style, rowHovered);
+                           on, rowStyle, rowHovered && enabled);
         }
 
         const float textY = rowPos.y + (rowH - labelH) * 0.5f;
         ImGui::SetCursorScreenPos(ImVec2(rowPos.x, textY));
         ImGui::PushFont(style.fonts.body, style.fonts.bodySize);
-        ImGui::PushStyleColor(ImGuiCol_Text, style.palette.text);
+        ImGui::PushStyleColor(ImGuiCol_Text, enabled ? style.palette.text
+                                                     : style.palette.textFaint);
         ImGui::PushTextWrapPos(rowPos.x + labelW);
         ImGui::TextUnformatted(label);
         ImGui::PopTextWrapPos();
@@ -1097,13 +1124,14 @@ struct SettingsWindow::Impl {
             const float controlX = rowPos.x + avail - controlW;
             const float controlY = rowPos.y + (rowH - controlH) * 0.5f;
             ImGui::SetCursorScreenPos(ImVec2(controlX, controlY));
+            if (!enabled) ImGui::BeginDisabled();
 
             switch (widget) {
                 case SettingsWidget::SliderInt: {
                     if (int* value = configIntField(cfg, key)) {
                         changed = uiSliderInt(
                             id.c_str(), value, static_cast<int>(key.uiMin),
-                            static_cast<int>(key.uiMax), controlW, style);
+                            static_cast<int>(key.uiMax), controlW, rowStyle);
                         controlHovered = ImGui::IsItemHovered();
                     }
                     break;
@@ -1114,7 +1142,7 @@ struct SettingsWindow::Impl {
                             std::string_view(key.key) == "opacity";
                         changed = uiSliderFloat(
                             id.c_str(), value, static_cast<float>(key.uiMin),
-                            static_cast<float>(key.uiMax), controlW, style,
+                            static_cast<float>(key.uiMax), controlW, rowStyle,
                             percent);
                         controlHovered = ImGui::IsItemHovered();
                     }
@@ -1127,7 +1155,7 @@ struct SettingsWindow::Impl {
                         changed = uiSliderInt(id.c_str(), &mb,
                                               static_cast<int>(key.uiMin),
                                               static_cast<int>(key.uiMax),
-                                              controlW, style);
+                                              controlW, rowStyle);
                         *value = mb * 1024 * 1024;
                         controlHovered = ImGui::IsItemHovered();
                     }
@@ -1149,7 +1177,7 @@ struct SettingsWindow::Impl {
                     }
                     const bool open =
                         uiBeginSelect(id.c_str(), items[selected], controlW,
-                                      style);
+                                      rowStyle);
                     controlHovered = ImGui::IsItemHovered();
                     if (open) {
                         for (int i = 0; i < count; ++i) {
@@ -1157,7 +1185,7 @@ struct SettingsWindow::Impl {
                             const bool isSelected = i == selected;
                             if (isSelected) {
                                 ImGui::PushStyleColor(ImGuiCol_Text,
-                                                      style.palette.accent);
+                                                      rowStyle.palette.accent);
                             }
                             if (ImGui::Selectable(
                                     items[static_cast<std::size_t>(i)],
@@ -1225,6 +1253,7 @@ struct SettingsWindow::Impl {
                 case SettingsWidget::None:
                     break;
             }
+            if (!enabled) ImGui::EndDisabled();
             if (tooltip && (controlHovered || rowHovered) &&
                 ImGui::IsWindowHovered()) {
                 uiTooltip(tooltip);
@@ -1844,12 +1873,12 @@ void SettingsWindow::show() {
     }
 }
 
-void SettingsWindow::setAlwaysOnTopSupported(bool supported) {
-    if (impl_) impl_->alwaysOnTopSupported = supported;
+void SettingsWindow::setCapabilities(const SettingsCapabilities& capabilities) {
+    if (impl_) impl_->capabilities = capabilities;
 }
 
 void SettingsWindow::setAlwaysOnTop(bool onTop) {
-    if (!impl_ || !impl_->window || !impl_->alwaysOnTopSupported) return;
+    if (!impl_ || !impl_->window || !impl_->capabilities.alwaysOnTop) return;
     if (!SDL_SetWindowAlwaysOnTop(impl_->window, onTop)) {
         logWarn("settings: SDL_SetWindowAlwaysOnTop failed: {}",
                 SDL_GetError());

@@ -680,6 +680,9 @@ struct App::Impl {
     // Either popterm window counts as the app having focus. The popup must
     // only hide when focus left both of them.
     bool appFocused() const;
+    // Translates platform and renderer capabilities into the panel's gating
+    // struct (no platform/renderer headers reach popterm_ui).
+    SettingsCapabilities settingsCapabilities() const;
     // Events carrying the settings window's ID belong to ImGui, not to the
     // terminal's focus/input bookkeeping.
     void handleSettingsEvent(const SDL_Event& event);
@@ -994,7 +997,6 @@ int App::Impl::run(std::string_view initialCommand) {
             caps.layerShell, caps.globalShortcutsPortal, caps.xdgActivation);
     warnIfAudibleUnavailable();
     wc_.setAlwaysOnTopSupported(alwaysOnTopSupported_);
-    settings_.setAlwaysOnTopSupported(alwaysOnTopSupported_);
     if (alwaysOnTopSupported_) {
         if (!SDL_SetWindowAlwaysOnTop(window_, cfg_.window.alwaysOnTop)) {
             logWarn("SDL_SetWindowAlwaysOnTop failed: {}", SDL_GetError());
@@ -1029,6 +1031,9 @@ int App::Impl::run(std::string_view initialCommand) {
         logError("window controller init failed");
         return fail();
     }
+    // Now that the window probes (window alpha) and the renderer probe
+    // (custom blend) are known, hand the full capability set to the panel.
+    settings_.setCapabilities(settingsCapabilities());
     wc_.setScreenBoundsProvider([this] {
         return platform_ ? platform_->activeScreenUsableBounds() : Rect{};
     });
@@ -4889,6 +4894,9 @@ void App::Impl::openSettings(std::string_view activationToken) {
     const Rect anchor = wc_.targetRect();
     Rect bounds{};
     if (platform_) bounds = platform_->usableBoundsForRect(anchor);
+    // Refresh before init/createHost so the panel's disabled rows and the
+    // host window's stacking match the current backend.
+    settings_.setCapabilities(settingsCapabilities());
     if (auto init = settings_.init(cfg_, bounds, anchor,
                                    cfg_.window.alwaysOnTop);
         !init) {
@@ -4970,6 +4978,27 @@ void App::Impl::closeSettings(bool focusTerminal) {
 
 bool App::Impl::appFocused() const {
     return appHasFocus(focused_, settingsOpen_, settingsFocused_);
+}
+
+SettingsCapabilities App::Impl::settingsCapabilities() const {
+    SettingsCapabilities caps;
+    if (platform_) {
+        const PlatformCapabilities p = platform_->capabilities();
+        caps.alwaysOnTop = p.alwaysOnTop;
+        caps.nativePlacement = p.nativePlacement;
+        caps.windowChrome = p.windowChrome;
+        caps.notifications = p.notifications;
+        caps.audibleBell = p.audibleBell;
+    } else {
+        caps.alwaysOnTop = false;
+        caps.nativePlacement = false;
+        caps.windowChrome = false;
+        caps.notifications = false;
+        caps.audibleBell = false;
+    }
+    caps.windowAlpha = wc_.capabilities().windowAlpha;
+    caps.rendererWindowEffects = renderer_.windowEffectsSupported();
+    return caps;
 }
 
 void App::Impl::handleSettingsEvent(const SDL_Event& event) {

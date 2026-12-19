@@ -460,7 +460,9 @@ constexpr ConfigKey kConfigKeys[] = {
      .panelOrder = 0,
      .widget = SettingsWidget::Combo,
      .labelEn = "Placement",
-     .labelZh = "弹出位置"},
+     .labelZh = "弹出位置",
+     .tooltipEn = "Where the popup rests; auto animation also follows it.",
+     .tooltipZh = "弹窗的停靠位置；auto 动画也会跟随它。"},
     {.section = "window",
      .key = "width",
      .kind = ConfigValueKind::Int,
@@ -472,8 +474,14 @@ constexpr ConfigKey kConfigKeys[] = {
      .group = SettingsGroup::Placement,
      .panelOrder = 1,
      .widget = SettingsWidget::SliderInt,
-     .labelEn = "Width",
-     .labelZh = "宽度",
+     .labelEn = "Width (next launch)",
+     .labelZh = "宽度（下次启动生效）",
+     .tooltipEn = "Applied when the popup window is created at process "
+                  "startup. Resize the window by its edges for a change that "
+                  "takes effect now; editing this value does not resize the "
+                  "current window.",
+     .tooltipZh = "仅在下次启动创建弹窗时生效；拖动窗口边缘可立即缩放当前窗口，"
+                  "这里修改的值不会立刻改变当前窗口大小。",
      .uiMin = 400,
      .uiMax = 3000},
     {.section = "window",
@@ -487,8 +495,14 @@ constexpr ConfigKey kConfigKeys[] = {
      .group = SettingsGroup::Placement,
      .panelOrder = 2,
      .widget = SettingsWidget::SliderInt,
-     .labelEn = "Height",
-     .labelZh = "高度",
+     .labelEn = "Height (next launch)",
+     .labelZh = "高度（下次启动生效）",
+     .tooltipEn = "Applied when the popup window is created at process "
+                  "startup. Resize the window by its edges for a change that "
+                  "takes effect now; editing this value does not resize the "
+                  "current window.",
+     .tooltipZh = "仅在下次启动创建弹窗时生效；拖动窗口边缘可立即缩放当前窗口，"
+                  "这里修改的值不会立刻改变当前窗口大小。",
      .uiMin = 200,
      .uiMax = 2000},
     {.section = "window",
@@ -518,8 +532,11 @@ constexpr ConfigKey kConfigKeys[] = {
      .widget = SettingsWidget::SliderFloat,
      .labelEn = "Opacity",
      .labelZh = "透明度",
-     .tooltipEn = "Whole-window transparency; text fades with it.",
-     .tooltipZh = "整窗半透明，文字也会一起变淡。",
+     .tooltipEn = "Whole-window transparency; text fades with it. Needs "
+                  "compositor per-window alpha or in-app renderer blending; "
+                  "the panel disables it when neither is available.",
+     .tooltipZh = "整窗半透明，文字也会一起变淡；需要合成器逐窗口 alpha 或渲染器"
+                  "应用内混合，两者都没有时面板会禁用此项。",
      .uiMin = 0.30,
      .uiMax = 1.0,
      .uiStep = 0.01},
@@ -533,7 +550,10 @@ constexpr ConfigKey kConfigKeys[] = {
      .panelOrder = 8,
      .widget = SettingsWidget::Checkbox,
      .labelEn = "Always on top",
-     .labelZh = "置顶"},
+     .labelZh = "置顶",
+     .tooltipEn = "Keep the popup above other applications; it still comes "
+                  "to the front when summoned.",
+     .tooltipZh = "让弹窗压在其他应用上面；被唤出时仍会到前台。"},
     {.section = "window",
      .key = "animate",
      .kind = ConfigValueKind::Bool,
@@ -598,6 +618,12 @@ constexpr ConfigKey kConfigKeys[] = {
      .widget = SettingsWidget::SliderInt,
      .labelEn = "Corner radius",
      .labelZh = "圆角半径",
+     .tooltipEn = "Rounded window corners; needs a compositing transparent "
+                  "window. macOS clips the native window layer, Linux masks "
+                  "the corners in the renderer; the panel disables it when "
+                  "the current renderer cannot blend the mask.",
+     .tooltipZh = "窗口圆角，需要能合成透明窗口；macOS 由原生窗口层裁剪，Linux 由"
+                  "渲染器遮罩四角，当前渲染器无法合成遮罩时面板会禁用此项。",
      .uiMin = 0,
      .uiMax = 32},
     {.section = "window",
@@ -610,7 +636,12 @@ constexpr ConfigKey kConfigKeys[] = {
      .panelOrder = 7,
      .widget = SettingsWidget::Checkbox,
      .labelEn = "Shadow",
-     .labelZh = "阴影"},
+     .labelZh = "阴影",
+     .tooltipEn = "Native window shadow (macOS only). Linux lets the "
+                  "compositor decide the shadow, so the panel disables this "
+                  "row there.",
+     .tooltipZh = "窗口投影（仅 macOS）；Linux 由合成器决定阴影，面板在 Linux "
+                  "上会禁用此项。"},
 
     // ----- [font] ----------------------------------------------------------
     {.section = "font",
@@ -862,7 +893,15 @@ constexpr ConfigKey kConfigKeys[] = {
      .panelOrder = 9,
      .widget = SettingsWidget::Checkbox,
      .labelEn = "Show tab bar",
-     .labelZh = "显示标签栏"},
+     .labelZh = "显示标签栏",
+     .tooltipEn = "Thin strip above the grid with one tab per shell; its "
+                  "right end carries the settings gear and the strip is the "
+                  "in-app drag handle. Turning it off removes both. Settings "
+                  "stays reachable with Ctrl/Cmd+, the context menu, "
+                  "`popterm --settings`, or the tray menu when available.",
+     .tooltipZh = "终端上方的标签条，右端带设置齿轮，整条也是应用内拖动手柄；关闭"
+                  "后拖动手柄和设置齿轮都会消失。设置仍可用 Ctrl/Cmd+,、右键菜单、"
+                  "`popterm --settings` 或托盘菜单（有托盘时）打开。"},
     {.section = "tabs",
      .key = "height",
      .kind = ConfigValueKind::Int,
