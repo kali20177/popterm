@@ -216,6 +216,16 @@ public:
         }
     }
 
+    std::vector<int> eventFds() const override {
+        std::vector<int> fds;
+        if (!connection_) return fds;
+        int fd = -1;
+        if (dbus_connection_get_unix_fd(connection_, &fd) && fd >= 0) {
+            fds.push_back(fd);
+        }
+        return fds;
+    }
+
 private:
     // --- connection and registration -------------------------------------
 

@@ -3,7 +3,9 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
+#include <vector>
 
 #include "core/Hotkey.h"
 #include "core/Result.h"
@@ -78,6 +80,14 @@ public:
     // Drains D-Bus messages and advances the retry timer without blocking.
     // Called from the main loop.
     void poll();
+
+    // D-Bus connection descriptor for the event loop's wake wait, or nothing
+    // when no connection is open. Readiness means poll() has messages.
+    std::vector<int> eventFds() const;
+
+    // Milliseconds until the bounded retry timer is due, or nullopt when no
+    // retry is scheduled.
+    std::optional<int64_t> nextTimeoutMs() const;
 
 private:
     struct Impl;

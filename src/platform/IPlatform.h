@@ -1,9 +1,12 @@
 #pragma once
 
+#include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "core/Hotkey.h"
 #include "core/Types.h"
@@ -86,6 +89,9 @@ public:
     // Drains tray events that are queued rather than delivered through the
     // platform's normal run loop (Linux D-Bus). Called once per frame.
     virtual void pollEvents() {}
+    // Descriptors whose readiness means pollEvents() has queued work. The
+    // main loop watches them while asleep so a tray click wakes it at once.
+    virtual std::vector<int> eventFds() const { return {}; }
 };
 
 // Reports which IPlatform methods have a real implementation. Defaults are
@@ -205,6 +211,20 @@ public:
     // Per-frame pump for platform event sources (e.g. the dedicated X11
     // connection used by the hotkey grab). Called from the main loop.
     virtual void pollEvents() {}
+
+    // Descriptors whose readiness means pollEvents() has work (X11 hotkey
+    // connection, GlobalShortcuts portal or tray D-Bus socket). The main loop
+    // includes them in its event wait so hotkey and tray events wake it
+    // immediately even while hidden. Non-owning and may change when a backend
+    // connects or reconnects.
+    virtual std::vector<int> eventFds() const { return {}; }
+
+    // Milliseconds until pollEvents() has time-driven work (the portal retry
+    // backoff), or nullopt when nothing is scheduled. A one-shot deadline for
+    // the main loop, not a polling interval.
+    virtual std::optional<int64_t> nextEventTimeoutMs() const {
+        return std::nullopt;
+    }
 
     // Applies native window chrome that SDL does not expose: rounded corners
     // and a drop shadow.

@@ -139,6 +139,9 @@ target_link_libraries(popterm_text_input_tests PRIVATE popterm_app)
 popterm_add_test(popterm_ipc_tests test_ipc.cpp)
 target_link_libraries(popterm_ipc_tests PRIVATE popterm_app)
 
+popterm_add_test(popterm_eventwake_tests test_eventwake.cpp)
+target_link_libraries(popterm_eventwake_tests PRIVATE popterm_app)
+
 # The seam, not the OS backend: no AppKit/X11 code enters this test.
 popterm_add_test(popterm_platform_tests test_platform.cpp)
 target_link_libraries(popterm_platform_tests PRIVATE

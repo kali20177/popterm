@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <filesystem>
 #include <limits>
 #include <map>
@@ -25,6 +26,7 @@
 #include "app/Clipboard.h"
 #include "app/Config.h"
 #include "app/ConfigSchema.h"
+#include "app/EventWake.h"
 #include "app/InputRouter.h"
 #include "app/MenuSpec.h"
 #include "app/SingleInstance.h"
@@ -232,6 +234,10 @@ struct App::Impl {
     // pending portal session); a failed or cancelled one can retry on reload.
     std::optional<std::string> attemptedHotkey_;
     SingleInstance single_{};
+    // External descriptor waiter (IPC/PTY/platform) that wakes SDL's event
+    // wait; the app pushes a private user event from its worker thread.
+    EventWake eventWake_;
+    Uint32 wakeEventType_ = 0;
     // Clipboard policy (OSC 52, middle-click paste and copy_on_select). The
     // backend probes primary-selection support lazily once SDL's window exists:
     // prewarmed sessions install hooks before SDL_Init/window creation.
@@ -713,6 +719,10 @@ struct App::Impl {
     void handleCommand(std::string_view command,
                        std::string_view activationToken = {});
     void reloadConfig();
+    // Event-loop sleep support: all descriptors that can wake the main loop
+    // and the earliest timed deadline (or -1 for an indefinite wait).
+    std::vector<EventWake::WatchFd> loopWakeFds() const;
+    Sint32 loopWaitTimeoutMs(uint64_t nowMs) const;
     void selectAt(int x, int y, int clicks);
     void clearSelection();
     bool hasSelection() const;
@@ -1191,6 +1201,25 @@ int App::Impl::run(std::string_view initialCommand,
     benchStage("ipc+hotkey");
     trayPending_ = caps.tray;
 
+    // Wake SDL's event wait from the IPC, PTY and platform descriptors. The
+    // SDL event type is private to this loop; handleEvent ignores it and the
+    // wait itself is just the wake-up.
+    wakeEventType_ = SDL_RegisterEvents(1);
+    if (wakeEventType_ == static_cast<Uint32>(-1)) {
+        logError("SDL_RegisterEvents failed: {}", SDL_GetError());
+        return fail();
+    }
+    if (auto started = eventWake_.start([this] {
+            SDL_Event wake{};
+            wake.type = wakeEventType_;
+            (void)SDL_PushEvent(&wake);
+        });
+        !started) {
+        logError("event wake failed to start: {}",
+                 started.error().message.c_str());
+        return fail();
+    }
+
     wc_.onShown = [this]() {
         logDebug("window: shown");
         if (TerminalSession* tab = activeSession()) {
@@ -1240,20 +1269,25 @@ int App::Impl::run(std::string_view initialCommand,
     // decides whether that would happen lazily on first show in later phases.
 
     running_ = true;
+    bool firstTurn = true;
     while (running_) {
-        // While the window is on screen, animating, or the settings window is
-        // open we want a 60 Hz tick; while hidden a slower wake-up is enough to
-        // service the IPC socket. A show queued behind the shell's first
-        // output polls at 1 ms: the I/O pump runs after the event wait and the
-        // window is still hidden, so the normal 50 ms tick would add up to
-        // 50 ms between the prompt arriving and the first paint. The wait is
-        // bounded by kPromptWaitMs.
-        const bool active =
-            wc_.isVisible() || wc_.isAnimating() || settingsOpen_;
-        const Sint32 timeout = wc_.isPendingShow() ? 1 : (active ? 16 : 50);
+        // Hidden idle waits indefinitely: IPC, PTY output, hotkey and tray
+        // descriptors are watched by eventWake_ and push a user event that
+        // wakes SDL. Timed work (animation frames, deadlines) contributes a
+        // computed timeout; there is no periodic hidden poll and no 1 ms
+        // prompt spin. The first turn runs with timeout 0 so deferred startup
+        // work (tray setup) executes before the loop can block.
+        const uint64_t waitNowMs = SDL_GetTicks();
+        const Sint32 timeout =
+            firstTurn ? 0 : loopWaitTimeoutMs(waitNowMs);
+        firstTurn = false;
+        if (timeout != 0) eventWake_.watch(loopWakeFds());
 
         SDL_Event event;
-        if (SDL_WaitEventTimeout(&event, timeout)) {
+        const bool gotEvent = timeout < 0 ? SDL_WaitEvent(&event)
+                                          : SDL_WaitEventTimeout(&event, timeout);
+        eventWake_.relax();
+        if (gotEvent) {
             do {
                 handleEvent(event);
             } while (SDL_WaitEventTimeout(&event, 0));
@@ -1275,6 +1309,9 @@ int App::Impl::run(std::string_view initialCommand,
             handleCommand(command, activationToken);
         });
 
+        // Drain the wake pipe before moving chunks out: a chunk queued after
+        // the swap writes a fresh wake byte, so no wake can be swallowed.
+        io_.drainWake();
         io_.pump(
             [this](const IoThread::ChannelPtr& channel, std::string_view data) {
                 TerminalSession* session = sessionForChannel(channel);
@@ -1463,6 +1500,9 @@ void App::Impl::cleanup() {
     if (cleaned_) return;
     cleaned_ = true;
     logDebug("cleanup: {} tab(s)", tabs_.size());
+
+    // Stop the descriptor waiter before its sources or SDL go away.
+    eventWake_.stop();
 
     // Break the tray callbacks first: a menu action that fires while the rest
     // of the App is being torn down must be a no-op. The tray object itself is
@@ -4729,6 +4769,7 @@ void App::Impl::runActions(const InputActions& actions) {
 }
 
 void App::Impl::handleEvent(const SDL_Event& event) {
+    if (wakeEventType_ != 0 && event.type == wakeEventType_) return;
     if (event.type == SDL_EVENT_QUIT) {
         logDebug("event: SDL quit");
         running_ = false;
@@ -5775,6 +5816,91 @@ void App::Impl::reloadConfig() {
     Config next = loadConfigOrDefaults(path, "config reload");
     applyConfig(std::move(next));
     logInfo("config reloaded from {}", path.c_str());
+}
+
+std::vector<EventWake::WatchFd> App::Impl::loopWakeFds() const {
+    std::vector<EventWake::WatchFd> fds;
+    std::vector<SingleInstance::PollFd> ipc;
+    single_.pollFds(&ipc);
+    for (const SingleInstance::PollFd& pfd : ipc) {
+        if (pfd.fd >= 0) fds.push_back({pfd.fd, pfd.read, pfd.write});
+    }
+    if (const int wake = io_.wakeFd(); wake >= 0) {
+        fds.push_back({wake, true, false});
+    }
+    if (platform_) {
+        for (const int fd : platform_->eventFds()) {
+            if (fd >= 0) fds.push_back({fd, true, false});
+        }
+    }
+    return fds;
+}
+
+Sint32 App::Impl::loopWaitTimeoutMs(uint64_t nowMs) const {
+    constexpr uint64_t kInfinite = std::numeric_limits<uint64_t>::max();
+    uint64_t wait = kInfinite;
+    auto addRemaining = [&](uint64_t deadline) {
+        const uint64_t remaining = deadline > nowMs ? deadline - nowMs : 0;
+        wait = std::min(wait, remaining);
+    };
+    auto addRelative = [&](int64_t remaining) {
+        if (remaining <= 0) {
+            wait = 0;
+            return;
+        }
+        wait = std::min(wait, static_cast<uint64_t>(remaining));
+    };
+    auto addFrame = [&] { wait = std::min<uint64_t>(wait, 16); };
+
+    const bool onScreen = wc_.isVisible() || wc_.isAnimating();
+    if (wc_.isAnimating() || settingsOpen_ || draggingWindow_ ||
+        (attentionActive_ && onScreen) ||
+        (railHoverAnim_.animating() && wc_.isVisible())) {
+        addFrame();
+    }
+    if (attentionActive_ && !onScreen) {
+        addRemaining(attentionStartMs_ + kAttentionDurationMs);
+    }
+    const TerminalSession* active = activeSession();
+    if (wc_.isVisible() && focused_ && active &&
+        active->engine().modes().cursorBlink) {
+        addRemaining(blinkNextMs_);
+    }
+    if (selectionAutoscrollNextMs_ != 0) {
+        addRemaining(selectionAutoscrollNextMs_);
+    }
+    if (resizeSnapDeadlineMs_) addRemaining(*resizeSnapDeadlineMs_);
+    if (searchOpen_ && searchDirty_ && !searchQuery_.empty()) {
+        addRemaining(searchRefreshEarliestMs_);
+    }
+    if (const std::optional<uint64_t> deadline = wc_.nextDeadlineMs()) {
+        addRemaining(*deadline);
+    }
+    if (const std::optional<int64_t> ms = single_.nextTimeoutMs()) {
+        addRelative(*ms);
+    }
+    if (platform_) {
+        if (const std::optional<int64_t> ms =
+                platform_->nextEventTimeoutMs()) {
+            addRelative(*ms);
+        }
+    }
+    bool pendingWrites = false;
+    for (const std::unique_ptr<Tab>& tab : tabs_) {
+        for (const auto& [paneId, session] : tab->sessions) {
+            (void)paneId;
+            if (session->pty().hasPendingWrites()) {
+                pendingWrites = true;
+                break;
+            }
+        }
+        if (pendingWrites) break;
+    }
+    if (pendingWrites) addFrame();
+
+    if (wait == kInfinite) return -1;
+    return static_cast<Sint32>(std::min<uint64_t>(
+        wait, static_cast<uint64_t>(std::numeric_limits<Sint32>::max())));
 }
 
 // The Crt placeholder: the theme background with bright slices, then the white

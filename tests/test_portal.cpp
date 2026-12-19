@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -724,6 +725,10 @@ void testPortalHandshake(FakePortal& fake) {
     pumpFor(portal, fake, 20);
     CHECK(portal.isRegistered());
     CHECK(activations == 0);
+    // The D-Bus connection exposes a wake descriptor so the main loop does not
+    // poll the portal; a bound session has no timed work.
+    CHECK(!portal.eventFds().empty());
+    CHECK(!portal.nextTimeoutMs().has_value());
 
     fake.emitActivated();
     CHECK(pumpUntil(portal, fake, [&activations]() {
@@ -741,6 +746,8 @@ void testPortalHandshake(FakePortal& fake) {
 
     portal.unregister();
     CHECK(!portal.isRegistered());
+    CHECK(portal.eventFds().empty());
+    CHECK(!portal.nextTimeoutMs().has_value());
     CHECK(pumpUntil(portal, fake, [&fake]() { return fake.sessionClosed; }));
 }
 
@@ -880,6 +887,12 @@ void testAutoRetryAfterAsyncFailure(FakePortal& fake) {
     CHECK(!portal.isRegistered());
     CHECK(fake.createCalls == 1);
     CHECK(portal.status().attemptsMade == 1);
+    // The retry timer is exposed as a one-shot deadline, not a poll interval.
+    const std::optional<int64_t> retryTimeout = portal.nextTimeoutMs();
+    CHECK(retryTimeout.has_value());
+    if (retryTimeout) {
+        CHECK(*retryTimeout == portalRetryDelayMs(0));
+    }
 
     // The retry waits for the first backoff slot.
     nowMs = portalRetryDelayMs(0) - 1;
@@ -898,6 +911,7 @@ void testAutoRetryAfterAsyncFailure(FakePortal& fake) {
     CHECK(fake.createCalls == 2);
     CHECK(fake.bindCalled);
     CHECK(portal.status().attemptsMade == 2);
+    CHECK(!portal.nextTimeoutMs().has_value());
     CHECK(fake.registeredAppId == "popterm");
     fake.emitActivated("toggle", nullptr, "retry-token");
     CHECK(pumpUntil(portal, fake, [&activations]() {

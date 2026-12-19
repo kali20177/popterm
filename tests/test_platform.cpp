@@ -163,6 +163,8 @@ void testDefaultMethodsAreSafeNoOps() {
     platform.attachWindow(nullptr);
     CHECK(!platform.startWindowMove(nullptr));
     platform.pollEvents();
+    CHECK(platform.eventFds().empty());
+    CHECK(!platform.nextEventTimeoutMs().has_value());
     platform.applyWindowChrome(nullptr, 12, true);
     // No backend: beep() reports false so the app warns once and shows the
     // visible fallback instead of failing silently. A backend that implements

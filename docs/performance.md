@@ -22,7 +22,7 @@ macOS 本机 Release 基线；Linux Wayland 的实测见
 |---|---|
 | 二进制 | 约 1.4MB（SDL3 和 FreeType 是动态库；ImGui 静态链接） |
 | 物理占用 | 从未打开设置面板时约 23MB；带满 8MB 滚动历史和回退字体约 27MB。面板打开期间额外占用约 50MB 的 ImGui 字体数据与图集，关闭即释放 |
-| 线程 | 3 个（主线程、I/O、子进程回收） |
+| 线程 | 4 个（主线程、I/O、子进程回收、事件唤醒等待） |
 
 内存数字取自同一份 Release 构建的物理占用（`footprint`，与活动监视器的「内存」
 接近）。它会随安装的回退字体和 `scrollback_bytes` 变化。
@@ -173,13 +173,16 @@ tools/bench-startup.sh --config /tmp/popterm-bench-linux.toml --warmup 1 --runs 
   `bench: show -> first frame` 日志行。命令行客户端（`client --show`）的动作点包含
   `fork`/`exec` 拉起 `popterm --show` 客户端、协议握手和等待常驻进程处理；原始
   IPC（`raw IPC`）是测试程序直接连接 Unix socket 发送 `show` 并等待 `ok` 应答。
-  每次唤醒前随机等待 0-55ms，覆盖隐藏态主循环的轮询相位。
+  每次唤醒前随机等待 0-55ms，用来打散操作系统调度。隐藏态主循环现在由 IPC、PTY
+  和平台描述符的事件驱动，不再靠这个随机等待覆盖轮询相位；仍保留它以便和旧基线
+  对比。
 - **常驻进程内部阶段（`internal show->frame`）**：日志里的
   `bench: show -> first frame`，从常驻进程收到 show 请求到一次完成的
   `SDL_RenderPresent`；不含客户端启动、握手和主循环等待。
 - **处理前开销（`pre-handler overhead`）**：端到端减去内部阶段。它覆盖客户端启动、
   握手、隐藏态主循环等待，以及常驻进程写出日志到基准进程读到的管道延迟；最后一
-  小段属于测量工具本身，不是 popterm 的延迟。
+  小段属于测量工具本身，不是 popterm 的延迟。隐藏态空闲时主循环阻塞在 SDL 事件
+  等待上，IPC/PTY/热键/托盘描述符就绪会立刻唤醒，不按定时器轮询。
 - **命令应答（`command ack`）**：原始 IPC 模式的 `show` 命令从开始发送到收到
   `ok` 应答的时间；命令行客户端模式不做这项统计。
 - **内存**只采样常驻主进程（不含它的 shell 子进程），单位 MiB：RSS（常驻内存）
@@ -192,27 +195,30 @@ tools/bench-startup.sh --config /tmp/popterm-bench-linux.toml --warmup 1 --runs 
 
 | 唤醒指标 (ms) | min | median | max |
 |---|---:|---:|---:|
-| 命令行客户端端到端（`client --show end-to-end`） | 65.36 | 91.59 | 110.86 |
-| 命令行客户端内部 show 到首帧（`client --show internal show->frame`） | 5.92 | 7.12 | 8.23 |
-| 命令行客户端处理前开销（`client --show pre-handler overhead`） | 57.90 | 84.39 | 104.66 |
-| 原始 IPC 端到端（`raw IPC show end-to-end`） | 7.25 | 17.42 | 56.15 |
-| 原始 IPC 内部 show 到首帧（`raw IPC show internal show->frame`） | 5.47 | 7.39 | 35.47 |
-| 原始 IPC 处理前开销（`raw IPC show pre-handler overhead`） | 0.25 | 10.96 | 49.12 |
-| 原始 IPC 命令应答（`raw IPC show command ack`） | 6.71 | 16.78 | 55.62 |
+| 命令行客户端端到端（`client --show end-to-end`） | 9.99 | 12.10 | 53.33 |
+| 命令行客户端内部 show 到首帧（`client --show internal show->frame`） | 5.66 | 6.78 | 9.71 |
+| 命令行客户端处理前开销（`client --show pre-handler overhead`） | 3.86 | 5.11 | 43.96 |
+| 原始 IPC 端到端（`raw IPC show end-to-end`） | 5.70 | 7.24 | 8.37 |
+| 原始 IPC 内部 show 到首帧（`raw IPC show internal show->frame`） | 5.49 | 6.82 | 7.98 |
+| 原始 IPC 处理前开销（`raw IPC show pre-handler overhead`） | 0.15 | 0.24 | 0.83 |
+| 原始 IPC 命令应答（`raw IPC show command ack`） | 5.23 | 6.55 | 7.79 |
 
 | 内存检查点 (MiB) | RSS | PSS | Anonymous | Private Dirty |
 |---|---:|---:|---:|---:|
-| 隐藏启动（`hidden startup`） | 135.3 | 45.6 | 33.1 | 33.3 |
-| show/hide 之后隐藏（`hidden after show/hide`） | 144.7 | 49.0 | 35.6 | 35.8 |
-| 设置面板打开（`settings open`） | 169.4 | 73.8 | 59.5 | 59.7 |
-| 关闭设置后隐藏（`hidden after settings close`） | 149.3 | 53.6 | 39.4 | 39.6 |
+| 隐藏启动（`hidden startup`） | 135.3 | 45.5 | 33.0 | 35.0 |
+| show/hide 之后隐藏（`hidden after show/hide`） | 144.7 | 48.7 | 35.5 | 37.4 |
+| 设置面板打开（`settings open`） | 169.5 | 71.5 | 59.4 | 62.1 |
+| 关闭设置后隐藏（`hidden after settings close`） | 149.3 | 51.4 | 39.3 | 42.0 |
 
-这里的“唤醒到首帧”必须分清口径：常驻进程内部 `show -> first frame` 只有约 7ms，
-而用户触发 `popterm --show` 的端到端中位约 92ms，差距来自客户端进程启动、兼容性
-握手、隐藏态轮询唤醒和等待 `ok` 应答。Linux Wayland 的 RSS 含 Wayland/GTK/Mesa
-共享库与驱动堆，PSS 更低；不要把它和 macOS 的 `footprint` 物理占用直接比较。
-设置面板打开的额外内存也要相对同一进程的隐藏启动或 show/hide 后状态看，不能和
-macOS 的绝对值混用。
+这里的“唤醒到首帧”必须分清口径：常驻进程内部 `show -> first frame` 约 6.8ms，
+而用户触发 `popterm --show` 的端到端中位约 12ms，剩下约 5ms 主要是客户端进程
+启动、一次兼容性握手、等待 `ok` 与日志管道延迟。旧基线中位约 92ms，其中大头是
+隐藏态 50ms 轮询等待、等待提示符时的 1ms 忙轮询，以及客户端重复连接/握手的等待
+轮次；现在隐藏态空闲阻塞在事件等待上，IPC/PTY/热键/托盘描述符就绪立即唤醒，客户端
+在一次连接上完成 hello 和命令。Linux Wayland 的 RSS 含 Wayland/GTK/Mesa 共享库与
+驱动堆，PSS 更低；不要把它和 macOS 的 `footprint` 物理占用直接比较。设置面板
+打开的额外内存也要相对同一进程的隐藏启动或 show/hide 后状态看，不能和 macOS 的
+绝对值混用。
 
 ## macOS 冷启动基线
 
@@ -314,11 +320,12 @@ tools/bench-startup.sh --config /tmp/instant-prompt.toml --warmup 1 --runs 5
    启动时跑在第一个空闲回合（此时没有待画的帧，所以菜单不会迟到）。热键和 IPC 的
    注册仍然保持尽早。单独看：`ipc+hotkey` 从约 9.1ms 降到约 0.8ms，首帧之后多出
    一行约 8.1ms 的 `tray setup`。
-2. **提示符等待的 tick。** 窗口隐藏时事件循环用 50ms 超时。排在 shell 首次输出
-   后面的 show 正是这个状态，而 I/O 泵在事件等待之后才跑，所以首帧可能比提示符
-   晚最多 50ms。现在 `wc_.isPendingShow()` 会选 1ms 超时；等待仍受既有的 1.2 秒
-   提示符截止时间限制，之后回到正常的 16/50ms tick。这消除了旧数字里的量化
-   （首帧 168-223ms，双峰分布），也是真实提示符下改善的大头。
+2. **提示符等待的 tick（已被事件驱动唤醒取代）。** 当时窗口隐藏时事件循环用 50ms
+   超时，排在 shell 首次输出后面的 show 可能比提示符晚最多 50ms；先用
+   `wc_.isPendingShow()` 的 1ms 超时消除了旧数字里的量化（首帧 168-223ms，双峰
+   分布）。后来事件循环改为等待 IPC/PTY/平台描述符，隐藏态空闲不再有定时唤醒，
+   等待提示符时也由 PTY 输出直接唤醒，1ms 忙轮询已删除；修改前约 92ms 的端到端
+   唤醒见上面的“唤醒与常驻内存”。
 
 同一台机器、同一会话的前后对比（各 5 次，默认配置）：
 

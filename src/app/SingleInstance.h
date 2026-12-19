@@ -1,8 +1,11 @@
 #pragma once
 
+#include <cstdint>
 #include <functional>
+#include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "core/UniqueFd.h"
 
@@ -124,13 +127,35 @@ public:
     int fd() const;
     void close();
 
-    // Reads one or more pending commands and invokes cb for each. The second
-    // argument is the decoded activation token, or empty when the command
-    // carried none.
+    // Descriptor readiness the event loop should watch so a connecting or
+    // talking client wakes it immediately. The listener and live client
+    // sockets are included; read is set for input/accept, write when a
+    // response is still queued.
+    struct PollFd {
+        int fd = -1;
+        bool read = false;
+        bool write = false;
+    };
+
+    // Services accepts, reads, writes and idle timeouts without blocking. The
+    // callback runs for each real command in arrival order; hello is answered
+    // inside this call. A client that connects without sending data occupies
+    // only a bounded client slot and is closed after the idle timeout, so it
+    // never stalls the main loop or other clients.
     void poll(const std::function<void(std::string_view command,
                                        std::string_view activationToken)>& cb);
 
+    // Fds to watch while the main loop sleeps. Safe to call when not
+    // listening (returns nothing).
+    void pollFds(std::vector<PollFd>* out) const;
+
+    // Milliseconds until poll() has time-driven work (closing a stalled
+    // client), or nullopt when no client has a deadline.
+    std::optional<int64_t> nextTimeoutMs() const;
+
 private:
+    struct Client;
+    std::vector<Client> clients_;
     UniqueFd fd_;
     std::string path_;
     std::string configPath_;

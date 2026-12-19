@@ -8,6 +8,7 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
 
 #include "core/Transition.h"
 #include "core/Types.h"
@@ -148,6 +149,12 @@ public:
     // measured from nowMs, not from the first tick.
     void focusLost(uint64_t nowMs, int delayMs);
     void focusGained();
+
+    // Earliest pending time deadline (prompt-wait expiry or focus-loss hide),
+    // or nullopt when the controller needs no timed tick of its own. An
+    // in-flight animation still needs frame ticks; the caller schedules those
+    // while isAnimating().
+    std::optional<uint64_t> nextDeadlineMs() const;
 
     Visibility visibility() const { return state_; }
     bool isVisible() const { return state_ == Visibility::Visible; }

@@ -344,6 +344,14 @@ public:
         }
     }
 
+    // X connection descriptor for the event loop's wake wait. Readiness means
+    // pump() has key events to drain.
+    std::vector<int> eventFds() const {
+        std::vector<int> fds;
+        if (display_) fds.push_back(ConnectionNumber(display_));
+        return fds;
+    }
+
 private:
     void release() {
         if (display_) {
@@ -398,10 +406,15 @@ public:
 
 class LinuxPlatform final : public IPlatform {
 public:
-    LinuxPlatform(std::unique_ptr<IHotkey> hotkey, std::function<void()> poll,
-                  bool audibleBell, StartupDecision startup)
+    LinuxPlatform(
+        std::unique_ptr<IHotkey> hotkey, std::function<void()> poll,
+        std::function<std::vector<int>()> pollFds,
+        std::function<std::optional<int64_t>()> pollTimeout, bool audibleBell,
+        StartupDecision startup)
         : hotkey_(std::move(hotkey)),
           poll_(std::move(poll)),
+          pollFds_(std::move(pollFds)),
+          pollTimeout_(std::move(pollTimeout)),
           audibleBell_(audibleBell),
           startup_(startup) {}
 
@@ -537,6 +550,24 @@ public:
         if (tray_) tray_->pollEvents();
     }
 
+    std::vector<int> eventFds() const override {
+        std::vector<int> fds;
+        if (pollFds_) {
+            std::vector<int> hotkeyFds = pollFds_();
+            fds.insert(fds.end(), hotkeyFds.begin(), hotkeyFds.end());
+        }
+        if (tray_) {
+            std::vector<int> trayFds = tray_->eventFds();
+            fds.insert(fds.end(), trayFds.begin(), trayFds.end());
+        }
+        return fds;
+    }
+
+    std::optional<int64_t> nextEventTimeoutMs() const override {
+        if (!pollTimeout_) return std::nullopt;
+        return pollTimeout_();
+    }
+
     bool beep() override {
 #if defined(__linux__)
         // XBell through a throwaway connection: bells are rare, and this works
@@ -568,6 +599,8 @@ private:
     SDL_Window* window_ = nullptr;
     std::unique_ptr<IHotkey> hotkey_;
     std::function<void()> poll_;
+    std::function<std::vector<int>()> pollFds_;
+    std::function<std::optional<int64_t>()> pollTimeout_;
     std::unique_ptr<ITray> tray_ = createLinuxTray();
 #if defined(POPTERM_HAVE_WAYLAND)
     std::unique_ptr<WaylandWindowMove> waylandMove_;
@@ -582,6 +615,8 @@ private:
 std::unique_ptr<IPlatform> createPlatform() {
     std::unique_ptr<IHotkey> hotkey;
     std::function<void()> poll;
+    std::function<std::vector<int>()> pollFds;
+    std::function<std::optional<int64_t>()> pollTimeout;
     bool audibleBell = false;
     StartupDecision startup;
 
@@ -602,11 +637,14 @@ std::unique_ptr<IPlatform> createPlatform() {
         // The pump is inert until registerHotkey() succeeds and again after
         // unregister(), so no X11 connection is opened before a grab.
         poll = [rawHotkey]() { rawHotkey->pump(); };
+        pollFds = [rawHotkey]() { return rawHotkey->eventFds(); };
     } else if (startup.waylandSession && linuxGlobalShortcutsCompiledIn()) {
         auto portalHotkey = std::make_unique<LinuxPortalHotkey>();
         LinuxPortalHotkey* rawPortal = portalHotkey.get();
         hotkey = std::move(portalHotkey);
         poll = [rawPortal]() { rawPortal->poll(); };
+        pollFds = [rawPortal]() { return rawPortal->eventFds(); };
+        pollTimeout = [rawPortal]() { return rawPortal->nextTimeoutMs(); };
     } else if (startup.waylandSession) {
         logWarn("wayland: GlobalShortcuts portal disabled (built without "
                 "dbus-1); bind `popterm --toggle` in desktop settings or set "
@@ -621,8 +659,9 @@ std::unique_ptr<IPlatform> createPlatform() {
     // No platform event source on the stub backend.
 #endif
 
-    return std::make_unique<LinuxPlatform>(std::move(hotkey), std::move(poll),
-                                           audibleBell, startup);
+    return std::make_unique<LinuxPlatform>(
+        std::move(hotkey), std::move(poll), std::move(pollFds),
+        std::move(pollTimeout), audibleBell, startup);
 }
 
 bool platformPrimarySelectionAvailable(SDL_Window* window) {

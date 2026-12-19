@@ -1,6 +1,7 @@
 // SingleInstance IPC: hello handshake, protocol negotiation, rejection of a
 // legacy daemon that only answers "ok", and socket fd ownership/lifecycle.
 #include <fcntl.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
@@ -83,6 +84,76 @@ int connectClient(const std::string& path) {
     return fd;
 }
 
+bool sendRaw(int fd, std::string_view data) {
+    size_t offset = 0;
+    while (offset < data.size()) {
+        const ssize_t n =
+            ::send(fd, data.data() + offset, data.size() - offset, 0);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (n == 0) return false;
+        offset += static_cast<size_t>(n);
+    }
+    return true;
+}
+
+bool waitReadable(int fd, int timeoutMs) {
+    pollfd pfd{fd, POLLIN, 0};
+    const int ready = ::poll(&pfd, 1, timeoutMs);
+    return ready > 0 && (pfd.revents & (POLLIN | POLLHUP | POLLERR)) != 0;
+}
+
+// Reads until at least wantBytes arrived or the timeout expires; returns what
+// was read (empty on timeout/EOF before data).
+std::string readAtLeast(int fd, size_t wantBytes, int timeoutMs) {
+    std::string out;
+    const auto deadline = std::chrono::steady_clock::now() +
+                          std::chrono::milliseconds(timeoutMs);
+    while (out.size() < wantBytes) {
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) break;
+        const int remaining = static_cast<int>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(deadline -
+                                                                  now)
+                .count());
+        if (!waitReadable(fd, remaining > 0 ? remaining : 1)) break;
+        char buffer[512];
+        const ssize_t n = ::recv(fd, buffer, sizeof(buffer), 0);
+        if (n > 0) {
+            out.append(buffer, static_cast<size_t>(n));
+        } else if (n == 0) {
+            break;
+        } else if (errno != EINTR) {
+            break;
+        }
+    }
+    return out;
+}
+
+std::string readLineFromFd(int fd, int timeoutMs) {
+    std::string out;
+    const auto deadline = std::chrono::steady_clock::now() +
+                          std::chrono::milliseconds(timeoutMs);
+    for (;;) {
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) break;
+        const int remaining = static_cast<int>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(deadline -
+                                                                  now)
+                .count());
+        if (!waitReadable(fd, remaining > 0 ? remaining : 1)) break;
+        char ch = 0;
+        const ssize_t n = ::recv(fd, &ch, 1, 0);
+        if (n <= 0) break;
+        if (ch == '\n') break;
+        out.push_back(ch);
+    }
+    if (!out.empty() && out.back() == '\r') out.pop_back();
+    return out;
+}
+
 // Minimal fake daemon: answers `hello` with helloReply and every other line
 // with "ok", and records whether it ever received anything other than `hello`.
 // A gated client that refuses an incompatible daemon must send only the
@@ -126,6 +197,7 @@ public:
     bool ok() const { return listenFd_ >= 0; }
     bool sawCommand() const { return sawCommand_.load(); }
     int hellos() const { return hellos_.load(); }
+    int accepts() const { return accepts_.load(); }
     std::string lastLine() const {
         std::lock_guard<std::mutex> lock(lineMutex_);
         return lastLine_;
@@ -139,6 +211,7 @@ private:
                 std::this_thread::sleep_for(std::chrono::milliseconds(2));
                 continue;
             }
+            accepts_.fetch_add(1);
             // On macOS/BSD an accepted socket inherits O_NONBLOCK from the
             // non-blocking listener. A just-connected client may not have sent
             // its line yet, so a non-blocking recv() would see EAGAIN and the
@@ -176,8 +249,116 @@ private:
     std::atomic<bool> stop_{false};
     std::atomic<bool> sawCommand_{false};
     std::atomic<int> hellos_{0};
+    std::atomic<int> accepts_{0};
     mutable std::mutex lineMutex_;
     std::string lastLine_;
+    std::thread thread_;
+};
+
+// Protocol-3 daemon that supports the single-connection exchange: after
+// answering hello it keeps the same socket open for one command and its ok.
+// Records the number of accepted connections and every line received so the
+// client test can assert the handshake was reused instead of repeated.
+class ReuseServer {
+public:
+    explicit ReuseServer(const std::string& path) {
+        sockaddr_un addr{};
+        if (!fillAddress(path, &addr)) return;
+        listenFd_ = ::socket(AF_UNIX, SOCK_STREAM, 0);
+        if (listenFd_ < 0) return;
+        if (::bind(listenFd_, reinterpret_cast<const sockaddr*>(&addr),
+                   sizeof(addr)) != 0 ||
+            ::listen(listenFd_, 8) != 0) {
+            ::close(listenFd_);
+            listenFd_ = -1;
+            return;
+        }
+        const int flags = ::fcntl(listenFd_, F_GETFL, 0);
+        if (flags < 0 ||
+            ::fcntl(listenFd_, F_SETFL, flags | O_NONBLOCK) != 0) {
+            ::close(listenFd_);
+            listenFd_ = -1;
+            return;
+        }
+        thread_ = std::thread([this] { run(); });
+    }
+
+    ~ReuseServer() {
+        stop_.store(true);
+        if (thread_.joinable()) thread_.join();
+        if (listenFd_ >= 0) ::close(listenFd_);
+    }
+
+    ReuseServer(const ReuseServer&) = delete;
+    ReuseServer& operator=(const ReuseServer&) = delete;
+
+    bool ok() const { return listenFd_ >= 0; }
+    int connections() const { return connections_.load(); }
+    std::vector<std::string> lines() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return lines_;
+    }
+    bool sawCommand() const { return sawCommand_.load(); }
+
+private:
+    bool readLine(int fd, std::string* line) {
+        line->clear();
+        for (;;) {
+            char ch = 0;
+            const ssize_t n = ::recv(fd, &ch, 1, 0);
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                return false;
+            }
+            if (n == 0) return false;
+            if (ch == '\n') return true;
+            line->push_back(ch);
+            if (line->size() > 4096) return false;
+        }
+    }
+
+    void run() {
+        while (!stop_.load()) {
+            const int client = ::accept(listenFd_, nullptr, nullptr);
+            if (client < 0) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                continue;
+            }
+            connections_.fetch_add(1);
+            const int flags = ::fcntl(client, F_GETFL, 0);
+            if (flags >= 0) {
+                (void)::fcntl(client, F_SETFL, flags & ~O_NONBLOCK);
+            }
+            timeval timeout{};
+            timeout.tv_sec = 2;
+            (void)::setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &timeout,
+                               sizeof(timeout));
+            std::string line;
+            while (!stop_.load() && readLine(client, &line)) {
+                {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    lines_.push_back(line);
+                }
+                if (line == "hello") {
+                    const std::string reply =
+                        SingleInstance::helloResponse("/tmp/reuse config.toml") +
+                        "\n";
+                    (void)sendRaw(client, reply);
+                } else {
+                    sawCommand_.store(true);
+                    (void)sendRaw(client, "ok\n");
+                }
+            }
+            ::close(client);
+        }
+    }
+
+    int listenFd_ = -1;
+    std::atomic<bool> stop_{false};
+    std::atomic<bool> sawCommand_{false};
+    std::atomic<int> connections_{0};
+    mutable std::mutex mutex_;
+    std::vector<std::string> lines_;
     std::thread thread_;
 };
 
@@ -887,6 +1068,251 @@ void testCommandsWithAndWithoutActivationToken() {
 
 // a, ./a and the absolute form of the same file are the same config file;
 // different files (and different protocols' empty spelling) are not.
+// The new wire path reuses one connection: hello, then a command on the same
+// socket. Commands on that connection stay in arrival order.
+void testSingleConnectionHelloThenCommandsInOrder() {
+    const std::string path = makeTempSocketPath();
+    CHECK(!path.empty());
+    if (path.empty()) return;
+
+    SingleInstance server;
+    std::string err;
+    CHECK(server.listen(path, &err));
+    if (server.fd() < 0) {
+        removeTempSocket(path);
+        return;
+    }
+
+    std::mutex receivedMutex;
+    std::vector<std::string> received;
+    std::atomic<bool> stop{false};
+    std::thread poller([&] {
+        while (!stop.load()) {
+            server.poll([&](std::string_view command, std::string_view) {
+                std::lock_guard<std::mutex> lock(receivedMutex);
+                received.emplace_back(command);
+            });
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+    });
+
+    const int client = connectClient(path);
+    CHECK(client >= 0);
+    if (client >= 0) {
+        CHECK(sendRaw(client, "hello\n"));
+        const std::string hello = readLineFromFd(client, 1000);
+        CHECK(hello.rfind("popterm ", 0) == 0);
+        CHECK(hello.find(" protocol " +
+                         std::to_string(SingleInstance::kProtocolVersion)) !=
+              std::string::npos);
+
+        CHECK(sendRaw(client, "show\nhide\n"));
+        CHECK(readLineFromFd(client, 1000) == "ok");
+        CHECK(readLineFromFd(client, 1000) == "ok");
+
+        const auto deadline = std::chrono::steady_clock::now() +
+                              std::chrono::seconds(2);
+        for (;;) {
+            {
+                std::lock_guard<std::mutex> lock(receivedMutex);
+                if (received.size() >= 2) break;
+            }
+            if (std::chrono::steady_clock::now() >= deadline) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        {
+            std::lock_guard<std::mutex> lock(receivedMutex);
+            CHECK(received.size() == 2);
+            if (received.size() == 2) {
+                CHECK(received[0] == "show");
+                CHECK(received[1] == "hide");
+            }
+        }
+        ::close(client);
+    }
+
+    stop.store(true);
+    poller.join();
+    // The client closed; one poll cleans it up. Only the listener remains and
+    // no client deadline is pending.
+    server.poll([&](std::string_view, std::string_view) {
+        CHECK(false);
+    });
+    std::vector<SingleInstance::PollFd> fds;
+    server.pollFds(&fds);
+    CHECK(fds.size() == 1);
+    CHECK(!server.nextTimeoutMs().has_value());
+    server.close();
+    removeTempSocket(path);
+}
+
+// A client that connects and never sends a byte must not block the event
+// loop or the command behind it. The stall is handled by the bounded client
+// table and its one-shot idle deadline.
+void testSilentClientDoesNotBlockMainLoop() {
+    const std::string path = makeTempSocketPath();
+    CHECK(!path.empty());
+    if (path.empty()) return;
+
+    SingleInstance server;
+    std::string err;
+    CHECK(server.listen(path, &err));
+    if (server.fd() < 0) {
+        removeTempSocket(path);
+        return;
+    }
+
+    const int silent = connectClient(path);
+    CHECK(silent >= 0);
+    const int command = connectClient(path);
+    CHECK(command >= 0);
+    if (silent < 0 || command < 0) {
+        if (silent >= 0) ::close(silent);
+        if (command >= 0) ::close(command);
+        server.close();
+        removeTempSocket(path);
+        return;
+    }
+    CHECK(sendRaw(command, "show\n"));
+
+    std::vector<std::string> received;
+    const auto start = std::chrono::steady_clock::now();
+    server.poll([&](std::string_view cmd, std::string_view) {
+        received.emplace_back(cmd);
+    });
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+    CHECK(elapsed < std::chrono::milliseconds(60));
+    CHECK(received.size() == 1);
+    if (received.size() == 1) CHECK(received[0] == "show");
+    CHECK(readLineFromFd(command, 1000) == "ok");
+
+    std::vector<SingleInstance::PollFd> fds;
+    server.pollFds(&fds);
+    CHECK(fds.size() == 3);  // listener + silent client + command client
+    const auto deadline = server.nextTimeoutMs();
+    CHECK(deadline.has_value());
+    if (deadline) CHECK(*deadline >= 0 && *deadline <= 100);
+
+    ::close(command);
+    // Wait for the silent connection's idle deadline to expire and close it.
+    const auto waitDeadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+    for (;;) {
+        server.poll([&](std::string_view, std::string_view) {});
+        server.pollFds(&fds);
+        if (fds.size() == 1) break;
+        if (std::chrono::steady_clock::now() >= waitDeadline) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    CHECK(fds.size() == 1);
+    CHECK(!server.nextTimeoutMs().has_value());
+    // The silent peer closed without ever receiving a false "ok".
+    CHECK(readAtLeast(silent, 1, 200).empty());
+    ::close(silent);
+
+    server.close();
+    removeTempSocket(path);
+}
+
+// A partial line followed by a disconnect is still one command (legacy rule),
+// the ack is delivered, and the client slot is released.
+void testPartialCommandThenDisconnect() {
+    const std::string path = makeTempSocketPath();
+    CHECK(!path.empty());
+    if (path.empty()) return;
+
+    SingleInstance server;
+    std::string err;
+    CHECK(server.listen(path, &err));
+    if (server.fd() < 0) {
+        removeTempSocket(path);
+        return;
+    }
+
+    const int client = connectClient(path);
+    CHECK(client >= 0);
+    if (client >= 0) {
+        CHECK(sendRaw(client, "show"));
+        CHECK(::shutdown(client, SHUT_WR) == 0);
+        std::vector<std::string> received;
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+        for (;;) {
+            server.poll([&](std::string_view cmd, std::string_view) {
+                received.emplace_back(cmd);
+            });
+            if (!received.empty()) break;
+            if (std::chrono::steady_clock::now() >= deadline) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        CHECK(received.size() == 1);
+        if (received.size() == 1) CHECK(received[0] == "show");
+        CHECK(readLineFromFd(client, 1000) == "ok");
+        ::close(client);
+    }
+    server.poll([&](std::string_view, std::string_view) {});
+    std::vector<SingleInstance::PollFd> fds;
+    server.pollFds(&fds);
+    CHECK(fds.size() == 1);
+    CHECK(!server.nextTimeoutMs().has_value());
+    server.close();
+    removeTempSocket(path);
+}
+
+// Compatible clients do one hello+command on a single connection; a daemon
+// that still closes after hello gets the command-only fallback on a second
+// connection, with exactly one handshake and no lost command.
+void testCompatibleCommandConnectionReuseAndFallback() {
+    const std::string path = makeTempSocketPath();
+    CHECK(!path.empty());
+    if (path.empty()) return;
+
+    {
+        ReuseServer server(path);
+        CHECK(server.ok());
+        if (!server.ok()) {
+            removeTempSocket(path);
+            return;
+        }
+        std::string version;
+        int protocol = 0;
+        std::string configPath;
+        CHECK(SingleInstance::sendCompatibleCommand(
+                  path, "show", &version, &protocol, &configPath) ==
+              SendOutcome::Sent);
+        CHECK(!version.empty());
+        CHECK(protocol == SingleInstance::kProtocolVersion);
+        CHECK(configPath == "/tmp/reuse config.toml");
+        CHECK(server.connections() == 1);
+        CHECK(server.sawCommand());
+        const std::vector<std::string> lines = server.lines();
+        CHECK(lines.size() == 2);
+        if (lines.size() == 2) {
+            CHECK(lines[0] == "hello");
+            CHECK(lines[1] == "show");
+        }
+    }
+    removeTempSocket(path);
+
+    const std::string oldPath = makeTempSocketPath();
+    CHECK(!oldPath.empty());
+    if (oldPath.empty()) return;
+    {
+        FakeServer old(oldPath, SingleInstance::helloResponse() + "\n");
+        CHECK(old.ok());
+        if (!old.ok()) {
+            removeTempSocket(oldPath);
+            return;
+        }
+        CHECK(SingleInstance::sendCompatibleCommand(oldPath, "toggle") ==
+              SendOutcome::Sent);
+        CHECK(old.hellos() == 1);
+        CHECK(old.sawCommand());
+        CHECK(old.accepts() == 2);
+    }
+    removeTempSocket(oldPath);
+}
+
 void testConfigPathsMatch() {
     CHECK(SingleInstance::configPathsMatch("", ""));
     CHECK(!SingleInstance::configPathsMatch("", "a"));
@@ -953,6 +1379,10 @@ int main() {
     testListenRefusesLiveInstance();
     testRoundTripWithRealServer();
     testSilentClientGetsNoAck();
+    testSingleConnectionHelloThenCommandsInOrder();
+    testSilentClientDoesNotBlockMainLoop();
+    testPartialCommandThenDisconnect();
+    testCompatibleCommandConnectionReuseAndFallback();
     testLegacyServerIsRejected();
     testDifferentProtocolIsIncompatible();
     testOldProtocolTwoIsRejected();
