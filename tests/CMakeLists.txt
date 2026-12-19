@@ -241,3 +241,9 @@ target_compile_definitions(popterm_bench_wake PRIVATE
     POPTERM_BENCH_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 set_target_properties(popterm_bench_wake PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY ${PROJECT_BINARY_DIR})
+
+add_executable(popterm_bench_scrollback bench_scrollback.cpp)
+target_link_libraries(popterm_bench_scrollback PRIVATE
+    popterm_term popterm_flags)
+set_target_properties(popterm_bench_scrollback PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY ${PROJECT_BINARY_DIR})
