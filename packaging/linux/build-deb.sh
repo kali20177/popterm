@@ -19,7 +19,8 @@
 #   POPTERM_DEB_RECOMMENDS  Override the Recommends field.
 #   POPTERM_ICON            Path to a PNG or SVG icon to install as popterm.png
 #                           / popterm.svg. Without it, packaging/linux/popterm.*
-#                           and assets/popterm.* are tried; if nothing exists the
+#                           (the checked-in default is popterm.png) and
+#                           assets/popterm.* are tried; if nothing exists the
 #                           desktop file ships without an Icon key.
 #
 # The script stages a package root and calls `dpkg-deb --build

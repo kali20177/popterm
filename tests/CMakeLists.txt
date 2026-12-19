@@ -124,6 +124,8 @@ target_link_libraries(popterm_presentation_tests PRIVATE popterm_app)
 popterm_add_test(popterm_window_tests test_window.cpp)
 target_link_libraries(popterm_window_tests PRIVATE
     popterm_app ${POPTERM_SDL3_TARGET})
+target_compile_definitions(popterm_window_tests PRIVATE
+    POPTERM_TEST_ICON_PATH="${PROJECT_SOURCE_DIR}/packaging/linux/popterm.png")
 
 popterm_add_test(popterm_session_tests test_session.cpp)
 target_link_libraries(popterm_session_tests PRIVATE popterm_app)
@@ -150,6 +152,9 @@ if(UNIX AND NOT APPLE AND PKG_CONFIG_FOUND)
     if(TARGET PkgConfig::DBUS_TEST)
         popterm_add_test(popterm_portal_tests test_portal.cpp)
         target_link_libraries(popterm_portal_tests PRIVATE
+            popterm_platform_os PkgConfig::DBUS_TEST ${POPTERM_SDL3_TARGET})
+        popterm_add_test(popterm_notification_tests test_notifications.cpp)
+        target_link_libraries(popterm_notification_tests PRIVATE
             popterm_platform_os PkgConfig::DBUS_TEST ${POPTERM_SDL3_TARGET})
     endif()
 endif()
@@ -183,6 +188,19 @@ set_tests_properties(
     popterm_pty_nodispatch
     popterm_cli_tests
     PROPERTIES TIMEOUT 180)
+
+# Packaging consistency and missing-icon fallback checks need dpkg-deb; the
+# script returns 77 (SKIP_RETURN_CODE) where it is unavailable.
+if(UNIX AND NOT APPLE)
+    add_test(NAME popterm_packaging_tests
+        COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/test_packaging.sh
+            ${PROJECT_SOURCE_DIR} ${PROJECT_BINARY_DIR}
+            $<TARGET_FILE:popterm> ${CMAKE_COMMAND})
+    set_tests_properties(popterm_packaging_tests PROPERTIES
+        LABELS "integration"
+        TIMEOUT 180
+        SKIP_RETURN_CODE 77)
+endif()
 
 endif()  # BUILD_TESTING
 

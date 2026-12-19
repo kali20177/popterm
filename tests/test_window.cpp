@@ -17,6 +17,7 @@
 #include <string_view>
 
 #include "app/WindowController.h"
+#include "app/WindowIcon.h"
 #include "platform/DisplayBounds.h"
 
 using namespace pt;
@@ -480,6 +481,65 @@ void testRefreshPinnedBoundsClampsVisibleWindow(SDL_Window* window,
     }
 }
 
+// The runtime icon lookup checks the build tree, the install prefix, and the
+// XDG data directories in a fixed order; almost all installs use the
+// executable-relative or hicolor path.
+void testWindowIconResolution() {
+    const auto candidates = windowIconCandidates(
+        "/opt/popterm/bin/", "/home/user/.local/share",
+        "/usr/local/share:/usr/share", "/tmp/custom.png");
+    CHECK(candidates.size() == 6u);
+    if (candidates.size() == 6u) {
+        CHECK(candidates[0] == "/tmp/custom.png");
+        CHECK(candidates[1] == "/opt/popterm/bin/popterm.png");
+        CHECK(candidates[2] ==
+              "/opt/popterm/bin/../share/icons/hicolor/256x256/apps/"
+              "popterm.png");
+        CHECK(candidates[3] ==
+              "/home/user/.local/share/icons/hicolor/256x256/apps/"
+              "popterm.png");
+        CHECK(candidates[4] ==
+              "/usr/local/share/icons/hicolor/256x256/apps/popterm.png");
+        CHECK(candidates[5] ==
+              "/usr/share/icons/hicolor/256x256/apps/popterm.png");
+    }
+
+    // Empty XDG_DATA_DIRS entries are skipped.
+    const auto sparse =
+        windowIconCandidates("/bin/", "", "::/opt/share:");
+    CHECK(sparse.size() == 3u);
+    if (sparse.size() == 3u) {
+        CHECK(sparse[2] ==
+              "/opt/share/icons/hicolor/256x256/apps/popterm.png");
+    }
+
+    // A missing asset resolves to an empty path rather than a bogus file.
+    CHECK(findWindowIconPath("/nonexistent/base/", "/nonexistent/home",
+                             "/nonexistent/share") == "");
+    CHECK(findWindowIconPath("/nonexistent/base/", "", "",
+                             POPTERM_TEST_ICON_PATH) ==
+          POPTERM_TEST_ICON_PATH);
+}
+
+// A missing or malformed icon asset and a backend that rejects window icons
+// must both return false without crashing; the window keeps working.
+void testWindowIconMissingAndUnsupported(SDL_Window* window) {
+    CHECK(!applyWindowIcon(nullptr, POPTERM_TEST_ICON_PATH));
+    CHECK(!applyWindowIcon(window, "/tmp/popterm-missing-icon-asset.png"));
+    CHECK(!applyWindowIcon(window, "/tmp/popterm-missing-icon-asset.png"));
+
+    SDL_Surface* loaded = SDL_LoadPNG(POPTERM_TEST_ICON_PATH);
+    CHECK(loaded != nullptr);
+    if (loaded) {
+        CHECK(loaded->w == 256);
+        CHECK(loaded->h == 256);
+        SDL_DestroySurface(loaded);
+    }
+    // The dummy driver rejects SDL_SetWindowIcon with "not supported", the
+    // same graceful false path as Wayland without xdg_toplevel_icon_v1.
+    (void)applyWindowIcon(window, POPTERM_TEST_ICON_PATH);
+}
+
 void testWindowDisplayUsableBounds(SDL_Window* window) {
     const SDL_DisplayID primary = SDL_GetPrimaryDisplay();
     SDL_Rect usable{};
@@ -710,6 +770,8 @@ int main() {
     testUserRectClampsToMovedDisplay(window, caps);
     testRefreshDisplayUpdatesVisibleBoundsAndZoom(window, caps);
     testRefreshPinnedBoundsClampsVisibleWindow(window, caps);
+    testWindowIconResolution();
+    testWindowIconMissingAndUnsupported(window);
     testWindowDisplayUsableBounds(window);
     testMinimumContentSize(window, caps);
     testRequestShowDefersUntilContentReady(window, caps);

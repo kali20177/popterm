@@ -6,7 +6,7 @@ popterm 的目标是“单二进制 + 少量系统库”，所以依赖升级必
 
 | 依赖 | 版本 | 来源 | 说明 |
 |---|---|---|---|
-| SDL3 | ≥ 3.4 | 系统 / Homebrew / 发行版 | 窗口、渲染、IME、剪贴板 |
+| SDL3 | ≥ 3.4 | 系统 / Homebrew / 发行版 | 窗口、渲染、IME、剪贴板、应用元数据与窗口图标（`SDL_SetAppMetadata` / `SDL_LoadPNG`） |
 | FreeType | ≥ 2.5.0 | 系统 / Homebrew | 字形光栅化、彩色 emoji；`FT_LOAD_COLOR` / `FT_PIXEL_MODE_BGRA` 自 2.5 起 |
 | fmt | ≥ 9.1 | 系统 / Homebrew / 发行版 | 日志格式化；`fmt::format_string` 提供编译期格式串检查 |
 | HarfBuzz | ≥ 2.6（**可选**） | 系统 / Homebrew | 字素簇整形；缺失时退回 FreeType 分层，构建与测试照常 |

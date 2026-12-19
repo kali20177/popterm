@@ -34,6 +34,7 @@ add_library(popterm_app STATIC
     TerminalSession.cpp
     TextInput.cpp
     WindowController.cpp
+    WindowIcon.cpp
 )
 add_library(popterm::app ALIAS popterm_app)
 

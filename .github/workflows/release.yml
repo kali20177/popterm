@@ -296,6 +296,16 @@ jobs:
           mv "dist/popterm_${VERSION}_${ARCH}.deb" "$DEB"
           dpkg-deb --field "$DEB" Package Version Architecture Depends
 
+      - name: Verify deb desktop entry and icon
+        run: |
+          ARCH=$(dpkg --print-architecture)
+          DEB="dist/popterm_${VERSION}_${ARCH}_${{ matrix.suffix }}.deb"
+          STAGE=$(mktemp -d)
+          trap 'rm -rf "$STAGE"' EXIT
+          dpkg-deb -x "$DEB" "$STAGE"
+          test -f "$STAGE/usr/share/icons/hicolor/256x256/apps/popterm.png"
+          grep -qx 'Icon=popterm' "$STAGE/usr/share/applications/popterm.desktop"
+
       - name: Upload deb
         uses: actions/upload-artifact@v4
         with:

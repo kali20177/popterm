@@ -328,10 +328,11 @@ bash 5.1 起 `PROMPT_COMMAND` 也可以是数组；用数组时把 `popterm_repo
 通知只显示提醒边框，并触发授权查询或请求；授权通过前不会显示系统通知；开发构建
 的签名不被 macOS 接受时不会出现授权提示，直接退回提醒边框，见
 [limitations.md](limitations.md)。拒绝后本次运行不再弹系统通知。Linux 走 D-Bus
-的 `org.freedesktop.Notifications`，只在编译了 dbus 后端时可用。通知是发送后
-不等回复的：macOS 把请求交给系统后就算已提交，之后投递失败只能记警告日志，不能
-再显示回退；Linux 只能发现到连接或发送失败，守护进程之后的处理结果不在可检测
-范围。
+的 `org.freedesktop.Notifications`，只在编译了 dbus 后端时可用；Linux 的 Notify
+会带应用名 `popterm`、应用图标 `popterm` 和 `desktop-entry=popterm` 提示，桌面
+按已安装的桌面条目和图标解析。通知是发送后不等回复的：macOS 把请求交给系统后
+就算已提交，之后投递失败只能记警告日志，不能再显示回退；Linux 只能发现到连接
+或发送失败，守护进程之后的处理结果不在可检测范围。
 
 通知有全局限流：500ms 内最多一条，多余的在应用层丢弃并记调试日志。每个窗格的
 待发队列最多 16 条，满了丢最旧；标题和正文各截断到 4096 字节。通知内容不写
@@ -532,6 +533,14 @@ GlobalShortcuts portal 热键，或从桌面快捷键启动并带上合成器注
 切换显示器、拔掉当前输出或桌面可用区域变化时，即使显示缩放比例没变，popterm
 也会刷新窗口的可用区域、尺寸夹取范围和双击缩放目标；缓存输出已经不存在的
 时候改用主屏或仍存在的显示器，不再退回固定的 1920×1080 兜底尺寸。
+
+原生 Wayland 下窗口的应用 ID 显式设为 `popterm`，与桌面条目
+`popterm.desktop`、GlobalShortcuts portal 登记和通知提示用的是同一个身份；
+启动时通过 SDL 应用元数据把应用名、版本和这个 ID 交给 SDL，不再依赖可执行文件
+名推断。窗口图标使用仓库自带的 256×256 PNG（`packaging/linux/popterm.png`），
+主窗口和设置窗口在平台支持时都会设置；合成器缺少 `xdg_toplevel_icon_v1`
+（GNOME 50 就没有）或运行时找不到图标资产时只记一次日志并继续，不影响终端和
+设置面板。
 
 ## Shell 集成（OSC 133）
 

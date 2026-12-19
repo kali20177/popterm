@@ -32,6 +32,7 @@
 #include <unistd.h>
 #endif
 
+#include "core/AppIdentity.h"
 #include "core/Log.h"
 
 namespace pt {
@@ -106,9 +107,8 @@ constexpr char kRequestInterface[] = "org.freedesktop.portal.Request";
 constexpr char kSessionInterface[] = "org.freedesktop.portal.Session";
 constexpr char kShortcutId[] = "toggle";
 constexpr char kShortcutDescription[] = "Show or hide popterm";
-// Matches packaging/linux/popterm.desktop. Host apps launched outside an
-// app-*.scope register this stable id before creating the portal session.
-constexpr char kAppId[] = "popterm";
+// Host apps launched outside an app-*.scope register kAppId (core/AppIdentity.h)
+// before creating the portal session; it matches packaging/linux/popterm.desktop.
 
 constexpr const char* kFallbackHint =
     "bind `popterm --toggle` in your desktop's keyboard shortcut settings "

@@ -4,6 +4,8 @@
 // process-working-directory query.
 #include <unistd.h>
 
+#include <SDL3/SDL.h>
+
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
@@ -12,10 +14,7 @@
 #include <string_view>
 #include <utility>
 
-#if defined(__linux__)
-#include <SDL3/SDL.h>
-#endif
-
+#include "core/AppIdentity.h"
 #include "platform/DisplayBounds.h"
 #include "platform/IPlatform.h"
 #include "platform/PlatformStartup.h"
@@ -487,6 +486,27 @@ void testGuidanceMessages() {
     CHECK(startupGuidanceMessage(decideStartup("dummy", "", "")).empty());
 }
 
+// SDL's explicit metadata is what Wayland turns into the xdg_toplevel
+// app_id (and activation identity); it must match popterm.desktop and carry
+// the version injected by CMake.
+void testAppIdentityMetadata() {
+    CHECK(applyPlatformAppIdentity());
+    const char* name =
+        SDL_GetAppMetadataProperty(SDL_PROP_APP_METADATA_NAME_STRING);
+    const char* version =
+        SDL_GetAppMetadataProperty(SDL_PROP_APP_METADATA_VERSION_STRING);
+    const char* id =
+        SDL_GetAppMetadataProperty(SDL_PROP_APP_METADATA_IDENTIFIER_STRING);
+    CHECK(name != nullptr);
+    CHECK(name != nullptr && std::string_view(name) == kAppName);
+    CHECK(version != nullptr);
+    CHECK(version != nullptr && std::string_view(version) == POPTERM_VERSION);
+    CHECK(id != nullptr);
+    CHECK(id != nullptr && std::string_view(id) == kAppId);
+    CHECK(std::string_view(kAppId) == "popterm");
+    CHECK(std::string_view(kAppIconName) == "popterm");
+}
+
 void testStartupHintIsSafeToCall() {
     // A no-op on macOS; on Linux it only reads POPTERM_XWAYLAND and sets an
     // SDL hint. It must work before SDL_Init and must never throw/crash.
@@ -572,6 +592,7 @@ int main() {
     testBackendAlwaysOnTopSupport();
     testPrimarySelectionSupport();
     testResolveDisplayUsableBounds();
+    testAppIdentityMetadata();
     testGuidanceMessages();
     testStartupHintIsSafeToCall();
 #if defined(__linux__)

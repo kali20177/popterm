@@ -18,6 +18,7 @@
 
 #include <string>
 
+#include "core/AppIdentity.h"
 #include "core/Log.h"
 
 namespace pt {
@@ -71,12 +72,36 @@ void appendEmptyStringArray(DBusMessageIter* args) {
     dbus_message_iter_close_container(args, &actions);
 }
 
-void appendEmptyVariantDict(DBusMessageIter* args) {
+void appendVariantString(DBusMessageIter* dict, const char* key,
+                         const char* value) {
+    DBusMessageIter entry;
+    if (!dbus_message_iter_open_container(dict, DBUS_TYPE_DICT_ENTRY, nullptr,
+                                          &entry)) {
+        return;
+    }
+    bool ok = dbus_message_iter_append_basic(&entry, DBUS_TYPE_STRING, &key);
+    DBusMessageIter variant;
+    if (ok && dbus_message_iter_open_container(&entry, DBUS_TYPE_VARIANT, "s",
+                                               &variant)) {
+        ok = dbus_message_iter_append_basic(&variant, DBUS_TYPE_STRING,
+                                            &value);
+        if (!dbus_message_iter_close_container(&entry, &variant)) ok = false;
+    } else {
+        ok = false;
+    }
+    if (!dbus_message_iter_close_container(dict, &entry)) ok = false;
+    (void)ok;
+}
+
+void appendNotificationHints(DBusMessageIter* args) {
     DBusMessageIter hints;
     if (!dbus_message_iter_open_container(args, DBUS_TYPE_ARRAY, "{sv}",
                                           &hints)) {
         return;
     }
+    // The desktop-entry hint lets the daemon resolve the app icon and name
+    // from popterm.desktop; app_icon names the same icon theme entry.
+    appendVariantString(&hints, "desktop-entry", kAppId);
     dbus_message_iter_close_container(args, &hints);
 }
 
@@ -129,14 +154,14 @@ bool sendLinuxNotification(std::string_view title, std::string_view body) {
     std::string summary(title);
     // A daemon shows the summary in bold and commonly rejects an empty one;
     // OSC 9 has no title, so use the application name.
-    if (summary.empty()) summary = "popterm";
+    if (summary.empty()) summary = kAppName;
     const std::string text(body);
 
     DBusMessageIter args;
     dbus_message_iter_init_append(message, &args);
-    const char* appName = "popterm";
+    const char* appName = kAppName;
     const dbus_uint32_t replacesId = 0;
-    const char* appIcon = "";
+    const char* appIcon = kAppIconName;
     const char* summaryText = summary.c_str();
     const char* bodyText = text.c_str();
     dbus_message_iter_append_basic(&args, DBUS_TYPE_STRING, &appName);
@@ -145,7 +170,7 @@ bool sendLinuxNotification(std::string_view title, std::string_view body) {
     dbus_message_iter_append_basic(&args, DBUS_TYPE_STRING, &summaryText);
     dbus_message_iter_append_basic(&args, DBUS_TYPE_STRING, &bodyText);
     appendEmptyStringArray(&args);
-    appendEmptyVariantDict(&args);
+    appendNotificationHints(&args);
     const dbus_int32_t expireTimeout = -1;  // daemon default
     dbus_message_iter_append_basic(&args, DBUS_TYPE_INT32, &expireTimeout);
 

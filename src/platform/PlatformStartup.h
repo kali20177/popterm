@@ -99,4 +99,9 @@ bool waylandActivationTargetReady(bool hasWlSurface, bool hasXdgSurface,
 // available. On every other platform this is a no-op.
 void applyPlatformStartupHints();
 
+// Sets SDL's application metadata (name, version, desktop app id) before
+// SDL_Init, so the Wayland xdg_toplevel app_id and activation tokens match
+// popterm.desktop. Returns false and logs one warning on failure.
+bool applyPlatformAppIdentity();
+
 }  // namespace pt

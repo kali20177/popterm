@@ -1,14 +1,13 @@
 #include "platform/PlatformStartup.h"
 
+#include <SDL3/SDL.h>
+
 #include <algorithm>
 #include <cctype>
-
-#if defined(__linux__)
-#include <SDL3/SDL.h>
 #include <cstdlib>
 
+#include "core/AppIdentity.h"
 #include "core/Log.h"
-#endif
 
 namespace pt {
 namespace {
@@ -134,6 +133,12 @@ bool waylandActivationAvailable(bool waylandSession,
 bool waylandActivationTargetReady(bool hasWlSurface, bool hasXdgSurface,
                                   bool hasXdgToplevel) {
     return hasWlSurface && hasXdgSurface && hasXdgToplevel;
+}
+
+bool applyPlatformAppIdentity() {
+    if (SDL_SetAppMetadata(kAppName, POPTERM_VERSION, kAppId)) return true;
+    logWarn("startup: SDL_SetAppMetadata failed: {}", SDL_GetError());
+    return false;
 }
 
 void applyPlatformStartupHints() {

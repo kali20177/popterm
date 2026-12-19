@@ -32,6 +32,7 @@
 #include "app/TextInput.h"
 #include "app/ThemeSelection.h"
 #include "app/WindowController.h"
+#include "app/WindowIcon.h"
 #include "core/Attention.h"
 #include "core/Bench.h"
 #include "core/GridGeometry.h"
@@ -917,6 +918,9 @@ int App::Impl::run(std::string_view initialCommand,
     // Must run before SDL_Init: POPTERM_XWAYLAND=1 forces
     // SDL_HINT_VIDEO_DRIVER=x11. No-op on non-Linux platforms.
     applyPlatformStartupHints();
+    // Explicit app metadata (Wayland app_id popterm, version, name) so the
+    // toplevel groups with popterm.desktop instead of the executable default.
+    applyPlatformAppIdentity();
 
     benchEnabled_ = SDL_getenv("POPTERM_BENCH") != nullptr;
     if (benchEnabled_) runStartNs_ = steadyNs();
@@ -1026,6 +1030,9 @@ int App::Impl::run(std::string_view initialCommand,
     // needs the Wayland wl_display pointer, and the prewarmed shell's output
     // (which can contain OSC 52) may be fed before the first event.
     (void)clipboard_.primaryAvailable();
+    // Best effort: the PNG may be absent from a custom install, and a Wayland
+    // compositor may lack xdg_toplevel_icon_v1; both keep the terminal usable.
+    applyWindowIcon(window_);
 
     sdlRenderer_ = SDL_CreateRenderer(window_, nullptr);
     if (!sdlRenderer_) {
@@ -5067,6 +5074,7 @@ void App::Impl::openSettings(std::string_view activationToken) {
                 static_cast<double>(steadyNs() - start) / 1e6);
     }
 
+    applyWindowIcon(settings_.window());
     settingsSnapshot_ = cfg_;
     settingsDraft_ = cfg_;
     settings_.open(cfg_);

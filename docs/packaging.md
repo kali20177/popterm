@@ -102,7 +102,7 @@ sudo apt install ./dist/popterm_0.0.2_arm64.deb
 | `/usr/share/applications/popterm.desktop` | 桌面条目（`Exec=popterm --toggle`、`NoDisplay=true`），供桌面环境的快捷键绑定用 |
 | `/usr/lib/systemd/user/popterm.service` | 图形登录时拉起常驻实例 |
 | `/usr/share/doc/popterm/` | README、`examples/config.toml`，有许可证时也会带上 |
-| `/usr/share/icons/hicolor/.../apps/popterm.png` | 只在找到图标时安装 |
+| `/usr/share/icons/hicolor/.../apps/popterm.png` | 默认的 256×256 窗口/应用图标；找不到图标资产时不安装 |
 
 包不会替你启用 user unit：
 
@@ -131,9 +131,17 @@ Debian 12 和 Ubuntu 22.04 都没打包 SDL3，动态构建需要装 backport �
 覆盖。默认维护者是占位值，
 分发前记得改。
 
-图标：脚本会安装 `packaging/linux/popterm.png` / `.svg` 或 `$POPTERM_ICON`
-指向的文件（存在时），并在桌面条目里加 `Icon=popterm`。没有图标就不写这个键，
-包照样能用。如果构建机装了 `libdbus-1-dev`，动态构建的二进制会链接 `libdbus-1.so`，这时
+图标：仓库自带 `packaging/linux/popterm.png`（256×256 PNG）。`build-deb.sh`
+默认把它装到 `hicolor/256x256/apps/popterm.png`，并在桌面条目末尾写
+`Icon=popterm`；也可以用 `POPTERM_ICON` 指定 PNG/SVG（`.svg` 装到
+`hicolor/scalable/apps`）。`cmake --install` 使用相同的候选顺序（先是
+`packaging/linux/popterm.{png,svg}`，再是 `assets/popterm.{png,svg}`），同样
+写入 `Icon=popterm`。只有在所有候选位置都找不到资产时才跳过图标并不写 `Icon=`，
+包照样能用。发布工作流会解包检查每个 Ubuntu `.deb` 都包含
+`/usr/share/icons/hicolor/256x256/apps/popterm.png`，且桌面条目有
+`Icon=popterm`。
+
+如果构建机装了 `libdbus-1-dev`，动态构建的二进制会链接 `libdbus-1.so`，这时
 应该往 `POPTERM_DEB_DEPENDS` 里补 `libdbus-1-3`；发布工作流从 `ldd` 生成依赖，
 会自动包含。不补只是托盘在缺该库的系统上不可用，其他功能不受影响。构建机装了
 `libwayland-dev` 时二进制会链接 `libwayland-client.so`，对应运行时包是

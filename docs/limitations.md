@@ -17,14 +17,19 @@
   后需要 `popterm --reload` 才会再试；GNOME 50.1 已验证，其他桌面尚未逐一验证；
   没有 `dbus-1` 时两者为 `false`，退回桌面快捷键加 IPC。portal 按应用 ID 保存
   绑定，构建或安装时缺少 `popterm.desktop` 时应用 ID 可能退回启动它的终端，首次
-  确认框可能按那个终端归类。构建时找到 `wayland-client` 时还会报
+  确认框可能按那个终端归类，通知和图标也可能无法按 `popterm` 找到桌面条目。
+  构建时找到 `wayland-client` 时还会报
   `compositorMove=true`，用合成器的 `xdg_toplevel.move` 拖动窗口。Wayland 没有
   标准的工作区协议，SDL 的 `SDL_GetDisplayUsableBounds` 在纯 Wayland 下退化为整块
   显示器边界，面板、任务栏/Dock 占用的区域不会从可用区里扣掉；popterm 按窗口
   实际所在的输出选择显示器边界（不依赖鼠标位置或旧的窗口矩形），缩放、窗口尺寸
   约束和设置窗口上限都按这块边界计算。显示器切换、输出拔掉或可用区域变化时，
   即使缩放比例没变也会刷新这些边界、缩放目标和夹取范围；SDL 缓存的是已经不存在
-  的输出时改用主屏或仍存在的显示器，不退回固定的 1920×1080 尺寸。X11 和 XWayland 报
+  的输出时改用主屏或仍存在的显示器，不退回固定的 1920×1080 尺寸。应用身份显式
+  声明为 `popterm`（SDL 应用元数据里的名称、版本和 app ID，与 `popterm.desktop`
+  和 GlobalShortcuts portal 登记一致）；窗口图标是尽力而为：Wayland 需要合成器
+  支持 `xdg_toplevel_icon_v1`，GNOME 50.1 没有该协议，所以不会显示窗口图标，找
+  不到 PNG 资产时同样跳过并继续。X11 和 XWayland 报
   `nativePlacement=true`，并尝试 `XGrabKey`；XWayland 下 `XGrabKey` 只在某个
   X11/XWayland 窗口持有键盘焦点时可靠，焦点在原生 Wayland 窗口上时抓不到按键，
   建议优先使用 GlobalShortcuts portal 或桌面快捷键加 IPC。兜底方案见
@@ -214,9 +219,11 @@
   验证。授权结果未知时第一条通知本来就退回提醒边框，同时触发授权查询或请求。
   Linux 走 D-Bus 的 `org.freedesktop.Notifications`，只在编译了 dbus 后端时可用，
   只能检测会话总线、服务所有者或发送失败，守护进程之后的处理结果不在可检测范围，
-  且没有在本机真机/守护进程环境验证。通知全局限流 500ms 一条，每个窗格队列最多
-  16 条，标题和正文各截断 4096 字节。OSC 9 的 ConEmu 进度约定（`9;4;...`）会被
-  当成普通消息弹出来。
+  且没有在本机真机/守护进程环境验证；伪造守护进程的测试覆盖了 `Notify` 载荷里的
+  `app_name=popterm`、`app_icon=popterm`、`desktop-entry=popterm` 提示，以及没有
+  守护进程时退回提醒边框。通知全局限流 500ms 一条，每个窗格队列最多 16 条，
+  标题和正文各截断 4096 字节。OSC 9 的 ConEmu 进度约定（`9;4;...`）会被当成
+  普通消息弹出来。
 - 新 tab/分屏的目录继承按进程目录 → OSC 7 → `$HOME` 逐级回退。进程目录读取
   失败（权限、进程已退出、目录已删除）时依赖 OSC 7；shell 没装 OSC 7 钩子时
   直接落到 `$HOME`。popterm 不会自动修改 shell 配置，钩子示例见
