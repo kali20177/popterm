@@ -33,6 +33,9 @@ public:
 
     Result<void> setFont(const FontSpec& font);
     void setTheme(const Theme& theme);
+    // Drops the frame batch storage and spare painter cache capacity while
+    // hidden/idle. The glyph atlas and font stay loaded for the next show.
+    void releaseIdleMemory();
 
     int cellWidth() const;
     int cellHeight() const;

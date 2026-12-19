@@ -27,6 +27,7 @@
 #include "core/Hotkey.h"
 #include "core/Locale.h"
 #include "core/Log.h"
+#include "core/Memory.h"
 #include "core/PixelDensity.h"
 #include "core/WindowHitTest.h"
 #include "ui/SettingsCapabilities.h"
@@ -513,6 +514,43 @@ struct SettingsWindow::Impl {
             SDL_DestroyWindow(window);
             window = nullptr;
         }
+    }
+
+    // Drops everything the closed panel no longer needs: the font catalog
+    // rows, fixed text buffers and status strings would otherwise retain peak
+    // capacity for the resident process's lifetime. ImGui's context (including
+    // the CJK font atlas) is already destroyed by SettingsWindow::shutdown().
+    void releaseTransientMemory() {
+        releaseCapacity(fontFiles);
+        releaseCapacity(text);
+        releaseCapacity(seeded);
+        releaseCapacity(status);
+        releaseCapacity(capturedText);
+        releaseCapacity(windowTitle);
+        fontFilter = {};
+        search = {};
+        status.clear();
+        capturedText.clear();
+        windowTitle.clear();
+        capturedIndex = -1;
+        captureIndex = -1;
+        pendingClose = false;
+        pendingScrollReset = true;
+        activeTab = SettingsTab::Appearance;
+        dragState = DragState::Idle;
+        dragPressX = 0.0f;
+        dragPressY = 0.0f;
+        dragStartWindowX = 0;
+        dragStartWindowY = 0;
+        dragStartMouseX = 0.0f;
+        dragStartMouseY = 0.0f;
+        loadedUiFont = UiFontSpec{};
+        style = UiStyle{};
+        renderScaleValid = false;
+        renderScaleX = 1.0f;
+        renderScaleY = 1.0f;
+        fontDensityX = {};
+        fontDensityY = {};
     }
 
     // ImGui_ImplSDL3_NewFrame() fills io.DisplayFramebufferScale with the raw
@@ -1942,6 +1980,7 @@ void SettingsWindow::shutdown() {
         impl_->initialized = false;
     }
     impl_->destroyHost();
+    impl_->releaseTransientMemory();
 }
 
 bool SettingsWindow::ready() const { return impl_ && impl_->initialized; }

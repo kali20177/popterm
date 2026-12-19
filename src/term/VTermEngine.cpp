@@ -21,9 +21,20 @@
 
 #include "core/Hyperlink.h"
 #include "core/Log.h"
+#include "core/Memory.h"
 
 namespace pt {
 namespace {
+
+// Drops capacity from temporary/text buffers on hidden idle turns while
+// preserving any data that is still live (an in-progress OSC fragment).
+void releaseIdleString(std::string& text) {
+    if (text.empty()) {
+        releaseCapacity(text);
+    } else {
+        shrinkCapacity(text);
+    }
+}
 
 // One cell's full grapheme cluster: the base codepoint followed by its
 // combining / ZWJ codepoints. libvterm caps a cell at
@@ -216,6 +227,12 @@ struct NotificationParser {
     }
 
     void reset() { begin(false); }
+
+    void releaseIdleMemory() {
+        releaseIdleString(subcommand);
+        releaseIdleString(title);
+        releaseIdleString(body);
+    }
 
     void append(std::string_view bytes) {
         for (const char ch : bytes) {
@@ -967,7 +984,9 @@ void trimHyperlinksToHistory(Core& c) {
 
 void clearAllHyperlinks(Core& c) {
     c.hyperlinks.clear();
+    releaseCapacity(c.hyperlinks);
     c.openHyperlink = OpenHyperlink{};
+    releaseCapacity(c.openHyperlink.uri);
     c.hyperlinkLimitWarned = false;
 }
 
@@ -1224,10 +1243,14 @@ int onSbClear(void* user) {
     // eviction of the whole history prefix.
     const int evicted = static_cast<int>(c.history.size());
     c.history.clear();
+    releaseCapacity(c.history);
     c.historyBytes = 0;
     c.scrollOffset = 0;
     clearClusters(c);
+    releaseCapacity(c.clusters);
     evictAnchoredRows(c, evicted);
+    shrinkCapacity(c.marks);
+    shrinkCapacity(c.hyperlinks);
     return 1;
 }
 
@@ -1996,6 +2019,7 @@ int onSelectionSet(VTermSelectionMask mask, VTermStringFragment frag,
     auto& c = *static_cast<Core*>(user);
     if (frag.initial) {
         c.osc52Payload.clear();
+        releaseCapacity(c.osc52Payload);
         c.osc52Overflow = false;
     }
     if (frag.str && frag.len > 0 && !c.osc52Overflow) {
@@ -2003,6 +2027,7 @@ int onSelectionSet(VTermSelectionMask mask, VTermStringFragment frag,
             c.osc52Payload.size() + frag.len > kMaxOsc52Bytes) {
             c.osc52Overflow = true;
             c.osc52Payload.clear();
+            releaseCapacity(c.osc52Payload);
         } else {
             c.osc52Payload.append(frag.str, frag.len);
         }
@@ -2013,11 +2038,12 @@ int onSelectionSet(VTermSelectionMask mask, VTermStringFragment frag,
         logDebug("osc52: clipboard write dropped, payload exceeds {} bytes",
                  kMaxOsc52Bytes);
         c.osc52Payload.clear();
+        releaseCapacity(c.osc52Payload);
         c.osc52Overflow = false;
         return 1;
     }
-    std::string payload = std::move(c.osc52Payload);
-    c.osc52Payload.clear();
+    std::string payload;
+    payload.swap(c.osc52Payload);
 
     if (c.osc52Mode == Osc52Mode::Off) {
         logDebug("osc52: clipboard write rejected, osc52 = off");
@@ -2501,9 +2527,11 @@ void VTermEngine::setScrollbackLimit(size_t bytes) {
         c.history.clear();
         c.historyBytes = 0;
     }
+    if (c.history.empty()) releaseCapacity(c.history);
     // Same anchoring rule as the eviction inside appendHistory().
     evictAnchoredRows(c, evicted);
     clearClusters(c);
+    if (c.clusters.empty()) releaseCapacity(c.clusters);
     clampScroll(c);
 }
 
@@ -2514,14 +2542,52 @@ void VTermEngine::clearScrollback() {
     // down by the evicted count.
     const int evicted = static_cast<int>(c.history.size());
     c.history.clear();
+    releaseCapacity(c.history);
     c.historyBytes = 0;
     c.scrollOffset = 0;
     clearClusters(c);
+    releaseCapacity(c.clusters);
     evictAnchoredRows(c, evicted);
+    shrinkCapacity(c.marks);
+    shrinkCapacity(c.hyperlinks);
     // The rendered rows may have come from the saved lines and the rail's
     // anchors moved: repaint the whole grid and announce the generation.
     markAllDirty();
     ++c.generation;
+}
+
+void VTermEngine::releaseIdleMemory() {
+    Core& c = *impl_;
+    // Live screen, scrollback, marks, links and graphics stay intact; only
+    // spare capacity and temporary parser buffers go back.
+    if (c.history.empty()) releaseCapacity(c.history);
+    if (c.clusters.empty()) {
+        releaseCapacity(c.clusters);
+    } else {
+        c.clusters.rehash(c.clusters.size());
+    }
+    shrinkCapacity(c.rowDirty);
+    shrinkCapacity(c.rowScratch);
+    shrinkCapacity(c.clusterRows);
+    shrinkCapacity(c.marks);
+    shrinkCapacity(c.hyperlinks);
+    if (c.notifications.empty()) releaseCapacity(c.notifications);
+    c.notification.releaseIdleMemory();
+
+    releaseIdleString(c.title);
+    releaseIdleString(c.workingDirectory);
+    releaseIdleString(c.osc133);
+    releaseIdleString(c.osc7);
+    releaseIdleString(c.osc8Pending);
+    releaseIdleString(c.kittyPending);
+    releaseIdleString(c.clearCarry);
+    releaseIdleString(c.osc52Payload);
+    if (c.openHyperlink.active) {
+        shrinkCapacity(c.openHyperlink.uri);
+    } else {
+        releaseCapacity(c.openHyperlink.uri);
+    }
+    c.graphics.releaseIdleMemory();
 }
 
 void VTermEngine::setCursorDefaults(int shape, bool blink) {

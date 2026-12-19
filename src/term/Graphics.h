@@ -123,6 +123,10 @@ public:
     // clearImages() plus parser bookkeeping; used on init/shutdown.
     void reset();
 
+    // Drops capacity from completed/empty payload buffers and spare container
+    // capacity without discarding an in-progress transmission or live images.
+    void releaseIdleMemory();
+
     std::span<const GraphicPlacement> placements() const {
         return std::span<const GraphicPlacement>(placements_);
     }

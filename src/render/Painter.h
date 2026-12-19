@@ -123,6 +123,9 @@ public:
 
     void flush();
     void clear();
+    // Drops the vertex/index storage after the frame, for hidden/idle memory
+    // reclaim. The next begin() re-reserves it; never call mid-frame.
+    void releaseCapacity();
 
 private:
     void flushIfFull();

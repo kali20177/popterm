@@ -36,6 +36,10 @@ public:
     void detachAtlas();
     void shutdown();
 
+    // Trims spare cache scratch/bucket capacity while keeping cached glyphs
+    // so the next show does not have to re-rasterise visible text.
+    void releaseIdleMemory();
+
     int cellWidth() const;
     int cellHeight() const;
     // Logical pixels from the top of a cell to the glyph baseline.

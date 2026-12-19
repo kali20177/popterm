@@ -235,6 +235,9 @@ void testAttentionBorderPaints(SDL_Renderer* renderer) {
     checkPixel(pixels, kWidth, kWidth - 1, kHeight - 1, cr, cg, cb);
 
     // With no attention the border disappears and the base theme fill shows.
+    // The idle reclaim drops the frame batch storage between frames; the next
+    // draw must rebuild it and paint identically.
+    render.releaseIdleMemory();
     scene.attention = 0.0f;
     render.draw(scene);
     const uint32_t background = theme.resolve(theme.defaultBg);

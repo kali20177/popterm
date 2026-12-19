@@ -3777,6 +3777,40 @@ void testOsc8InvalidInput() {
     CHECK_EQ_STR(partial.row(0), "tail");
 }
 
+// The hidden/idle trim only drops spare capacities: live marks, hyperlinks,
+// search results and the screen must survive unchanged.
+void testReleaseIdleMemoryPreservesState() {
+    Engine t;
+    CHECK(t.init(30, 8));
+    t.feed(osc8("", "https://example.com/x"));
+    t.feed("linked");
+    t.feed(osc8CloseBel());
+    t.feed("\r\n");
+    feedCommandRound(t, "P>", "out", 0);
+    CHECK(t.engine.hyperlinkAt(0, 0).has_value());
+    const size_t marksBefore = t.engine.commandMarks().size();
+    const int promptRow = markRow(t, 0, MarkEvent::PromptStart);
+    const size_t matchesBefore = t.engine.search("out").size();
+    CHECK(marksBefore > 0);
+    CHECK(promptRow >= 0);
+    CHECK(matchesBefore > 0);
+
+    t.engine.releaseIdleMemory();
+    CHECK(t.engine.commandMarks().size() == marksBefore);
+    CHECK(markRow(t, 0, MarkEvent::PromptStart) == promptRow);
+    CHECK(t.engine.search("out").size() == matchesBefore);
+    const std::optional<HyperlinkSpan> link = t.engine.hyperlinkAt(0, 0);
+    CHECK(link.has_value());
+    CHECK(link && link->uri == "https://example.com/x");
+
+    // Output after a reclaim still anchors marks and links normally.
+    t.feed("\r\n");
+    t.feed(osc8("", "https://example.com/y"));
+    t.feed("next");
+    t.feed(osc8CloseBel());
+    CHECK(!t.engine.search("next").empty());
+}
+
 }  // namespace
 
 int main() {
@@ -3895,6 +3929,7 @@ int main() {
     testOsc8Reflow();
     testOsc8Limits();
     testOsc8InvalidInput();
+    testReleaseIdleMemoryPreservesState();
 
     if (gFailures) {
         std::fprintf(stderr, "%d test(s) failed\n", gFailures);

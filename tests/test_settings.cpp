@@ -5,10 +5,12 @@
 #include <SDL3/SDL.h>
 
 #include <cstdio>
+#include <fstream>
 #include <string>
 #include <string_view>
 
 #include "app/ConfigSchema.h"
+#include "core/Memory.h"
 #include "ui/SettingsCapabilities.h"
 #include "ui/SettingsWindow.h"
 
@@ -445,6 +447,79 @@ void testCapabilitiesBeforeInit() {
     settings.shutdown();
 }
 
+// /proc/self/status VmRSS in KiB, or -1 where unavailable.
+long residentKiB() {
+#if defined(__linux__)
+    std::ifstream status("/proc/self/status");
+    std::string key;
+    long value = -1;
+    std::string unit;
+    while (status >> key) {
+        if (key == "VmRSS:") {
+            status >> value >> unit;
+            return value;
+        }
+        std::string rest;
+        std::getline(status, rest);
+    }
+#endif
+    return -1;
+}
+
+// Repeated open/close cycles must rebuild a clean panel and leave memory
+// stable: the CJK font atlas and the panel's transient containers are released
+// by shutdown(), not accumulated across sessions.
+void testRepeatedOpenCloseStable() {
+    SettingsWindow settings;
+    const Config cfg = defaultConfig();
+    const bool measure =
+        residentKiB() > 0
+#if defined(__SANITIZE_ADDRESS__)
+        && false
+#endif
+        ;
+    long firstCycleKiB = -1;
+    for (int cycle = 0; cycle < 5; ++cycle) {
+        if (!settings.init(cfg, Rect{0, 0, 1536, 960},
+                           Rect{0, 0, 1536, 960}, false)) {
+            CHECK(false);
+            return;
+        }
+        CHECK(settings.ready());
+        CHECK(settings.window() != nullptr);
+        settings.open(cfg);
+        settings.setStatus(std::string(4096, 'x'));
+        Harness h(settings);
+        h.frame();
+        h.frame();
+        settings.shutdown();
+        CHECK(!settings.ready());
+        CHECK(settings.window() == nullptr);
+        // Shutdown is idempotent and must stay safe between cycles.
+        settings.shutdown();
+        releaseHeapPages();
+        if (measure) {
+            const long rss = residentKiB();
+            if (cycle == 0) {
+                firstCycleKiB = rss;
+            } else {
+                CHECK(rss <= firstCycleKiB + 8192);
+            }
+        }
+    }
+    // The panel still opens and renders after all cycles.
+    if (!settings.init(cfg, Rect{0, 0, 1536, 960},
+                       Rect{0, 0, 1536, 960}, false)) {
+        CHECK(false);
+        return;
+    }
+    settings.open(cfg);
+    Harness finalHarness(settings);
+    finalHarness.frame();
+    CHECK(settings.ready());
+    settings.shutdown();
+}
+
 }  // namespace
 
 int main() {
@@ -470,6 +545,7 @@ int main() {
     testUiFontReload();
     testCapabilityGating();
     testCapabilitiesBeforeInit();
+    testRepeatedOpenCloseStable();
     SDL_Quit();
 
     if (gFailures) {
