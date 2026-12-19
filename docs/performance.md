@@ -214,6 +214,29 @@ tools/bench-startup.sh --config /tmp/popterm-bench-linux.toml --warmup 1 --runs 
 设置面板打开的额外内存也要相对同一进程的隐藏启动或 show/hide 后状态看，不能和
 macOS 的绝对值混用。
 
+### 图片缓存预算与纯文本常驻内存
+
+图片缓存的固定上限和淘汰规则见 [limitations.md](limitations.md)。普通纯文本会话
+不创建图片缓冲，也没有图片预算占用；本机同一台机器、同一份配置（上面的
+`/tmp/popterm-bench-linux.toml`，`--fast-prompt`）用下面的命令对比改动前后的
+常驻内存，单位 MiB：
+
+```bash
+./build/popterm_bench_wake --config /tmp/popterm-bench-linux.toml \
+    --fast-prompt --warmup 1 --runs 5
+```
+
+| 检查点 | 改动前 RSS / PSS | 改动后 RSS / PSS | 差值（RSS / PSS） |
+|---|---:|---:|---:|
+| 隐藏启动 | 135.1 / 45.5 | 135.0 / 45.5 | -0.1 / 0.0 |
+| show/hide 之后隐藏 | 144.3 / 48.9 | 144.4 / 47.9 | +0.1 / -1.0 |
+| 设置面板打开 | 169.1 / 73.7 | 169.2 / 73.9 | +0.1 / +0.2 |
+| 关闭设置后隐藏 | 149.1 / 53.6 | 149.2 / 53.8 | +0.1 / +0.2 |
+
+差值都在本机跑间波动（约 ±0.2 MiB，PSS 单次 ±1 MiB）之内，纯文本会话的隐藏启动
+和常驻内存没有可见增长。图片会话的理论占用上限由每窗格/全局图片预算与纹理缓存
+预算封顶，不再随回滚历史里出现的图片数量持续增长。
+
 ## macOS 冷启动基线
 
 测于 Darwin 27.2.0 arm64（Apple Silicon）、AppleClang C++23、CMake Release

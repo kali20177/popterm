@@ -547,6 +547,10 @@ struct App::Impl {
     std::unique_ptr<Tab> makeTab(std::unique_ptr<TerminalSession> session);
     void addTab();
     void closeTab(size_t index);
+    // Drops decoded images and cached textures owned by every pane in a tab.
+    // Used when a tab is hidden or closed so its images no longer count
+    // against the image/texture budgets.
+    void releaseTabGraphics(Tab& tab);
     // Closes one pane; the last pane closes the tab. Focus falls back to the
     // tab's focus history, then to the sibling subtree's top-left leaf.
     void closePane(size_t tabIndex, int paneId);
@@ -1711,6 +1715,15 @@ void App::Impl::addTab() {
             tabs_[active_]->focusedSession()->number());
 }
 
+void App::Impl::releaseTabGraphics(Tab& tab) {
+    for (auto& [paneId, session] : tab.sessions) {
+        (void)paneId;
+        if (!session) continue;
+        renderer_.releaseImagesFor(&session->engine());
+        session->engine().releaseGraphics();
+    }
+}
+
 void App::Impl::closeTab(size_t index) {
     if (index >= tabs_.size()) return;
     // Closing a tab shifts indices; a drag tied to the old index must stop.
@@ -1725,6 +1738,8 @@ void App::Impl::closeTab(size_t index) {
         }
     }
 
+    // Release image buffers and their GPU textures before the sessions go.
+    releaseTabGraphics(tab);
     // Engine shutdown, detach from the I/O thread, hang up and reap every
     // shell: erasing the tab must not leave a zombie behind.
     for (auto& [paneId, session] : tab.sessions) session->close();
@@ -1793,6 +1808,8 @@ void App::Impl::closePane(size_t tabIndex, int paneId) {
     if (focused_ && wasActive && wasFocused) {
         session->engine().focusEvent(false);
     }
+    renderer_.releaseImagesFor(&session->engine());
+    session->engine().releaseGraphics();
     session->close();
     tab.sessions.erase(paneId);
     const int sibling = tab.tree.removeLeaf(paneId);
@@ -1974,10 +1991,16 @@ void App::Impl::activateTab(size_t index) {
     // Zoom is a tab-local view of the split layout; leaving the tab restores
     // that layout and resizes the panes that were hidden, matching the spec's
     // "switching tabs exits the zoom".
-    if (Tab* leaving = activeTabModel(); leaving && leaving->zoomedPaneId != 0) {
-        leaving->zoomedPaneId = 0;
-        refreshPaneLayouts();
-        resizePanes();
+    if (Tab* leaving = activeTabModel()) {
+        if (leaving->zoomedPaneId != 0) {
+            leaving->zoomedPaneId = 0;
+            refreshPaneLayouts();
+            resizePanes();
+        }
+        // Only the active tab's panes are visible: release the outgoing
+        // tab's decoded images and textures instead of keeping them cached
+        // behind the hidden tab.
+        releaseTabGraphics(*leaving);
     }
     active_ = index;
     logDebug("tab activated: {} (index {}, {} tab(s))", tabs_[index]->id,

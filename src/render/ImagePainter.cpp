@@ -8,14 +8,9 @@
 #include "core/Types.h"
 
 namespace pt {
-namespace {
 
-// Texture memory is separate from the engine's decoded-image budget: a large
-// scrollback of images should not pin an equally large set of GPU copies.
-constexpr size_t kMaxTextureBytes = 32u * 1024u * 1024u;
-constexpr size_t kMaxTextures = 64;
-
-}  // namespace
+ImagePainter::ImagePainter(const ImageTextureCacheLimits& limits)
+    : limits_(limits) {}
 
 ImagePainter::~ImagePainter() { shutdown(); }
 
@@ -29,6 +24,55 @@ void ImagePainter::shutdown() {
     frame_ = 0;
     createWarned_ = false;
     invalidWarned_ = false;
+}
+
+ImageTextureCacheStats ImagePainter::stats() const {
+    return ImageTextureCacheStats{textures_.size(), textureBytes_};
+}
+
+void ImagePainter::removeEntry(const TextureKey& key) {
+    const auto it = textures_.find(key);
+    if (it == textures_.end()) return;
+    textureBytes_ -= it->second.bytes;
+    destroy(it->second);
+    textures_.erase(it);
+}
+
+void ImagePainter::beginFrame(std::span<const PaneScene> panes) {
+    for (auto it = textures_.begin(); it != textures_.end();) {
+        const ScreenView* screen = it->first.screen;
+        const bool visible =
+            std::any_of(panes.begin(), panes.end(),
+                        [screen](const PaneScene& pane) {
+                            return pane.screen == screen;
+                        });
+        if (visible) {
+            ++it;
+            continue;
+        }
+        textureBytes_ -= it->second.bytes;
+        destroy(it->second);
+        it = textures_.erase(it);
+    }
+}
+
+void ImagePainter::releaseScreen(const ScreenView* screen) {
+    if (!screen) return;
+    for (auto it = textures_.begin(); it != textures_.end();) {
+        if (it->first.screen != screen) {
+            ++it;
+            continue;
+        }
+        textureBytes_ -= it->second.bytes;
+        destroy(it->second);
+        it = textures_.erase(it);
+    }
+}
+
+bool ImagePainter::fitsLimits(size_t bytes) const {
+    return limits_.maxTexturesPerPane > 0 && limits_.maxTotalTextures > 0 &&
+           bytes <= limits_.maxBytesPerPane &&
+           bytes <= limits_.maxTotalBytes;
 }
 
 void ImagePainter::destroy(CachedTexture& entry) {
@@ -87,10 +131,40 @@ SDL_Texture* ImagePainter::textureFor(SDL_Renderer* renderer,
     return texture;
 }
 
-void ImagePainter::evictExcept(const TextureKey& protectedKey) {
-    while (!textures_.empty() &&
-           (textureBytes_ > kMaxTextureBytes ||
-            textures_.size() > kMaxTextures)) {
+void ImagePainter::evictScreen(const TextureKey& protectedKey) {
+    for (;;) {
+        size_t screenBytes = 0;
+        size_t screenTextures = 0;
+        for (const auto& [key, entry] : textures_) {
+            if (key.screen != protectedKey.screen) continue;
+            screenBytes += entry.bytes;
+            ++screenTextures;
+        }
+        if (screenBytes <= limits_.maxBytesPerPane &&
+            screenTextures <= limits_.maxTexturesPerPane) {
+            return;
+        }
+        auto victim = textures_.end();
+        uint64_t oldest = std::numeric_limits<uint64_t>::max();
+        for (auto it = textures_.begin(); it != textures_.end(); ++it) {
+            if (it->first.screen != protectedKey.screen) continue;
+            if (it->first.screen == protectedKey.screen &&
+                it->first.imageId == protectedKey.imageId) {
+                continue;
+            }
+            if (it->second.lastFrame <= oldest) {
+                oldest = it->second.lastFrame;
+                victim = it;
+            }
+        }
+        if (victim == textures_.end()) return;  // only the live texture left
+        removeEntry(victim->first);
+    }
+}
+
+void ImagePainter::evictGlobal(const TextureKey& protectedKey) {
+    while (textureBytes_ > limits_.maxTotalBytes ||
+           textures_.size() > limits_.maxTotalTextures) {
         auto victim = textures_.end();
         uint64_t oldest = std::numeric_limits<uint64_t>::max();
         for (auto it = textures_.begin(); it != textures_.end(); ++it) {
@@ -103,10 +177,8 @@ void ImagePainter::evictExcept(const TextureKey& protectedKey) {
                 victim = it;
             }
         }
-        if (victim == textures_.end()) break;  // only the live texture left
-        textureBytes_ -= victim->second.bytes;
-        destroy(victim->second);
-        textures_.erase(victim);
+        if (victim == textures_.end()) return;  // only the live texture left
+        removeEntry(victim->first);
     }
 }
 
@@ -166,6 +238,11 @@ void ImagePainter::paint(SDL_Renderer* renderer, const PaneScene& pane,
         if (cached == textures_.end() ||
             cached->second.serial != image->serial ||
             cached->second.epoch != epoch) {
+            if (!fitsLimits(static_cast<size_t>(image->width) *
+                            static_cast<size_t>(image->height) * 4u)) {
+                removeEntry(key);
+                continue;
+            }
             size_t bytes = 0;
             SDL_Texture* texture = textureFor(renderer, *image, &bytes);
             if (!texture) continue;
@@ -184,7 +261,8 @@ void ImagePainter::paint(SDL_Renderer* renderer, const PaneScene& pane,
         }
         CachedTexture& entry = textures_[key];
         entry.lastFrame = frame_;
-        evictExcept(key);
+        evictScreen(key);
+        evictGlobal(key);
 
         const Rect cell =
             grid.cellRect(std::max(0, placement->x), std::max(0, placement->y));

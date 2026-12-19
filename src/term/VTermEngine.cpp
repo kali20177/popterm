@@ -977,6 +977,7 @@ void appendHistory(Core& c, HistoryLine&& line) {
         // still scrolled it out, so anchors on the surviving content move up
         // one absolute row. History is empty here (setScrollbackLimit(0)
         // clears it), so this is exactly the eviction of the first row.
+        c.graphics.releaseUnreferencedImages();
         if (c.reflowInProgress) {
             c.reflowEvictedLines += 1;
         } else {
@@ -990,6 +991,7 @@ void appendHistory(Core& c, HistoryLine&& line) {
         // live grid still scrolled by one row: absolute anchors on the
         // surviving content move up exactly like the historyLimit == 0 path
         // above (and the row deserves an eviction count).
+        c.graphics.releaseUnreferencedImages();
         if (c.reflowInProgress) {
             c.reflowEvictedLines += 1;
         } else {
@@ -1021,6 +1023,9 @@ void appendHistory(Core& c, HistoryLine&& line) {
     // grid remap has run, since the remap's output is in the pre-eviction row
     // space.
     if (evicted > 0) {
+        // Images never follow scrollback in v1, so any image without a live
+        // placement is unreferenced once its lines have been evicted.
+        c.graphics.releaseUnreferencedImages();
         if (c.reflowInProgress) {
             c.reflowEvictedLines += evicted;
         } else {
@@ -1227,6 +1232,7 @@ int onSbClear(void* user) {
     c.historyBytes = 0;
     c.scrollOffset = 0;
     clearClusters(c);
+    c.graphics.releaseUnreferencedImages();
     evictAnchoredRows(c, evicted);
     return 1;
 }
@@ -2502,6 +2508,9 @@ void VTermEngine::setScrollbackLimit(size_t bytes) {
         c.historyBytes = 0;
     }
     // Same anchoring rule as the eviction inside appendHistory().
+    const uint64_t graphicsBefore = c.graphics.revision();
+    c.graphics.releaseUnreferencedImages();
+    if (c.graphics.revision() != graphicsBefore) ++c.generation;
     evictAnchoredRows(c, evicted);
     clearClusters(c);
     clampScroll(c);
@@ -2517,6 +2526,7 @@ void VTermEngine::clearScrollback() {
     c.historyBytes = 0;
     c.scrollOffset = 0;
     clearClusters(c);
+    c.graphics.releaseUnreferencedImages();
     evictAnchoredRows(c, evicted);
     // The rendered rows may have come from the saved lines and the rail's
     // anchors moved: repaint the whole grid and announce the generation.
@@ -2995,6 +3005,17 @@ std::vector<VTermEngine::Notification> VTermEngine::drainNotifications() {
 
 void VTermEngine::setCellPixelSize(int width, int height) {
     impl_->graphics.setCellSize(width, height);
+}
+
+void VTermEngine::releaseGraphics() {
+    Core& c = *impl_;
+    const bool changed = c.graphics.imageCount() > 0 ||
+                         !c.graphics.placements().empty();
+    c.graphics.clearImages();
+    if (changed) {
+        markAllDirty();
+        ++c.generation;
+    }
 }
 
 std::span<const GraphicPlacement> VTermEngine::graphics() const {

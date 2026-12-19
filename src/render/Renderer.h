@@ -44,6 +44,10 @@ public:
     // batch flush.
     void draw(const FrameScene& scene);
 
+    // Drops every cached image texture for one screen. Called when a pane
+    // closes or a tab is switched away so hidden images release GPU copies.
+    void releaseImagesFor(const ScreenView* screen);
+
     // Applies items of window chrome that no platform layer handled after the
     // frame was drawn into the current target: a whole-frame opacity multiply
     // when the compositor has no window-alpha protocol (e.g. GNOME Wayland
