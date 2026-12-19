@@ -9,7 +9,7 @@
 //
 // ImGui is initialised lazily the first time the panel opens, so the resident
 // terminal's cold start never touches it. The app calls shutdown() when the
-// panel closes, releasing the (CJK-sized) font atlas and the host window; the
+// panel closes, releasing the font atlas and the host window; the
 // next open builds a fresh context and a fresh window. The panel edits a
 // Config draft and reports each committed edit; the app validates, persists
 // and applies it immediately. Closing the panel never reverts anything.

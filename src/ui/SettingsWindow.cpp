@@ -32,6 +32,7 @@
 #include "core/WindowHitTest.h"
 #include "ui/FontMappings.h"
 #include "ui/SettingsCapabilities.h"
+#include "ui/SettingsGlyphs.h"
 #include "ui/SettingsUi.h"
 
 namespace pt {
@@ -149,69 +150,6 @@ std::string lowerAscii(std::string text) {
 bool containsNoCase(const std::string& haystack, const std::string& needle) {
     if (needle.empty()) return true;
     return lowerAscii(haystack).find(needle) != std::string::npos;
-}
-
-const char* groupLabel(SettingsGroup group, bool chinese) {
-    switch (group) {
-        case SettingsGroup::None:
-            return nullptr;
-        case SettingsGroup::General:
-            return chinese ? "通用" : "General";
-        case SettingsGroup::Font:
-            return chinese ? "终端字体" : "Terminal font";
-        case SettingsGroup::UiFont:
-            return chinese ? "界面字体" : "UI font";
-        case SettingsGroup::Theme:
-            return chinese ? "主题" : "Theme";
-        case SettingsGroup::Layout:
-            return chinese ? "布局" : "Layout";
-        case SettingsGroup::Placement:
-            return chinese ? "位置与尺寸" : "Placement";
-        case SettingsGroup::Animation:
-            return chinese ? "动画" : "Animation";
-        case SettingsGroup::Appearance:
-            return chinese ? "外观" : "Appearance";
-        case SettingsGroup::TabBar:
-            return chinese ? "标签栏" : "Tab bar";
-        case SettingsGroup::Display:
-            return chinese ? "显示" : "Display";
-        case SettingsGroup::Input:
-            return chinese ? "输入" : "Input";
-        case SettingsGroup::CommandMarks:
-            return chinese ? "命令标记" : "Command marks";
-        case SettingsGroup::Clipboard:
-            return chinese ? "剪贴板" : "Clipboard";
-        case SettingsGroup::Notifications:
-            return chinese ? "通知" : "Notifications";
-        case SettingsGroup::Scrolling:
-            return chinese ? "滚动" : "Scrolling";
-        case SettingsGroup::Tabs:
-            return chinese ? "标签页" : "Tabs";
-        case SettingsGroup::Panes:
-            return chinese ? "窗格" : "Panes";
-        case SettingsGroup::Window:
-            return chinese ? "窗口" : "Window";
-    }
-    return nullptr;
-}
-
-const char* tabTitle(SettingsTab tab, bool chinese) {
-    switch (tab) {
-        case SettingsTab::Appearance:
-            return chinese ? "外观" : "Appearance";
-        case SettingsTab::Window:
-            return chinese ? "窗口" : "Window";
-        case SettingsTab::Terminal:
-            return chinese ? "终端" : "Terminal";
-        case SettingsTab::Behavior:
-            return chinese ? "行为" : "Behavior";
-        case SettingsTab::Shortcuts:
-            return chinese ? "快捷键" : "Shortcuts";
-        case SettingsTab::None:
-        case SettingsTab::Count:
-            break;
-    }
-    return "";
 }
 
 UiIcon tabIcon(SettingsTab tab) {
@@ -796,7 +734,8 @@ struct SettingsWindow::Impl {
         if (needle.empty()) return hits;
         for (int t = 1; t < std::to_underlying(SettingsTab::Count); ++t) {
             const auto tab = static_cast<SettingsTab>(t);
-            const bool tabMatch = containsNoCase(tabTitle(tab, chinese), needle);
+            const bool tabMatch =
+                containsNoCase(settingsTabTitle(tab, chinese), needle);
             for (const ConfigKey* key : settingsKeys(tab)) {
                 if (key->widget == SettingsWidget::ThemeFileInfo &&
                     cfg.themeFile.empty()) {
@@ -813,7 +752,8 @@ struct SettingsWindow::Impl {
                     match = containsNoCase(configKeyName(*key), needle);
                 }
                 if (!match && key->group != SettingsGroup::None) {
-                    if (const char* label = groupLabel(key->group, chinese)) {
+                    if (const char* label =
+                            settingsGroupLabel(key->group, chinese)) {
                         match = containsNoCase(label, needle);
                     }
                 }
@@ -840,10 +780,8 @@ struct SettingsWindow::Impl {
     bool fontCombo(std::string* currentPath, const std::string& id,
                    bool uiFont, bool chinese, float width, bool* hovered) {
         const char* defaultLabel =
-            uiFont ? (chinese ? "系统界面字体（自动检测）"
-                              : "System UI font (auto)")
-                   : (chinese ? "系统默认（自动检测）"
-                              : "System default (auto)");
+            uiFont ? settingsUiText(SettingsUiText::SystemUiFont, chinese)
+                   : settingsUiText(SettingsUiText::SystemFont, chinese);
         const float rowH = std::max(26.0f, style.fonts.bodySize + 8.0f);
         std::string preview = defaultLabel;
         std::string currentFamily;
@@ -867,9 +805,10 @@ struct SettingsWindow::Impl {
                 ImGui::SetKeyboardFocusHere();
             }
             ImGui::SetNextItemWidth(-1.0f);
-            ImGui::InputTextWithHint(filterId.c_str(),
-                                     chinese ? "输入以筛选" : "Filter",
-                                     fontFilter.data(), fontFilter.size());
+            ImGui::InputTextWithHint(
+                filterId.c_str(),
+                settingsUiText(SettingsUiText::FontFilter, chinese),
+                fontFilter.data(), fontFilter.size());
             ImGui::Spacing();
 
             auto row = [&](const std::string& label, const std::string& path,
@@ -905,7 +844,8 @@ struct SettingsWindow::Impl {
                 }
             }
             if (!currentPath->empty() && !currentScanned) {
-                row(currentFamily + (chinese ? "（自定义）" : " (custom)"),
+                row(currentFamily +
+                        settingsUiText(SettingsUiText::CustomSuffix, chinese),
                     *currentPath, true);
             }
 
@@ -922,8 +862,9 @@ struct SettingsWindow::Impl {
             }
             if (!needle.empty() && !matched) {
                 ImGui::TextDisabled("%s",
-                                    chinese ? "没有匹配的字体"
-                                            : "No matching fonts");
+                                    settingsUiText(
+                                        SettingsUiText::NoMatchingFonts,
+                                        chinese));
             }
         }
         uiEndSelect(open);
@@ -949,7 +890,8 @@ struct SettingsWindow::Impl {
     }
 
     bool themeCombo(Config& cfg, bool chinese, float width, bool* hovered) {
-        const char* customLabel = chinese ? "自定义" : "Custom";
+        const char* customLabel =
+            settingsUiText(SettingsUiText::CustomTheme, chinese);
         const std::vector<ThemeChoice> choices = themeChoices(customLabel);
         const int selected = themeSelection(cfg);
         const char* preview =
@@ -1076,7 +1018,7 @@ struct SettingsWindow::Impl {
         draw->PushClipRect(fieldPos, fieldMax, true);
         if (capturing) {
             const char* text =
-                chinese ? "请按下组合键…（Esc 取消）" : "Press keys… (Esc cancels)";
+                settingsUiText(SettingsUiText::PressKeys, chinese);
             draw->AddText(style.fonts.small, style.fonts.smallSize,
                           ImVec2(fieldPos.x + 10.0f,
                                  fieldPos.y +
@@ -1085,7 +1027,7 @@ struct SettingsWindow::Impl {
                           uiU32(style.palette.accent), text);
         } else if (value[0] == '\0') {
             const char* text =
-                chinese ? "未设置（点击设置）" : "Not set (click to set)";
+                settingsUiText(SettingsUiText::NotSet, chinese);
             draw->AddText(style.fonts.small, style.fonts.smallSize,
                           ImVec2(fieldPos.x + 10.0f,
                                  fieldPos.y +
@@ -1127,7 +1069,8 @@ struct SettingsWindow::Impl {
                 changed = true;
             }
             if (ImGui::IsItemHovered()) {
-                uiTooltip(chinese ? "清除绑定" : "Clear binding");
+                uiTooltip(
+                    settingsUiText(SettingsUiText::ClearBinding, chinese));
             }
         }
         return changed;
@@ -1477,7 +1420,7 @@ struct SettingsWindow::Impl {
             }
             if (rows.empty()) continue;
 
-            if (const char* label = groupLabel(group, chinese)) {
+            if (const char* label = settingsGroupLabel(group, chinese)) {
                 uiSectionLabel(style, label);
             }
             ImGui::PushID(static_cast<int>(std::to_underlying(tab)) * 100 +
@@ -1510,9 +1453,9 @@ struct SettingsWindow::Impl {
                        ImVec2(cx, start.y + 84.0f), 30.0f,
                        uiU32(style.palette.textFaint), 1.4f);
             const char* title =
-                chinese ? "没有找到匹配的设置" : "No matching settings";
-            const char* hint = chinese ? "换个关键词试试"
-                                       : "Try a different keyword";
+                settingsUiText(SettingsUiText::NoMatchingSettings, chinese);
+            const char* hint =
+                settingsUiText(SettingsUiText::SearchHint, chinese);
             const float titleW =
                 style.fonts.body
                     ->CalcTextSizeA(style.fonts.bodySize, FLT_MAX, 0.0f, title)
@@ -1539,7 +1482,7 @@ struct SettingsWindow::Impl {
                 rows.push_back(hits[i].key);
                 ++i;
             }
-            uiSectionLabel(style, tabTitle(tab, chinese));
+            uiSectionLabel(style, settingsTabTitle(tab, chinese));
             ImGui::PushID(static_cast<int>(std::to_underlying(tab)));
             uiCardBegin(style, "##search.card",
                         cardHeightForRows(rows, chinese, 0.0f));
@@ -1597,7 +1540,8 @@ struct SettingsWindow::Impl {
             draw->AddText(style.fonts.small, style.fonts.smallSize,
                           ImVec2(pos.x + pad + 12.0f, y - 2.0f),
                           uiU32(style.palette.textDim), "popterm");
-            const char* title = chinese ? "设置" : "Settings";
+            const char* title =
+                settingsUiText(SettingsUiText::Settings, chinese);
             draw->AddText(style.fonts.title, style.fonts.titleSize,
                           ImVec2(pos.x + pad, y + 16.0f),
                           uiU32(style.palette.text), title);
@@ -1635,7 +1579,8 @@ struct SettingsWindow::Impl {
             ImGui::PushStyleColor(ImGuiCol_Border, kTransparentField);
             ImGui::PushStyleColor(ImGuiCol_NavCursor, kTransparentField);
             if (ImGui::InputTextWithHint(
-                    "##settings.search", chinese ? "搜索设置" : "Search",
+                    "##settings.search",
+                    settingsUiText(SettingsUiText::SearchPlaceholder, chinese),
                     search.data(), search.size())) {
                 pendingScrollReset = true;
             }
@@ -1737,10 +1682,10 @@ struct SettingsWindow::Impl {
                                        0.5f - 1.0f),
                     i == selected ? uiU32(style.palette.text)
                                   : uiU32(style.palette.textDim),
-                    tabTitle(tab, chinese));
+                    settingsTabTitle(tab, chinese));
             } else if (hovered &&
                        ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal)) {
-                uiTooltip(tabTitle(tab, chinese));
+                uiTooltip(settingsTabTitle(tab, chinese));
             }
         }
 
@@ -1753,7 +1698,8 @@ struct SettingsWindow::Impl {
             if (name.empty()) name = full;
             const std::string dir = path.parent_path().string();
             const float textW = width - pad * 2.0f - 4.0f;
-            const std::string label = chinese ? "配置文件" : "Config file";
+            const std::string label =
+                settingsUiText(SettingsUiText::ConfigFile, chinese);
             draw->AddText(style.fonts.small, style.fonts.smallSize,
                           ImVec2(pos.x + pad, bottom - 42.0f),
                           uiU32(style.palette.textFaint), label.c_str());
@@ -1799,7 +1745,8 @@ struct SettingsWindow::Impl {
         ImGui::PushFont(style.fonts.body, style.fonts.bodySize);
         ImGui::SetCursorScreenPos(
             ImVec2(buttonX, centerY - btnH * 0.5f));
-        if (uiPrimaryButton(chinese ? "完成" : "Done", style, btnW, btnH)) {
+        if (uiPrimaryButton(settingsUiText(SettingsUiText::Done, chinese),
+                            style, btnW, btnH)) {
             result->close = true;
         }
         ImGui::PopFont();
@@ -1840,8 +1787,8 @@ struct SettingsWindow::Impl {
         ImDrawList* draw = ImGui::GetWindowDrawList();
 
         const char* title =
-            searching ? (chinese ? "搜索结果" : "Search results")
-                      : tabTitle(activeTab, chinese);
+            searching ? settingsUiText(SettingsUiText::SearchResults, chinese)
+                      : settingsTabTitle(activeTab, chinese);
         draw->AddText(style.fonts.title, style.fonts.titleSize,
                       ImVec2(contentX + padX, pos.y + 20.0f),
                       uiU32(style.palette.text), title);
@@ -1854,7 +1801,7 @@ struct SettingsWindow::Impl {
             result->close = true;
         }
         if (ImGui::IsItemHovered()) {
-            uiTooltip(chinese ? "关闭 (Esc)" : "Close (Esc)");
+            uiTooltip(settingsUiText(SettingsUiText::CloseWithEsc, chinese));
         }
 
         // Borderless window: the header doubles as the title bar. The button
@@ -1900,7 +1847,7 @@ struct SettingsWindow::Impl {
         const UiLanguage language = resolveUiLanguage(cfg->language);
         const bool chinese = language == UiLanguage::Chinese;
         const std::string title =
-            chinese ? "popterm 设置" : "popterm Settings";
+            settingsUiText(SettingsUiText::SettingsWindowTitle, chinese);
         if (window && title != windowTitle) {
             windowTitle = title;
             SDL_SetWindowTitle(window, title.c_str());

@@ -5,7 +5,8 @@
 # consumers of this target do not inherit ImGui headers.
 
 add_library(popterm_ui STATIC FontMappings.cpp SettingsCapabilities.cpp
-                                 SettingsWindow.cpp SettingsUi.cpp)
+                                 SettingsGlyphs.cpp SettingsWindow.cpp
+                                 SettingsUi.cpp)
 add_library(popterm::ui ALIAS popterm_ui)
 
 target_link_libraries(popterm_ui
