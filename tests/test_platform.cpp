@@ -311,6 +311,11 @@ void testVideoDriverClassification() {
     CHECK(classifyVideoDriver("Wayland") == VideoDriverKind::Wayland);
     CHECK(classifyVideoDriver("") == VideoDriverKind::Unknown);
     CHECK(classifyVideoDriver("dummy") == VideoDriverKind::Other);
+    CHECK(waylandVulkanNeedsVsyncWorkaround("wayland", "vulkan"));
+    CHECK(waylandVulkanNeedsVsyncWorkaround("Wayland", "Vulkan"));
+    CHECK(!waylandVulkanNeedsVsyncWorkaround("wayland", "opengl"));
+    CHECK(!waylandVulkanNeedsVsyncWorkaround("x11", "vulkan"));
+    CHECK(!waylandVulkanNeedsVsyncWorkaround("", ""));
 }
 
 void testXWaylandFlagParsing() {

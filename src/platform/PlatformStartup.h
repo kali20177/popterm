@@ -78,6 +78,16 @@ bool primarySelectionSupported(bool macOS, VideoDriverKind driver,
 // an empty string for StartupGuidance::None.
 std::string startupGuidanceMessage(const StartupDecision& decision);
 
+// True when SDL's Vulkan renderer is running on the Wayland video driver.
+// SDL 3.4.2 implements vsync through Mesa's FIFO present mode (wp_fifo_v1
+// commit barriers). Destroying and quickly recreating the xdg_surface on
+// hide/show then leaves the nil-buffer commit behind a pending barrier, so the
+// compositor rejects the new role with xdg_wm_base error 4 ("wl_surface
+// already has a buffer committed"). Disabling renderer vsync on that pair uses
+// a non-FIFO present mode; the app already paces its own animation frames.
+bool waylandVulkanNeedsVsyncWorkaround(std::string_view videoDriver,
+                                       std::string_view rendererName);
+
 // True when token-based Wayland activation is usable: a Wayland session,
 // wayland-client compiled in, and xdg_activation_v1 bound from the registry.
 // A Wayland driver alone is not enough: without the client library or the

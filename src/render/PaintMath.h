@@ -89,6 +89,13 @@ Rect intersectRect(const Rect& a, const Rect& b);
 Rect slideViewportRect(float slideX, float slideY, int logicalW,
                        int logicalH);
 
+// SDL render viewport used with SDL_SetRenderScale(scaleX, scaleY) to draw
+// the whole logical scene scaled around the centre of the same logical window.
+// SDL also scales the viewport rect, so its width/height stay logicalW/logicalH
+// while its origin moves inward by half the inset divided by the scale.
+Rect centeredScaleViewportRect(float scaleX, float scaleY, int logicalW,
+                               int logicalH);
+
 // How the configured window opacity reaches the frame. Native window alpha
 // (SDL_SetWindowOpacity) applies it once in the compositor, so the renderer's
 // final pass must stay neutral. Without native alpha, the final multiply pass

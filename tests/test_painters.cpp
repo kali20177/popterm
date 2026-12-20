@@ -479,6 +479,22 @@ void testSlideViewportUsesLogicalCoordinates() {
     CHECK(slideViewportRect(0.5f, 0.5f, 0, -10) == (Rect{0, 0, 0, 0}));
 }
 
+void testCenteredScaleViewportUsesLogicalCoordinates() {
+    // At half scale a 960x600 logical scene is centred by moving the SDL
+    // viewport origin inward by 25% of the logical size; SDL scales the whole
+    // viewport rect by the render scale, so its extent stays logical.
+    const Rect half = centeredScaleViewportRect(0.5f, 0.5f, 960, 600);
+    CHECK(half == (Rect{480, 300, 960, 600}));
+    CHECK(centeredScaleViewportRect(1.0f, 1.0f, 1200, 750) ==
+          (Rect{0, 0, 1200, 750}));
+    const Rect slight = centeredScaleViewportRect(0.75f, 0.75f, 960, 600);
+    CHECK(slight == (Rect{160, 100, 960, 600}));
+    CHECK(centeredScaleViewportRect(0.0f, 0.5f, 960, 600) ==
+          (Rect{0, 0, 0, 0}));
+    CHECK(centeredScaleViewportRect(0.5f, 0.5f, 0, -10) ==
+          (Rect{0, 0, 0, 0}));
+}
+
 void testWindowOpacityPlan() {
     // Native window alpha owns the configured opacity; the renderer pass must
     // stay neutral so the frame is not multiplied twice.
@@ -538,6 +554,7 @@ int main() {
     testCornerMaskCoverage();
     testClipIntersection();
     testSlideViewportUsesLogicalCoordinates();
+    testCenteredScaleViewportUsesLogicalCoordinates();
     testWindowOpacityPlan();
     testSceneContentVisible();
     if (gFailures != 0) {

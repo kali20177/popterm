@@ -499,6 +499,7 @@ struct App::Impl {
     bool warnedDrawColor_ = false;
     bool warnedClip_ = false;
     bool warnedViewport_ = false;
+    bool warnedRenderScale_ = false;
 
     // Last window frame from WindowController::tick. The renderer reads the
     // reveal/cover fields for the render-level animation styles.
@@ -1128,8 +1129,16 @@ int App::Impl::run(std::string_view initialCommand,
         logError("SDL_CreateRenderer failed: {}", SDL_GetError());
         return fail();
     }
-    checkSdl(SDL_SetRenderVSync(sdlRenderer_, 1), warnedVsync_,
-             "SDL_SetRenderVSync");
+    const char* const rendererName = SDL_GetRendererName(sdlRenderer_);
+    const char* const videoDriver = SDL_GetCurrentVideoDriver();
+    const bool disableVsync = waylandVulkanNeedsVsyncWorkaround(
+        videoDriver ? videoDriver : "", rendererName ? rendererName : "");
+    checkSdl(SDL_SetRenderVSync(sdlRenderer_, disableVsync ? 0 : 1),
+             warnedVsync_, "SDL_SetRenderVSync");
+    if (disableVsync) {
+        logInfo("renderer: Vulkan on Wayland runs without vsync to avoid an "
+                "SDL3 FIFO commit-barrier hide/show race");
+    }
     updatePixelDensity();
     logRasterDensity();
     benchStage("window+gfx");
@@ -6216,7 +6225,31 @@ void App::Impl::renderFrame() {
     const bool clipped = reveal < 1.0f;
     const CrtFrame& crt = presentationFrame_.crt;
     const bool crtActive = crt.active;
-    if (clipped || crtActive) {
+    // Where the toplevel cannot be resized per frame (plain Wayland), the
+    // scale-in runs in the renderer: the window stays at its resting rect and
+    // the whole scene is drawn scaled around its centre over a transparent
+    // buffer. This avoids compositor resize roundtrips and swapchain churn.
+    bool contentScaled = false;
+    float contentScaleX = 1.0f;
+    float contentScaleY = 1.0f;
+    if (!wc_.capabilities().windowResize && !clipped && !crtActive) {
+        const Rect target = wc_.targetRect();
+        if (target.w > 0 && target.h > 0 &&
+            presentationFrame_.rect.w > 0 && presentationFrame_.rect.h > 0) {
+            contentScaleX = std::clamp(
+                static_cast<float>(presentationFrame_.rect.w) /
+                    static_cast<float>(target.w),
+                0.01f, 1.0f);
+            contentScaleY = std::clamp(
+                static_cast<float>(presentationFrame_.rect.h) /
+                    static_cast<float>(target.h),
+                0.01f, 1.0f);
+            contentScaled =
+                std::fabs(contentScaleX - 1.0f) > 1e-4f ||
+                std::fabs(contentScaleY - 1.0f) > 1e-4f;
+        }
+    }
+    if (clipped || crtActive || contentScaled) {
         checkSdl(SDL_SetRenderDrawColor(sdlRenderer_, 0, 0, 0, 0),
                  warnedDrawColor_, "SDL_SetRenderDrawColor");
     } else {
@@ -6252,6 +6285,36 @@ void App::Impl::renderFrame() {
         const SDL_Rect clip{band.x, band.y, band.w, band.h};
         checkSdl(SDL_SetRenderClipRect(sdlRenderer_, &clip), warnedClip_,
                  "SDL_SetRenderClipRect");
+    }
+
+    // Scale-in without toplevel resizing: SDL scales both the render scale and
+    // the viewport rect, so a centred viewport plus matching render scale
+    // shrinks the complete scene around the window centre. Clear stayed
+    // transparent outside the scaled rect; paint the theme background only
+    // inside it.
+    bool scaledViewportSet = false;
+    if (contentScaled) {
+        const Rect scaledVp = centeredScaleViewportRect(
+            contentScaleX, contentScaleY, w, h);
+        const SDL_Rect viewport{scaledVp.x, scaledVp.y, scaledVp.w, scaledVp.h};
+        if (SDL_SetRenderScale(sdlRenderer_, contentScaleX, contentScaleY) &&
+            SDL_SetRenderViewport(sdlRenderer_, &viewport)) {
+            scaledViewportSet = true;
+        } else {
+            if (!warnedRenderScale_) {
+                warnedRenderScale_ = true;
+                logWarn("renderer scale viewport failed: {}", SDL_GetError());
+            }
+            (void)SDL_SetRenderScale(sdlRenderer_, 1.0f, 1.0f);
+            (void)SDL_SetRenderViewport(sdlRenderer_, nullptr);
+        }
+        checkSdl(SDL_SetRenderDrawColor(sdlRenderer_, background.r,
+                                       background.g, background.b, 255),
+                 warnedDrawColor_, "SDL_SetRenderDrawColor");
+        const SDL_FRect full{0.0f, 0.0f, static_cast<float>(w),
+                             static_cast<float>(h)};
+        checkSdl(SDL_RenderFillRect(sdlRenderer_, &full), warnedDrawColor_,
+                 "SDL_RenderFillRect");
     }
 
     // Slide is a renderer-level content move: the window is already at its
@@ -6540,6 +6603,13 @@ void App::Impl::renderFrame() {
                              static_cast<float>(h)};
         checkSdl(SDL_RenderFillRect(sdlRenderer_, &full), warnedDrawColor_,
                  "SDL_RenderFillRect");
+    }
+
+    // The cover was drawn inside the scaled viewport; the final opacity/corner
+    // pass covers the whole window buffer, so restore the plain logical state.
+    if (scaledViewportSet) {
+        (void)SDL_SetRenderScale(sdlRenderer_, 1.0f, 1.0f);
+        (void)SDL_SetRenderViewport(sdlRenderer_, nullptr);
     }
 
     // The window buffer is already transparent (SDL_WINDOW_TRANSPARENT), but

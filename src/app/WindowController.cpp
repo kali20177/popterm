@@ -37,6 +37,9 @@ PresentationCapabilities probeCapabilities(SDL_Window* window,
     const char* driver = SDL_GetCurrentVideoDriver();
     caps.windowPosition =
         driver == nullptr || SDL_strcmp(driver, "wayland") != 0;
+    // Wayland toplevel sizes are compositor-owned; animating them through
+    // SDL_SetWindowSize stalls presentation and churns the Vulkan swapchain.
+    caps.windowResize = caps.windowPosition;
     if (caps.windowPosition) {
         int x = 0;
         int y = 0;
@@ -330,7 +333,14 @@ void WindowController::apply(const PresentationFrame& frame) {
                          static_cast<double>(frame.opacity));
             }
         }
-        if (frame.apply) applyGeometry(frame.rect, frame.opacity);
+        if (frame.apply) {
+            // Without native toplevel resize animation, keep the window at
+            // its resting rect and let the renderer scale the scene.
+            const Rect geometry = pc_.capabilities().windowResize
+                                      ? frame.rect
+                                      : pc_.targetRect();
+            applyGeometry(geometry, frame.opacity);
+        }
     } else if (appliedVisible_) {
         if (!SDL_HideWindow(window_)) {
             logWarn("WindowController: SDL_HideWindow failed: {}",

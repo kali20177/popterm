@@ -24,6 +24,11 @@ enum class Visibility { Hidden, Showing, Visible, Hiding };
 struct PresentationCapabilities {
     bool windowAlpha = true;     // SDL_SetWindowOpacity works
     bool windowPosition = true;  // the app may place a toplevel (not Wayland)
+    // The app may animate geometry by resizing the toplevel on every frame.
+    // Plain Wayland cannot do that cheaply: SDL turns each resize into
+    // compositor configure/geometry roundtrips (and a new Vulkan swapchain),
+    // so the scale animation runs as a renderer transform instead.
+    bool windowResize = true;
 };
 
 // How long a requested show waits for the shell's first output before opening

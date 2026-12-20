@@ -130,6 +130,20 @@ Rect slideViewportRect(float slideX, float slideY, int logicalW,
                 w, h};
 }
 
+Rect centeredScaleViewportRect(float scaleX, float scaleY, int logicalW,
+                               int logicalH) {
+    const int w = std::max(0, logicalW);
+    const int h = std::max(0, logicalH);
+    if (w == 0 || h == 0 || !(scaleX > 0.0f) || !(scaleY > 0.0f)) {
+        return Rect{0, 0, 0, 0};
+    }
+    const auto inset = [](int extent, float scale) {
+        return static_cast<int>(std::lround(
+            static_cast<float>(extent) * (1.0f - scale) / (2.0f * scale)));
+    };
+    return Rect{inset(w, scaleX), inset(h, scaleY), w, h};
+}
+
 WindowOpacityPlan windowOpacityPlan(bool nativeWindowAlpha,
                                     float configuredOpacity) {
     WindowOpacityPlan plan;

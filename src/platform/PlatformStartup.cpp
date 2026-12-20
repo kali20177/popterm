@@ -201,6 +201,12 @@ bool waylandActivationAvailable(bool waylandSession,
     return waylandSession && waylandClientCompiled && protocolBound;
 }
 
+bool waylandVulkanNeedsVsyncWorkaround(std::string_view videoDriver,
+                                       std::string_view rendererName) {
+    return classifyVideoDriver(videoDriver) == VideoDriverKind::Wayland &&
+           equalsIgnoreCase(rendererName, "vulkan");
+}
+
 bool waylandActivationTargetReady(bool hasWlSurface, bool hasXdgSurface,
                                   bool hasXdgToplevel) {
     return hasWlSurface && hasXdgSurface && hasXdgToplevel;

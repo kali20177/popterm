@@ -177,20 +177,23 @@
   升级后行为会变；想要过去那种始终置顶，写 `always_on_top = true`。纯 Wayland
   的 xdg-shell 没有置顶请求，这个键在纯 Wayland 下被忽略，popterm 也不会调用
   SDL 的置顶接口假装成功；X11、XWayland 和 macOS 照常生效。
-- Linux 的 SDL 渲染器默认仍是 OpenGL，本轮没有把 Vulkan 设为默认。实测 SDL
-  3.4.2、Mesa 26.2.4、AMD Radeon 860M、GNOME Wayland 125% 下，Vulkan 的离屏回读
-  和 OpenGL 逐像素一致：文字、CJK、emoji、组合字素、光标、选区、搜索高亮、链接、
-  图片、分隔条、标签栏、菜单、标记条与提示、整窗透明度与圆角遮罩，以及分数缩放
-  下的格线/字形吸附都能正确绘制；设置窗口内容也一致（圆角边缘个别像素有 1 个
-  色阶的抗锯齿差），现有渲染器测试在真实 Wayland/X11 的 Vulkan 下通过。但生命
-  周期和内存不达标：Wayland 下隐藏窗口后立即再显示会触发 SDL/Mesa 的 Wayland
-  交换链竞态，合成器以 `xdg_wm_base` error 4
-  （`wl_surface already has a buffer committed`）断开连接；
-  每次 `--show`/`--hide` 循环后 Vulkan 的常驻内存都会继续增长，而 OpenGL
-  首次显示后基本持平；Wayland 上默认的 `auto` 中心缩放动画收尾时还偶尔出现明显
-  的呈现阻塞。因此保留 SDL 默认的 OpenGL 后端，只在排查时用
-  `SDL_RENDER_DRIVER=vulkan` 手动验证；等 SDL/Mesa 修复显隐生命周期问题、重新
-  跑通多轮显隐和唤醒基准后再评估切换。具体数字见 [performance.md](performance.md)。
+- Linux 的 SDL 渲染器默认仍是 OpenGL，本轮没有把 Vulkan 设为默认。评估时在 SDL
+  3.4.2、Mesa 26.2.4、AMD Radeon 860M、GNOME Wayland 125% 下用离屏回读对比
+  OpenGL：主窗口的文字、CJK、emoji、组合字素、光标、选区、搜索高亮、链接、图片、
+  分隔条、标签栏、菜单、标记条与提示、整窗透明度与圆角遮罩以及分数缩放下的格线/
+  字形吸附都能正确绘制，设置窗口除圆角边缘个别像素有 1 个色阶的抗锯齿差外一致。
+  这是评估时的手动对比；仓库里的渲染器自动化测试固定使用 SDL dummy 驱动（不支持
+  Vulkan），不能覆盖 Vulkan 后端。保留 OpenGL 默认的原因是 X11 下 Vulkan 每次
+  `--show`/`--hide` 后常驻内存都会继续增长，最小 SDL Vulkan 程序也能复现，关闭
+  vsync 也不会消失；OpenGL 首次显示后基本持平。Wayland 上两个原有阻塞已处理：
+  `scale` 和 `auto` 居中缩放改为在固定尺寸窗口内由渲染器缩放场景，不再逐帧调用
+  `SDL_SetWindowSize` 让合成器重配窗口和重建 Vulkan swapchain；Wayland Vulkan
+  关闭 vsync 以避开 SDL 3.4.2 的 FIFO 提交屏障在隐藏后快速重显时触发的
+  `xdg_wm_base` error 4（`wl_surface already has a buffer committed`），动画帧由
+  主循环自己节拍。当前构建在 Wayland 上 Vulkan 显隐后内存持平、动画和唤醒基准
+  可以完整跑通，但仍建议只在排查时用 `SDL_RENDER_DRIVER=vulkan` 手动验证；等
+  SDL/Mesa 修复 X11 显隐内存问题后再考虑切换默认后端。具体数字见
+  [performance.md](performance.md)。
 - 整窗透明优先走合成器的逐窗口 alpha（`SDL_SetWindowOpacity`），文字会跟着背景
   一起淡。合成器没有逐窗口 alpha 协议（GNOME 50.1 Wayland 没有
   `wp_alpha_modifier_v1`）时，渲染器在已经透明的窗口缓冲上把整帧的 RGB 和 alpha
@@ -200,10 +203,12 @@
   合成器没有逐窗口 alpha 且当前渲染器不支持自定义混合（例如软件渲染器）时禁用
   `opacity` 和 `corner_radius`，并提示原因。
 - 动画风格有平台限制。`slide` 的内容偏移和 `wipe` 的裁剪在渲染层完成；`slide`
-  的偏移和视口按逻辑窗口坐标计算，分数缩放不改变速度和位移。`wipe` 把窗口清成
-  透明，通过裁剪露出桌面，裁剪覆盖整幅场景与所有覆盖层，所以需要透明窗口：
-  macOS 支持，X11 需要合成器，Wayland 取决于合成器的 alpha 支持。没有透明时未
-  揭示的那条是黑的，但擦除照常播放。`crt` 同样清成透明，占位画面和真实终端
+  的偏移和视口按逻辑窗口坐标计算，分数缩放不改变速度和位移。Wayland 下 `scale`
+  和 `auto` 居中缩放也不逐帧改变 toplevel 尺寸：窗口保持目标大小，渲染器在窗口
+  内围绕中心缩放整幅场景，四周是透明区域（合成器不支持透明时是黑色）。`wipe`
+  把窗口清成透明，通过裁剪露出桌面，裁剪覆盖整幅场景与所有覆盖层，所以需要透明
+  窗口：macOS 支持，X11 需要合成器，Wayland 取决于合成器的 alpha 支持。没有透明
+  时未揭示的那条是黑的，但擦除照常播放。`crt` 同样清成透明，占位画面和真实终端
   只在中央扫描线带内绘制，所以撑开中的扫描线上下是桌面，不支持透明时是黑色；
   它既不依赖窗口 alpha，也不依赖窗口定位。`auto` 对边缘落点仍然移动窗口，但
   AppKit 会把部分越界的窗口拉回屏幕内，所以 macOS 上这套动作看起来就是淡入；
