@@ -84,4 +84,16 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
+// Maps the logical coordinate space logicalW x logicalH points onto the entire
+// output. On a fractional display scale the backing store rounds to whole
+// pixels per axis (994x602 points -> 1243x753 pixels at 125%), so a uniform
+// LETTERBOX scale truncates one axis and leaves its last physical row or column
+// outside the logical area. The clear colour still paints that edge, but
+// background fills, corner masks and the opacity pass do not, which shows as an
+// unmasked square line on a rounded window. STRETCH uses the per-axis backing
+// ratio (the same mapping the settings window gets from SDL_SetRenderScale);
+// the aspect difference is only the subpixel rounding.
+bool setLogicalPresentation(SDL_Renderer* renderer, int logicalW,
+                            int logicalH);
+
 }  // namespace pt

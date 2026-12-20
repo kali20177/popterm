@@ -385,6 +385,13 @@ struct Renderer::Impl {
     }
 };
 
+bool setLogicalPresentation(SDL_Renderer* renderer, int logicalW,
+                            int logicalH) {
+    if (!renderer || logicalW <= 0 || logicalH <= 0) return false;
+    return SDL_SetRenderLogicalPresentation(renderer, logicalW, logicalH,
+                                            SDL_LOGICAL_PRESENTATION_STRETCH);
+}
+
 Renderer::Renderer() : impl_(std::make_unique<Impl>()) {}
 
 Renderer::~Renderer() = default;

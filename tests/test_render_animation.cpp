@@ -628,8 +628,7 @@ void testFractionalScaleGridAlignment(SDL_Renderer* renderer) {
     scene.panes = std::span<const PaneScene>(panes);
 
     CHECK(SDL_SetRenderTarget(renderer, target));
-    CHECK(SDL_SetRenderLogicalPresentation(
-        renderer, kLogicalW, kLogicalH, SDL_LOGICAL_PRESENTATION_LETTERBOX));
+    CHECK(setLogicalPresentation(renderer, kLogicalW, kLogicalH));
     SDL_FRect dst{};
     CHECK(SDL_GetRenderLogicalPresentationRect(renderer, &dst));
     CHECK(std::fabs(dst.w / kLogicalW - kScale) < 1e-4f);
@@ -685,6 +684,71 @@ void testFractionalScaleGridAlignment(SDL_Renderer* renderer) {
     SDL_DestroyTexture(target);
 }
 
+// The window's logical size is in points while the backing store is in whole
+// pixels. At 125% a 994x602 point window is 1243x753 pixels, so the per-axis
+// ratios differ by a fraction of a pixel. The logical presentation must cover
+// every backing pixel: LETTERBOX scaled uniformly and truncated its destination
+// rect to 1243x752 at y=0.5, leaving the last physical row outside the logical
+// area where the corner mask and frame opacity never reached it.
+void testLogicalPresentationCoversBackingStore(SDL_Renderer* renderer) {
+    constexpr int kLogicalW = 994;
+    constexpr int kLogicalH = 602;
+    constexpr int kTargetW = 1243;
+    constexpr int kTargetH = 753;
+
+    SDL_Texture* target =
+        SDL_CreateTexture(renderer, SDL_PIXELFORMAT_RGBA32,
+                          SDL_TEXTUREACCESS_TARGET, kTargetW, kTargetH);
+    CHECK(target != nullptr);
+    if (!target) return;
+
+    CHECK(SDL_SetRenderTarget(renderer, target));
+    CHECK(setLogicalPresentation(renderer, kLogicalW, kLogicalH));
+    SDL_FRect dst{};
+    CHECK(SDL_GetRenderLogicalPresentationRect(renderer, &dst));
+    CHECK(dst.x == 0.0f && dst.y == 0.0f);
+    CHECK(dst.w == static_cast<float>(kTargetW));
+    CHECK(dst.h == static_cast<float>(kTargetH));
+
+    // A full logical fill must reach the last backing row and column too.
+    SDL_SetRenderDrawColor(renderer, 0, 0, 255, 255);
+    SDL_RenderClear(renderer);
+    SDL_SetRenderDrawColor(renderer, 30, 30, 46, 255);
+    const SDL_FRect full{0.0f, 0.0f, static_cast<float>(kLogicalW),
+                         static_cast<float>(kLogicalH)};
+    SDL_RenderFillRect(renderer, &full);
+    SDL_FlushRenderer(renderer);
+    SDL_Surface* raw = SDL_RenderReadPixels(renderer, nullptr);
+    CHECK(raw != nullptr);
+    if (raw) {
+        SDL_Surface* converted =
+            SDL_ConvertSurface(raw, SDL_PIXELFORMAT_RGBA32);
+        SDL_DestroySurface(raw);
+        CHECK(converted != nullptr);
+        if (converted) {
+            CHECK(converted->w == kTargetW && converted->h == kTargetH);
+            if (converted->w == kTargetW && converted->h == kTargetH &&
+                SDL_LockSurface(converted)) {
+                const auto* pixels =
+                    static_cast<const uint8_t*>(converted->pixels);
+                const size_t offset =
+                    static_cast<size_t>(kTargetH - 1) *
+                        static_cast<size_t>(converted->pitch) +
+                    static_cast<size_t>(kTargetW - 1) * 4u;
+                CHECK(pixels[offset] == 30 && pixels[offset + 1] == 30 &&
+                      pixels[offset + 2] == 46);
+                SDL_UnlockSurface(converted);
+            }
+            SDL_DestroySurface(converted);
+        }
+    }
+
+    CHECK(SDL_SetRenderLogicalPresentation(renderer, 0, 0,
+                                           SDL_LOGICAL_PRESENTATION_DISABLED));
+    CHECK(SDL_SetRenderTarget(renderer, nullptr));
+    SDL_DestroyTexture(target);
+}
+
 }  // namespace
 
 int main() {
@@ -725,6 +789,7 @@ int main() {
     testWindowEffectsCapability(renderer);
     testContentHiddenAndLayerReuse(renderer);
     testFractionalScaleGridAlignment(renderer);
+    testLogicalPresentationCoversBackingStore(renderer);
 
     SDL_DestroyRenderer(renderer);
     SDL_DestroyWindow(window);

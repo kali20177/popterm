@@ -2797,8 +2797,7 @@ void App::Impl::applyFontZoom(int nextZoomPx) {
 // coordinate space (window points) everywhere above this line.
 void App::Impl::updateLogicalPresentation(int windowW, int windowH) {
     if (!sdlRenderer_ || windowW <= 0 || windowH <= 0) return;
-    if (!SDL_SetRenderLogicalPresentation(sdlRenderer_, windowW, windowH,
-                                          SDL_LOGICAL_PRESENTATION_LETTERBOX)) {
+    if (!setLogicalPresentation(sdlRenderer_, windowW, windowH)) {
         logWarn("SDL_SetRenderLogicalPresentation failed: {}", SDL_GetError());
     }
 }
@@ -2825,7 +2824,7 @@ Result<std::pair<float, float>> App::Impl::renderPixelScale() const {
     // The logical presentation rect is in output pixels and SDL applies the
     // renderer scale before it, so the physical pixel size of one logical
     // coordinate is their product. Snapping uses this actual mapping rather
-    // than the nominal backing ratio: letterbox rounding can differ by a
+    // than the nominal backing ratio: backing-store rounding can differ by a
     // fraction of a pixel and shifts the phase of every cell boundary.
     return std::pair{
         (dst.w / static_cast<float>(logicalW)) * renderScaleX,
