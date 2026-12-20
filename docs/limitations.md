@@ -183,18 +183,17 @@
   分隔条、标签栏、菜单、标记条与提示、整窗透明度与圆角遮罩以及分数缩放下的格线/
   字形吸附都能正确绘制，设置窗口除圆角边缘个别像素有 1 个色阶的抗锯齿差外一致。
   这是评估时的手动对比；仓库里的渲染器自动化测试固定使用 SDL dummy 驱动（不支持
-  Vulkan），不能覆盖 Vulkan 后端。保留 OpenGL 默认的原因是 X11 的 `scale`/`auto`
-  居中缩放仍逐帧调用 `SDL_SetWindowSize`，Vulkan 显隐后常驻内存继续增长，而
-  OpenGL 首次显示后基本持平；最小 SDL Vulkan 程序只有首显的一次性分配，不会逐轮
-  增长。Wayland 上两个原有阻塞已处理：`scale` 和 `auto` 居中缩放改为在固定尺寸
-  窗口内由渲染器缩放场景，不再逐帧调用 `SDL_SetWindowSize` 让合成器重配窗口和
-  重建 Vulkan swapchain；Wayland Vulkan 关闭 vsync 以避开 SDL 3.4.2 的 FIFO
-  提交屏障在隐藏后快速重显时触发的 `xdg_wm_base` error 4（`wl_surface already
-  has a buffer committed`），关闭 vsync 后动画和持续输出期间的重绘都由主循环
-  限速。当前构建在 Wayland 上 Vulkan 显隐后内存持平、动画和唤醒基准可以完整
-  跑通，但仍建议只在排查时用 `SDL_RENDER_DRIVER=vulkan` 手动验证；等 X11 的
-  缩放动画也改为渲染器内缩放并复测显隐内存后再评估默认后端。具体数字见
-  [performance.md](performance.md)。
+  Vulkan），不能覆盖 Vulkan 后端。Linux 上 `scale` 和 `auto` 居中缩放已统一改为
+  在固定尺寸窗口内由渲染器缩放场景，不再逐帧调用 `SDL_SetWindowSize`：Wayland
+  不必让合成器逐帧重配窗口，Wayland 和 X11 的 Vulkan 也不再逐帧重建 swapchain。
+  XWayland 探针与 Xvfb 上显隐多轮后内存都已持平，X11 不再是默认后端的阻塞；此前
+  X11 Vulkan 的显隐后逐轮增长来自逐帧窗口尺寸变化。Wayland Vulkan 仍需
+  关闭 vsync 以避开 SDL 3.4.2 的 FIFO 提交屏障在隐藏后快速重显时触发的
+  `xdg_wm_base` error 4（`wl_surface already has a buffer committed`），关闭
+  vsync 后动画和持续输出期间的重绘都由主循环按 16ms 限速（约 60fps），持续输出
+  时 CPU 仍高于 OpenGL。当前构建的动画和唤醒基准可以完整跑通，但仍建议只在排查
+  时用 `SDL_RENDER_DRIVER=vulkan` 手动验证；等 SDL/Mesa 修复 FIFO 问题并补上
+  Vulkan 自动化覆盖后再评估默认后端。具体数字见 [performance.md](performance.md)。
 - 整窗透明优先走合成器的逐窗口 alpha（`SDL_SetWindowOpacity`），文字会跟着背景
   一起淡。合成器没有逐窗口 alpha 协议（GNOME 50.1 Wayland 没有
   `wp_alpha_modifier_v1`）时，渲染器在已经透明的窗口缓冲上把整帧的 RGB 和 alpha
@@ -204,13 +203,15 @@
   合成器没有逐窗口 alpha 且当前渲染器不支持自定义混合（例如软件渲染器）时禁用
   `opacity` 和 `corner_radius`，并提示原因。
 - 动画风格有平台限制。`slide` 的内容偏移和 `wipe` 的裁剪在渲染层完成；`slide`
-  的偏移和视口按逻辑窗口坐标计算，分数缩放不改变速度和位移。Wayland 下 `scale`
-  和 `auto` 居中缩放也不逐帧改变 toplevel 尺寸：窗口保持目标大小，渲染器在窗口
-  内围绕中心缩放整幅场景，四周是透明区域（合成器不支持透明时是黑色）。固定窗口
-  里的缩放不能超过 100%，所以 `ease = "outback"` 不做过冲回弹，而是把接近
-  100% 的单调段铺满整个时长。`wipe` 把窗口清成透明，通过裁剪露出桌面，裁剪覆盖
-  整幅场景与所有覆盖层，所以需要透明窗口：macOS 支持，X11 需要合成器，Wayland
-  取决于合成器的 alpha 支持。没有透明时未揭示的那条是黑的，但擦除照常播放。
+  的偏移和视口按逻辑窗口坐标计算，分数缩放不改变速度和位移。Wayland 和 X11 下
+  `scale` 与 `auto` 居中缩放也不逐帧改变 toplevel 尺寸：窗口保持目标大小，渲染器
+  在窗口内围绕中心缩放整幅场景，四周是透明区域（合成器不支持透明时是黑色）。
+  X11 下 `auto` 的边缘落点仍保持目标尺寸，只逐帧移动窗口位置。固定窗口里的缩放
+  不能超过 100%，所以 `ease = "outback"` 不做过冲回弹，而是把接近 100% 的单调段
+  铺满整个时长（macOS 仍按窗口尺寸缩放，保留原有回弹）。`wipe` 把窗口清成透明，
+  通过裁剪露出桌面，裁剪覆盖整幅场景与所有覆盖层，所以需要透明窗口：macOS 支持，
+  X11 需要合成器，Wayland 取决于合成器的 alpha 支持。没有透明时未揭示的那条是
+  黑的，但擦除照常播放。
   `crt` 同样清成透明，占位画面和真实终端
   只在中央扫描线带内绘制，所以撑开中的扫描线上下是桌面，不支持透明时是黑色；
   它既不依赖窗口 alpha，也不依赖窗口定位。`auto` 对边缘落点仍然移动窗口，但

@@ -229,13 +229,14 @@ popterm 后才会出现在下拉列表。细节见 [configuration.md](configurat
 
 首帧完全被背景遮挡或整体不可见时只绘制背景；揭示帧开始复用终端图层的绘制命令，
 窗口缩放改变像素比例时按当前比例重新对齐几何，比例不变时直接复用已对齐的数据。
-Wayland 下 `scale`/`auto` 居中缩放改由渲染器在固定窗口内缩放整幅场景，不再逐帧
-`SDL_SetWindowSize`：合成器无需逐帧重配窗口，Vulkan 也不再逐帧重建 swapchain，
-动画卡顿和逐轮内存增长随之消失。测法是 `popterm_bench_wake --fast-prompt
---warmup 1 --runs 3`，动画 CPU 取发送 show 前后常驻进程所有线程
-`/proc/<pid>/task/*/schedstat` 的运行时间差；220ms 的动画墙钟不变。当前构建默认
-窗口动画 CPU 中位约 OpenGL 7.1ms、Vulkan 6.8ms；Vulkan 内部 `show -> first
-frame` 中位约 5.0ms（OpenGL 约 3.4ms；不同轮次随机器负载在毫秒级浮动）。
+Linux 下（Wayland 与 X11）`scale`/`auto` 居中缩放改由渲染器在固定窗口内缩放
+整幅场景，不再逐帧 `SDL_SetWindowSize`：Wayland 合成器无需逐帧重配窗口，Wayland
+和 X11 的 Vulkan 也不再逐帧重建 swapchain，动画卡顿和逐轮内存增长随之消失。测法
+是 `popterm_bench_wake --fast-prompt --warmup 1 --runs 3`，动画 CPU 取发送 show
+前后常驻进程所有线程 `/proc/<pid>/task/*/schedstat` 的运行时间差；220ms 的动画
+墙钟不变。当前构建在 Wayland 上默认窗口动画 CPU 中位约 OpenGL 8.0ms、Vulkan
+7.3ms；Vulkan 内部 `show -> first frame` 中位约 3.3ms（OpenGL 约 4.0ms；不同
+轮次随机器负载在毫秒级浮动）。
 
 ## 回滚历史内存与延迟（Linux）
 
@@ -287,25 +288,38 @@ plain80（43690 行、约 3.5MB 文本）延迟：
 860M、GNOME Wayland 125%）上用 `SDL_RENDER_DRIVER=opengl|vulkan` 和
 `SDL_VIDEO_DRIVER=wayland|x11` 对照，并在当前构建上复测了启动与显隐内存：
 
-- 当前构建在 Wayland 复测：启动 `show -> first frame` 中位 OpenGL 约 6.1ms、
-  Vulkan 约 10.1ms；`show -> fully visible` 两者都在约 224-230ms（220ms 动画本
-  身）。`popterm_bench_wake` 完整跑通 3 次：内部 `show->frame` Vulkan 中位约
-  5.0ms（OpenGL 约 3.4ms），动画 CPU 中位约 Vulkan 6.8ms、OpenGL 7.1ms。
-- Wayland 隐藏启动 Vulkan 的 RSS 约低 12MB（本机复测 80.3MiB 对 91.8MiB，
-  PSS 21.2 对 28.4MiB，Anonymous 11.5 对 19.1MiB），显隐后内存持平（80.3→
-  81.2MiB）。早先观察到的逐轮增长来自 Scale 动画逐帧重设 Wayland 窗口尺寸导致
+- 当前构建在 Wayland 复测：`popterm_bench_wake --fast-prompt --warmup 1 --runs 3`
+  完整跑通，内部 `show -> first frame` 中位 Vulkan 约 3.3ms、OpenGL 约 4.0ms，
+  动画 CPU 中位 Vulkan 约 7.3ms、OpenGL 约 8.0ms；`show -> fully visible` 两者
+  都在约 224-230ms（220ms 动画本身）。
+- Wayland 隐藏启动 Vulkan 的 RSS 约低 12MB（本机复测 80.5MiB 对 92.4MiB，
+  PSS 22.0 对 28.0MiB，Anonymous 11.5 对 19.1MiB），显隐后内存持平（80.5→
+  81.4MiB）。早先观察到的逐轮增长来自 Scale 动画逐帧重设 Wayland 窗口尺寸导致
   的 swapchain 重建，已改为渲染器内缩放。
 - X11 下 Vulkan 的窗口与 renderer 创建约快 20ms（本机复测 `window+gfx` 中位
   37.5ms 对 60.4ms），`process -> first frame` 也相应更快；Wayland 下没有这层
   收益，创建反而慢约 10ms。
-- X11 下 `scale`/`auto` 居中缩放仍逐帧 `SDL_SetWindowSize`，Vulkan 的常驻内存
-  随每次 `--show`/`--hide` 增长（评估时 `auto` 每轮约 3MiB，`fade` 首轮后持平，
-  关闭 vsync 也不消失），OpenGL 首次显示后基本持平。最小 SDL Vulkan 程序只有首
-  显的一次性分配（约 12MiB），之后持平，不是持续增长来源。因此默认继续用 SDL
-  的 OpenGL 后端，只在排查时用 `SDL_RENDER_DRIVER=vulkan` 手动验证；Wayland
-  Vulkan 需关闭 vsync 以避开 SDL 3.4.2 FIFO 提交屏障在隐藏后快速重显时的
-  `xdg_wm_base` error 4（`wl_surface already has a buffer committed`），原因见
-  [limitations.md](limitations.md)。
+- X11 下 `scale`/`auto` 居中缩放原先同样逐帧 `SDL_SetWindowSize`，Vulkan 的常驻
+  内存随每次显隐增长（评估时 `auto` 每轮约 3MiB，`fade` 首轮后持平，关闭 vsync
+  也不消失；最小 SDL Vulkan 程序只有首显约 12MiB 的一次性分配）；现在 X11 也改
+  由渲染器在固定窗口内缩放，不再逐帧改窗口尺寸。XWayland 探针
+  （`SDL_VIDEO_DRIVER=x11`、`auto` 居中、220ms、12 轮 show/hide）修复前 RSS 从
+  81.4MiB 涨到 101.2MiB
+  （约 +1.5MiB/轮），修复后首显 82.7MiB 后 12 轮持平；`scale` 8 轮从 81.2MiB
+  到 82.5MiB 后持平，OpenGL `auto` 101.2MiB 持平，Vulkan `fade` 82.6MiB 持平。
+  Xvfb 原生 X11 服务（软件 Vulkan/OpenGL）复测也首显后持平：Vulkan `auto`
+  91.1→116.2MiB（10 轮），OpenGL `auto` 111.9→124.7MiB（8 轮）。XWayland 唤醒
+  基准 Vulkan 隐藏 81.3→82.6MiB、OpenGL 93.7→101.5MiB，内部 `show -> first
+  frame` 均约 11.5ms，动画 CPU Vulkan 约 6.4ms、OpenGL 约 6.7ms；XWayland 只
+  用于联合调试，原生 X11 路径以 Xvfb 复测。
+- 默认继续用 SDL 的 OpenGL 后端，只在排查时用 `SDL_RENDER_DRIVER=vulkan` 手动
+  验证。X11 的逐轮内存增长已解除，但 Wayland Vulkan 仍需关闭 vsync 以避开
+  SDL 3.4.2 FIFO 提交屏障在隐藏后快速重显时的 `xdg_wm_base` error 4
+  （`wl_surface already has a buffer committed`，原因见
+  [limitations.md](limitations.md)）；关闭 vsync 后动画和持续输出期间的重绘都由
+  主循环按 16ms 限速（约 60fps），持续输出时 CPU 仍高于 OpenGL（此前测得 17.7%
+  对 8.0%），而且现有渲染器自动化测试固定使用 SDL dummy 驱动，不能覆盖 Vulkan
+  后端。等 SDL/Mesa 修复 FIFO 提交屏障问题并补上 Vulkan 覆盖后再评估默认后端。
 - 兼容性：评估时手动离屏回读与 OpenGL 一致（主窗口逐像素一致；设置窗口圆角
   边缘个别像素有 1 个色阶的抗锯齿差）。现有渲染器自动化测试固定使用 SDL dummy
   驱动，不支持 Vulkan，不能自动复测后端兼容性，见 [limitations.md](limitations.md)。

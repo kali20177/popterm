@@ -6223,7 +6223,7 @@ void App::Impl::renderFrame() {
 
     // Draw in the renderer's logical space (the grid-fitted content size), not
     // the window size: during the show/hide animation the window is mid-resize
-    // while the frame keeps its settled layout and is scaled to fit.
+    // or the frame is scaled in the renderer while the layout stays settled.
     int w = 0;
     int h = 0;
     if (!SDL_GetRenderLogicalPresentation(sdlRenderer_, &w, &h, nullptr) ||
@@ -6242,7 +6242,7 @@ void App::Impl::renderFrame() {
     const bool clipped = reveal < 1.0f;
     const CrtFrame& crt = presentationFrame_.crt;
     const bool crtActive = crt.active;
-    // Where the toplevel cannot be resized per frame (plain Wayland), the
+    // Where the toplevel is not resized per frame (Wayland and X11), the
     // scale-in runs in the renderer: the window stays at its resting rect and
     // the whole scene is drawn scaled around its centre over a transparent
     // buffer. This avoids compositor resize roundtrips and swapchain churn.

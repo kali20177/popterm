@@ -78,6 +78,13 @@ bool primarySelectionSupported(bool macOS, VideoDriverKind driver,
 // an empty string for StartupGuidance::None.
 std::string startupGuidanceMessage(const StartupDecision& decision);
 
+// True when the platform should animate window geometry by resizing the
+// toplevel on every animation frame. Wayland toplevel sizes are compositor
+// owned, and X11 per-frame resizing churns the Vulkan swapchain and grows its
+// memory; both run the scale animation as a renderer transform inside a
+// fixed-size window instead. macOS and other drivers keep toplevel resizing.
+bool windowResizeAnimationSupported(std::string_view videoDriver);
+
 // True when SDL's Vulkan renderer is running on the Wayland video driver.
 // SDL 3.4.2 implements vsync through Mesa's FIFO present mode (wp_fifo_v1
 // commit barriers). Destroying and quickly recreating the xdg_surface on

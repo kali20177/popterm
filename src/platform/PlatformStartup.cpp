@@ -201,6 +201,11 @@ bool waylandActivationAvailable(bool waylandSession,
     return waylandSession && waylandClientCompiled && protocolBound;
 }
 
+bool windowResizeAnimationSupported(std::string_view videoDriver) {
+    const VideoDriverKind kind = classifyVideoDriver(videoDriver);
+    return kind != VideoDriverKind::Wayland && kind != VideoDriverKind::X11;
+}
+
 bool waylandVulkanNeedsVsyncWorkaround(std::string_view videoDriver,
                                        std::string_view rendererName) {
     return classifyVideoDriver(videoDriver) == VideoDriverKind::Wayland &&

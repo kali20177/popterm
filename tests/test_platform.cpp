@@ -316,6 +316,11 @@ void testVideoDriverClassification() {
     CHECK(!waylandVulkanNeedsVsyncWorkaround("wayland", "opengl"));
     CHECK(!waylandVulkanNeedsVsyncWorkaround("x11", "vulkan"));
     CHECK(!waylandVulkanNeedsVsyncWorkaround("", ""));
+    CHECK(!windowResizeAnimationSupported("wayland"));
+    CHECK(!windowResizeAnimationSupported("X11"));
+    CHECK(windowResizeAnimationSupported("cocoa"));
+    CHECK(windowResizeAnimationSupported("dummy"));
+    CHECK(windowResizeAnimationSupported(""));
 }
 
 void testXWaylandFlagParsing() {

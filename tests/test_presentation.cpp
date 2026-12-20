@@ -777,6 +777,32 @@ void testFixedWindowScaleOutBackStaysInTarget() {
     }
 }
 
+// Fixed-window platforms keep the toplevel at its target size. A scaled frame
+// also keeps the target origin because the renderer centres the scene inside
+// it; an auto edge-placement frame has the target size and moves the window by
+// its interpolated origin.
+void testWindowGeometryForFrame() {
+    const Rect target{480, 200, 960, 480};
+    PresentationCapabilities resizing;
+    resizing.windowResize = true;
+    PresentationCapabilities fixed;
+    fixed.windowResize = false;
+
+    PresentationFrame scaled;
+    scaled.rect = Rect{499, 209, 922, 462};
+    CHECK(windowGeometryForFrame(resizing, scaled, target) == scaled.rect);
+    CHECK(windowGeometryForFrame(fixed, scaled, target) == target);
+
+    PresentationFrame edge;
+    edge.rect = Rect{480, -488, 960, 480};
+    CHECK(windowGeometryForFrame(resizing, edge, target) == edge.rect);
+    CHECK(windowGeometryForFrame(fixed, edge, target) == edge.rect);
+
+    PresentationFrame resting;
+    resting.rect = target;
+    CHECK(windowGeometryForFrame(fixed, resting, target) == target);
+}
+
 // Platforms that resize the toplevel keep the historical OutBack bounce past
 // the target rect.
 void testWindowResizeScaleOutBackStillOvershoots() {
@@ -1560,6 +1586,7 @@ int main() {
     testScaleStyleShrinksAroundTarget();
     testAutoCenterStillScales();
     testFixedWindowScaleOutBackStaysInTarget();
+    testWindowGeometryForFrame();
     testWindowResizeScaleOutBackStillOvershoots();
     testSlideStyleSlidesContentFromTop();
     testWipeStyleRevealsInPlace();

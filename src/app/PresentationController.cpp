@@ -7,6 +7,16 @@
 
 namespace pt {
 
+Rect windowGeometryForFrame(const PresentationCapabilities& caps,
+                            const PresentationFrame& frame,
+                            const Rect& target) {
+    if (caps.windowResize) return frame.rect;
+    if (frame.rect.w == target.w && frame.rect.h == target.h) {
+        return Rect{frame.rect.x, frame.rect.y, target.w, target.h};
+    }
+    return target;
+}
+
 bool presentationContentVisible(const PresentationFrame& frame) {
     const float crtCover = frame.crt.active ? frame.crt.cover : 0.0f;
     return sceneContentVisible(frame.opacity, frame.reveal, frame.slideX,

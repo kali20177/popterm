@@ -8,6 +8,7 @@
 
 #include "core/Log.h"
 #include "core/WindowHitTest.h"
+#include "platform/PlatformStartup.h"
 
 namespace pt {
 namespace {
@@ -35,13 +36,14 @@ PresentationCapabilities probeCapabilities(SDL_Window* window,
     caps.windowAlpha = SDL_SetWindowOpacity(window, spec.opacity);
 
     const char* driver = SDL_GetCurrentVideoDriver();
+    const char* const driverName = driver != nullptr ? driver : "";
     const bool wayland =
-        driver != nullptr && SDL_strcmp(driver, "wayland") == 0;
+        classifyVideoDriver(driverName) == VideoDriverKind::Wayland;
     caps.windowPosition = !wayland;
-    // Wayland toplevel sizes are compositor-owned; animating them through
-    // SDL_SetWindowSize stalls presentation and churns the Vulkan swapchain.
-    // Keep this independent of whether the position probe below succeeds.
-    caps.windowResize = !wayland;
+    // Wayland and X11 animate scale through the renderer instead of resizing
+    // the toplevel per frame. Keep this independent of whether the position
+    // probe below succeeds.
+    caps.windowResize = windowResizeAnimationSupported(driverName);
     if (caps.windowPosition) {
         int x = 0;
         int y = 0;
@@ -336,12 +338,9 @@ void WindowController::apply(const PresentationFrame& frame) {
             }
         }
         if (frame.apply) {
-            // Without native toplevel resize animation, keep the window at
-            // its resting rect and let the renderer scale the scene.
-            const Rect geometry = pc_.capabilities().windowResize
-                                      ? frame.rect
-                                      : pc_.targetRect();
-            applyGeometry(geometry, frame.opacity);
+            applyGeometry(windowGeometryForFrame(pc_.capabilities(), frame,
+                                                 pc_.targetRect()),
+                          frame.opacity);
         }
     } else if (appliedVisible_) {
         if (!SDL_HideWindow(window_)) {

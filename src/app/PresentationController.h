@@ -24,10 +24,12 @@ enum class Visibility { Hidden, Showing, Visible, Hiding };
 struct PresentationCapabilities {
     bool windowAlpha = true;     // SDL_SetWindowOpacity works
     bool windowPosition = true;  // the app may place a toplevel (not Wayland)
-    // The app may animate geometry by resizing the toplevel on every frame.
-    // Plain Wayland cannot do that cheaply: SDL turns each resize into
-    // compositor configure/geometry roundtrips (and a new Vulkan swapchain),
-    // so the scale animation runs as a renderer transform instead.
+    // Whether the adapter animates geometry by resizing the toplevel on every
+    // frame. Plain Wayland cannot do that cheaply: SDL turns each resize into
+    // compositor configure/geometry roundtrips (and a new Vulkan swapchain).
+    // X11 per-frame resizing also churns the Vulkan swapchain and grows its
+    // memory. There the scale animation runs as a renderer transform inside a
+    // fixed-size window instead.
     bool windowResize = true;
 };
 
@@ -56,6 +58,15 @@ struct PresentationFrame {
     bool hideDue = false;        // focus-loss delay elapsed; the adapter closes
                                  // settings before hiding
 };
+
+// Window geometry the adapter applies for a frame. Platforms that resize the
+// toplevel use the frame rect directly. Fixed-window platforms keep the target
+// size and origin for a scaled frame (the renderer draws it inside the target
+// rect), while an auto edge-placement frame keeps its target size and moves by
+// the frame's interpolated origin.
+Rect windowGeometryForFrame(const PresentationCapabilities& caps,
+                            const PresentationFrame& frame,
+                            const Rect& target);
 
 // Whether the frame's terminal scene can contribute any visible pixel. False
 // on frames that are fully transparent, clipped away, slid off the logical
