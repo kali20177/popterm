@@ -577,11 +577,19 @@ void testLibdecorPluginSkipScope() {
 }
 
 void testLibdecorNoiseIsFilteredFromStderr() {
-    int fds[2];
-    CHECK(::pipe(fds) == 0);
+    int fds[2] = {-1, -1};
+    if (::pipe(fds) != 0) {
+        CHECK(false);
+        return;
+    }
     const int savedStderr = ::dup(STDERR_FILENO);
-    CHECK(savedStderr >= 0);
-    CHECK(::dup2(fds[1], STDERR_FILENO) >= 0);
+    if (savedStderr < 0 || ::dup2(fds[1], STDERR_FILENO) < 0) {
+        CHECK(false);
+        if (savedStderr >= 0) ::close(savedStderr);
+        ::close(fds[0]);
+        ::close(fds[1]);
+        return;
+    }
     ::close(fds[1]);
 
     bool applied = false;

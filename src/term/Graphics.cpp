@@ -727,8 +727,10 @@ void GraphicsParser::releaseIdleMemory() {
     if (kittyPayload_.empty()) releaseCapacity(kittyPayload_);
     if (images_.empty()) {
         releaseCapacity(images_);
+        releaseCapacity(imageUse_);
     } else {
         images_.rehash(images_.size());
+        imageUse_.rehash(imageUse_.size());
     }
     shrinkCapacity(placements_);
 }
@@ -996,7 +998,9 @@ void GraphicsParser::finishKittyTransmission(const KittyControl& control,
         return;
     }
     if (control.action == 'T') {
-        placeImage(id, control.cols, control.rows, control.z);
+        // Keep the display footprint derived from the source image even when
+        // storage was downscaled to maxDimension.
+        placeImage(id, displayCols, displayRows, control.z);
     }
 }
 
@@ -1125,7 +1129,8 @@ void GraphicsParser::handleSixel(std::string_view command,
                     std::move(decoded.rgba))) {
         return;
     }
-    placeImage(id, 0, 0, 0);
+    placeImage(id, ceilDiv(sourceW, cellWidth_), ceilDiv(sourceH, cellHeight_),
+               0);
 }
 
 void GraphicsParser::placeImage(uint32_t id, int cols, int rows, int z) {

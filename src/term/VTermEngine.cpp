@@ -525,16 +525,41 @@ size_t historyLineBytes(const HistoryLine& line) {
 
 void releaseHistoryBuffer(Core& c, std::vector<uint8_t>&& buffer) {
     buffer.clear();
-    if (buffer.capacity() == 0) return;
+    const size_t capacity = buffer.capacity();
+    if (capacity == 0) return;
+    // A buffer that cannot fit the current budget must not sit in the pool:
+    // taking it again would charge the same rejected capacity forever.
+    if (c.historyLimit == 0 ||
+        kHistoryLineOverhead + capacity > c.historyLimit) {
+        return;
+    }
     if (c.linePool.size() >= kHistoryPoolMaxLines) return;
-    if (c.linePoolBytes + buffer.capacity() > kHistoryPoolMaxBytes) return;
-    c.linePoolBytes += buffer.capacity();
+    if (c.linePoolBytes + capacity > kHistoryPoolMaxBytes) return;
+    c.linePoolBytes += capacity;
     c.linePool.push_back(std::move(buffer));
 }
 
-std::vector<uint8_t> takeHistoryBuffer(Core& c) {
-    if (c.linePool.empty()) return {};
-    std::vector<uint8_t> out = std::move(c.linePool.back());
+std::vector<uint8_t> takeHistoryBuffer(Core& c, size_t needed) {
+    size_t best = c.linePool.size();
+    for (size_t i = 0; i < c.linePool.size(); ++i) {
+        const size_t capacity = c.linePool[i].capacity();
+        if (capacity < needed) continue;
+        // Avoid charging a small line for an oversized allocation.
+        if (capacity > needed * 2 + 1024) continue;
+        if (c.historyLimit == 0 ||
+            kHistoryLineOverhead + capacity > c.historyLimit) {
+            continue;
+        }
+        if (best == c.linePool.size() ||
+            capacity < c.linePool[best].capacity()) {
+            best = i;
+        }
+    }
+    if (best == c.linePool.size()) return {};
+    std::vector<uint8_t> out = std::move(c.linePool[best]);
+    if (best + 1 != c.linePool.size()) {
+        c.linePool[best] = std::move(c.linePool.back());
+    }
     c.linePool.pop_back();
     c.linePoolBytes -= out.capacity();
     out.clear();
@@ -1264,18 +1289,15 @@ void writeHistoryRun(HistoryLine& line, uint32_t index, uint32_t end,
                 &run, sizeof(run));
 }
 
-// Serializes one row pushed by libvterm into a compact history line. Two
-// passes over the row keep the buffer to one exact-sized allocation: the
-// first counts text bytes, runs, clusters and kinds; the second writes them.
+// Serializes one row pushed by libvterm into a compact history line. The
+// passes over the row keep the buffer to one exact-sized allocation: one
+// finds the trimmed end, one counts text bytes, runs, clusters and kinds,
+// and the last writes them.
 HistoryLine buildHistoryLine(Core& c, int cols, const VTermScreenCell* cells,
                              bool continuation) {
     HistoryLine line;
     line.continuation = continuation;
-    line.data = takeHistoryBuffer(c);
-    if (cols <= 0) {
-        releaseHistoryBuffer(c, std::move(line.data));
-        return line;
-    }
+    if (cols <= 0) return line;
 
     int last = -1;
     for (int x = 0; x < cols; ++x) {
@@ -1286,10 +1308,7 @@ HistoryLine buildHistoryLine(Core& c, int cols, const VTermScreenCell* cells,
         // considers empty; keep the column so the cluster is not trimmed.
         if (clustered || !isBlank(cell)) last = x;
     }
-    if (last < 0) {
-        releaseHistoryBuffer(c, std::move(line.data));
-        return line;
-    }
+    if (last < 0) return line;
 
     line.cellCount = static_cast<uint32_t>(last + 1);
     HistoryStyle previous;
@@ -1313,7 +1332,9 @@ HistoryLine buildHistoryLine(Core& c, int cols, const VTermScreenCell* cells,
         line.hasKinds
             ? (static_cast<size_t>(line.cellCount) * 2u + 7u) / 8u
             : 0u;
-    line.data.resize(historyKindOffset(line) + kindBytes);
+    const size_t needed = historyKindOffset(line) + kindBytes;
+    line.data = takeHistoryBuffer(c, needed);
+    line.data.resize(needed);
     std::fill(line.data.begin(), line.data.end(), uint8_t{0});
 
     size_t textPos = 0;
@@ -1353,12 +1374,19 @@ void releaseHistoryLine(Core& c, HistoryLine&& line) {
     releaseHistoryBuffer(c, std::move(line.data));
 }
 
+void clearHistoryPool(Core& c) {
+    c.linePool.clear();
+    releaseCapacity(c.linePool);
+    c.linePoolBytes = 0;
+}
+
 void clearHistoryStorage(Core& c) {
     while (!c.history.empty()) {
         releaseHistoryLine(c, std::move(c.history.front()));
         c.history.pop_front();
     }
     c.historyBytes = 0;
+    clearHistoryPool(c);
 }
 
 void appendHistory(Core& c, HistoryLine&& line) {
@@ -2766,7 +2794,9 @@ bool VTermEngine::init(int cols, int rows, OutputFn output,
     c.rowDirty.assign(static_cast<size_t>(rows), 1);
     c.clusterRows.assign(static_cast<size_t>(rows), 0);
     c.clusters.clear();
-    c.generation = 0;
+    // Keep the generation monotonic across re-init so a renderer cache keyed
+    // on this screen's address cannot replay commands from a previous life.
+    ++c.generation;
     // A re-initialised engine restarts the absolute-row space at 0, so the
     // eviction counter must restart with it (App treats a decrease as "the
     // screen was replaced" and drops its selection).
@@ -2849,8 +2879,6 @@ void VTermEngine::shutdown() {
     c.cursorVisible = true;
     c.cursorBlink = true;
     clearHistoryStorage(c);
-    c.linePool.clear();
-    c.linePoolBytes = 0;
     c.scrollOffset = 0;
     c.title.clear();
     c.bells = 0;
@@ -2931,6 +2959,7 @@ void VTermEngine::releaseIdleMemory() {
     Core& c = *impl_;
     // Live screen, scrollback, marks, links and graphics stay intact; only
     // spare capacity and temporary parser buffers go back.
+    clearHistoryPool(c);
     if (c.history.empty()) releaseCapacity(c.history);
     if (c.clusters.empty()) {
         releaseCapacity(c.clusters);

@@ -511,7 +511,7 @@ private:
                       "while :; do\n"
                       "  if [ -f \"$dir/emit\" ]; then\n"
                       "    rm -f \"$dir/emit\"\n"
-                      "    awk 'BEGIN { for (i = 0; i < 12000; ++i) "
+                      "    awk 'BEGIN { for (i = 0; i < 48000; ++i) "
                       "printf \"bench-output-%05d %075d\\n\", i, i }'\n"
                       "    : > \"$dir/emitted\"\n"
                       "  fi\n"

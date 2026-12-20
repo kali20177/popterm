@@ -358,11 +358,13 @@ public:
     void clearDamage() override {}
     void markAllDirty() override {}
     uint64_t damageGeneration() const override { return generation; }
+    uint64_t graphicsEpoch() const override { return epoch; }
 
     Color background = Color::rgb(255, 0, 0);
     bool cursorVisible = false;
     mutable int cellReads = 0;
     mutable uint64_t generation = 1;
+    uint64_t epoch = 0;
 
 private:
     int cols_;
@@ -523,6 +525,19 @@ void testContentHiddenAndLayerReuse(SDL_Renderer* renderer) {
     CHECK(screen.cellReads > 0);
     pixels = readTarget(renderer, kWidth, kHeight);
     checkPixel(pixels, kWidth, kWidth - 1, kHeight - 1, 10, 20, 30);
+
+    // A new screen identity at the same address (different graphics epoch)
+    // must invalidate the cached geometry even if the generation matches.
+    screen.background = Color::rgb(255, 0, 0);
+    screen.epoch = 1;
+    screen.cellReads = 0;
+    render.draw(scene);
+    CHECK(screen.cellReads > 0);
+    pixels = readTarget(renderer, kWidth, kHeight);
+    checkPixel(pixels, kWidth, cw / 2, ch / 2, 255, 0, 0);
+    screen.cellReads = 0;
+    render.draw(scene);
+    CHECK(screen.cellReads == 0);
 
     SDL_SetRenderClipRect(renderer, nullptr);
     CHECK(SDL_SetRenderTarget(renderer, nullptr));

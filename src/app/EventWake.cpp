@@ -4,8 +4,10 @@
 #include <poll.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <condition_variable>
+#include <cstdint>
 #include <cstring>
 #include <mutex>
 #include <stop_token>
@@ -155,6 +157,7 @@ EventWake::~EventWake() { stop(); }
 
 Result<void> EventWake::start(SignalFn signal) {
     if (impl_->started) {
+        std::lock_guard lock(impl_->mutex);
         impl_->signal = std::move(signal);
         return {};
     }

@@ -4143,6 +4143,31 @@ void testCompactHistoryBufferReuse() {
     t.engine.scrollToBottom();
 }
 
+// A line that exceeds a tiny scrollback budget must not poison the compact
+// line buffer pool with its oversized allocation: later short lines still fit
+// and reach history.
+void testCompactHistorySmallLimitPool() {
+    Engine t;
+    CHECK(t.init(80, 2, 1000));
+    std::string styled;
+    for (int i = 0; i < 80; ++i) {
+        styled += (i % 2 == 0) ? "\x1b[31ma" : "\x1b[32ma";
+    }
+    styled += "\x1b[0m";
+    t.feed(styled);
+    t.feed("\r\n\r\n");
+    CHECK(t.engine.historyLines() == 0);
+
+    for (int i = 0; i < 12; ++i) {
+        t.feed("ok");
+        t.feed("\r\n");
+    }
+    CHECK(t.engine.historyLines() > 0);
+    t.engine.scrollUp(9999);
+    CHECK_EQ_STR(t.row(0), "ok");
+    t.engine.scrollToBottom();
+}
+
 // The hidden/idle trim only drops spare capacities: live marks, hyperlinks,
 // search results and the screen must survive unchanged.
 void testReleaseIdleMemoryPreservesState() {
@@ -4304,6 +4329,7 @@ int main() {
     testCompactHistoryAlternateScreen();
     testCompactHistoryEvictionAnchors();
     testCompactHistoryBufferReuse();
+    testCompactHistorySmallLimitPool();
     testReleaseIdleMemoryPreservesState();
 
     if (gFailures) {

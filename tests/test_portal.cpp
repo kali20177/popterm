@@ -893,6 +893,9 @@ void testAutoRetryAfterAsyncFailure(FakePortal& fake) {
     if (retryTimeout) {
         CHECK(*retryTimeout == portalRetryDelayMs(0));
     }
+    // WaitingRetry is driven by the timer, not by the kept bus descriptor:
+    // exposing it without draining in poll() would spin the main loop.
+    CHECK(portal.eventFds().empty());
 
     // The retry waits for the first backoff slot.
     nowMs = portalRetryDelayMs(0) - 1;

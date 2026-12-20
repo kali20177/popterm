@@ -130,7 +130,7 @@ jobs:
             libasound2-dev libudev-dev \
             libwayland-dev libwayland-bin libxkbcommon-dev \
             wayland-protocols libdecor-0-dev \
-            fonts-dejavu-core fonts-noto-color-emoji
+            fonts-dejavu-core fonts-noto-color-emoji fonts-noto-cjk
 
       - name: Install CMake
         run: |

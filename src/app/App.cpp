@@ -131,9 +131,12 @@ int64_t steadyNs() {
 // user event wakes SDL_WaitEventTimeout without touching App state from the
 // timer thread; the loop re-checks the policy on its own thread.
 Uint32 SDLCALL pushMemoryReclaimEvent(void* userdata, SDL_TimerID, Uint32) {
-    const auto type = static_cast<Uint32>(reinterpret_cast<uintptr_t>(userdata));
+    const uintptr_t packed = reinterpret_cast<uintptr_t>(userdata);
+    const auto type = static_cast<Uint32>(packed & 0xFFFFu);
+    const auto sequence = static_cast<uint32_t>(packed >> 16);
     SDL_Event event{};
     event.type = type;
+    event.user.code = static_cast<Sint32>(sequence & 0x7FFFFFFFu);
     (void)SDL_PushEvent(&event);
     return 0;
 }
@@ -460,6 +463,7 @@ struct App::Impl {
     IdleReclaimer memoryReclaimer_{};
     SDL_TimerID memoryReclaimTimer_ = 0;
     uint64_t memoryReclaimTimerDueMs_ = 0;
+    uint32_t memoryReclaimTimerSeq_ = 0;
     Uint32 memoryReclaimEventType_ = 0;
 
     // IME composition, SDL text-input on/off transitions, the stale-event
@@ -1274,7 +1278,7 @@ int App::Impl::run(std::string_view initialCommand,
     // SDL event type is private to this loop; handleEvent ignores it and the
     // wait itself is just the wake-up.
     wakeEventType_ = SDL_RegisterEvents(1);
-    if (wakeEventType_ == static_cast<Uint32>(-1)) {
+    if (wakeEventType_ == 0 || wakeEventType_ == static_cast<Uint32>(-1)) {
         logError("SDL_RegisterEvents failed: {}", SDL_GetError());
         return fail();
     }
@@ -1445,7 +1449,7 @@ int App::Impl::run(std::string_view initialCommand,
 
         // Retry input queued when a pty master was full. Empty queues cost
         // one comparison; a non-empty queue is retried on the next loop turn,
-        // so the loop's 16 ms tick (50 ms while hidden) is the latency bound.
+        // which waits at most 16 ms while writes are pending.
         // The master fd is owned by this thread, and Pty is not thread-safe.
         for (const std::unique_ptr<Tab>& tab : tabs_) {
             for (auto& [paneId, session] : tab->sessions) {
@@ -3612,13 +3616,21 @@ void App::Impl::selectAt(int x, int y, int clicks) {
     selectionAltScreen_ = term.modes().altScreen;
 
     if (clicks == 2) {
-        // Word selection stays inside one displayed row, wrapped or not.
+        // Word selection stays inside one displayed row, wrapped or not. Use
+        // the row span instead of repeated cell() lookups: history rows decode
+        // from the left, so a per-column loop would be quadratic.
         const int lastCol = term.cols() - 1;
-        if (isWordCodepoint(term.cell(x, y).cp)) {
+        const std::span<const Cell> row = term.row(y);
+        const auto codepointAt = [&](int column) -> uint32_t {
+            return column >= 0 && column < static_cast<int>(row.size())
+                       ? row[static_cast<size_t>(column)].cp
+                       : 0;
+        };
+        if (isWordCodepoint(codepointAt(x))) {
             int sx = x;
             int ex = x;
-            while (sx > 0 && isWordCodepoint(term.cell(sx - 1, y).cp)) --sx;
-            while (ex < lastCol && isWordCodepoint(term.cell(ex + 1, y).cp)) {
+            while (sx > 0 && isWordCodepoint(codepointAt(sx - 1))) --sx;
+            while (ex < lastCol && isWordCodepoint(codepointAt(ex + 1))) {
                 ++ex;
             }
             sel_.anchor.col = sx;
@@ -4909,9 +4921,15 @@ void App::Impl::handleEvent(const SDL_Event& event) {
         event.type == memoryReclaimEventType_) {
         // The one-shot timer fired; the loop's own tick re-evaluates the
         // policy after the whole event batch, so a show in the same batch
-        // still cancels the reclaim.
-        memoryReclaimTimer_ = 0;
-        memoryReclaimTimerDueMs_ = 0;
+        // still cancels the reclaim. Ignore a stale event if a newer timer
+        // has already been armed or the timer was cancelled.
+        const uint32_t sequence =
+            static_cast<uint32_t>(event.user.code) & 0x7FFFFFFFu;
+        if (memoryReclaimTimer_ != 0 &&
+            sequence == (memoryReclaimTimerSeq_ & 0x7FFFFFFFu)) {
+            memoryReclaimTimer_ = 0;
+            memoryReclaimTimerDueMs_ = 0;
+        }
         return;
     }
 
@@ -5719,7 +5737,9 @@ void App::Impl::syncMemoryReclaimTimer(uint64_t nowMs) {
     cancelMemoryReclaimTimer();
     if (memoryReclaimEventType_ == 0) {
         memoryReclaimEventType_ = SDL_RegisterEvents(1);
-        if (memoryReclaimEventType_ == 0) {
+        if (memoryReclaimEventType_ == 0 ||
+            memoryReclaimEventType_ == static_cast<Uint32>(-1)) {
+            memoryReclaimEventType_ = 0;
             logWarn("memory: SDL_RegisterEvents failed: {}", SDL_GetError());
             return;
         }
@@ -5727,10 +5747,12 @@ void App::Impl::syncMemoryReclaimTimer(uint64_t nowMs) {
     const uint64_t delayMs = *deadline > nowMs ? *deadline - nowMs : 0;
     const Uint32 interval = static_cast<Uint32>(
         std::clamp<uint64_t>(delayMs, 1, 0x7FFFFFFFull));
+    const uint32_t sequence = ++memoryReclaimTimerSeq_;
+    const uintptr_t userdata =
+        (static_cast<uintptr_t>(sequence) << 16) |
+        static_cast<uintptr_t>(memoryReclaimEventType_ & 0xFFFFu);
     memoryReclaimTimer_ = SDL_AddTimer(
-        interval, &pushMemoryReclaimEvent,
-        reinterpret_cast<void*>(
-            static_cast<uintptr_t>(memoryReclaimEventType_)));
+        interval, &pushMemoryReclaimEvent, reinterpret_cast<void*>(userdata));
     if (memoryReclaimTimer_ == 0) {
         logWarn("memory: SDL_AddTimer failed: {}", SDL_GetError());
         return;
@@ -5744,6 +5766,7 @@ void App::Impl::cancelMemoryReclaimTimer() {
         memoryReclaimTimer_ = 0;
     }
     memoryReclaimTimerDueMs_ = 0;
+    ++memoryReclaimTimerSeq_;
 }
 
 void App::Impl::noteMemoryActivity() {

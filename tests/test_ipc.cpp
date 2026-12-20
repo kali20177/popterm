@@ -362,6 +362,167 @@ private:
     std::thread thread_;
 };
 
+// Compatible protocol-3 daemon that reads hello + one command on the same
+// connection, then replies with a truncated acknowledgement and closes. The
+// client must not retry the command on a second connection.
+class PartialAckServer {
+public:
+    explicit PartialAckServer(const std::string& path) {
+        sockaddr_un addr{};
+        if (!fillAddress(path, &addr)) return;
+        listenFd_ = ::socket(AF_UNIX, SOCK_STREAM, 0);
+        if (listenFd_ < 0) return;
+        if (::bind(listenFd_, reinterpret_cast<const sockaddr*>(&addr),
+                   sizeof(addr)) != 0 ||
+            ::listen(listenFd_, 8) != 0) {
+            ::close(listenFd_);
+            listenFd_ = -1;
+            return;
+        }
+        const int flags = ::fcntl(listenFd_, F_GETFL, 0);
+        if (flags < 0 ||
+            ::fcntl(listenFd_, F_SETFL, flags | O_NONBLOCK) != 0) {
+            ::close(listenFd_);
+            listenFd_ = -1;
+            return;
+        }
+        thread_ = std::thread([this] { run(); });
+    }
+
+    ~PartialAckServer() {
+        stop_.store(true);
+        if (thread_.joinable()) thread_.join();
+        if (listenFd_ >= 0) ::close(listenFd_);
+    }
+
+    PartialAckServer(const PartialAckServer&) = delete;
+    PartialAckServer& operator=(const PartialAckServer&) = delete;
+
+    bool ok() const { return listenFd_ >= 0; }
+    int connections() const { return connections_.load(); }
+    int commands() const { return commands_.load(); }
+
+private:
+    static bool readLine(int fd, std::string* line) {
+        line->clear();
+        for (;;) {
+            char ch = 0;
+            const ssize_t n = ::recv(fd, &ch, 1, 0);
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                return false;
+            }
+            if (n == 0) return false;
+            if (ch == '\n') return true;
+            line->push_back(ch);
+            if (line->size() > 4096) return false;
+        }
+    }
+
+    void run() {
+        while (!stop_.load()) {
+            const int client = ::accept(listenFd_, nullptr, nullptr);
+            if (client < 0) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                continue;
+            }
+            connections_.fetch_add(1);
+            const int flags = ::fcntl(client, F_GETFL, 0);
+            if (flags >= 0) {
+                (void)::fcntl(client, F_SETFL, flags & ~O_NONBLOCK);
+            }
+            timeval timeout{};
+            timeout.tv_sec = 2;
+            (void)::setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &timeout,
+                               sizeof(timeout));
+            std::string line;
+            if (readLine(client, &line) && line == "hello") {
+                const std::string reply = SingleInstance::helloResponse() + "\n";
+                (void)sendRaw(client, reply);
+                if (readLine(client, &line)) {
+                    commands_.fetch_add(1);
+                }
+                (void)sendRaw(client, std::string_view("o", 1));
+            }
+            ::close(client);
+        }
+    }
+
+    int listenFd_ = -1;
+    std::atomic<bool> stop_{false};
+    std::atomic<int> connections_{0};
+    std::atomic<int> commands_{0};
+    std::thread thread_;
+};
+
+// A partial acknowledgement must not cause a retry: retrying could execute a
+// command the daemon already accepted.
+void testPartialAckIsNotRetried() {
+    const std::string path = makeTempSocketPath();
+    CHECK(!path.empty());
+    if (path.empty()) return;
+    {
+        PartialAckServer server(path);
+        CHECK(server.ok());
+        if (server.ok()) {
+            const SendOutcome outcome =
+                SingleInstance::sendCompatibleCommand(path, "reload");
+            CHECK(outcome == SendOutcome::Failed);
+            CHECK(server.connections() == 1);
+            CHECK(server.commands() == 1);
+        }
+    }
+    removeTempSocket(path);
+}
+
+// After hello the same-connection client gets the full 500 ms command grace,
+// not the 100 ms silent-client timeout.
+void testPostHelloCommandGrace() {
+    const std::string path = makeTempSocketPath();
+    CHECK(!path.empty());
+    if (path.empty()) return;
+
+    SingleInstance server;
+    std::string err;
+    if (!server.listen(path, &err)) {
+        CHECK(false);
+        removeTempSocket(path);
+        return;
+    }
+    const int client = connectClient(path);
+    CHECK(client >= 0);
+    if (client >= 0) {
+        CHECK(sendRaw(client, "hello\n"));
+        std::vector<std::string> received;
+        server.poll([&](std::string_view cmd, std::string_view) {
+            received.emplace_back(cmd);
+        });
+        const std::string hello = readLineFromFd(client, 1000);
+        CHECK(hello.rfind("popterm ", 0) == 0);
+        const std::optional<int64_t> deadline = server.nextTimeoutMs();
+        CHECK(deadline.has_value() && *deadline > 300);
+
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        server.poll([&](std::string_view cmd, std::string_view) {
+            received.emplace_back(cmd);
+        });
+        std::vector<SingleInstance::PollFd> fds;
+        server.pollFds(&fds);
+        CHECK(fds.size() == 2);  // listener + kept client
+
+        CHECK(sendRaw(client, "show\n"));
+        server.poll([&](std::string_view cmd, std::string_view) {
+            received.emplace_back(cmd);
+        });
+        CHECK(received.size() == 1);
+        if (received.size() == 1) CHECK(received[0] == "show");
+        CHECK(readLineFromFd(client, 1000) == "ok");
+        ::close(client);
+    }
+    server.close();
+    removeTempSocket(path);
+}
+
 // "popterm <version> protocol <n>" and, since protocol 2, an optional
 // " config <path>" trailer whose path is the raw rest of the line.
 void testHelloResponse() {
@@ -1383,6 +1544,8 @@ int main() {
     testSilentClientDoesNotBlockMainLoop();
     testPartialCommandThenDisconnect();
     testCompatibleCommandConnectionReuseAndFallback();
+    testPartialAckIsNotRetried();
+    testPostHelloCommandGrace();
     testLegacyServerIsRejected();
     testDifferentProtocolIsIncompatible();
     testOldProtocolTwoIsRejected();

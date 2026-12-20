@@ -413,6 +413,10 @@ struct LinuxPortalHotkey::Impl {
 
     std::vector<int> eventFds() const {
         std::vector<int> fds;
+        // WaitingRetry is driven by nextTimeoutMs(); poll() does not drain
+        // the kept connection in that phase, so watching its fd would spin
+        // the main loop while a message is pending or the bus is gone.
+        if (phase_ == Phase::WaitingRetry) return fds;
         if (connection_ == nullptr ||
             !dbus_connection_get_is_connected(connection_)) {
             return fds;

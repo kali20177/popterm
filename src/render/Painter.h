@@ -120,10 +120,6 @@ public:
     void beginRecording(std::vector<QuadGeometry>& chunks);
     void finishRecording();
 
-    // Updates the white-texel sample after the glyph atlas was rebound or
-    // re-packed between draws.
-    void setWhite(const AtlasRect& white, int atlasSize);
-
     void addQuad(float x0, float y0, float x1, float y1,
                  const SDL_FColor& color, float u0, float v0, float u1,
                  float v1);

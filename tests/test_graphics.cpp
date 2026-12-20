@@ -750,6 +750,13 @@ void testKittyDownscalesToDisplayTarget() {
         checkPixel(*scaled, 0, 0, 60, 60, 20, 255);
         checkPixel(*scaled, 1, 1, 180, 180, 20, 255);
     }
+    // Downscaling storage does not shrink the default cell footprint: the
+    // 4x4 source still occupies ceil(4/2) x ceil(4/2) = 2x2 cells.
+    CHECK(capped.placements().size() == 1);
+    if (!capped.placements().empty()) {
+        CHECK(capped.placements()[0].cols == 2);
+        CHECK(capped.placements()[0].rows == 2);
+    }
 
     // RGB (f=24) shrinks the same way and gets an opaque alpha.
     std::vector<uint8_t> rgb;
@@ -783,9 +790,10 @@ void testSixelDownscalesToTarget() {
     limits.maxTotalBytes = 1024;
     limits.maxImages = 4;
     GraphicsParser parser(limits);
-    parser.setCellSize(8, 16);
+    parser.setCellSize(4, 16);
 
-    // 8x2 source, all red (B sets bits 0 and 1), shrunk uniformly to 4x1.
+    // 8x2 source, all red (B sets bits 0 and 1), shrunk uniformly to 4x1;
+    // the placement still derives its footprint from the 8x2 source.
     feedDcs(parser, "q", "#1;2;100;0;0\"1;1;8;2!8B");
     CHECK(parser.imageCount() == 1);
     const GraphicImage* image = parser.image(1);
@@ -799,6 +807,10 @@ void testSixelDownscalesToTarget() {
         }
     }
     CHECK(parser.placements().size() == 1);
+    if (!parser.placements().empty()) {
+        CHECK(parser.placements()[0].cols == 2);
+        CHECK(parser.placements()[0].rows == 1);
+    }
 }
 
 // Explicit source bounds: kitty and sixel reject headers beyond the source

@@ -10,10 +10,6 @@
 #include <hb.h>
 #endif
 
-#include <fcntl.h>
-#include <sys/mman.h>
-#include <sys/stat.h>
-#include <unistd.h>
 
 #include <algorithm>
 #include <array>
@@ -22,12 +18,10 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
-#include <limits>
 #include <map>
 #include <memory>
 #include <span>
 #include <string>
-#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -35,7 +29,7 @@
 
 #include "core/Locale.h"
 #include "core/Log.h"
-#include "core/UniqueFd.h"
+#include "core/MappedFile.h"
 #include "render/FontProvider.h"
 
 namespace pt {
@@ -343,39 +337,17 @@ bool pathLooksLikeColorFont(const std::string& path) {
 // A read-only private mapping of one font file. Shared by every face opened
 // from the same path; the mapping outlives the faces that use it.
 struct FontMapping {
-    void* base = nullptr;
-    size_t size = 0;
-
-    ~FontMapping() {
-        if (base != nullptr) {
-            ::munmap(base, size);
-        }
-    }
+    MappedFile file;
 };
 
 bool openFontMapping(const std::string& path,
                      std::shared_ptr<FontMapping>* out) {
     if (!out) return false;
     out->reset();
-    UniqueFd fd(::open(path.c_str(), O_RDONLY | O_CLOEXEC));
-    if (!fd) return false;
-
-    struct stat st {};
-    if (::fstat(fd.get(), &st) != 0 || !S_ISREG(st.st_mode) ||
-        st.st_size <= 0) {
-        return false;
-    }
-    const auto size = static_cast<size_t>(st.st_size);
-    if (static_cast<uintmax_t>(size) > std::numeric_limits<size_t>::max() ||
-        static_cast<off_t>(size) != st.st_size) {
-        return false;
-    }
-    void* base = ::mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd.get(), 0);
-    if (base == MAP_FAILED) return false;
-
+    auto opened = MappedFile::open(path);
+    if (!opened) return false;
     auto mapping = std::make_shared<FontMapping>();
-    mapping->base = base;
-    mapping->size = size;
+    mapping->file = std::move(*opened);
     *out = std::move(mapping);
     return true;
 }
@@ -424,9 +396,7 @@ struct FontProvider::Impl {
     // only its preferred face loaded initially; other faces join lazily.
     struct FontGroup {
         std::string path;
-        bool primary = false;
         bool explicitPath = false;
-        bool nerd = false;
         bool mappingTried = false;
         bool unavailableLogged = false;
         long faceCount = -1;
@@ -482,9 +452,7 @@ struct FontProvider::Impl {
         group.faces.clear();
         group.mapping.reset();
         group.path.clear();
-        group.primary = false;
         group.explicitPath = false;
-        group.nerd = false;
         group.mappingTried = false;
         group.unavailableLogged = false;
         group.faceCount = -1;
@@ -546,7 +514,7 @@ struct FontProvider::Impl {
             return false;
         }
         logDebug("font: mapped {} ({} bytes)", group.path.c_str(),
-                 mapping->size);
+                 mapping->file.size());
         mappings.emplace(group.path, mapping);
         group.mapping = std::move(mapping);
         return true;
@@ -557,8 +525,8 @@ struct FontProvider::Impl {
         FT_Face face = nullptr;
         const FT_Error error = FT_New_Memory_Face(
             library,
-            static_cast<const FT_Byte*>(group.mapping->base),
-            static_cast<FT_Long>(group.mapping->size), index, &face);
+            static_cast<const FT_Byte*>(group.mapping->file.data()),
+            static_cast<FT_Long>(group.mapping->file.size()), index, &face);
         if (error != 0 || !face) {
             logDebug("font: cannot open face {} from {} (FreeType error {})",
                      index, group.path.c_str(), static_cast<int>(error));
@@ -639,7 +607,6 @@ struct FontProvider::Impl {
     // no Regular instance exists). A collection's style faces stay unopened.
     bool openPrimaryPath(const std::string& path) {
         releaseGroup(primary);
-        primary.primary = true;
         primary.path = path;
 
         FT_Face first = createFace(primary, 0);
@@ -994,7 +961,6 @@ struct FontProvider::Impl {
         for (const std::string& path : paths) {
             FontGroup group;
             group.path = path;
-            group.nerd = true;
             nerdGroups.push_back(std::move(group));
         }
         if (!paths.empty()) {
@@ -1026,12 +992,41 @@ struct FontProvider::Impl {
                 cp);
     }
 
+    // When a loaded face already provides `cp`, still probe any known
+    // higher-priority groups that were skipped by lazy loading. Nerd Font
+    // discovery itself stays deferred: the docs promise a directory scan
+    // only when no loaded face has the glyph.
+    bool probeEarlierNormalGroups(uint32_t cp) {
+        auto probe = [&](FontGroup& group) -> bool {
+            if (loadedGroupHasGlyph(group, cp)) return true;
+            if (group.faces.empty()) return tryGroupNormal(group, cp);
+            return isCjkCodepoint(cp) && tryGroupNormal(group, cp);
+        };
+        if (probe(primary)) return true;
+        for (FontGroup& group : primaryStyleGroups) {
+            if (probe(group)) return true;
+        }
+        if (nerdDiscovered) {
+            for (FontGroup& group : nerdGroups) {
+                if (probe(group)) return true;
+            }
+        }
+        for (FontGroup& group : fallbackGroups) {
+            if (probe(group)) return true;
+        }
+        return false;
+    }
+
     void ensureGlyphCandidate(uint32_t cp) {
         if (prefersColorGlyph(cp)) {
             if (loadedFaceFor(cp, true) != nullptr) return;
             if (openColorCandidates(cp)) return;
-            if (loadedFaceFor(cp, false) != nullptr) return;
+            if (loadedFaceFor(cp, false) != nullptr) {
+                if (probeEarlierNormalGroups(cp)) return;
+                return;
+            }
         } else if (loadedFaceFor(cp, false) != nullptr) {
+            if (probeEarlierNormalGroups(cp)) return;
             return;
         }
         if (openNormalCandidates(cp)) return;

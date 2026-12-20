@@ -767,7 +767,9 @@ struct SettingsWindow::Impl {
     }
 
     void scanFonts() {
-        if (fontsScanned) return;
+        // The directory scan is cached in fontCatalog; the row list is
+        // rebuilt because closing the panel releases its capacity.
+        const bool firstScan = !fontsScanned;
         fontsScanned = true;
         const std::vector<FontFamily>& families = fontCatalog.families();
         fontFiles.clear();
@@ -777,7 +779,9 @@ struct SettingsWindow::Impl {
                                         lowerAscii(family.family),
                                         lowerAscii(family.path)});
         }
-        logInfo("settings: {} font families discovered", fontFiles.size());
+        if (firstScan) {
+            logInfo("settings: {} font families discovered", fontFiles.size());
+        }
     }
 
     bool fontCombo(std::string* currentPath, const std::string& id,

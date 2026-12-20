@@ -42,8 +42,8 @@
 - Linux Wayland 启动会跳过 libdecor 的 GTK 装饰插件。实测本机 SDL 3.4.2 上，
   即使按文档在 `SDL_Init` 前设置 `SDL_HINT_VIDEO_WAYLAND_ALLOW_LIBDECOR` 和
   `SDL_HINT_VIDEO_WAYLAND_PREFER_LIBDECOR`，`SDL_Init` 仍会加载 `libdecor-gtk`
-  及其拉起的 GTK/cairo/pango 依赖栈，拖慢启动并增加约 25 MiB 常驻内存；popterm
-  的窗口本身是无边框的，不需要这些装饰。现在的做法是在 Linux 的 `SDL_Init` 调用
+  及其拉起的 GTK/cairo/pango 依赖栈，拖慢启动并增加常驻内存（数值见
+  [performance.md](performance.md)）；popterm 的窗口本身是无边框的，不需要这些装饰。现在的做法是在 Linux 的 `SDL_Init` 调用
   期间把 `LIBDECOR_PLUGIN_DIR` 临时指向 `/dev/null`，让 libdecor 找不到插件并走
   无装饰回退，同时在这段时间捕获 stderr、丢掉 libdecor 因此打印的
   `No plugins found, falling back on no decorations` 和
@@ -186,12 +186,11 @@
   周期和内存不达标：Wayland 下隐藏窗口后立即再显示会触发 SDL/Mesa 的 Wayland
   交换链竞态，合成器以 `xdg_wm_base` error 4
   （`wl_surface already has a buffer committed`）断开连接；
-  每次 `--show`/`--hide` 循环后 Vulkan 的常驻内存都会增长（Wayland 约 +5MB RSS
-  和匿名页，X11 约 +1.5MB；OpenGL 首次显示后不增长），而且 Wayland 上默认的
-  `auto` 中心缩放动画收尾时偶尔出现 160-240ms 的呈现阻塞。因此保留 SDL
-  默认的 OpenGL 后端，只在排查时用 `SDL_RENDER_DRIVER=vulkan` 手动验证；等
-  SDL/Mesa 修复显隐生命周期问题、重新跑通多轮显隐和唤醒基准后再评估切换。
-  启动/唤醒/内存对照见 [performance.md](performance.md)。
+  每次 `--show`/`--hide` 循环后 Vulkan 的常驻内存都会继续增长，而 OpenGL
+  首次显示后基本持平；Wayland 上默认的 `auto` 中心缩放动画收尾时还偶尔出现明显
+  的呈现阻塞。因此保留 SDL 默认的 OpenGL 后端，只在排查时用
+  `SDL_RENDER_DRIVER=vulkan` 手动验证；等 SDL/Mesa 修复显隐生命周期问题、重新
+  跑通多轮显隐和唤醒基准后再评估切换。具体数字见 [performance.md](performance.md)。
 - 整窗透明优先走合成器的逐窗口 alpha（`SDL_SetWindowOpacity`），文字会跟着背景
   一起淡。合成器没有逐窗口 alpha 协议（GNOME 50.1 Wayland 没有
   `wp_alpha_modifier_v1`）时，渲染器在已经透明的窗口缓冲上把整帧的 RGB 和 alpha

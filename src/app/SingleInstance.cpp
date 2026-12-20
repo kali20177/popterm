@@ -71,7 +71,7 @@ void suppressSigPipe(int fd) {
 #endif
 }
 
-bool sendAll(int fd, std::string_view data) {
+bool sendAllTracked(int fd, std::string_view data, size_t* sent) {
     size_t offset = 0;
     while (offset < data.size()) {
 #ifdef MSG_NOSIGNAL
@@ -83,12 +83,21 @@ bool sendAll(int fd, std::string_view data) {
 #endif
         if (n < 0) {
             if (errno == EINTR) continue;
+            if (sent) *sent = offset;
             return false;
         }
-        if (n == 0) return false;
+        if (n == 0) {
+            if (sent) *sent = offset;
+            return false;
+        }
         offset += static_cast<size_t>(n);
     }
+    if (sent) *sent = offset;
     return true;
+}
+
+bool sendAll(int fd, std::string_view data) {
+    return sendAllTracked(fd, data, nullptr);
 }
 
 // Connects a client socket to `path`. Returns an invalid UniqueFd when the
@@ -159,6 +168,39 @@ bool readLine(int fd, size_t maxLine, std::string* out) {
     }
 }
 
+enum class AckRead { Ok, Closed, Failed };
+
+// Waits for the complete acknowledgement line. A connection that closes
+// without sending any byte is reported separately so only that case can take
+// the old-daemon fallback; a partial line or a timeout must not retry a
+// command that may already have been executed.
+AckRead readAck(int fd) {
+    std::string line;
+    for (;;) {
+        char buffer[16];
+        const ssize_t n = ::recv(fd, buffer, sizeof(buffer), 0);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            if (line.empty() &&
+                (errno == ECONNRESET || errno == EPIPE)) {
+                return AckRead::Closed;
+            }
+            return AckRead::Failed;
+        }
+        if (n == 0) {
+            return line.empty() ? AckRead::Closed : AckRead::Failed;
+        }
+        line.append(buffer, static_cast<size_t>(n));
+        const size_t newline = line.find('\n');
+        if (newline != std::string::npos) {
+            line.resize(newline);
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            return line == "ok" ? AckRead::Ok : AckRead::Failed;
+        }
+        if (line.size() > 16) return AckRead::Failed;
+    }
+}
+
 constexpr size_t kMaxActivationTokenBytes = 4096;
 constexpr size_t kMaxCommandLineBytes = 16384;
 constexpr char kActivationSeparator = '\t';
@@ -170,6 +212,9 @@ constexpr size_t kMaxPendingClients = 32;
 // open) is closed after this long. It is a one-shot deadline, not a polling
 // interval: the main loop is otherwise asleep.
 constexpr uint64_t kClientIdleTimeoutMs = 100;
+// After hello the client may still be starting up or the main loop may be
+// briefly busy before its command arrives; match the client's 500 ms budget.
+constexpr uint64_t kClientPostHelloTimeoutMs = 500;
 // A peer that sends commands faster than it reads replies is disconnected
 // once its queued response crosses this bound.
 constexpr size_t kMaxPendingOutputBytes = 256 * 1024;
@@ -273,6 +318,12 @@ struct SingleInstance::Client {
     size_t outputSent = 0;
     uint64_t deadlineMs = 0;
     bool eof = false;
+    bool handshakeDone = false;
+
+    uint64_t idleTimeoutMs() const {
+        return handshakeDone ? kClientPostHelloTimeoutMs
+                             : kClientIdleTimeoutMs;
+    }
 };
 
 SingleInstance::SingleInstance() = default;
@@ -335,11 +386,7 @@ bool SingleInstance::sendCommand(const std::string& path,
     if (!sendAll(fd.get(), line)) return false;
 
     setRecvTimeout(fd.get(), 500 * 1000);  // 500 ms
-
-    char reply[16];
-    const ssize_t n = ::recv(fd.get(), reply, sizeof(reply), 0);
-    if (n <= 0) return false;
-    return std::string_view(reply, static_cast<size_t>(n)).starts_with("ok");
+    return readAck(fd.get()) == AckRead::Ok;
 }
 
 bool SingleInstance::queryProtocol(const std::string& path, std::string* version,
@@ -407,22 +454,23 @@ SendOutcome SingleInstance::sendCompatibleCommand(
         appendHex(&commandLine, activationToken);
     }
     commandLine.push_back('\n');
-    if (sendAll(fd.get(), commandLine)) {
-        char reply[16];
-        ssize_t n = 0;
-        do {
-            n = ::recv(fd.get(), reply, sizeof(reply), 0);
-        } while (n < 0 && errno == EINTR);
-        if (n > 0 && std::string_view(reply, static_cast<size_t>(n))
-                         .starts_with("ok")) {
-            return SendOutcome::Sent;
-        }
+    size_t sent = 0;
+    const bool sendOk = sendAllTracked(fd.get(), commandLine, &sent);
+    if (sendOk) {
+        const AckRead ack = readAck(fd.get());
+        if (ack == AckRead::Ok) return SendOutcome::Sent;
+        if (ack == AckRead::Failed) return SendOutcome::Failed;
+        // AckRead::Closed: a protocol-compatible daemon built before
+        // same-connection commands closes the socket after answering hello.
+        // Fall back to the command-only path below.
+    } else if (sent > 0) {
+        // Part of the command may have reached the peer; retrying could
+        // execute it twice.
+        return SendOutcome::Failed;
     }
 
-    // A protocol-compatible daemon built before same-connection commands
-    // closes the socket after answering hello. Fall back to a command-only
-    // connection so upgraded clients still reach an existing resident; this
-    // path is only taken on that error, not on the normal exchange.
+    // The old daemon closed before accepting this command, so a second
+    // connection cannot duplicate it.
     return sendCommand(path, command, activationToken) ? SendOutcome::Sent
                                                        : SendOutcome::Failed;
 }
@@ -636,6 +684,8 @@ void SingleInstance::poll(
             // a following command on the same socket.
             client.output += helloResponse(configPath_);
             client.output.push_back('\n');
+            client.handshakeDone = true;
+            client.deadlineMs = steadyNowMs() + client.idleTimeoutMs();
             logDebug("ipc: hello handshake served");
             return;
         }
@@ -651,14 +701,26 @@ void SingleInstance::poll(
                 const size_t remaining = client.input.size() - start;
                 if (!eof && remaining < kMaxCommandLineBytes) break;
                 // A partial line at EOF or at the line cap is still accepted
-                // as a command, matching the previous blocking reader.
+                // as a command, but never more than the documented cap.
+                const size_t len =
+                    std::min(remaining, kMaxCommandLineBytes);
+                if (remaining > kMaxCommandLineBytes) {
+                    logWarn("ipc: command line exceeds {} bytes; truncated",
+                            kMaxCommandLineBytes);
+                }
                 processLine(client,
-                            std::string_view(client.input).substr(start));
+                            std::string_view(client.input).substr(start, len));
                 start = client.input.size();
                 break;
             }
-            processLine(client, std::string_view(client.input)
-                                    .substr(start, newline - start));
+            const size_t len = newline - start;
+            if (len > kMaxCommandLineBytes) {
+                logWarn("ipc: command line exceeds {} bytes; truncated",
+                        kMaxCommandLineBytes);
+            }
+            processLine(client,
+                        std::string_view(client.input)
+                            .substr(start, std::min(len, kMaxCommandLineBytes)));
             start = newline + 1;
             if (client.output.size() > kMaxPendingOutputBytes) break;
         }
@@ -678,7 +740,7 @@ void SingleInstance::poll(
             if (n > 0) {
                 client.input.append(buffer, static_cast<size_t>(n));
                 readTotal += static_cast<size_t>(n);
-                client.deadlineMs = now + kClientIdleTimeoutMs;
+                client.deadlineMs = now + client.idleTimeoutMs();
                 if (readTotal >= kMaxReadPerPoll) readBudgetLeft = false;
                 continue;
             }
@@ -690,7 +752,7 @@ void SingleInstance::poll(
             if (errno == EAGAIN || errno == EWOULDBLOCK) break;
             closed = true;
         }
-        if (!closed) processBuffered(client, client.eof);
+        processBuffered(client, client.eof || closed);
         if (!closed && client.output.size() > kMaxPendingOutputBytes) {
             closed = true;
         }
@@ -710,7 +772,7 @@ void SingleInstance::poll(
 #endif
             if (n > 0) {
                 client.outputSent += static_cast<size_t>(n);
-                client.deadlineMs = now + kClientIdleTimeoutMs;
+                client.deadlineMs = now + client.idleTimeoutMs();
                 continue;
             }
             if (n < 0 && errno == EINTR) continue;

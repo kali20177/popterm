@@ -12,6 +12,7 @@
 
 #include "core/GridGeometry.h"
 #include "core/Log.h"
+#include "core/Memory.h"
 #include "core/PixelDensity.h"
 #include "core/Types.h"
 #include "render/FontSpec.h"
@@ -74,6 +75,7 @@ struct Renderer::Impl {
     struct CachedPane {
         bool planValid = false;
         const ScreenView* screen = nullptr;
+        uint64_t screenEpoch = 0;
         uint64_t damageGeneration = 0;
         int screenCols = 0;
         int screenRows = 0;
@@ -103,6 +105,7 @@ struct Renderer::Impl {
         bool planMatches(const PaneScene& pane, bool windowFocusedIn, int cw,
                          int ch, uint64_t themeRev) const {
             if (!planValid || screen != pane.screen) return false;
+            if (screenEpoch != pane.screen->graphicsEpoch()) return false;
             if (damageGeneration != pane.screen->damageGeneration()) return false;
             if (screenCols != pane.screen->cols() ||
                 screenRows != pane.screen->rows()) {
@@ -162,6 +165,7 @@ struct Renderer::Impl {
             planValid = false;
             chunksValid = false;
             screen = pane.screen;
+            screenEpoch = pane.screen->graphicsEpoch();
             damageGeneration = pane.screen->damageGeneration();
             screenCols = pane.screen->cols();
             screenRows = pane.screen->rows();
@@ -470,6 +474,8 @@ void Renderer::setTheme(const Theme& theme) {
 
 void Renderer::releaseIdleMemory() {
     if (!impl_) return;
+    impl_->paneCache.clear();
+    releaseCapacity(impl_->paneCache);
     impl_->batch.releaseCapacity();
     impl_->text.releaseIdleMemory();
 }
@@ -490,14 +496,16 @@ bool Renderer::Impl::paintFrame(const FrameScene& scene,
     batch.begin(renderer, atlasTexture, atlasSize, text.white());
     text.beginFrame();
 
+    // Base background is the only layer a fully covered or invisible frame
+    // needs; the terminal grid, images and chrome stay unbuilt. Do not
+    // reconcile the image cache against this empty pane list: the next
+    // visible frame would have to recreate and re-upload every texture.
+    grid.paintBase(renderer, scene);
+    if (scene.contentHidden) return true;
+
     // Release textures for panes/tabs that are no longer visible before the
     // per-pane reconcile below runs.
     images.beginFrame(scene.panes);
-
-    // Base background is the only layer a fully covered or invisible frame
-    // needs; the terminal grid, images and chrome stay unbuilt.
-    grid.paintBase(renderer, scene);
-    if (scene.contentHidden) return true;
 
     // Order is output: base fill, then every pane clipped to its own grid,
     // then dividers and the focused pane's border, then the UI overlays. Each
@@ -506,9 +514,7 @@ bool Renderer::Impl::paintFrame(const FrameScene& scene,
     // Glyph snapping is scoped to the terminal grid: overlays keep their
     // logical layout and the default (unscaled) path is unchanged.
     text.setPixelScale(snap.scaleX, snap.scaleY);
-    if (paneCache.size() < scene.panes.size()) {
-        paneCache.resize(scene.panes.size());
-    }
+    paneCache.resize(scene.panes.size());
     for (size_t paneIndex = 0; paneIndex < scene.panes.size(); ++paneIndex) {
         const PaneScene& pane = scene.panes[paneIndex];
         if (!pane.screen) continue;

@@ -65,8 +65,8 @@ cmake --build --preset tidy
 ```
 
 `-DPOPTERM_SANITIZE=address,undefined` 可以在任意构建目录打开同样的插桩，vendored
-的 C 代码也会一起插桩。`-DBUILD_TESTING=OFF` 跳过测试程序，但仍然构建
-`popterm_bench_pty`。
+的 C 代码也会一起插桩。`-DBUILD_TESTING=OFF` 跳过测试程序，但仍然构建 `popterm_bench_pty`、
+`popterm_bench_wake` 和 `popterm_bench_scrollback`。
 
 `tidy` preset 在编译时对第一方 C++ 目标运行 `clang-tidy`，规则在仓库根目录的
 `.clang-tidy`；头文件过滤只覆盖 `src/` 和 `tests/`，`third_party/` 下的 ImGui

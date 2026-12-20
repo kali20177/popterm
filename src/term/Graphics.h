@@ -230,15 +230,13 @@ private:
     bool storeImage(uint32_t id, int width, int height,
                     std::vector<uint8_t> rgba);
     void removePlacementsFor(uint32_t id);
-    // Erases one image, its placements and its budget share without bumping
-    // the revision; callers bump once for the whole operation.
+    // Erases one image, its placements and its budget share.
     void eraseImage(uint32_t id);
     void deleteImage(uint32_t id);
     uint32_t allocateImageId();
     int ceilDiv(int value, int divisor) const;
     bool oldestImage(uint32_t excludeId, uint32_t* out) const;
     void releaseBudgetIfEmpty();
-    void pruneImagesWithoutPlacements();
 
     void bump() { ++revision_; }
     void warnOnce(bool* flag, const char* message);

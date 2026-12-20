@@ -133,17 +133,6 @@ struct TextPainter::Impl {
         cache.emplace(key, GlyphCacheEntry{glyph, pos});
     }
 
-    // Drops every cached rect (glyphs and clusters) and re-seeds the white
-    // texel. Used when the atlas is full and re-packs.
-    void resetAtlas() {
-        atlas.reset();
-        clearGlyphCache();
-        clusterCache.clear();
-        white = AtlasRect{};
-        insertWhiteTexel();
-        ++atlasRevision;
-    }
-
     // Shared cache + pack path for codepoint and glyph-index rasterisation.
     // `load` fills a GlyphBitmap and reports whether it produced one.
     template <typename Load>

@@ -128,8 +128,8 @@ public:
     bool applied() const noexcept { return applied_; }
 
 private:
-#if defined(__linux__)
     bool applied_ = false;
+#if defined(__linux__)
     bool hadPluginDir_ = false;
     std::string savedPluginDir_;
     int savedStderr_ = -1;

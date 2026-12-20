@@ -55,11 +55,6 @@ void QuadBatch::finishRecording() {
     recordingNext_ = 0;
 }
 
-void QuadBatch::setWhite(const AtlasRect& white, int atlasSize) {
-    white_ = white;
-    atlasSize_ = atlasSize;
-}
-
 float QuadBatch::whiteU() const {
     return (static_cast<float>(white_.x) + 0.5f) /
            static_cast<float>(atlasSize_);

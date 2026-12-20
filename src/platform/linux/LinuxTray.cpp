@@ -203,12 +203,16 @@ public:
 
     void pollEvents() override {
         if (!connection_) return;
-        if (!dbus_connection_read_write(connection_, 0)) {
+        if (!dbus_connection_get_is_connected(connection_) ||
+            !dbus_connection_read_write(connection_, 0)) {
             if (!disconnectLogged_) {
                 disconnectLogged_ = true;
                 logWarn("tray: session bus connection closed; the tray icon "
                         "will not update (hotkey and IPC still work)");
             }
+            // Drop the dead connection so its descriptor stops waking the
+            // main loop; setVisible(true) can still reconnect later.
+            disconnect();
             return;
         }
         while (dbus_connection_dispatch(connection_) ==
@@ -309,12 +313,15 @@ private:
 
     void disconnect() {
         if (!connection_) return;
-        if (!serviceName_.empty()) {
-            dbus_bus_release_name(connection_, serviceName_.c_str(), nullptr);
+        if (dbus_connection_get_is_connected(connection_)) {
+            if (!serviceName_.empty()) {
+                dbus_bus_release_name(connection_, serviceName_.c_str(),
+                                      nullptr);
+            }
+            dbus_connection_flush(connection_);
         }
         dbus_connection_unregister_object_path(connection_, kItemPath);
         dbus_connection_unregister_object_path(connection_, kMenuPath);
-        dbus_connection_flush(connection_);
         dbus_connection_unref(connection_);  // shared bus connection
         connection_ = nullptr;
     }

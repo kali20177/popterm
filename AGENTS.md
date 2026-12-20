@@ -25,7 +25,7 @@ FreeType、fmt 和 vendored libvterm，HarfBuzz 可选。常驻进程持有隐�
 
 - 测试不需要显示器。SDL 相关测试使用 dummy video driver；整个测试无法运行时
   返回 77，CTest 记为 SKIPPED。
-- `-DBUILD_TESTING=OFF` 跳过测试程序，但仍构建 `popterm_bench_pty`。
+- `-DBUILD_TESTING=OFF` 跳过测试程序，但仍构建 `popterm_bench_pty`、`popterm_bench_wake` 和 `popterm_bench_scrollback`。
 - 没有签名、公证和 apt 仓库凭据时，不要声称已经验证过 `.dmg` 签名、公证、
   `.deb` 安装或 apt 仓库。
 - 性能数字以 `docs/performance.md` 为准。改数字前先在同一台机器上测，并保留
@@ -62,7 +62,7 @@ popterm_core  -> fmt
 ## 不变式
 
 - `Cell` 保持 16 字节（`src/core/Types.h` 的 `static_assert`）。
-- IPC 协议版本是 `kProtocolVersion = 2`。`hello` 保持向后可读，未知命令必须
+- IPC 协议版本是 `kProtocolVersion = 3`。`hello` 保持向后可读，未知命令必须
   拒绝，不能静默忽略。
 - 配置键只增不删。新增键需要 `src/app/ConfigSchema.cpp` 的描述行、默认值，并
   更新 `std::size(kConfigKeys)` 与成员覆盖的 `static_assert`。磁盘格式变更要
