@@ -88,6 +88,12 @@ constexpr uint64_t kResizeSnapRetryMs = 50;
 // debug line; the content itself is never logged.
 constexpr uint64_t kNotificationIntervalMs = 500;
 
+// Wayland Vulkan runs without renderer vsync (see
+// waylandVulkanNeedsVsyncWorkaround), so the main loop paces presents itself.
+// This matches the animation tick: a continuous output stream must not render
+// faster than display refresh.
+constexpr uint64_t kFrameIntervalMs = 16;
+
 struct Rgb {
     uint8_t r = 0;
     uint8_t g = 0;
@@ -490,6 +496,11 @@ struct App::Impl {
     // for it so a show queued behind the shell prompt cannot create the tray
     // before the frame it is supposed to follow.
     bool renderedFirstFrame_ = false;
+
+    // Wayland Vulkan runs without renderer vsync; pace presents from the main
+    // loop using this deadline so continuous output cannot spin the renderer.
+    bool paceFrames_ = false;
+    uint64_t nextPresentMs_ = 0;
 
     // Failures that would otherwise repeat every frame.
     bool warnedVsync_ = false;
@@ -1139,6 +1150,7 @@ int App::Impl::run(std::string_view initialCommand,
         logInfo("renderer: Vulkan on Wayland runs without vsync to avoid an "
                 "SDL3 FIFO commit-barrier hide/show race");
     }
+    paceFrames_ = disableVsync;
     updatePixelDensity();
     logRasterDensity();
     benchStage("window+gfx");
@@ -1540,7 +1552,9 @@ int App::Impl::run(std::string_view initialCommand,
             blinkNextMs_ = nowMs + 500;
         }
 
-        if (onScreen && (dirty_ || wc_.isAnimating())) {
+        const bool wantFrame = onScreen && (dirty_ || wc_.isAnimating());
+        if (wantFrame &&
+            (!paceFrames_ || SDL_GetTicks() >= nextPresentMs_)) {
             renderFrame();
         }
         // The settings window is an independent surface; it keeps presenting
@@ -6102,9 +6116,12 @@ Sint32 App::Impl::loopWaitTimeoutMs(uint64_t nowMs) const {
         }
         wait = std::min(wait, static_cast<uint64_t>(remaining));
     };
-    auto addFrame = [&] { wait = std::min<uint64_t>(wait, 16); };
+    auto addFrame = [&] { wait = std::min<uint64_t>(wait, kFrameIntervalMs); };
 
     const bool onScreen = wc_.isVisible() || wc_.isAnimating();
+    if (paceFrames_ && onScreen && (dirty_ || wc_.isAnimating())) {
+        addRemaining(nextPresentMs_);
+    }
     if (wc_.isAnimating() || settingsOpen_ || draggingWindow_ ||
         (attentionActive_ && onScreen) ||
         (railHoverAnim_.animating() && wc_.isVisible())) {
@@ -6605,8 +6622,12 @@ void App::Impl::renderFrame() {
                  "SDL_RenderFillRect");
     }
 
-    // The cover was drawn inside the scaled viewport; the final opacity/corner
-    // pass covers the whole window buffer, so restore the plain logical state.
+    // The corner mask belongs to the scaled scene while the scaled viewport is
+    // still active; the final opacity pass covers the whole window buffer, so
+    // restore the plain logical state before it.
+    const int frameRadius =
+        nativeWindowChrome_ ? 0 : cfg_.window.cornerRadiusPx;
+    (void)renderer_.applyWindowCorners(w, h, frameRadius);
     if (scaledViewportSet) {
         (void)SDL_SetRenderScale(sdlRenderer_, 1.0f, 1.0f);
         (void)SDL_SetRenderViewport(sdlRenderer_, nullptr);
@@ -6615,17 +6636,15 @@ void App::Impl::renderFrame() {
     // The window buffer is already transparent (SDL_WINDOW_TRANSPARENT), but
     // some compositors expose no per-window alpha protocol (GNOME Wayland
     // lacks wp_alpha_modifier_v1), and Linux has no native window chrome. Run
-    // the final in-place blend pass so the configured opacity and corner
-    // radius still take effect there. Crt uses the same plan: its placeholder
-    // layers stay raw and this pass applies opacity once to the composited
-    // frame, so the terminal never leaks through and settling does not jump.
+    // the final in-place blend pass so the configured opacity still takes
+    // effect there. Crt uses the same plan: its placeholder layers stay raw
+    // and this pass applies opacity once to the composited frame, so the
+    // terminal never leaks through and settling does not jump.
     const WindowOpacityPlan opacityPlan = windowOpacityPlan(
         wc_.capabilities().windowAlpha, presentationFrame_.opacity);
     const float frameOpacity =
         opacityPlan.rendererPass ? opacityPlan.opacity : 1.0f;
-    const int frameRadius =
-        nativeWindowChrome_ ? 0 : cfg_.window.cornerRadiusPx;
-    (void)renderer_.applyWindowEffects(w, h, frameOpacity, frameRadius);
+    (void)renderer_.applyWindowOpacity(w, h, frameOpacity);
 
     // Clear the repaint request before presenting. Work queued in the rest of
     // this turn may set dirty_ again (a live settings apply re-renders the
@@ -6635,6 +6654,7 @@ void App::Impl::renderFrame() {
     dirty_ = false;
     checkSdl(SDL_RenderPresent(sdlRenderer_), warnedPresent_,
              "SDL_RenderPresent");
+    if (paceFrames_) nextPresentMs_ = SDL_GetTicks() + kFrameIntervalMs;
     renderedFirstFrame_ = true;
 
     if (benchEnabled_) {

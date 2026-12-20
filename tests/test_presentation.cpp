@@ -736,6 +736,65 @@ void testAutoCenterStillScales() {
     CHECK(near(f.opacity, 0.0f));
 }
 
+// A fixed-size window renders the scale inside itself, so an OutBack overshoot
+// past the target rect cannot be drawn. The monotonic part of the curve is
+// stretched over the full duration: the animation keeps moving until the end
+// and never leaves the target bounds.
+void testFixedWindowScaleOutBackStaysInTarget() {
+    for (const AnimationStyle style :
+         {AnimationStyle::Scale, AnimationStyle::Auto}) {
+        WindowSpec spec = makeStyledSpec(style, PlacementMode::Center);
+        spec.animation.ease = Ease::OutBack;
+        spec.animation.durationMs = 100;
+
+        PresentationController pc = fresh(spec);
+        PresentationCapabilities caps;
+        caps.windowResize = false;
+        pc.setCapabilities(caps);
+        pc.requestShow(0, true);
+
+        int lastW = 0;
+        int midW = 0;
+        for (uint64_t t = 0; t <= 100; t += 10) {
+            const PresentationFrame f = pc.tick(t, true);
+            CHECK(f.rect.w <= 960);
+            CHECK(f.rect.h <= 480);
+            CHECK(f.rect.w >= lastW);
+            if (t < 100) CHECK(f.rect.w < 960);
+            if (t == 50) midW = f.rect.w;
+            lastW = f.rect.w;
+        }
+        CHECK(lastW == 960);
+        CHECK(midW > 0 && midW < 960);
+
+        // The last stretch is still visibly moving, not held flat at target.
+        PresentationController late = fresh(spec);
+        late.setCapabilities(caps);
+        late.requestShow(0, true);
+        const PresentationFrame almost = late.tick(90, true);
+        CHECK(almost.rect.w > midW);
+        CHECK(almost.rect.w < 960);
+    }
+}
+
+// Platforms that resize the toplevel keep the historical OutBack bounce past
+// the target rect.
+void testWindowResizeScaleOutBackStillOvershoots() {
+    WindowSpec spec =
+        makeStyledSpec(AnimationStyle::Scale, PlacementMode::Center);
+    spec.animation.ease = Ease::OutBack;
+    spec.animation.durationMs = 100;
+    PresentationController pc = fresh(spec);
+    pc.requestShow(0, true);
+
+    int maxW = 0;
+    for (uint64_t t = 0; t <= 100; t += 5) {
+        const PresentationFrame f = pc.tick(t, true);
+        if (f.rect.w > maxW) maxW = f.rect.w;
+    }
+    CHECK(maxW > 960);
+}
+
 // Slide is a renderer-level content move: the window rect stays at the target
 // and the scene comes in from the placement's edge.
 void testSlideStyleSlidesContentFromTop() {
@@ -1500,6 +1559,8 @@ int main() {
     testFadeStyleKeepsTargetRect();
     testScaleStyleShrinksAroundTarget();
     testAutoCenterStillScales();
+    testFixedWindowScaleOutBackStaysInTarget();
+    testWindowResizeScaleOutBackStillOvershoots();
     testSlideStyleSlidesContentFromTop();
     testWipeStyleRevealsInPlace();
     testWipeStyleHidesInReverse();

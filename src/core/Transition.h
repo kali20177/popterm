@@ -84,6 +84,19 @@ inline float easeValue(Ease ease, float t) {
     std::unreachable();
 }
 
+// Ease curve constrained to 0..1. OutBack first crosses 1 at t = 1/(c1+1)
+// and only overshoots after that; a fixed-size window that scales its scene
+// inside cannot draw an overshoot past the target rect. Stretching that
+// monotonic segment across the full duration keeps the motion continuous
+// instead of clamping flat after the first crossing.
+inline float easeValueNoOvershoot(Ease ease, float t) {
+    if (ease == Ease::OutBack) {
+        constexpr float c1 = 1.70158f;
+        t = std::clamp(t, 0.0f, 1.0f) / (c1 + 1.0f);
+    }
+    return easeValue(ease, t);
+}
+
 inline int lerpInt(int a, int b, float t) {
     return static_cast<int>(std::lround(a + (b - a) * t));
 }
@@ -384,13 +397,17 @@ struct AnimationSpec {
 
 class Transition {
 public:
+    // noOvershoot keeps an ease within 0..1: fixed-window scale animations
+    // cannot draw an OutBack overshoot past the target rect.
     void begin(const TransitionEnds& from, const TransitionEnds& to,
-               uint64_t nowMs, const AnimationSpec& spec) {
+               uint64_t nowMs, const AnimationSpec& spec,
+               bool noOvershoot = false) {
         from_ = from;
         to_ = to;
         startMs_ = nowMs;
         durationMs_ = spec.enabled ? std::max(0, spec.durationMs) : 0;
         ease_ = spec.ease;
+        noOvershoot_ = noOvershoot;
     }
 
     bool running() const {
@@ -404,18 +421,23 @@ public:
         return std::min(1.0f, static_cast<float>(elapsed_) / durationMs_);
     }
 
-    Rect rect() const { return lerpRect(from_.rect, to_.rect, easeValue(ease_, progress())); }
+    float eased() const {
+        const float t = progress();
+        return noOvershoot_ ? easeValueNoOvershoot(ease_, t)
+                            : easeValue(ease_, t);
+    }
+    Rect rect() const { return lerpRect(from_.rect, to_.rect, eased()); }
     float opacity() const {
-        return lerpFloat(from_.opacity, to_.opacity, easeValue(ease_, progress()));
+        return lerpFloat(from_.opacity, to_.opacity, eased());
     }
     float reveal() const {
-        return lerpFloat(from_.reveal, to_.reveal, easeValue(ease_, progress()));
+        return lerpFloat(from_.reveal, to_.reveal, eased());
     }
     float slideX() const {
-        return lerpFloat(from_.slideX, to_.slideX, easeValue(ease_, progress()));
+        return lerpFloat(from_.slideX, to_.slideX, eased());
     }
     float slideY() const {
-        return lerpFloat(from_.slideY, to_.slideY, easeValue(ease_, progress()));
+        return lerpFloat(from_.slideY, to_.slideY, eased());
     }
     TransitionEnds ends() const {
         return TransitionEnds{rect(), opacity(), reveal(), slideX(), slideY()};
@@ -428,6 +450,7 @@ private:
     uint64_t elapsed_ = 0;
     int durationMs_ = 0;
     Ease ease_ = Ease::OutCubic;
+    bool noOvershoot_ = false;
 };
 
 }  // namespace pt

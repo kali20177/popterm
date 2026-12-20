@@ -185,6 +185,9 @@ private:
     // Re-run the state switch against targetRect(). Shared by every path that
     // changes the resting rect but not the content size.
     PresentationFrame applyTarget(uint64_t nowMs);
+    // Scale geometry rendered inside a fixed-size window cannot show an ease
+    // overshoot past the target rect.
+    bool fixedWindowScaleAnimation() const;
     // Pull a pinned rect fully back into the usable screen. Called when a show
     // starts, not while dragging: a live drag must follow the pointer even if
     // it leaves the screen.

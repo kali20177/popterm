@@ -317,6 +317,17 @@ struct Renderer::Impl {
                 error && *error ? error : "unknown error");
     }
 
+    bool windowEffectsUnavailable() {
+        if (!warnedWindowEffects) {
+            warnedWindowEffects = true;
+            const char* name = SDL_GetRendererName(renderer);
+            logWarn("renderer: window opacity and rounded corners are "
+                    "unavailable: {} lacks custom blend support",
+                    name ? name : "this SDL renderer");
+        }
+        return false;
+    }
+
     SDL_Texture* makeAtlasTexture(int size, std::string* err) {
         // RGBA32 == R,G,B,A byte order on disk; the atlas stores white +
         // alpha for coverage glyphs and real RGBA for colour emoji.
@@ -729,66 +740,73 @@ bool Renderer::applyWindowEffects(int w, int h, float opacity,
                                   int cornerRadius) {
     if (!impl_ || !impl_->renderer) return false;
     if (w <= 0 || h <= 0) return true;
-    Impl& d = *impl_;
     const int alphaByte = static_cast<int>(
         std::lround(std::clamp(opacity, 0.0f, 1.0f) * 255.0f));
     const int radius = effectiveCornerRadius(w, h, cornerRadius);
-    const bool needAlpha = alphaByte < 255;
-    const bool needCorners = radius > 0;
-    if (!needAlpha && !needCorners) {
+    if (alphaByte >= 255 && radius <= 0) {
+        if (impl_->cornerMaskRadius != 0) impl_->destroyCornerMasks();
+        return true;
+    }
+    const bool cornersOk = applyWindowCorners(w, h, cornerRadius);
+    const bool opacityOk = applyWindowOpacity(w, h, opacity);
+    return cornersOk && opacityOk;
+}
+
+bool Renderer::applyWindowCorners(int w, int h, int cornerRadius) {
+    if (!impl_ || !impl_->renderer) return false;
+    if (w <= 0 || h <= 0) return true;
+    Impl& d = *impl_;
+    const int radius = effectiveCornerRadius(w, h, cornerRadius);
+    if (radius <= 0) {
         if (d.cornerMaskRadius != 0) d.destroyCornerMasks();
         return true;
     }
-    if (!d.multiplySupported) {
-        if (!d.warnedWindowEffects) {
-            d.warnedWindowEffects = true;
-            const char* name = SDL_GetRendererName(d.renderer);
-            logWarn("renderer: window opacity and rounded corners are "
-                    "unavailable: {} lacks custom blend support",
-                    name ? name : "this SDL renderer");
-        }
+    if (!d.multiplySupported) return d.windowEffectsUnavailable();
+    if (!d.ensureCornerMasks(radius)) {
+        d.warnWindowEffects("corner mask texture setup failed");
         return false;
     }
-
-    if (needAlpha) {
-        if (!SDL_SetRenderDrawBlendMode(d.renderer, d.multiplyAlpha)) {
-            d.warnWindowEffects("window opacity blend setup failed");
-            return false;
-        }
-        const SDL_FRect full{0.0f, 0.0f, static_cast<float>(w),
-                             static_cast<float>(h)};
-        const bool ok =
-            SDL_SetRenderDrawColor(d.renderer, 255, 255, 255,
-                                   static_cast<Uint8>(alphaByte)) &&
-            SDL_RenderFillRect(d.renderer, &full);
-        SDL_SetRenderDrawBlendMode(d.renderer, SDL_BLENDMODE_BLEND);
-        if (!ok) {
-            d.warnWindowEffects("window opacity blend failed");
+    const float r = static_cast<float>(radius);
+    const SDL_FRect rects[4] = {
+        {0.0f, 0.0f, r, r},
+        {static_cast<float>(w) - r, 0.0f, r, r},
+        {0.0f, static_cast<float>(h) - r, r, r},
+        {static_cast<float>(w) - r, static_cast<float>(h) - r, r, r},
+    };
+    for (int corner = 0; corner < 4; ++corner) {
+        if (!SDL_RenderTexture(
+                d.renderer,
+                d.cornerMasks[static_cast<size_t>(corner)], nullptr,
+                &rects[corner])) {
+            d.warnWindowEffects("corner mask draw failed");
             return false;
         }
     }
+    return true;
+}
 
-    if (needCorners) {
-        if (!d.ensureCornerMasks(radius)) {
-            d.warnWindowEffects("corner mask texture setup failed");
-            return false;
-        }
-        const float r = static_cast<float>(radius);
-        const SDL_FRect rects[4] = {
-            {0.0f, 0.0f, r, r},
-            {static_cast<float>(w) - r, 0.0f, r, r},
-            {0.0f, static_cast<float>(h) - r, r, r},
-            {static_cast<float>(w) - r, static_cast<float>(h) - r, r, r},
-        };
-        for (int corner = 0; corner < 4; ++corner) {
-            if (!SDL_RenderTexture(
-                    d.renderer,
-                    d.cornerMasks[static_cast<size_t>(corner)], nullptr,
-                    &rects[corner])) {
-                d.warnWindowEffects("corner mask draw failed");
-                return false;
-            }
-        }
+bool Renderer::applyWindowOpacity(int w, int h, float opacity) {
+    if (!impl_ || !impl_->renderer) return false;
+    if (w <= 0 || h <= 0) return true;
+    Impl& d = *impl_;
+    const int alphaByte = static_cast<int>(
+        std::lround(std::clamp(opacity, 0.0f, 1.0f) * 255.0f));
+    if (alphaByte >= 255) return true;
+    if (!d.multiplySupported) return d.windowEffectsUnavailable();
+    if (!SDL_SetRenderDrawBlendMode(d.renderer, d.multiplyAlpha)) {
+        d.warnWindowEffects("window opacity blend setup failed");
+        return false;
+    }
+    const SDL_FRect full{0.0f, 0.0f, static_cast<float>(w),
+                         static_cast<float>(h)};
+    const bool ok =
+        SDL_SetRenderDrawColor(d.renderer, 255, 255, 255,
+                               static_cast<Uint8>(alphaByte)) &&
+        SDL_RenderFillRect(d.renderer, &full);
+    SDL_SetRenderDrawBlendMode(d.renderer, SDL_BLENDMODE_BLEND);
+    if (!ok) {
+        d.warnWindowEffects("window opacity blend failed");
+        return false;
     }
     return true;
 }

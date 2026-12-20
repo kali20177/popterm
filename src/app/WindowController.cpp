@@ -35,11 +35,13 @@ PresentationCapabilities probeCapabilities(SDL_Window* window,
     caps.windowAlpha = SDL_SetWindowOpacity(window, spec.opacity);
 
     const char* driver = SDL_GetCurrentVideoDriver();
-    caps.windowPosition =
-        driver == nullptr || SDL_strcmp(driver, "wayland") != 0;
+    const bool wayland =
+        driver != nullptr && SDL_strcmp(driver, "wayland") == 0;
+    caps.windowPosition = !wayland;
     // Wayland toplevel sizes are compositor-owned; animating them through
     // SDL_SetWindowSize stalls presentation and churns the Vulkan swapchain.
-    caps.windowResize = caps.windowPosition;
+    // Keep this independent of whether the position probe below succeeds.
+    caps.windowResize = !wayland;
     if (caps.windowPosition) {
         int x = 0;
         int y = 0;

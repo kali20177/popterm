@@ -461,6 +461,14 @@ void PresentationController::setCapabilities(
     capabilities_ = caps;
 }
 
+bool PresentationController::fixedWindowScaleAnimation() const {
+    if (capabilities_.windowResize) return false;
+    if (spec_.animation.style == AnimationStyle::Scale) return true;
+    return spec_.animation.style == AnimationStyle::Auto &&
+           (spec_.placement == PlacementMode::Center ||
+            spec_.placement == PlacementMode::CursorScreen);
+}
+
 void PresentationController::retarget(uint64_t nowMs, const TransitionEnds& to) {
     transition_.update(nowMs);
     current_ = transition_.ends();
@@ -472,7 +480,9 @@ void PresentationController::retarget(uint64_t nowMs, const TransitionEnds& to) 
         // lands on the fresh target rect and opacity.
         return;
     }
-    transition_.begin(current_, to, nowMs, spec_.animation);
+    transition_.begin(current_, to, nowMs, spec_.animation,
+                      state_ == Visibility::Showing &&
+                          fixedWindowScaleAnimation());
 }
 
 void PresentationController::startShow(uint64_t nowMs) {
@@ -498,7 +508,7 @@ void PresentationController::startShow(uint64_t nowMs) {
     crtSeed_ = static_cast<uint32_t>(nowMs * 2654435761ull) | 1u;
     crtFrame_ = 0;
     transition_.begin(from, TransitionEnds{target, spec_.opacity}, nowMs,
-                      spec_.animation);
+                      spec_.animation, fixedWindowScaleAnimation());
 }
 
 void PresentationController::startHide(uint64_t nowMs) {

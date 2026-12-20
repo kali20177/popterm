@@ -62,6 +62,16 @@ public:
     // lacks custom blend modes (the software renderer).
     bool applyWindowEffects(int w, int h, float opacity, int cornerRadius);
 
+    // Applies only the rounded-corner alpha mask for logical rect w x h in the
+    // current render transform. The renderer-scaled animation path calls this
+    // before restoring its scale/viewport, then applies the whole-frame
+    // opacity after restore is complete.
+    bool applyWindowCorners(int w, int h, int cornerRadius);
+
+    // Applies only the whole-frame opacity multiply (no corner mask) for
+    // logical rect w x h.
+    bool applyWindowOpacity(int w, int h, float opacity);
+
     // Whether this renderer can run the in-app opacity/rounded-corner pass
     // above: true after a successful init() when SDL accepts the custom blend
     // mode, false before init()/after shutdown() and for the software renderer.

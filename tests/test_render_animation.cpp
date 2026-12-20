@@ -280,8 +280,14 @@ void testWindowEffectsCapability(SDL_Renderer* renderer) {
     // Asking for an effect must agree with the advertised capability.
     const bool effect = render.applyWindowEffects(64, 32, 0.5f, 8);
     CHECK(effect == supported);
+    const bool corners = render.applyWindowCorners(64, 32, 8);
+    CHECK(corners == supported);
+    const bool opacity = render.applyWindowOpacity(64, 32, 0.5f);
+    CHECK(opacity == supported);
     // No-op requests succeed even without custom blend support.
     CHECK(render.applyWindowEffects(64, 32, 1.0f, 0));
+    CHECK(render.applyWindowCorners(64, 32, 0));
+    CHECK(render.applyWindowOpacity(64, 32, 1.0f));
     render.shutdown();
     CHECK(!render.windowEffectsSupported());
 }
