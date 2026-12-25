@@ -13,6 +13,7 @@
 #include <string>
 #include <vector>
 
+#include "app/SystemFonts.h"
 #include "core/Hotkey.h"
 #include "core/Log.h"
 #include "render/FontSpec.h"
@@ -26,77 +27,7 @@ constexpr ImVec4 kTransparent(0.0f, 0.0f, 0.0f, 0.0f);
 
 ImVec2 v2(float x, float y) { return ImVec2(x, y); }
 
-// One physical face. TTC collections need a face index; single-file fonts
-// ignore it.
-struct FaceSpec {
-    std::string path;
-    int face = 0;
-};
-
-std::vector<FaceSpec> uiFaceCandidates() {
-#if defined(__APPLE__)
-    return {
-        {"/System/Library/Fonts/SFNS.ttf", 0},
-        {"/System/Library/Fonts/HelveticaNeue.ttc", 0},
-        {"/System/Library/Fonts/Helvetica.ttc", 0},
-        {"/System/Library/Fonts/Supplemental/Arial.ttf", 0},
-    };
-#else
-    return {
-        {"/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 0},
-        {"/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf", 0},
-        {"/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
-         0},
-        {"/usr/share/fonts/truetype/ubuntu/Ubuntu-R.ttf", 0},
-    };
-#endif
-}
-
-std::vector<FaceSpec> monoFaceCandidates() {
-#if defined(__APPLE__)
-    return {
-        {"/System/Library/Fonts/SFNSMono.ttf", 0},
-        {"/System/Library/Fonts/Menlo.ttc", 0},
-    };
-#else
-    return {
-        {"/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf", 0},
-        {"/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
-         0},
-        {"/usr/share/fonts/truetype/noto/NotoSansMono-Regular.ttf", 0},
-    };
-#endif
-}
-
-std::vector<FaceSpec> cjkFaceCandidates() {
-#if defined(__APPLE__)
-    return {
-        {"/System/Library/Fonts/Hiragino Sans GB.ttc", 0},
-        {"/System/Library/Fonts/Supplemental/Arial Unicode.ttf", 0},
-        {"/Library/Fonts/Arial Unicode.ttf", 0},
-    };
-#else
-    return {
-        {"/usr/share/fonts/opentype/noto/NotoSansCJKsc-Regular.otf", 0},
-        {"/usr/share/fonts/noto-cjk/NotoSansCJKsc-Regular.otf", 0},
-        {"/usr/share/fonts/google-noto-cjk/NotoSansCJKsc-Regular.otf", 0},
-        {"/usr/local/share/fonts/NotoSansCJKsc-Regular.otf", 0},
-        {"/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 0},
-        {"/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc", 0},
-        {"/usr/share/fonts/truetype/wqy/wqy-microhei.ttc", 0},
-        {"/usr/share/fonts/truetype/arphic/uming.ttc", 0},
-    };
-#endif
-}
-
-const FaceSpec* firstExisting(const std::vector<FaceSpec>& candidates) {
-    for (const FaceSpec& face : candidates) {
-        if (std::filesystem::exists(face.path)) return &face;
-    }
-    return nullptr;
-}
-
-ImFont* addFace(const FaceSpec& face, float px, bool merge,
+ImFont* addFace(const SystemFontFace& face, float px, bool merge,
                 const ImWchar* ranges, FontMappings* mappings) {
     if (!mappings) return nullptr;
     auto mapped = mappings->map(face.path);
@@ -484,19 +415,21 @@ bool uiLoadFonts(UiFonts* fonts, const UiFontSpec& spec,
     const ImWchar* cjk = uiGlyphRanges();
     // Keep the candidate vectors alive for the whole function: pointers into
     // them are used while loading.
-    const std::vector<FaceSpec> cjkCandidates = cjkFaceCandidates();
-    const std::vector<FaceSpec> monoCandidates = monoFaceCandidates();
+    const std::vector<SystemFontFace> cjkCandidates =
+        resolveSystemCjkFonts();
+    const std::vector<SystemFontFace> monoCandidates =
+        resolveSystemMonoFonts();
 
-    std::vector<FaceSpec> uiCandidates;
+    std::vector<SystemFontFace> uiCandidates;
     if (!spec.path.empty()) {
         if (std::filesystem::exists(spec.path)) {
-            uiCandidates.push_back(FaceSpec{spec.path, 0});
+            uiCandidates.push_back(SystemFontFace{spec.path, 0});
         } else {
             logWarn("settings: UI font {} not found; using the system UI "
                     "font", spec.path.c_str());
         }
     }
-    const std::vector<FaceSpec> defaults = uiFaceCandidates();
+    const std::vector<SystemFontFace> defaults = resolveSystemSansFonts();
     uiCandidates.insert(uiCandidates.end(), defaults.begin(), defaults.end());
 
     const float bodyPx =
@@ -513,8 +446,8 @@ bool uiLoadFonts(UiFonts* fonts, const UiFontSpec& spec,
     // A configured file that exists but cannot be parsed falls through to the
     // platform UI faces instead of leaving the panel without text.
     ImFont* body = nullptr;
-    const FaceSpec* uiFace = nullptr;
-    for (const FaceSpec& face : uiCandidates) {
+    const SystemFontFace* uiFace = nullptr;
+    for (const SystemFontFace& face : uiCandidates) {
         body = addFace(face, bodyPx, false, nullptr, mappings);
         if (body) {
             uiFace = &face;
@@ -534,21 +467,35 @@ bool uiLoadFonts(UiFonts* fonts, const UiFontSpec& spec,
     // Merge CJK into the body face; ImGui merges into the most recently added
     // face. The other sizes reuse the same font data and are baked on demand.
     fonts->body = body;
-    const FaceSpec* cjkFace = firstExisting(cjkCandidates);
+    const SystemFontFace* cjkFace = nullptr;
+    for (const SystemFontFace& face : cjkCandidates) {
+        if (uiFace && face.path == uiFace->path && face.face == uiFace->face) {
+            cjkFace = &face;
+            break;
+        }
+        if (addFace(face, bodyPx, true, cjk, mappings)) {
+            cjkFace = &face;
+            break;
+        }
+        logWarn("settings: could not merge CJK font {}", face.path.c_str());
+    }
     if (!cjkFace) {
         logWarn("settings: no CJK font found; Chinese labels may be missing");
-    } else if (!addFace(*cjkFace, bodyPx, true, cjk, mappings)) {
-        logWarn("settings: could not merge CJK font {}",
-                cjkFace->path.c_str());
     }
     fonts->small = body;
     fonts->title = body;
 
-    const FaceSpec* monoFace = firstExisting(monoCandidates);
-    fonts->mono =
-        monoFace
-            ? addFace(*monoFace, fonts->monoSize, false, nullptr, mappings)
-            : nullptr;
+    const SystemFontFace* monoFace = nullptr;
+    fonts->mono = nullptr;
+    for (const SystemFontFace& face : monoCandidates) {
+        fonts->mono =
+            addFace(face, fonts->monoSize, false, nullptr, mappings);
+        if (fonts->mono) {
+            monoFace = &face;
+            break;
+        }
+        logWarn("settings: could not load mono font {}", face.path.c_str());
+    }
     if (!fonts->mono) {
         fonts->mono = fonts->body;
         fonts->monoSize = fonts->bodySize;

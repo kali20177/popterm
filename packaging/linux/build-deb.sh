@@ -243,7 +243,7 @@ fi
 chmod 0644 "$DESKTOP"
 
 MAINTAINER="${POPTERM_DEB_MAINTAINER:-popterm maintainers <dev@popterm.invalid>}"
-DEPENDS="${POPTERM_DEB_DEPENDS:-libc6 (>= 2.34), libstdc++6 (>= 12), libfmt9 (>= 9.1), libfreetype6 (>= 2.11), libsdl3-0 (>= 3.4), libx11-6, libwayland-client0}"
+DEPENDS="${POPTERM_DEB_DEPENDS:-libc6 (>= 2.34), libstdc++6 (>= 12), libfmt9 (>= 9.1), libfreetype6 (>= 2.11), libfontconfig1, libsdl3-0 (>= 3.4), libx11-6, libwayland-client0}"
 RECOMMENDS="${POPTERM_DEB_RECOMMENDS:-fonts-dejavu-core, fonts-noto-color-emoji}"
 INSTALLED_SIZE=$(du -sk "$ROOT" | cut -f 1)
 

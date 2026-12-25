@@ -290,9 +290,11 @@ popterm --import-theme ~/Downloads/settings.json --scheme "One Half Dark"
 终端网格和设置面板各有一套字体配置，互不影响：
 
 - `[font]` 只作用于终端网格（路径、字号、行高）。
-- `[ui_font]` 只作用于设置面板（路径、正文字号）。`path` 留空时按平台探测
-  界面字体（macOS 用 SFNS / Helvetica，Linux 用 DejaVu Sans / Noto Sans 等），
-  设置面板的 CJK 回退照常合并，字形范围只覆盖当前界面文案和配置描述用到的中英文；
+- `[ui_font]` 只作用于设置面板（路径、正文字号）。`path` 留空时通过系统字体服务
+  解析界面字体：macOS 用 CoreText 取系统界面字体，Linux 用 fontconfig 查
+  `sans-serif`（中文环境按语言选到支持中文的字体）和 `monospace`；
+  设置面板的 CJK 回退同样由系统字体服务优先选简体中文字面，字形范围只覆盖当前
+  界面文案和配置描述用到的中英文；
   输入框和字体路径里的任意中文按需加载；`size` 默认 17，小字、标题和数值用的等宽字号
   按正文 17、小字 14、标题 23、等宽 13 的比例推算。面板里的下拉框扫描的字体
   目录与终端相同。
@@ -304,8 +306,9 @@ popterm --import-theme ~/Downloads/settings.json --scheme "One Half Dark"
 | macOS | `/System/Library/Fonts/Menlo.ttc`、`SFNSMono.ttf`、`Supplemental/Andale Mono.ttf` | Hiragino Sans GB、Arial Unicode、Apple Symbols、Apple Color Emoji |
 | Linux | `/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf`、`.../liberation/LiberationMono-Regular.ttf`、`.../noto/NotoSansMono-Regular.ttf` | Noto Sans CJK（三种布局）、DejaVu Sans、Noto Color Emoji、Symbola |
 
-这份列表是按路径写死的，不走 fontconfig。发行版把字体装在别处（Fedora 的
-`dejavu-sans-mono-fonts`、Arch、NixOS）时，需要写 `[font] path`。配置的路径打不开
+终端主字体与回退链的这份列表仍按路径写死，不走 fontconfig。发行版把字体装在
+别处（Fedora 的 `dejavu-sans-mono-fonts`、Arch、NixOS）时，需要写
+`[font] path`。配置的路径打不开
 时，启动会记一条警告并退回这里的默认主字体；主字体候选都不可用时才失败并说明。
 启动时只打开主字体的常规字面和按当前界面语言选定的一个 CJK 字面（中文优先
 简体 SC/GB 字面，其他语言取集合里的第一个常规 CJK 字面）；其余集合字面、粗体/

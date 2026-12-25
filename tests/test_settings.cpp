@@ -11,8 +11,10 @@
 #include <fstream>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "app/ConfigSchema.h"
+#include "app/SystemFonts.h"
 #include "app/ThemeSelection.h"
 #include "core/Memory.h"
 #include "ui/FontMappings.h"
@@ -415,18 +417,9 @@ bool procMapsContain(std::string_view needle) {
 #endif
 
 std::string systemUiFontForTest() {
-    const char* const candidates[] = {
-#if defined(__APPLE__)
-        "/System/Library/Fonts/SFNS.ttf",
-        "/System/Library/Fonts/HelveticaNeue.ttc",
-#else
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-        "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
-        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
-#endif
-    };
-    for (const char* candidate : candidates) {
-        if (std::filesystem::is_regular_file(candidate)) return candidate;
+    const std::vector<SystemFontFace> faces = resolveSystemSansFonts();
+    for (const SystemFontFace& face : faces) {
+        if (std::filesystem::is_regular_file(face.path)) return face.path;
     }
     return {};
 }

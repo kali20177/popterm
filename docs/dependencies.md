@@ -9,6 +9,7 @@ popterm 的目标是“单二进制 + 少量系统库”，所以依赖升级必
 | SDL3 | ≥ 3.4 | 系统 / Homebrew / 发行版 | 窗口、渲染、IME、剪贴板、应用元数据与窗口图标（`SDL_SetAppMetadata` / `SDL_LoadPNG`） |
 | FreeType | ≥ 2.5.0 | 系统 / Homebrew | 字形光栅化、彩色 emoji；`FT_LOAD_COLOR` / `FT_PIXEL_MODE_BGRA` 自 2.5 起 |
 | fmt | ≥ 9.1 | 系统 / Homebrew / 发行版 | 日志格式化；`fmt::format_string` 提供编译期格式串检查 |
+| fontconfig | 系统版本（仅 Linux） | 系统 | 设置面板默认界面字体与 CJK 回退解析（`sans-serif` / `monospace`）；macOS 用系统 CoreText 框架 |
 | HarfBuzz | ≥ 2.6（**可选**） | 系统 / Homebrew | 字素簇整形；缺失时退回 FreeType 分层，构建与测试照常 |
 | Xlib | 系统版本（仅 Linux） | 系统 | 全局热键 |
 | libvterm | **0.3.3** | vendored `third_party/libvterm` | 解析器 + 参考 screen；`VTERM_VERSION_*` 在 `include/vterm.h` |
@@ -25,6 +26,7 @@ popterm 的目标是“单二进制 + 少量系统库”，所以依赖升级必
 | SDL3 | 3.4 | `cmake/Dependencies.cmake`：先 `find_package(SDL3 3.4 CONFIG QUIET)`（`SDL3::SDL3`），失败再 `pkg_check_modules(SDL3 ... "sdl3>=3.4")` |
 | FreeType | 2.5.0 | `cmake/Dependencies.cmake`：先 `find_package(Freetype 2.5.0)`，失败再 `pkg_check_modules(FREETYPE ... "freetype2>=2.5.0")`；随后用 `cmake/HeaderVersion.cmake` 解析 `freetype/freetype.h` 的 `FREETYPE_MAJOR/MINOR/PATCH`。upstream/Homebrew 的 `freetype2.pc` 版本是 libtool 版本（2.15.0 报 26.7.20），单靠 pkg-config 无法拒绝 2.4，所以两者都查 |
 | fmt | 9.1 | `cmake/Dependencies.cmake`：先 `find_package(fmt 9.1 CONFIG QUIET)`（`fmt::fmt`），失败再 `pkg_check_modules(FMT ... "fmt>=9.1")`。9.1 与 Debian 12 / Ubuntu 24.04 的发行版版本一致；更老的发行版需要从源码构建 |
+| fontconfig | 无固定下限（仅 Linux） | `cmake/Dependencies.cmake`：Linux 上用 `pkg_check_modules(FONTCONFIG ... fontconfig)`，缺失或没有 pkg-config 直接 `FATAL_ERROR` 并提示安装 `libfontconfig-dev`；macOS 不检查 |
 | libvterm | 0.3.x | `third_party/CMakeLists.txt`：用 `cmake/HeaderVersion.cmake` 解析 vendored `third_party/libvterm/include/vterm.h` 的 `VTERM_VERSION_MAJOR/MINOR/PATCH` |
 | Dear ImGui | 1.93.0 | `third_party/CMakeLists.txt`：FetchContent 后解析 `${imgui_SOURCE_DIR}/imgui.h` 的 `IMGUI_VERSION_NUM >= 19300`，离线 `-DFETCHCONTENT_SOURCE_DIR_IMGUI` 同样受检 |
 | CMake | 3.24 | 根 `CMakeLists.txt`：`cmake_minimum_required(VERSION 3.24)` |

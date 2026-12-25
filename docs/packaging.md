@@ -77,7 +77,7 @@ fmt，SDL3 带 Wayland 后端，原生 Wayland 会话直接走 Wayland，同时�
 
 ```bash
 sudo apt install dpkg-dev cmake ninja-build pkg-config libfreetype-dev \
-    libfmt-dev libx11-dev
+    libfontconfig-dev libfmt-dev libx11-dev
 packaging/linux/build-deb.sh
 
 # 或复用已有构建
@@ -122,8 +122,8 @@ systemd unit 启动的是静默常驻的实例，希望登录后先安静待命�
 自定义快捷键」）。装了桌面条目之后，桌面能读到应用列表的地方也会出现 popterm。
 
 动态构建的 `Depends` 是尽力而为的：`libc6 (>= 2.34)`、
-`libstdc++6 (>= 12)`、`libfreetype6 (>= 2.11)`、`libsdl3-0 (>= 3.4)`、
-`libx11-6`、`libwayland-client0`；`Recommends` 默认是
+`libstdc++6 (>= 12)`、`libfreetype6 (>= 2.11)`、`libfontconfig1`、
+`libsdl3-0 (>= 3.4)`、`libx11-6`、`libwayland-client0`；`Recommends` 默认是
 `fonts-dejavu-core, fonts-noto-color-emoji`。
 Debian 12 和 Ubuntu 22.04 都没打包 SDL3，动态构建需要装 backport 或静态链接；
 发布工作流对这两个系统走静态链接，Ubuntu 26.04 直接用发行版 SDL3。包名不一致

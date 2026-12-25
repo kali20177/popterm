@@ -161,7 +161,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             build-essential ninja-build pkg-config curl ca-certificates \
             ${{ matrix.extra_packages }} \
-            libfreetype-dev libharfbuzz-dev libdbus-1-dev \
+            libfreetype-dev libfontconfig-dev libharfbuzz-dev libdbus-1-dev \
             libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev \
             libxfixes-dev libxss-dev libxtst-dev libgl1-mesa-dev \
             libasound2-dev libudev-dev \

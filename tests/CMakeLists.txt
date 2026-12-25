@@ -84,6 +84,9 @@ target_link_libraries(popterm_theme_selection_tests PRIVATE popterm_config)
 popterm_add_test(popterm_fontcatalog_tests test_fontcatalog.cpp)
 target_link_libraries(popterm_fontcatalog_tests PRIVATE popterm_config)
 
+popterm_add_test(popterm_systemfonts_tests test_systemfonts.cpp)
+target_link_libraries(popterm_systemfonts_tests PRIVATE popterm_config)
+
 # --- terminal core ---------------------------------------------------------
 popterm_add_test(popterm_term_tests test_term.cpp)
 target_link_libraries(popterm_term_tests PRIVATE popterm_term)

@@ -1,6 +1,7 @@
 # The application directory produces two libraries.
 #
-#   popterm_config  - Config, ConfigSchema, FontCatalog and ThemeSelection.
+#   popterm_config  - Config, ConfigSchema, FontCatalog, SystemFonts and
+#                     ThemeSelection.
 #                     No SDL and no ImGui: settings logic and its tests live
 #                     here.
 #   popterm_app     - App, input routing, presentation and window controllers,
@@ -14,6 +15,7 @@ add_library(popterm_config STATIC
     Config.cpp
     ConfigSchema.cpp
     FontCatalog.cpp
+    SystemFonts.cpp
     ThemeSelection.cpp
 )
 add_library(popterm::config ALIAS popterm_config)
@@ -23,6 +25,14 @@ add_library(popterm::config ALIAS popterm_config)
 # dependency on the renderer. Moving FontSpec.h to core/ would make the graph
 # fully explicit; it is deliberately left in place for now.
 target_link_libraries(popterm_config PUBLIC popterm_core)
+if(APPLE)
+    target_link_libraries(popterm_config PRIVATE
+        "-framework CoreFoundation"
+        "-framework CoreText")
+elseif(UNIX)
+    target_link_libraries(popterm_config PRIVATE
+        ${POPTERM_FONTCONFIG_TARGET})
+endif()
 
 add_library(popterm_app STATIC
     Activation.cpp

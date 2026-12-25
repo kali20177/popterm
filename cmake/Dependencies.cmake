@@ -156,6 +156,29 @@ endif()
 message(STATUS
     "popterm: fmt ${_popterm_fmt_version} -> ${POPTERM_FMT_TARGET}")
 
+# --- fontconfig (Linux) ----------------------------------------------------
+# The settings panel resolves its default UI faces through the system font
+# service: fontconfig on Linux, CoreText on macOS (a system framework, no
+# external dependency). fontconfig is part of every graphical Linux desktop,
+# but its development files are still needed at configure time.
+if(UNIX AND NOT APPLE)
+    set(POPTERM_FONTCONFIG_TARGET "")
+    if(PKG_CONFIG_FOUND)
+        pkg_check_modules(FONTCONFIG QUIET IMPORTED_TARGET fontconfig)
+    endif()
+    if(TARGET PkgConfig::FONTCONFIG)
+        set(POPTERM_FONTCONFIG_TARGET PkgConfig::FONTCONFIG)
+        message(STATUS
+            "popterm: fontconfig ${FONTCONFIG_VERSION} -> "
+            "${POPTERM_FONTCONFIG_TARGET}")
+    else()
+        message(FATAL_ERROR
+            "popterm requires fontconfig to resolve the system UI font.\n"
+            "Install fontconfig development files:\n"
+            "  Debian/Ubuntu: sudo apt install libfontconfig-dev")
+    endif()
+endif()
+
 # --- HarfBuzz (optional) ---------------------------------------------------
 # When present, one grapheme cluster (a base codepoint plus its combining
 # marks / ZWJ parts) is shaped as a unit; without it the renderer layers the
