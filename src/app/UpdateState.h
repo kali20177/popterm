@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <string>
 
+#include "app/UpdateManifest.h"
 #include "core/Result.h"
 
 namespace pt {
@@ -15,10 +16,7 @@ struct UpdateState {
     std::string notes;
     // Selected Linux package for the last known update, when one was
     // available; lets a restarted resident install without re-fetching first.
-    std::string assetName;
-    std::string assetUrl;
-    std::string assetSha256;
-    long long assetSize = 0;
+    UpdateAsset asset;
 };
 
 // Linux: $XDG_STATE_HOME/popterm/update-state (default

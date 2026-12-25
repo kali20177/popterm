@@ -196,9 +196,12 @@ public:
     std::string statePath() const override { return defaultUpdateStatePath(); }
     std::string cacheDir() const override { return defaultUpdateCacheDir(); }
 
-    bool openUrl(std::string_view url) override {
+    Result<void> openUrl(std::string_view url) override {
         const std::string target(url);
-        return SDL_OpenURL(target.c_str());
+        if (!SDL_OpenURL(target.c_str())) {
+            return fail("cannot open URL");
+        }
+        return {};
     }
 
     UpdateSystemInfo systemInfo() const override {
@@ -219,19 +222,12 @@ public:
         return info;
     }
 
-    InstallCommandResult installDeb(const std::string& debPath) override {
-        InstallCommandResult result;
+    Result<int> installDeb(const std::string& debPath) override {
 #if defined(__linux__)
-        if (debPath.empty()) {
-            result.error = "empty package path";
-            return result;
-        }
+        if (debPath.empty()) return fail("empty package path");
         posix_spawn_file_actions_t actions;
         int rc = ::posix_spawn_file_actions_init(&actions);
-        if (rc != 0) {
-            result.error = std::strerror(rc);
-            return result;
-        }
+        if (rc != 0) return fail(std::strerror(rc), rc);
         ::posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null",
                                            O_RDONLY, 0);
         ::posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO,
@@ -250,35 +246,31 @@ public:
         rc = ::posix_spawn(&pid, pkexec.c_str(), &actions, nullptr, argv.data(),
                            environ);
         ::posix_spawn_file_actions_destroy(&actions);
-        if (rc != 0) {
-            result.error = std::strerror(rc);
-            return result;
-        }
-        result.started = true;
+        if (rc != 0) return fail(std::strerror(rc), rc);
+        int exitCode = -1;
         for (;;) {
             const int status = ChildReaper::instance().takeStatus(pid);
             if (status >= 0) {
-                result.exitCode = status;
+                exitCode = status;
                 break;
             }
             ::usleep(20000);
         }
-        if (result.exitCode != 0) {
-            logWarn("update: pkexec apt-get install exited {}",
-                    result.exitCode);
+        if (exitCode != 0) {
+            logWarn("update: pkexec apt-get install exited {}", exitCode);
         }
+        return exitCode;
 #else
         (void)debPath;
-        result.error = "not supported on this platform";
+        return fail("not supported on this platform");
 #endif
-        return result;
     }
 
-    bool spawnRestart(const std::string& executablePath,
-                      const std::string& configPath,
-                      bool passConfig) override {
+    Result<void> spawnRestart(const std::string& executablePath,
+                              const std::string& configPath,
+                              bool passConfig) override {
 #if defined(__linux__)
-        if (executablePath.empty()) return false;
+        if (executablePath.empty()) return fail("no installed executable path");
         std::string executable = executablePath;
         std::string restart = "--restart";
         std::string configFlag = "--config";
@@ -297,16 +289,16 @@ public:
         if (rc != 0) {
             logWarn("update: cannot start restarted binary: {}",
                     std::strerror(rc));
-            return false;
+            return fail(std::strerror(rc), rc);
         }
         logInfo("update: started {} --restart{}", executable.c_str(),
                 passConfig && !configPath.empty() ? " --config ..." : "");
-        return true;
+        return {};
 #else
         (void)executablePath;
         (void)configPath;
         (void)passConfig;
-        return false;
+        return fail("not supported on this platform");
 #endif
     }
 

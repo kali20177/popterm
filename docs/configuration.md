@@ -118,13 +118,10 @@ IPC 的 reload 命令会让常驻实例重新读取文件；没有文件监听�
 `Ctrl+Shift+1`..`Ctrl+Shift+9`），不新增配置键，超出范围时按键被吞掉。本批
 只新增配置键，没有改名或改语义，所以 `config_version` 仍是 1。
 
-`[update] check` 默认开启：常驻实例画完首帧 30 秒后做第一次自动检查，成功检查后
-每 24 小时一次，失败按约 30 分钟起步、上限 24 小时的退避重试；检查在后台执行，
-自动检查失败只写日志。手动检查、设置面板「更新」页和 `popterm --check-update`
-不受开关影响。`[update] url` 为空时使用内置的 GitHub Release 清单地址；填了
-非空值时必须是 `https://` URL，否则加载配置时会记警告并拒绝该值，设置面板提交时
-会显示校验错误。检查成功后的已知版本、发布页和说明保存在状态文件里，重启后直接
-显示。
+`[update] check` 控制后台自动检查，`[update] url` 覆盖清单地址：空表示内置地址，
+非空必须是 `https://` URL，否则加载时记警告并拒绝该值，设置面板提交时显示校验
+错误。自动检查间隔、状态文件和 Linux 安装流程见
+[packaging.md](packaging.md#自动更新)。
 
 分屏和调整大小的默认绑定跟 Windows Terminal 一致：`alt+shift+equal`
 （Alt+Shift+=，即 WT 的 Alt+Shift++）、`alt+shift+minus`、`alt+shift+方向键`。

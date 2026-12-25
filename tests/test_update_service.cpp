@@ -19,8 +19,8 @@
 #include "app/UpdateHost.h"
 #include "app/UpdateService.h"
 #include "app/UpdateState.h"
-#include "app/UpdateUi.h"
 #include "core/Sha256.h"
+#include "core/UpdateUi.h"
 #include "platform/HttpClient.h"
 
 using namespace pt;
@@ -117,6 +117,25 @@ public:
         downloadContent_ = std::move(content);
         downloadFail_ = fail;
         downloadError_ = std::move(error);
+        progressEntered_ = false;
+        progressReleased_ = false;
+    }
+
+    void setBlockDownloadProgress(bool block) {
+        std::lock_guard lock(mutex_);
+        blockProgress_ = block;
+    }
+
+    bool waitProgressEntered() {
+        std::unique_lock lock(mutex_);
+        return cv_.wait_for(lock, std::chrono::seconds(2),
+                            [&] { return progressEntered_; });
+    }
+
+    void releaseProgress() {
+        std::lock_guard lock(mutex_);
+        progressReleased_ = true;
+        cv_.notify_all();
     }
 
     int downloadCalls() const {
@@ -181,6 +200,12 @@ public:
                 std::filesystem::remove(destPath, ec);
                 return fail("download cancelled");
             }
+            if (blockProgress_) {
+                std::unique_lock lock(mutex_);
+                progressEntered_ = true;
+                cv_.notify_all();
+                cv_.wait(lock, [&] { return progressReleased_; });
+            }
             if (!onProgress(static_cast<long long>(content.size()),
                             static_cast<long long>(content.size()))) {
                 std::filesystem::remove(destPath, ec);
@@ -203,6 +228,9 @@ private:
     std::string downloadError_;
     int downloadCalls_ = 0;
     std::string lastDownloadUrl_;
+    bool blockProgress_ = false;
+    bool progressEntered_ = false;
+    bool progressReleased_ = false;
 };
 
 struct RestartCall {
@@ -216,42 +244,67 @@ struct FakeSystem {
     std::int64_t now = 1'000'000;
     std::string statePath;
     std::string cacheDir;
-    bool openResult = true;
+    Result<void> openResult = {};
     std::vector<std::string> opened;
     UpdateSystemInfo info;
-    InstallCommandResult installResult{true, 0, ""};
-    bool restartResult = true;
+    Result<int> installResult = 0;
+    Result<void> restartResult = {};
     std::vector<std::string> installCalls;
     std::vector<RestartCall> restarts;
+    std::mutex installMutex;
+    std::condition_variable installCv;
+    bool blockInstall = false;
+    bool installEntered = false;
+    bool installReleased = false;
+
+    bool waitInstallEntered() {
+        std::unique_lock lock(installMutex);
+        return installCv.wait_for(lock, std::chrono::seconds(2),
+                                  [&] { return installEntered; });
+    }
+
+    void releaseInstall() {
+        std::lock_guard lock(installMutex);
+        installReleased = true;
+        installCv.notify_all();
+    }
 };
 
 class FakeHost final : public UpdateHost {
 public:
-    explicit FakeHost(FakeSystem& system) : system_(system) {}
+    explicit FakeHost(std::shared_ptr<FakeSystem> system)
+        : system_(std::move(system)) {}
 
-    HttpClient& http() override { return system_.http; }
-    std::int64_t nowMs() const override { return system_.now; }
-    std::string statePath() const override { return system_.statePath; }
-    std::string cacheDir() const override { return system_.cacheDir; }
-    bool openUrl(std::string_view url) override {
-        system_.opened.emplace_back(url);
-        return system_.openResult;
+    HttpClient& http() override { return system_->http; }
+    std::int64_t nowMs() const override { return system_->now; }
+    std::string statePath() const override { return system_->statePath; }
+    std::string cacheDir() const override { return system_->cacheDir; }
+    Result<void> openUrl(std::string_view url) override {
+        system_->opened.emplace_back(url);
+        return system_->openResult;
     }
-    UpdateSystemInfo systemInfo() const override { return system_.info; }
-    InstallCommandResult installDeb(const std::string& debPath) override {
-        system_.installCalls.push_back(debPath);
-        return system_.installResult;
+    UpdateSystemInfo systemInfo() const override { return system_->info; }
+    Result<int> installDeb(const std::string& debPath) override {
+        std::unique_lock lock(system_->installMutex);
+        system_->installCalls.push_back(debPath);
+        system_->installEntered = true;
+        system_->installCv.notify_all();
+        if (system_->blockInstall) {
+            system_->installCv.wait(
+                lock, [&] { return system_->installReleased; });
+        }
+        return system_->installResult;
     }
-    bool spawnRestart(const std::string& executablePath,
-                      const std::string& configPath,
-                      bool passConfig) override {
-        system_.restarts.push_back(
+    Result<void> spawnRestart(const std::string& executablePath,
+                              const std::string& configPath,
+                              bool passConfig) override {
+        system_->restarts.push_back(
             RestartCall{executablePath, configPath, passConfig});
-        return system_.restartResult;
+        return system_->restartResult;
     }
 
 private:
-    FakeSystem& system_;
+    std::shared_ptr<FakeSystem> system_;
 };
 
 std::string makeTempDir() {
@@ -267,7 +320,8 @@ std::string makeTempDir() {
 }
 
 struct Harness {
-    FakeSystem sys;
+    std::shared_ptr<FakeSystem> sysPtr = std::make_shared<FakeSystem>();
+    FakeSystem& sys = *sysPtr;
     std::string dir;
     std::vector<UpdateUiState> states;
     std::unique_ptr<UpdateService> service;
@@ -279,7 +333,7 @@ struct Harness {
         sys.statePath = dir + "/update-state";
         sys.cacheDir = dir + "/cache";
         service = std::make_unique<UpdateService>(
-            std::make_unique<FakeHost>(sys), currentVersion,
+            std::make_unique<FakeHost>(sysPtr), currentVersion,
             [this](const UpdateUiState& state) { states.push_back(state); });
         service->setConfig(true, kManifestUrl);
     }
@@ -293,7 +347,9 @@ struct Harness {
     bool waitIdle(int timeoutMs = 2000) {
         for (int i = 0; i < timeoutMs; ++i) {
             service->tick();
-            if (!service->state().checking) return true;
+            if (!service->state().checking && service->systemInfoReady()) {
+                return true;
+            }
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
         return false;
@@ -328,11 +384,11 @@ void testStateRoundTrip() {
     state.latestVersion = "0.0.10";
     state.pageUrl = "https://example.invalid/releases/tag/v0.0.10";
     state.notes = "line one\nline two 中文";
-    state.assetName = "popterm_0.0.10_amd64_ubuntu26.04.deb";
-    state.assetUrl = "https://example.invalid/popterm.deb";
-    state.assetSha256 =
+    state.asset.name = "popterm_0.0.10_amd64_ubuntu26.04.deb";
+    state.asset.url = "https://example.invalid/popterm.deb";
+    state.asset.sha256 =
         "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-    state.assetSize = 1234;
+    state.asset.size = 1234;
     CHECK(saveUpdateState(path, state).has_value());
     auto loaded = loadUpdateState(path);
     CHECK(loaded.has_value());
@@ -341,10 +397,10 @@ void testStateRoundTrip() {
         CHECK(loaded->latestVersion == state.latestVersion);
         CHECK(loaded->pageUrl == state.pageUrl);
         CHECK(loaded->notes == state.notes);
-        CHECK(loaded->assetName == state.assetName);
-        CHECK(loaded->assetUrl == state.assetUrl);
-        CHECK(loaded->assetSha256 == state.assetSha256);
-        CHECK(loaded->assetSize == state.assetSize);
+        CHECK(loaded->asset.name == state.asset.name);
+        CHECK(loaded->asset.url == state.asset.url);
+        CHECK(loaded->asset.sha256 == state.asset.sha256);
+        CHECK(loaded->asset.size == state.asset.size);
     }
     CHECK(!std::filesystem::exists(path + ".tmp"));
 
@@ -411,7 +467,7 @@ void testFirstFrameDelayAndAutoCheck() {
     if (!h.sys.opened.empty()) {
         CHECK(h.sys.opened.back() == state.pageUrl);
     }
-    h.sys.openResult = false;
+    h.sys.openResult = fail("no browser");
     CHECK(!h.service->openPage());
 }
 
@@ -536,7 +592,7 @@ void testPersistedResultAfterRestart() {
     // Recreate the service against the same state file.
     h.service.reset();
     h.service = std::make_unique<UpdateService>(
-        std::make_unique<FakeHost>(h.sys), "0.0.2",
+        std::make_unique<FakeHost>(h.sysPtr), "0.0.2",
         [&h](const UpdateUiState& value) { h.states.push_back(value); });
     h.service->setConfig(true, kManifestUrl);
     const UpdateUiState loaded = h.service->state();
@@ -560,7 +616,7 @@ void testPersistedResultAfterRestart() {
     state.lastSuccessMs = now - 25LL * 60 * 60 * 1000;
     CHECK(saveUpdateState(h.sys.statePath, state).has_value());
     h.service = std::make_unique<UpdateService>(
-        std::make_unique<FakeHost>(h.sys), "0.0.2",
+        std::make_unique<FakeHost>(h.sysPtr), "0.0.2",
         [&h](const UpdateUiState& value) { h.states.push_back(value); });
     h.service->setConfig(true, kManifestUrl);
     h.showFirstFrame();
@@ -575,7 +631,7 @@ void testPersistedResultAfterRestart() {
     }
     h.service.reset();
     h.service = std::make_unique<UpdateService>(
-        std::make_unique<FakeHost>(h.sys), "0.0.2",
+        std::make_unique<FakeHost>(h.sysPtr), "0.0.2",
         [&h](const UpdateUiState& value) { h.states.push_back(value); });
     h.service->setConfig(true, kManifestUrl);
     CHECK(h.service->state().phase == UpdatePhase::Idle);
@@ -598,6 +654,23 @@ void testSingleInFlight() {
     CHECK(h.service->state().phase == UpdatePhase::Available);
 }
 
+void testManualPromotesAutomaticCheck() {
+    Harness h;
+    h.showFirstFrame();
+    h.sys.http.setBlock(true);
+    h.sys.http.setResult(fail("offline"));
+    h.sys.now += 30000;
+    h.service->tick();  // starts the automatic check
+    CHECK(h.service->state().checking);
+    CHECK(h.sys.http.waitEntered());
+    h.service->checkNow();  // promote the in-flight check to manual
+    h.sys.http.release();
+    CHECK(h.waitIdle());
+    CHECK(h.sys.http.calls() == 1);
+    CHECK(h.service->state().phase == UpdatePhase::CheckFailed);
+    CHECK(contains(h.service->state().error, "offline"));
+}
+
 void testInstallEligibilityReasons() {
     auto checkAvailable = [](Harness& h) {
         h.sys.http.setResult(manifestFor("0.0.3"));
@@ -611,9 +684,9 @@ void testInstallEligibilityReasons() {
         Harness h("0.0.2", info);
         checkAvailable(h);
         CHECK(h.service->state().installUi == UpdateInstallUi::Blocked);
-        CHECK(contains(h.service->state().installBlockedReasonEn,
+        CHECK(contains(h.service->state().installBlockedReason.en,
                        "deb-installed"));
-        CHECK(contains(h.service->state().installBlockedReasonZh, "deb"));
+        CHECK(contains(h.service->state().installBlockedReason.zh, "deb"));
         h.service->downloadAndInstall();
         h.service->tick();
         CHECK(h.sys.http.downloadCalls() == 0);
@@ -630,8 +703,8 @@ void testInstallEligibilityReasons() {
         Harness h("0.0.2", info);
         checkAvailable(h);
         CHECK(h.service->state().installUi == UpdateInstallUi::Blocked);
-        CHECK(contains(h.service->state().installBlockedReasonEn, "22.04"));
-        CHECK(contains(h.service->state().installBlockedReasonZh, "22.04"));
+        CHECK(contains(h.service->state().installBlockedReason.en, "22.04"));
+        CHECK(contains(h.service->state().installBlockedReason.zh, "22.04"));
     }
     {
         UpdateSystemInfo info = eligibleInfo();
@@ -639,7 +712,7 @@ void testInstallEligibilityReasons() {
         Harness h("0.0.2", info);
         checkAvailable(h);
         CHECK(h.service->state().installUi == UpdateInstallUi::Blocked);
-        CHECK(contains(h.service->state().installBlockedReasonEn, "amd64"));
+        CHECK(contains(h.service->state().installBlockedReason.en, "amd64"));
     }
     {
         UpdateSystemInfo info = eligibleInfo();
@@ -647,15 +720,17 @@ void testInstallEligibilityReasons() {
         Harness h("0.0.2", info);
         checkAvailable(h);
         CHECK(h.service->state().installUi == UpdateInstallUi::Blocked);
-        CHECK(contains(h.service->state().installBlockedReasonEn,
+        CHECK(contains(h.service->state().installBlockedReason.en,
                        "no package"));
     }
     {
         Harness h("0.0.2", eligibleInfo());
         checkAvailable(h);
         CHECK(h.service->state().installUi == UpdateInstallUi::Available);
-        CHECK(h.service->state().installBlockedReasonEn.empty());
-        CHECK(h.service->state().installBlockedReasonZh.empty());
+        CHECK(h.service->state().installBlockedReason.en == nullptr ||
+              h.service->state().installBlockedReason.en[0] == '\0');
+        CHECK(h.service->state().installBlockedReason.zh == nullptr ||
+              h.service->state().installBlockedReason.zh[0] == '\0');
     }
 }
 
@@ -671,8 +746,8 @@ void testInstallSuccessAndRestart() {
         h.sys.http.setResult(manifestWithAsset(
             "0.0.3", name, "https://example.invalid/pkg.deb", content));
         h.sys.http.setDownload(content);
-        h.sys.installResult = {true, 0, ""};
-        h.sys.restartResult = true;
+        h.sys.installResult = 0;
+        h.sys.restartResult = {};
         h.service->checkNow();
         CHECK(h.waitIdle());
         CHECK(h.service->state().phase == UpdatePhase::Available);
@@ -754,7 +829,7 @@ void testInstallFailures() {
         Harness h("0.0.2", eligibleInfo());
         prepare(h, "good bytes");
         h.sys.http.setDownload("good bytes");
-        h.sys.installResult = {true, code, ""};
+        h.sys.installResult = code;
         h.service->downloadAndInstall();
         CHECK(h.waitInstallDone());
         CHECK(h.service->state().phase == UpdatePhase::InstallFailed);
@@ -778,7 +853,7 @@ void testInstallFailures() {
         Harness h("0.0.2", eligibleInfo());
         prepare(h, "good bytes");
         h.sys.http.setDownload("good bytes");
-        h.sys.installResult = {false, -1, "No such file"};
+        h.sys.installResult = fail("No such file");
         h.service->downloadAndInstall();
         CHECK(h.waitInstallDone());
         CHECK(h.service->state().phase == UpdatePhase::InstallFailed);
@@ -790,8 +865,8 @@ void testInstallFailures() {
         Harness h("0.0.2", eligibleInfo());
         prepare(h, "good bytes");
         h.sys.http.setDownload("good bytes");
-        h.sys.installResult = {true, 0, ""};
-        h.sys.restartResult = false;
+        h.sys.installResult = 0;
+        h.sys.restartResult = fail("spawn failed");
         h.service->downloadAndInstall();
         CHECK(h.waitInstallDone());
         CHECK(h.service->state().phase == UpdatePhase::InstallFailed);
@@ -800,9 +875,55 @@ void testInstallFailures() {
     }
 }
 
+void testInstallProgressPhases() {
+    Harness h("0.0.2", eligibleInfo());
+    h.showFirstFrame();
+    const std::string content = "good bytes";
+    h.sys.http.setResult(manifestWithAsset(
+        "0.0.3", "popterm_0.0.3_amd64_ubuntu26.04.deb",
+        "https://example.invalid/pkg.deb", content));
+    h.sys.http.setDownload(content);
+    h.service->checkNow();
+    CHECK(h.waitIdle());
+    CHECK(h.service->state().phase == UpdatePhase::Available);
+
+    h.sys.http.setBlockDownloadProgress(true);
+    h.sys.blockInstall = true;
+    h.service->downloadAndInstall();
+    CHECK(h.sys.http.waitProgressEntered());
+    bool sawHalfProgress = false;
+    for (int i = 0; i < 2000; ++i) {
+        h.service->tick();
+        const UpdateUiState state = h.service->state();
+        if (state.phase == UpdatePhase::Downloading &&
+            state.downloadReceived == 5 && state.downloadTotal == 10) {
+            sawHalfProgress = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    CHECK(sawHalfProgress);
+    h.sys.http.releaseProgress();
+    CHECK(h.sys.waitInstallEntered());
+    bool sawInstalling = false;
+    for (int i = 0; i < 2000; ++i) {
+        h.service->tick();
+        if (h.service->state().phase == UpdatePhase::Installing) {
+            sawInstalling = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    CHECK(sawInstalling);
+    h.sys.releaseInstall();
+    CHECK(h.waitInstallDone());
+    CHECK(h.service->state().phase == UpdatePhase::UpToDate);
+}
+
 void testPersistedAssetAfterRestart() {
     const std::string dir = makeTempDir();
-    FakeSystem sys;
+    auto sysPtr = std::make_shared<FakeSystem>();
+    FakeSystem& sys = *sysPtr;
     sys.statePath = dir + "/update-state";
     sys.cacheDir = dir + "/cache";
     sys.info = eligibleInfo();
@@ -810,17 +931,22 @@ void testPersistedAssetAfterRestart() {
     saved.lastSuccessMs = sys.now - 1000;
     saved.latestVersion = "0.0.3";
     saved.pageUrl = "https://example.invalid/releases/tag/v0.0.3";
-    saved.assetName = "popterm_0.0.3_amd64_ubuntu26.04.deb";
-    saved.assetUrl = "https://example.invalid/persisted.deb";
-    saved.assetSha256 = sha256Hex("persisted bytes");
-    saved.assetSize = 15;
+    saved.asset.name = "popterm_0.0.3_amd64_ubuntu26.04.deb";
+    saved.asset.url = "https://example.invalid/persisted.deb";
+    saved.asset.sha256 = sha256Hex("persisted bytes");
+    saved.asset.size = 15;
     CHECK(saveUpdateState(sys.statePath, saved).has_value());
     sys.http.setDownload("persisted bytes");
-    sys.installResult = {true, 0, ""};
+    sys.installResult = 0;
     auto service = std::make_unique<UpdateService>(
-        std::make_unique<FakeHost>(sys), "0.0.2",
+        std::make_unique<FakeHost>(sysPtr), "0.0.2",
         [](const UpdateUiState&) {});
     service->setConfig(true, kManifestUrl);
+    for (int i = 0; i < 2000 && !service->systemInfoReady(); ++i) {
+        service->tick();
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    service->tick();
     CHECK(service->state().phase == UpdatePhase::Available);
     CHECK(service->state().installUi == UpdateInstallUi::Available);
     service->downloadAndInstall();
@@ -848,9 +974,11 @@ int main() {
     testConfigDisablesAutoChecks();
     testPersistedResultAfterRestart();
     testSingleInFlight();
+    testManualPromotesAutomaticCheck();
     testInstallEligibilityReasons();
     testInstallSuccessAndRestart();
     testInstallFailures();
+    testInstallProgressPhases();
     testPersistedAssetAfterRestart();
     if (gFailures != 0) {
         std::fprintf(stderr, "%d failure(s)\n", gFailures);

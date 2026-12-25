@@ -343,6 +343,7 @@ jobs:
             --version "$VERSION" \
             --tag "$GITHUB_REF_NAME" \
             --repo "$GITHUB_REPOSITORY" \
+            --page "https://github.com/$GITHUB_REPOSITORY/releases/tag/$GITHUB_REF_NAME" \
             --output artifacts/update.json \
             "${NOTES_ARGS[@]}" \
             artifacts/*/*.dmg artifacts/*/*.deb

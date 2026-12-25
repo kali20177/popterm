@@ -10,10 +10,12 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <system_error>
 
+#include "app/UpdateManifest.h"
 #include "core/HttpUrl.h"
 #include "core/Log.h"
 #include "core/Semver.h"
@@ -68,10 +70,10 @@ int base64Value(char c) {
     return -1;
 }
 
-bool base64Decode(std::string_view input, std::string* out) {
-    if (input.size() % 4 != 0) return false;
-    out->clear();
-    out->reserve(input.size() / 4 * 3);
+Result<std::string> base64Decode(std::string_view input) {
+    if (input.size() % 4 != 0) return fail("invalid base64 length");
+    std::string out;
+    out.reserve(input.size() / 4 * 3);
     for (std::size_t i = 0; i < input.size(); i += 4) {
         const char c0 = input[i];
         const char c1 = input[i + 1];
@@ -79,53 +81,37 @@ bool base64Decode(std::string_view input, std::string* out) {
         const char c3 = input[i + 3];
         const int v0 = base64Value(c0);
         const int v1 = base64Value(c1);
-        if (v0 < 0 || v1 < 0) return false;
+        if (v0 < 0 || v1 < 0) return fail("invalid base64 digit");
         const bool pad2 = c2 == '=';
         const bool pad3 = c3 == '=';
-        if (pad2 && !pad3) return false;
-        if ((pad2 || pad3) && i + 4 != input.size()) return false;
+        if (pad2 && !pad3) return fail("invalid base64 padding");
+        if ((pad2 || pad3) && i + 4 != input.size()) {
+            return fail("base64 padding before end");
+        }
         const int v2 = pad2 ? 0 : base64Value(c2);
         const int v3 = pad3 ? 0 : base64Value(c3);
-        if (v2 < 0 || v3 < 0) return false;
+        if (v2 < 0 || v3 < 0) return fail("invalid base64 digit");
         const unsigned int triple =
             (static_cast<unsigned int>(v0) << 18) |
             (static_cast<unsigned int>(v1) << 12) |
             (static_cast<unsigned int>(v2) << 6) |
             static_cast<unsigned int>(v3);
-        out->push_back(static_cast<char>((triple >> 16) & 0xFF));
-        if (!pad2) out->push_back(static_cast<char>((triple >> 8) & 0xFF));
-        if (!pad3) out->push_back(static_cast<char>(triple & 0xFF));
+        out.push_back(static_cast<char>((triple >> 16) & 0xFF));
+        if (!pad2) out.push_back(static_cast<char>((triple >> 8) & 0xFF));
+        if (!pad3) out.push_back(static_cast<char>(triple & 0xFF));
     }
-    return true;
+    return out;
 }
 
-bool isLowerHex64(std::string_view text) {
-    if (text.size() != 64) return false;
-    for (const char c : text) {
-        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
-    }
-    return true;
-}
-
-bool validAssetName(std::string_view name) {
-    if (name.empty() || name == "." || name == "..") return false;
-    for (const char c : name) {
-        const unsigned char byte = static_cast<unsigned char>(c);
-        if (c == '/' || c == '\\' || byte < 0x20 || byte == 0x7F) return false;
-    }
-    return true;
-}
-
-bool parseI64(std::string_view text, std::int64_t* value) {
-    if (text.empty()) return false;
+std::optional<std::int64_t> parseI64(std::string_view text) {
+    if (text.empty()) return std::nullopt;
     std::int64_t parsed = 0;
     const auto result =
         std::from_chars(text.data(), text.data() + text.size(), parsed);
     if (result.ec != std::errc() || result.ptr != text.data() + text.size()) {
-        return false;
+        return std::nullopt;
     }
-    *value = parsed;
-    return true;
+    return parsed;
 }
 
 std::string homeDir() {
@@ -205,10 +191,11 @@ Result<UpdateState> loadUpdateState(const std::string& path) {
         const std::string_view key = line.substr(0, space);
         const std::string_view value = line.substr(space + 1);
         if (key == "last_success_ms") {
-            if (!parseI64(value, &state.lastSuccessMs) ||
-                state.lastSuccessMs < 0) {
+            const auto parsed = parseI64(value);
+            if (!parsed || *parsed < 0) {
                 return fail("invalid last_success_ms in update state");
             }
+            state.lastSuccessMs = *parsed;
         } else if (key == "latest_version") {
             if (!isValidNumericVersion(value)) {
                 return fail("invalid latest_version in update state");
@@ -222,35 +209,38 @@ Result<UpdateState> loadUpdateState(const std::string& path) {
         } else if (key == "notes") {
             notesB64 = std::string(value);
         } else if (key == "asset_name") {
-            state.assetName = std::string(value);
+            state.asset.name = std::string(value);
         } else if (key == "asset_url") {
-            state.assetUrl = std::string(value);
+            state.asset.url = std::string(value);
         } else if (key == "asset_sha256") {
-            state.assetSha256 = std::string(value);
+            state.asset.sha256 = std::string(value);
         } else if (key == "asset_size") {
-            std::int64_t size = 0;
-            if (!parseI64(value, &size) || size < 0) {
+            const auto parsed = parseI64(value);
+            if (!parsed || *parsed < 0) {
                 return fail("invalid asset_size in update state");
             }
-            state.assetSize = size;
+            state.asset.size = *parsed;
         }
     }
     if (!headerSeen) return fail("empty update state file");
-    if (!notesB64.empty() && !base64Decode(notesB64, &state.notes)) {
-        return fail("invalid notes in update state");
+    if (!notesB64.empty()) {
+        auto decoded = base64Decode(notesB64);
+        if (!decoded) return fail("invalid notes in update state");
+        state.notes = std::move(*decoded);
     }
     if (state.latestVersion.empty()) {
         state.pageUrl.clear();
         state.notes.clear();
     }
-    if (!state.assetName.empty()) {
-        if (!validAssetName(state.assetName) ||
-            !isHttpsUrl(state.assetUrl) ||
-            !isLowerHex64(state.assetSha256) || state.assetSize < 0) {
+    if (!state.asset.name.empty()) {
+        if (!isValidAssetName(state.asset.name) ||
+            !isHttpsUrl(state.asset.url) ||
+            !isValidSha256Hex(state.asset.sha256) ||
+            state.asset.size <= 0) {
             return fail("invalid asset metadata in update state");
         }
-    } else if (!state.assetUrl.empty() || !state.assetSha256.empty() ||
-               state.assetSize != 0) {
+    } else if (!state.asset.url.empty() || !state.asset.sha256.empty() ||
+               state.asset.size != 0) {
         return fail("incomplete asset metadata in update state");
     }
     return state;
@@ -279,11 +269,11 @@ Result<void> saveUpdateState(const std::string& path, const UpdateState& state) 
     if (!state.notes.empty()) {
         content += "\nnotes " + base64Encode(state.notes);
     }
-    if (!state.assetName.empty()) {
-        content += "\nasset_name " + state.assetName;
-        content += "\nasset_url " + state.assetUrl;
-        content += "\nasset_sha256 " + state.assetSha256;
-        content += "\nasset_size " + std::to_string(state.assetSize);
+    if (!state.asset.name.empty()) {
+        content += "\nasset_name " + state.asset.name;
+        content += "\nasset_url " + state.asset.url;
+        content += "\nasset_sha256 " + state.asset.sha256;
+        content += "\nasset_size " + std::to_string(state.asset.size);
     }
     content += "\n";
 

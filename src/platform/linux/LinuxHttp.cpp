@@ -12,6 +12,8 @@
 #include <string_view>
 #include <utility>
 
+#include "core/HttpUrl.h"
+
 namespace pt {
 namespace {
 
@@ -26,18 +28,6 @@ struct CurlDeleter {
 void ensureCurlInitialized() {
     static std::once_flag once;
     std::call_once(once, []() { (void)curl_global_init(CURL_GLOBAL_DEFAULT); });
-}
-
-bool schemeIsHttps(std::string_view url) {
-    constexpr std::string_view kHttps = "https://";
-    if (url.size() < kHttps.size()) return false;
-    for (std::size_t i = 0; i < kHttps.size(); ++i) {
-        const unsigned char c = static_cast<unsigned char>(url[i]);
-        const unsigned char expected =
-            static_cast<unsigned char>(kHttps[i]);
-        if (std::tolower(c) != expected) return false;
-    }
-    return true;
 }
 
 struct GetSink {
@@ -114,7 +104,7 @@ std::string performError(CURLcode result, const char* errorBuffer,
 
 void configureCommon(CURL* curl, std::string_view url, int timeoutMs,
                      char* errorBuffer) {
-    const bool httpsOnly = schemeIsHttps(url);
+    const bool httpsOnly = isHttpsUrl(url);
     curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
     curl_easy_setopt(curl, CURLOPT_MAXREDIRS, kMaxRedirects);
     curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS,

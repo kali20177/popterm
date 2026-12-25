@@ -65,11 +65,6 @@ enum class SettingsUiText {
     UpdateInstalling,
     UpdateInstallFailedPrefix,
     UpdateManualCommand,
-    UpdateBlockedFallback,
-    UpdateReasonNeedDeb,
-    UpdateReasonUbuntuOnly,
-    UpdateReasonAmd64Only,
-    UpdateReasonNoPackage,
     Count,
 };
 

@@ -22,9 +22,9 @@
 #include <SDL3/SDL_events.h>
 
 #include "app/ConfigSchema.h"
-#include "app/UpdateUi.h"
 #include "core/Result.h"
 #include "core/Types.h"
+#include "core/UpdateUi.h"
 #include "ui/SettingsCapabilities.h"
 
 struct SDL_Window;

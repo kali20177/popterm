@@ -15,20 +15,10 @@
 #include <system_error>
 #include <utility>
 
+#include "core/HttpUrl.h"
+
 namespace pt {
 namespace {
-
-bool schemeIsHttps(std::string_view url) {
-    constexpr std::string_view kHttps = "https://";
-    if (url.size() < kHttps.size()) return false;
-    for (std::size_t i = 0; i < kHttps.size(); ++i) {
-        const unsigned char c = static_cast<unsigned char>(url[i]);
-        const unsigned char expected =
-            static_cast<unsigned char>(kHttps[i]);
-        if (std::tolower(c) != expected) return false;
-    }
-    return true;
-}
 
 NSString* toNSString(std::string_view text) {
     if (text.empty()) return @"";
@@ -63,23 +53,83 @@ NSMutableURLRequest* makeRequest(NSURL* url, int timeoutMs) {
     return request;
 }
 
-// Rejects redirects that leave https when the original request was https.
-// The transport accepts http:// only for loopback contract tests.
-@interface PoptermRedirectGuard : NSObject <NSURLSessionTaskDelegate> {
+// Streaming manifest fetch: enforces the byte cap as data arrives and rejects
+// redirects that leave https when the original request was https.
+@interface PoptermDataDelegate : NSObject <NSURLSessionDataDelegate> {
 @public
     BOOL requireHttps;
+    NSUInteger maxBytes;
+    BOOL limitExceeded;
+    BOOL finished;
+    NSMutableData* data;
+    NSURLResponse* response;
+    NSError* failure;
+    dispatch_semaphore_t semaphore;
 }
 @end
 
-@implementation PoptermRedirectGuard
+@implementation PoptermDataDelegate
+- (void)dealloc {
+    [data release];
+    [response release];
+    [failure release];
+    [super dealloc];
+}
+
+- (void)URLSession:(NSURLSession*)session
+                dataTask:(NSURLSessionDataTask*)dataTask
+      didReceiveResponse:(NSURLResponse*)receivedResponse
+       completionHandler:
+           (void (^)(NSURLSessionResponseDisposition))completionHandler {
+    (void)session;
+    response = [receivedResponse retain];
+    if ([receivedResponse isKindOfClass:[NSHTTPURLResponse class]]) {
+        const long long expected =
+            ((NSHTTPURLResponse*)receivedResponse).expectedContentLength;
+        if (expected > static_cast<long long>(maxBytes)) {
+            limitExceeded = YES;
+            [dataTask cancel];
+        }
+    }
+    completionHandler(NSURLSessionResponseAllow);
+}
+
+- (void)URLSession:(NSURLSession*)session
+          dataTask:(NSURLSessionDataTask*)dataTask
+    didReceiveData:(NSData*)receivedData {
+    (void)session;
+    (void)dataTask;
+    if (data == nil) data = [[NSMutableData alloc] init];
+    if (data.length + receivedData.length > maxBytes) {
+        limitExceeded = YES;
+        [dataTask cancel];
+        return;
+    }
+    [data appendData:receivedData];
+}
+
+- (void)URLSession:(NSURLSession*)session
+                    task:(NSURLSessionTask*)task
+    didCompleteWithError:(NSError*)error {
+    (void)session;
+    (void)task;
+    if (error != nil && failure == nil) {
+        failure = [error retain];
+    }
+    if (!finished) {
+        finished = YES;
+        dispatch_semaphore_signal(semaphore);
+    }
+}
+
 - (void)URLSession:(NSURLSession*)session
                           task:(NSURLSessionTask*)task
-    willPerformHTTPRedirection:(NSHTTPURLResponse*)response
+    willPerformHTTPRedirection:(NSHTTPURLResponse*)redirectResponse
                     newRequest:(NSURLRequest*)request
              completionHandler:(void (^)(NSURLRequest*))completionHandler {
     (void)session;
     (void)task;
-    (void)response;
+    (void)redirectResponse;
     NSString* scheme = request.URL.scheme.lowercaseString;
     if (requireHttps && ![scheme isEqualToString:@"https"]) {
         completionHandler(nil);
@@ -138,9 +188,10 @@ NSMutableURLRequest* makeRequest(NSURL* url, int timeoutMs) {
                  downloadTask:(NSURLSessionDownloadTask*)downloadTask
     didFinishDownloadingToURL:(NSURL*)location {
     (void)session;
-    NSURLResponse* response = downloadTask.response;
-    if ([response isKindOfClass:[NSHTTPURLResponse class]]) {
-        const NSInteger status = ((NSHTTPURLResponse*)response).statusCode;
+    NSURLResponse* taskResponse = downloadTask.response;
+    if ([taskResponse isKindOfClass:[NSHTTPURLResponse class]]) {
+        const NSInteger status =
+            ((NSHTTPURLResponse*)taskResponse).statusCode;
         if (status < 200 || status >= 300) {
             failure = [[NSError
                 errorWithDomain:@"popterm.http"
@@ -181,12 +232,12 @@ NSMutableURLRequest* makeRequest(NSURL* url, int timeoutMs) {
 
 - (void)URLSession:(NSURLSession*)session
                           task:(NSURLSessionTask*)task
-    willPerformHTTPRedirection:(NSHTTPURLResponse*)response
+    willPerformHTTPRedirection:(NSHTTPURLResponse*)redirectResponse
                     newRequest:(NSURLRequest*)request
              completionHandler:(void (^)(NSURLRequest*))completionHandler {
     (void)session;
     (void)task;
-    (void)response;
+    (void)redirectResponse;
     NSString* scheme = request.URL.scheme.lowercaseString;
     if (requireHttps && ![scheme isEqualToString:@"https"]) {
         completionHandler(nil);
@@ -205,58 +256,52 @@ public:
             if (nsUrl == nil) return fail("invalid URL");
             NSMutableURLRequest* request = makeRequest(nsUrl, timeoutMs);
             NSURLSessionConfiguration* config = makeConfiguration();
-            PoptermRedirectGuard* guard =
-                [[PoptermRedirectGuard alloc] init];
-            guard->requireHttps = schemeIsHttps(url);
+            config.timeoutIntervalForResource =
+                std::max(timeoutMs, 1) / 1000.0;
+            PoptermDataDelegate* delegate =
+                [[PoptermDataDelegate alloc] init];
+            delegate->requireHttps = isHttpsUrl(url);
+            delegate->maxBytes = maxBytes;
+            dispatch_semaphore_t semaphore = dispatch_semaphore_create(0);
+            delegate->semaphore = semaphore;
             NSURLSession* session =
                 [NSURLSession sessionWithConfiguration:config
-                                              delegate:guard
+                                              delegate:delegate
                                          delegateQueue:nil];
-
-            __block NSData* data = nil;
-            __block NSURLResponse* response = nil;
-            __block NSError* error = nil;
-            dispatch_semaphore_t semaphore = dispatch_semaphore_create(0);
-            NSURLSessionDataTask* task = [session
-                dataTaskWithRequest:request
-                  completionHandler:^(NSData* receivedData,
-                                      NSURLResponse* receivedResponse,
-                                      NSError* receivedError) {
-                    data = [receivedData retain];
-                    response = [receivedResponse retain];
-                    error = [receivedError retain];
-                    dispatch_semaphore_signal(semaphore);
-                  }];
+            NSURLSessionDataTask* task =
+                [session dataTaskWithRequest:request];
             [task resume];
             dispatch_semaphore_wait(semaphore, DISPATCH_TIME_FOREVER);
             [session finishTasksAndInvalidate];
-            dispatch_release(semaphore);
-            [guard release];
 
             Result<std::string> result;
-            if (error != nil) {
-                result = fail(fromNSString(error.localizedDescription));
-            } else if (![response isKindOfClass:[NSHTTPURLResponse class]]) {
+            if (delegate->limitExceeded) {
+                result = fail("response exceeds size limit");
+            } else if (delegate->failure != nil) {
+                result =
+                    fail(fromNSString(delegate->failure.localizedDescription));
+            } else if (![delegate->response
+                           isKindOfClass:[NSHTTPURLResponse class]]) {
                 result = fail("missing HTTP response");
             } else {
                 const NSInteger status =
-                    ((NSHTTPURLResponse*)response).statusCode;
+                    ((NSHTTPURLResponse*)delegate->response).statusCode;
                 if (status < 200 || status >= 300) {
                     result = fail("HTTP " + std::to_string(status));
-                } else if (data.length > maxBytes) {
+                } else if (delegate->data.length > maxBytes) {
                     result = fail("response exceeds size limit");
                 } else {
                     std::string body;
-                    if (data.length > 0) {
-                        body.assign(static_cast<const char*>(data.bytes),
-                                    data.length);
+                    if (delegate->data.length > 0) {
+                        body.assign(
+                            static_cast<const char*>(delegate->data.bytes),
+                            delegate->data.length);
                     }
                     result = std::move(body);
                 }
             }
-            [data release];
-            [response release];
-            [error release];
+            dispatch_release(semaphore);
+            [delegate release];
             return result;
         }
     }
@@ -270,10 +315,12 @@ public:
             if (nsUrl == nil) return fail("invalid URL");
             NSMutableURLRequest* request = makeRequest(nsUrl, timeoutMs);
             NSURLSessionConfiguration* config = makeConfiguration();
+            config.timeoutIntervalForResource =
+                std::max(timeoutMs, 1) / 1000.0;
             PoptermDownloadDelegate* delegate =
                 [[PoptermDownloadDelegate alloc] init];
             delegate->maxBytes = std::max<long long>(maxBytes, 0);
-            delegate->requireHttps = schemeIsHttps(url);
+            delegate->requireHttps = isHttpsUrl(url);
             delegate->destinationPath = [toNSString(destPath) retain];
             delegate->progress = &onProgress;
             dispatch_semaphore_t semaphore = dispatch_semaphore_create(0);

@@ -12,7 +12,7 @@
 | `--show`、`--hide` | 显示或隐藏正在运行的实例 |
 | `--settings` | 打开设置面板 |
 | `--reload` | 让正在运行的实例重新读取配置 |
-| `--restart` | 让正在运行的实例退出，然后启动当前这个二进制 |
+| `--restart` | 让正在运行的实例退出，然后启动当前这个二进制；单独使用时新实例保持隐藏，配合 `--show` / `--settings` 时按对应命令显示 |
 | `--quit` | 退出正在运行的实例 |
 | `--import-theme <file>` | 把 Alacritty、Windows Terminal 或 iTerm2 主题导入配置并重载，见 [configuration.md](configuration.md) |
 | `--scheme <name>` | 从含多套配色的 `settings.json` 里指定一套 |
@@ -366,15 +366,11 @@ bash 5.1 起 `PROMPT_COMMAND` 也可以是数组；用数组时把 `popterm_repo
 顶部的搜索框按中文标签、英文标签、配置键名和页面名跨页筛选，
 清空后回到原来的页面。
 
-更新检查默认每天自动做一次：常驻实例第一次画完终端画面后等 30 秒才发起第一次
-检查，之后每次成功检查间隔 24 小时；失败只写日志，约 30 分钟后重试并逐步退避到
-24 小时。检查在后台线程进行，不阻塞终端输入，也不影响启动和唤出速度。成功结果
-会记在状态文件里（Linux 在 `$XDG_STATE_HOME/popterm/`，macOS 在
-`~/Library/Application Support/popterm/`），重启后设置面板和托盘立刻知道上次
-发现的版本；失败不会清空已知结果。`[update] check = false` 只关闭自动检查，
-「立即检查」和 `popterm --check-update` 仍然可用。macOS 上发现新版本只显示版本号、
-更新说明（清单里有的话）和「打开发布页」按钮，不下载也不安装；Linux 的下载与安装
-入口在系统满足条件时出现，见下文和 [packaging.md](packaging.md)。
+更新页显示当前版本、上次成功检查时间、检查状态、立即检查按钮和新版本的更新
+说明/发布页入口；满足条件的 Linux 安装还会显示「下载并安装」、进度和错误。
+顶部的搜索框按中文标签、英文标签、配置键名和页面名跨页筛选，
+清空后回到原来的页面。自动检查时间、状态文件位置、Linux 安装条件和
+`pkexec` 重启流程见 [packaging.md](packaging.md#自动更新)。
 
 面板没有「应用」这一步。每次改动都会先校验并原地写回配置文件；除
 `[window] width`/`height` 只在下次启动创建窗口时生效外（面板标签写作「下次启动
@@ -425,30 +421,14 @@ bash 5.1 起 `PROMPT_COMMAND` 也可以是数组；用数组时把 `popterm_repo
 
 ## 更新
 
-Linux 的「下载并安装」只在同时满足以下条件时出现：当前可执行文件由 dpkg 包
-`popterm` 拥有（开发构建不行）；`/etc/os-release` 的 `ID=ubuntu` 且
-`VERSION_ID` 精确是 `22.04`、`24.04` 或 `26.04`；架构是 `amd64`；发布清单里有
-对应 deb。任一不满足时只显示原因和「打开发布页」入口。macOS 始终不显示下载或
-安装入口。
+设置面板的「更新」页和托盘菜单的 `Check for Updates…`（已知更新时变成
+`Update Available: <版本>…`）提供手动检查入口；托盘项打开「更新」页，不立即
+下载。设置面板里可以查看当前版本、上次检查时间、状态和更新说明，macOS 上只有
+「打开发布页」按钮；Linux 满足条件时显示「下载并安装」，下载进度和失败原因也
+显示在同一页。
 
-点击「下载并安装」立即开始，不再二次确认。文件下载到
-`$XDG_CACHE_HOME/popterm/update/`（默认 `~/.cache/popterm/update/`）下的 `.part`
-临时文件，显示进度；关闭设置窗口不会取消任务，也没有取消按钮；下载失败、HTTP
-错误或超过清单大小会删除临时文件并显示错误。下载完成后校验字节大小和清单里的
-`sha256`，不匹配就删除文件、不调用安装。
-
-校验通过后执行 `pkexec apt-get install -y <绝对路径 deb>`，不会自动改用 `sudo`。
-`pkexec` 缺失、授权取消或 apt 失败时保留已下载的 deb，并在「更新」页显示文件
-路径与手动安装命令（如 `sudo apt install <路径>`）。安装成功后删除缓存 deb，
-启动 `/usr/bin/popterm --restart`；原实例通过 `POPTERM_CONFIG` 指定过配置时
-一并带上同一个 `--config`。旧进程随后退出，新实例静默常驻，设置窗口关闭。
-
-更新功能只做 HTTPS 加清单 `sha256` 完整性校验，不是发布签名；详见
-[limitations.md](limitations.md) 和 [packaging.md](packaging.md)。
-
-托盘菜单沿用现有固定英文条目，新增 `Check for Updates…`；已知有可用更新时文案
-变成 `Update Available: <版本>…`。点击它会打开设置面板的「更新」页，不立即
-下载。
+自动检查时间、状态文件位置、Linux 安装条件、下载校验和 `pkexec` 重启流程见
+[packaging.md](packaging.md#自动更新)。
 
 ## 缩放、移动与层级
 

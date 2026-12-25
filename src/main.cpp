@@ -36,6 +36,7 @@ void printUsage() {
         "  --show           show the running instance\n"
         "  --hide           hide the running instance\n"
         "  --restart        quit the running instance and start this binary\n"
+        "                   (hidden unless combined with --show/--settings)\n"
         "  --settings       open the settings panel\n"
         "  --reload         reload config in the running instance\n"
         "  --quit           quit the running instance\n"
@@ -287,7 +288,6 @@ int main(int argc, char** argv) {
             command = "reload";
         } else if (a == "--restart") {
             restart = true;
-            initialShow = true;
         } else if (a == "--quit") {
             command = "quit";
         } else if (a == "--check-update") {

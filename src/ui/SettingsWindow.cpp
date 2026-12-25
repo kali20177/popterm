@@ -1519,14 +1519,13 @@ struct SettingsWindow::Impl {
             (state.phase == UpdatePhase::Available &&
              state.installUi == UpdateInstallUi::Blocked)
                 ? [&] {
-                      const std::string& localized =
-                          chinese ? state.installBlockedReasonZh
-                                  : state.installBlockedReasonEn;
-                      return localized.empty()
-                                 ? std::string(settingsUiText(
-                                       SettingsUiText::UpdateBlockedFallback,
-                                       chinese))
-                                 : localized;
+                      const UpdateBilingualText& reason =
+                          state.installBlockedReason;
+                      const char* localized = chinese ? reason.zh : reason.en;
+                      if (localized && *localized) return std::string(localized);
+                      const UpdateBilingualText& fallback =
+                          kUpdateReasonBlockedFallback;
+                      return std::string(chinese ? fallback.zh : fallback.en);
                   }()
                 : std::string();
         const std::string manualText =

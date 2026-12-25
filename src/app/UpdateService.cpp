@@ -13,6 +13,7 @@
 #include "app/UpdateCheck.h"
 #include "app/UpdateHost.h"
 #include "app/UpdateState.h"
+#include "core/HttpUrl.h"
 #include "core/Log.h"
 #include "core/Semver.h"
 #include "core/Sha256.h"
@@ -33,6 +34,10 @@ struct UpdateService::Shared {
     std::unique_ptr<UpdateHost> host;
     std::function<void()> wake;
 
+    bool systemInfoReady = false;
+    bool systemInfoDirty = false;
+    UpdateSystemInfo systemInfo;
+
     UpdatePhase installPhase = UpdatePhase::Downloading;
     long long downloadReceived = 0;
     long long downloadTotal = 0;
@@ -51,20 +56,6 @@ constexpr std::int64_t kFirstCheckDelayMs = 30 * 1000LL;
 constexpr std::int64_t kRetryBaseMs = 30 * 60 * 1000LL;
 constexpr int kMaxFailureShift = 6;  // 30 min << 6 = 32 h -> capped at 24 h
 constexpr int kDownloadTimeoutMs = 120000;
-
-constexpr const char* kNeedDebEn =
-    "In-app installation requires a deb-installed popterm.";
-constexpr const char* kNeedDebZh =
-    "应用内安装需要 popterm 是通过 deb 包安装的。";
-constexpr const char* kUbuntuOnlyEn =
-    "In-app installation supports Ubuntu 22.04, 24.04 and 26.04 only.";
-constexpr const char* kUbuntuOnlyZh =
-    "应用内安装仅支持 Ubuntu 22.04、24.04 和 26.04。";
-constexpr const char* kAmd64OnlyEn = "In-app installation supports amd64 only.";
-constexpr const char* kAmd64OnlyZh = "应用内安装仅支持 amd64 架构。";
-constexpr const char* kNoPackageEn =
-    "The release manifest has no package for this system.";
-constexpr const char* kNoPackageZh = "发布清单中没有适用于当前系统的安装包。";
 
 std::string shellQuote(const std::string& value) {
     bool safe = !value.empty();
@@ -136,52 +127,52 @@ UpdateService::UpdateService(std::unique_ptr<UpdateHost> host,
       onState_(std::move(onState)) {
     shared_->host = std::move(host);
     state_.currentVersion = currentVersion_;
-    if (shared_->host) systemInfo_ = shared_->host->systemInfo();
-    const bool supportedUbuntu = systemInfo_.distroId == "ubuntu" &&
-                                 (systemInfo_.distroVersion == "22.04" ||
-                                  systemInfo_.distroVersion == "24.04" ||
-                                  systemInfo_.distroVersion == "26.04");
-    if (!systemInfo_.linuxHost) {
-        state_.installUi = UpdateInstallUi::Hidden;
-    } else if (!systemInfo_.dpkgInstalled) {
-        systemBlockReasonEn_ = kNeedDebEn;
-        systemBlockReasonZh_ = kNeedDebZh;
-    } else if (!supportedUbuntu) {
-        systemBlockReasonEn_ = kUbuntuOnlyEn;
-        systemBlockReasonZh_ = kUbuntuOnlyZh;
-    } else if (systemInfo_.arch != "amd64") {
-        systemBlockReasonEn_ = kAmd64OnlyEn;
-        systemBlockReasonZh_ = kAmd64OnlyZh;
-    } else {
-        systemEligible_ = true;
-    }
+    state_.installUi = UpdateInstallUi::Hidden;
 
     if (!shared_->host) return;
     auto loaded = loadUpdateState(shared_->host->statePath());
     if (!loaded) {
         logWarn("update: ignoring update state: {}",
                 loaded.error().message.c_str());
-        recomputeInstallUi();
-        return;
-    }
-    lastSuccessMs_ = loaded->lastSuccessMs;
-    state_.latestVersion = loaded->latestVersion;
-    state_.pageUrl = loaded->pageUrl;
-    state_.notes = loaded->notes;
-    assetName_ = loaded->assetName;
-    assetUrl_ = loaded->assetUrl;
-    assetSha256_ = loaded->assetSha256;
-    assetSize_ = loaded->assetSize;
-    state_.hasLastChecked = lastSuccessMs_ > 0;
-    state_.lastCheckedMs = lastSuccessMs_;
-    if (hasKnownUpdate()) {
-        state_.phase = UpdatePhase::Available;
-    } else if (state_.hasLastChecked) {
-        state_.phase = UpdatePhase::UpToDate;
     } else {
-        state_.phase = UpdatePhase::Idle;
+        lastSuccessMs_ = loaded->lastSuccessMs;
+        state_.latestVersion = loaded->latestVersion;
+        state_.pageUrl = loaded->pageUrl;
+        state_.notes = loaded->notes;
+        asset_ = loaded->asset;
+        state_.hasLastChecked = lastSuccessMs_ > 0;
+        state_.lastCheckedMs = lastSuccessMs_;
+        if (hasKnownUpdate()) {
+            state_.phase = UpdatePhase::Available;
+        } else if (state_.hasLastChecked) {
+            state_.phase = UpdatePhase::UpToDate;
+        } else {
+            state_.phase = UpdatePhase::Idle;
+        }
     }
     recomputeInstallUi();
+
+    // Probing dpkg/os-release can touch several files and directories; keep
+    // it off the main thread so it never enters the cold-start path.
+    auto shared = shared_;
+    try {
+        std::thread([shared]() {
+            UpdateSystemInfo info;
+            if (shared->host) info = shared->host->systemInfo();
+            std::function<void()> wake;
+            {
+                std::lock_guard lock(shared->mutex);
+                if (shared->abandoned) return;
+                shared->systemInfo = info;
+                shared->systemInfoReady = true;
+                shared->systemInfoDirty = true;
+                wake = shared->wake;
+            }
+            if (wake) wake();
+        }).detach();
+    } catch (const std::system_error& error) {
+        logWarn("update: cannot start system probe: {}", error.what());
+    }
 }
 
 UpdateService::~UpdateService() {
@@ -213,7 +204,16 @@ void UpdateService::notifyFirstFrameShown() {
 }
 
 void UpdateService::checkNow() {
-    if (checking_ || installing_) return;
+    if (installing_) return;
+    if (checking_) {
+        // Share the in-flight check, but make its failure visible: the user
+        // explicitly asked for this result.
+        if (!manualCheck_) {
+            manualCheck_ = true;
+            emitState();
+        }
+        return;
+    }
     startCheck(true);
     emitState();
 }
@@ -227,25 +227,19 @@ void UpdateService::downloadAndInstall() {
     installing_ = true;
     state_.phase = UpdatePhase::Downloading;
     state_.downloadReceived = 0;
-    state_.downloadTotal = assetSize_;
+    state_.downloadTotal = asset_.size;
     state_.error.clear();
     state_.installDebPath.clear();
     state_.installCommand.clear();
     emitState();
 
     auto shared = shared_;
-    const std::string assetName = assetName_;
-    const std::string assetUrl = assetUrl_;
-    const std::string assetSha256 = assetSha256_;
-    const long long assetSize = assetSize_;
+    const UpdateAsset asset = asset_;
     const UpdateSystemInfo info = systemInfo_;
     const std::string cacheDir = shared_->host->cacheDir();
     try {
-        std::thread([shared, assetName, assetUrl, assetSha256, assetSize, info,
-                     cacheDir]() {
-            UpdateService::installWorker(shared, assetName, assetUrl,
-                                         assetSha256, assetSize, info,
-                                         cacheDir);
+        std::thread([shared, asset, info, cacheDir]() {
+            UpdateService::installWorker(shared, asset, info, cacheDir);
         }).detach();
     } catch (const std::system_error& error) {
         installing_ = false;
@@ -257,10 +251,7 @@ void UpdateService::downloadAndInstall() {
 }
 
 void UpdateService::installWorker(std::shared_ptr<Shared> shared,
-                                  std::string assetName,
-                                  std::string assetUrl,
-                                  std::string assetSha256, long long assetSize,
-                                  UpdateSystemInfo info,
+                                  UpdateAsset asset, UpdateSystemInfo info,
                                   std::string cacheDir) {
     std::error_code ec;
     std::filesystem::create_directories(cacheDir, ec);
@@ -271,15 +262,15 @@ void UpdateService::installWorker(std::shared_ptr<Shared> shared,
                         "", "");
         return;
     }
-    const std::string dest = cacheDir + "/" + assetName;
+    const std::string dest = cacheDir + "/" + asset.name;
     const std::string part = dest + ".part";
     std::filesystem::remove(part, ec);
-    postInstallProgress(shared, UpdatePhase::Downloading, 0, assetSize);
+    postInstallProgress(shared, UpdatePhase::Downloading, 0, asset.size);
     auto downloaded = shared->host->http().download(
-        assetUrl, part, assetSize, kDownloadTimeoutMs,
+        asset.url, part, asset.size, kDownloadTimeoutMs,
         [&](long long received, long long) {
             postInstallProgress(shared, UpdatePhase::Downloading, received,
-                                assetSize);
+                                asset.size);
             return true;
         });
     if (!downloaded) {
@@ -298,10 +289,10 @@ void UpdateService::installWorker(std::shared_ptr<Shared> shared,
         return;
     }
 
-    postInstallProgress(shared, UpdatePhase::Verifying, assetSize, assetSize);
+    postInstallProgress(shared, UpdatePhase::Verifying, asset.size, asset.size);
     std::error_code sizeError;
     const std::uintmax_t fileSize = std::filesystem::file_size(dest, sizeError);
-    if (sizeError || static_cast<long long>(fileSize) != assetSize) {
+    if (sizeError || static_cast<long long>(fileSize) != asset.size) {
         std::filesystem::remove(dest, ec);
         postInstallDone(shared, false,
                         "Downloaded file size does not match the manifest", "",
@@ -337,27 +328,28 @@ void UpdateService::installWorker(std::shared_ptr<Shared> shared,
         }
         digest = sha.finishHex();
     }
-    if (digest != assetSha256) {
+    if (digest != asset.sha256) {
         std::filesystem::remove(dest, ec);
         postInstallDone(shared, false,
                         "Downloaded file failed sha256 verification", "", "");
         return;
     }
 
-    postInstallProgress(shared, UpdatePhase::Installing, assetSize, assetSize);
-    InstallCommandResult install = shared->host->installDeb(dest);
-    if (!install.started || install.exitCode != 0) {
+    postInstallProgress(shared, UpdatePhase::Installing, asset.size, asset.size);
+    auto install = shared->host->installDeb(dest);
+    if (!install || *install != 0) {
         std::string error;
-        if (!install.started) {
+        if (!install) {
             error = "pkexec could not be started";
-            if (!install.error.empty()) error += ": " + install.error;
-        } else if (install.exitCode == 126) {
+            if (!install.error().message.empty()) {
+                error += ": " + install.error().message;
+            }
+        } else if (*install == 126) {
             error = "pkexec authorization was cancelled or unavailable";
-        } else if (install.exitCode == 127) {
+        } else if (*install == 127) {
             error = "pkexec or apt-get was not found";
         } else {
-            error = "apt-get exited with status " +
-                    std::to_string(install.exitCode);
+            error = "apt-get exited with status " + std::to_string(*install);
         }
         postInstallDone(shared, false, std::move(error), dest,
                         manualInstallCommand(dest));
@@ -365,8 +357,9 @@ void UpdateService::installWorker(std::shared_ptr<Shared> shared,
     }
 
     std::filesystem::remove(dest, ec);
-    if (!shared->host->spawnRestart(info.executablePath, info.configPath,
-                                    info.configFromEnvironment)) {
+    auto restarted = shared->host->spawnRestart(
+        info.executablePath, info.configPath, info.configFromEnvironment);
+    if (!restarted) {
         postInstallDone(
             shared, false,
             "Installed, but could not restart; run popterm --restart", "",
@@ -378,9 +371,13 @@ void UpdateService::installWorker(std::shared_ptr<Shared> shared,
 
 bool UpdateService::openPage() {
     if (!shared_ || !shared_->host || state_.pageUrl.empty()) return false;
-    const bool ok = shared_->host->openUrl(state_.pageUrl);
-    if (!ok) logWarn("update: cannot open release page");
-    return ok;
+    auto opened = shared_->host->openUrl(state_.pageUrl);
+    if (!opened) {
+        logWarn("update: cannot open release page: {}",
+                opened.error().message.c_str());
+        return false;
+    }
+    return true;
 }
 
 void UpdateService::startCheck(bool manual) {
@@ -424,8 +421,7 @@ void UpdateService::startCheck(bool manual) {
     }
 }
 
-std::int64_t UpdateService::autoDueMs(std::int64_t now) const {
-    (void)now;
+std::int64_t UpdateService::autoDueMs() const {
     std::int64_t base = 0;
     if (lastFailureMs_ > 0) {
         const int shift =
@@ -445,7 +441,7 @@ std::optional<std::int64_t> UpdateService::nextTimeoutMs() const {
         return std::nullopt;
     }
     const std::int64_t now = shared_->host->nowMs();
-    const std::int64_t due = autoDueMs(now);
+    const std::int64_t due = autoDueMs();
     return std::max<std::int64_t>(0, due - now);
 }
 
@@ -463,8 +459,15 @@ void UpdateService::tick() {
     std::string installError;
     std::string installDebPath;
     std::string installCommand;
+    bool hasSystemInfo = false;
+    UpdateSystemInfo probedInfo;
     {
         std::lock_guard lock(shared_->mutex);
+        if (shared_->systemInfoDirty) {
+            shared_->systemInfoDirty = false;
+            probedInfo = shared_->systemInfo;
+            hasSystemInfo = true;
+        }
         if (shared_->resultReady) {
             outcome = std::move(shared_->outcome);
             shared_->resultReady = false;
@@ -488,6 +491,10 @@ void UpdateService::tick() {
     }
     const std::int64_t now = shared_->host->nowMs();
 
+    if (hasSystemInfo) {
+        applySystemInfo(probedInfo);
+        changed = true;
+    }
     if (hasProgress) {
         state_.phase = progressPhase;
         state_.downloadReceived = progressReceived;
@@ -532,32 +539,15 @@ void UpdateService::tick() {
             state_.phase = outcome.result.updateAvailable
                                ? UpdatePhase::Available
                                : UpdatePhase::UpToDate;
-            assetName_.clear();
-            assetUrl_.clear();
-            assetSha256_.clear();
-            assetSize_ = 0;
-            if (systemInfo_.linuxHost && systemEligible_ &&
-                outcome.result.updateAvailable) {
-                const UpdateAsset* asset = findUpdateAsset(
-                    outcome.result.manifest, "linux", "amd64", "ubuntu",
-                    systemInfo_.distroVersion);
-                if (asset) {
-                    assetName_ = asset->name;
-                    assetUrl_ = asset->url;
-                    assetSha256_ = asset->sha256;
-                    assetSize_ = asset->size;
-                }
-            }
-            recomputeInstallUi();
+            lastManifest_ = outcome.result.manifest;
+            asset_ = {};
+            selectLinuxAsset();
             UpdateState persisted;
             persisted.lastSuccessMs = lastSuccessMs_;
             persisted.latestVersion = state_.latestVersion;
             persisted.pageUrl = state_.pageUrl;
             persisted.notes = state_.notes;
-            persisted.assetName = assetName_;
-            persisted.assetUrl = assetUrl_;
-            persisted.assetSha256 = assetSha256_;
-            persisted.assetSize = assetSize_;
+            persisted.asset = asset_;
             if (auto saved =
                     saveUpdateState(shared_->host->statePath(), persisted);
                 !saved) {
@@ -583,7 +573,7 @@ void UpdateService::tick() {
     }
 
     if (!checking_ && !installing_ && autoCheck_ && firstFrameShown_ &&
-        now >= autoDueMs(now)) {
+        now >= autoDueMs()) {
         startCheck(false);
         changed = true;
     }
@@ -605,33 +595,75 @@ std::string UpdateService::knownLatestVersion() const {
     return hasKnownUpdate() ? state_.latestVersion : std::string();
 }
 
+bool UpdateService::systemInfoReady() const {
+    if (!shared_ || !shared_->host) return true;
+    std::lock_guard lock(shared_->mutex);
+    return shared_->systemInfoReady;
+}
+
+void UpdateService::applySystemInfo(const UpdateSystemInfo& info) {
+    systemInfo_ = info;
+    systemEligible_ = false;
+    systemBlockReason_ = {};
+    const bool supportedUbuntu = info.distroId == "ubuntu" &&
+                                 (info.distroVersion == "22.04" ||
+                                  info.distroVersion == "24.04" ||
+                                  info.distroVersion == "26.04");
+    if (!info.linuxHost) {
+        state_.installUi = UpdateInstallUi::Hidden;
+    } else if (!info.dpkgInstalled) {
+        systemBlockReason_ = kUpdateReasonNeedDeb;
+    } else if (!supportedUbuntu) {
+        systemBlockReason_ = kUpdateReasonUbuntuOnly;
+    } else if (info.arch != "amd64") {
+        systemBlockReason_ = kUpdateReasonAmd64Only;
+    } else {
+        systemEligible_ = true;
+    }
+    if (!lastManifest_.assets.empty()) {
+        selectLinuxAsset();
+    } else {
+        recomputeInstallUi();
+    }
+}
+
+void UpdateService::selectLinuxAsset() {
+    if (!lastManifest_.assets.empty() &&
+        state_.phase == UpdatePhase::Available) {
+        asset_ = {};
+        if (systemInfo_.linuxHost && systemEligible_) {
+            const UpdateAsset* asset = findUpdateAsset(
+                lastManifest_, "linux", "amd64", "ubuntu",
+                systemInfo_.distroVersion);
+            if (asset) asset_ = *asset;
+        }
+    }
+    recomputeInstallUi();
+}
+
 bool UpdateService::hasAsset() const {
-    return !assetName_.empty() && !assetUrl_.empty() &&
-           !assetSha256_.empty() && assetSize_ > 0;
+    return isValidAssetName(asset_.name) && isHttpsUrl(asset_.url) &&
+           isValidSha256Hex(asset_.sha256) && asset_.size > 0;
 }
 
 void UpdateService::recomputeInstallUi() {
     if (!systemInfo_.linuxHost) {
         state_.installUi = UpdateInstallUi::Hidden;
-        state_.installBlockedReasonEn.clear();
-        state_.installBlockedReasonZh.clear();
+        state_.installBlockedReason = {};
         return;
     }
     if (!systemEligible_) {
         state_.installUi = UpdateInstallUi::Blocked;
-        state_.installBlockedReasonEn = systemBlockReasonEn_;
-        state_.installBlockedReasonZh = systemBlockReasonZh_;
+        state_.installBlockedReason = systemBlockReason_;
         return;
     }
     if (!hasAsset()) {
         state_.installUi = UpdateInstallUi::Blocked;
-        state_.installBlockedReasonEn = kNoPackageEn;
-        state_.installBlockedReasonZh = kNoPackageZh;
+        state_.installBlockedReason = kUpdateReasonNoPackage;
         return;
     }
     state_.installUi = UpdateInstallUi::Available;
-    state_.installBlockedReasonEn.clear();
-    state_.installBlockedReasonZh.clear();
+    state_.installBlockedReason = {};
 }
 
 }  // namespace pt

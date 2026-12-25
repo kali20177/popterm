@@ -1061,8 +1061,7 @@ void testUpdatePanelStates() {
     state.pageUrl = "https://example.invalid/releases/tag/v0.0.3";
     state.notes = "## Changes\n- fixed a bug\n- improved speed";
     state.installUi = UpdateInstallUi::Blocked;
-    state.installBlockedReasonEn = "In-app installation is not available for this installation.";
-    state.installBlockedReasonZh = "当前安装暂不支持应用内安装。";
+    state.installBlockedReason = kUpdateReasonNeedDeb;
     render(state, "en");
     render(state, "zh");
 
@@ -1091,6 +1090,91 @@ void testUpdatePanelStates() {
     state.error = "connection refused";
     render(state, "en");
     render(state, "zh");
+
+    settings.shutdown();
+}
+
+void testUpdatePanelActions() {
+    SettingsWindow settings;
+    const Config cfg = defaultConfig();
+    constexpr Rect kScreen{0, 0, 1536, 960};
+    if (!settings.init(cfg, kScreen, kScreen, false)) {
+        CHECK(false);
+        return;
+    }
+    settings.open(cfg, SettingsTab::Update);
+    Harness h(settings);
+    h.draft().language = "en";
+    SDL_Window* window = settings.window();
+    CHECK(window != nullptr);
+    if (!window) {
+        settings.shutdown();
+        return;
+    }
+    const Uint32 windowId = SDL_GetWindowID(window);
+    auto frame = [&]() {
+        return settings.frame(&h.draft(), "");
+    };
+    auto clickAt = [&](float x, float y) -> UpdateAction {
+        UpdateAction found = UpdateAction::None;
+        auto runFrame = [&]() {
+            const SettingsWindow::FrameResult result = frame();
+            if (result.updateAction != UpdateAction::None) {
+                found = result.updateAction;
+            }
+        };
+        SDL_Event motion{};
+        motion.type = SDL_EVENT_MOUSE_MOTION;
+        motion.motion.windowID = windowId;
+        motion.motion.x = x;
+        motion.motion.y = y;
+        settings.processEvent(motion);
+        runFrame();
+        runFrame();
+
+        SDL_Event down{};
+        down.type = SDL_EVENT_MOUSE_BUTTON_DOWN;
+        down.button.windowID = windowId;
+        down.button.button = SDL_BUTTON_LEFT;
+        down.button.down = true;
+        down.button.clicks = 1;
+        down.button.x = x;
+        down.button.y = y;
+        settings.processEvent(down);
+        runFrame();
+        runFrame();
+
+        SDL_Event up{};
+        up.type = SDL_EVENT_MOUSE_BUTTON_UP;
+        up.button.windowID = windowId;
+        up.button.button = SDL_BUTTON_LEFT;
+        up.button.down = false;
+        up.button.clicks = 1;
+        up.button.x = x;
+        up.button.y = y;
+        settings.processEvent(up);
+        runFrame();
+        runFrame();
+        return found;
+    };
+
+    UpdateUiState state;
+    state.currentVersion = "0.0.2";
+    state.phase = UpdatePhase::Available;
+    state.latestVersion = "0.0.3";
+    state.pageUrl = "https://example.invalid/releases/tag/v0.0.3";
+    state.installUi = UpdateInstallUi::Hidden;
+    settings.setUpdateState(state);
+    frame();
+    frame();
+    CHECK(clickAt(300.0f, 227.0f) == UpdateAction::Check);
+    CHECK(clickAt(450.0f, 227.0f) == UpdateAction::OpenPage);
+
+    state.installUi = UpdateInstallUi::Available;
+    settings.setUpdateState(state);
+    frame();
+    frame();
+    CHECK(clickAt(650.0f, 227.0f) == UpdateAction::DownloadInstall);
 
     settings.shutdown();
 }
@@ -1128,6 +1212,7 @@ int main() {
     testGlyphCoverageAndUserText();
     testGlyphSwitchReloadAndReopen();
     testUpdatePanelStates();
+    testUpdatePanelActions();
     SDL_Quit();
 
     if (gFailures) {

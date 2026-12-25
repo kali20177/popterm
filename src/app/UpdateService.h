@@ -9,7 +9,8 @@
 #include <string>
 
 #include "app/UpdateHost.h"
-#include "app/UpdateUi.h"
+#include "app/UpdateManifest.h"
+#include "core/UpdateUi.h"
 
 namespace pt {
 
@@ -25,8 +26,8 @@ public:
     UpdateService(const UpdateService&) = delete;
     UpdateService& operator=(const UpdateService&) = delete;
 
-    // Thread-safe: called from the worker when a check or install step
-    // completes or progresses.
+    // Main-thread setter for the wake callback; the worker calls it after
+    // posting progress or a result.
     void setWake(std::function<void()> wake);
 
     // Applies [update] check/url changes immediately to future checks.
@@ -57,18 +58,21 @@ public:
     UpdateUiState state() const;
     bool hasKnownUpdate() const;
     std::string knownLatestVersion() const;
+    // True once the background system probe has finished.
+    bool systemInfoReady() const;
 
 private:
     void startCheck(bool manual);
     void emitState();
-    std::int64_t autoDueMs(std::int64_t now) const;
+    void applySystemInfo(const UpdateSystemInfo& info);
+    void selectLinuxAsset();
+    std::int64_t autoDueMs() const;
     void recomputeInstallUi();
     bool hasAsset() const;
 
     static void installWorker(std::shared_ptr<Shared> shared,
-                              std::string assetName, std::string assetUrl,
-                              std::string assetSha256, long long assetSize,
-                              UpdateSystemInfo info, std::string cacheDir);
+                              UpdateAsset asset, UpdateSystemInfo info,
+                              std::string cacheDir);
 
     std::shared_ptr<Shared> shared_;
     std::string currentVersion_;
@@ -91,12 +95,9 @@ private:
 
     UpdateSystemInfo systemInfo_;
     bool systemEligible_ = false;
-    std::string systemBlockReasonEn_;
-    std::string systemBlockReasonZh_;
-    std::string assetName_;
-    std::string assetUrl_;
-    std::string assetSha256_;
-    long long assetSize_ = 0;
+    UpdateBilingualText systemBlockReason_{};
+    UpdateAsset asset_;
+    UpdateManifest lastManifest_;
 };
 
 }  // namespace pt

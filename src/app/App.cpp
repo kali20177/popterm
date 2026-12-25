@@ -36,7 +36,6 @@
 #include "app/UpdateCheck.h"
 #include "app/UpdateHost.h"
 #include "app/UpdateService.h"
-#include "app/UpdateUi.h"
 #include "app/WindowController.h"
 #include "app/WindowIcon.h"
 #include "core/Attention.h"

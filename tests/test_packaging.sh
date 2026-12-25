@@ -104,6 +104,7 @@ printf 'ubuntu 26.04 deb' >"$MANIFEST/dist/popterm_0.0.3_amd64_ubuntu26.04.deb"
 printf '## 更新\n\n- 支持更新检查\n' >"$MANIFEST/notes.md"
 python3 "$SOURCE_DIR/packaging/release-manifest.py" \
     --version 0.0.3 --tag v0.0.3 --repo kali20177/popterm \
+    --page https://github.com/kali20177/popterm/releases/tag/v0.0.3 \
     --notes-file "$MANIFEST/notes.md" \
     --published-at 2026-12-25T00:00:00Z \
     --output "$MANIFEST/update.json" \
@@ -149,6 +150,7 @@ PY
 mv "$MANIFEST/dist/popterm-0.0.3-macos-arm64.dmg" "$MANIFEST/macos.dmg"
 if python3 "$SOURCE_DIR/packaging/release-manifest.py" \
     --version 0.0.3 --tag v0.0.3 --repo kali20177/popterm \
+    --page https://github.com/kali20177/popterm/releases/tag/v0.0.3 \
     --output "$MANIFEST/missing.json" \
     "$MANIFEST"/dist/* >"$MANIFEST/missing.log" 2>&1; then
     fail "manifest generator accepted a release with a missing asset"
@@ -156,6 +158,7 @@ fi
 mv "$MANIFEST/macos.dmg" "$MANIFEST/dist/popterm-0.0.3-macos-arm64.dmg"
 python3 "$SOURCE_DIR/packaging/release-manifest.py" \
     --version 0.0.3 --tag v0.0.3 --repo kali20177/popterm \
+    --page https://github.com/kali20177/popterm/releases/tag/v0.0.3 \
     --published-at 2026-12-25T00:00:00Z \
     --output "$MANIFEST/no-notes.json" \
     "$MANIFEST"/dist/* >/dev/null

@@ -6,6 +6,7 @@
 #include <string_view>
 #include <vector>
 
+#include "core/UpdateUi.h"
 #include "ui/SettingsCapabilities.h"
 
 namespace pt {
@@ -60,16 +61,6 @@ constexpr Bilingual kSettingsUiText[] = {
     {"Installing…", "安装中…"},
     {"Install failed: ", "安装失败："},
     {"Install manually: ", "手动安装："},
-    {"In-app installation is not available for this installation.",
-     "当前安装暂不支持应用内安装。"},
-    {"In-app installation requires a deb-installed popterm.",
-     "应用内安装需要 popterm 是通过 deb 包安装的。"},
-    {"In-app installation supports Ubuntu 22.04, 24.04 and 26.04 only.",
-     "应用内安装仅支持 Ubuntu 22.04、24.04 和 26.04。"},
-    {"In-app installation supports amd64 only.",
-     "应用内安装仅支持 amd64 架构。"},
-    {"The release manifest has no package for this system.",
-     "发布清单中没有适用于当前系统的安装包。"},
 };
 
 static_assert(std::size(kSettingsUiText) ==
@@ -177,6 +168,10 @@ const std::string& settingsUiGlyphText() {
         for (const Bilingual& pair : kTabTitles) {
             appendText(&out, pair.en);
             appendText(&out, pair.zh);
+        }
+        for (const UpdateBilingualText& reason : kUpdateReasonTexts) {
+            appendText(&out, reason.en);
+            appendText(&out, reason.zh);
         }
 
         for (const ConfigKey& key : configKeys()) {

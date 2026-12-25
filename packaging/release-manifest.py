@@ -3,7 +3,9 @@
 
 Usage:
   release-manifest.py --version 0.0.3 --tag v0.0.3 \
-      --repo kali20177/popterm --output dist/update.json \
+      --repo kali20177/popterm \
+      --page https://github.com/kali20177/popterm/releases/tag/v0.0.3 \
+      --output dist/update.json \
       [--notes-file packaging/UPDATE_NOTES.md] \
       [--published-at 2026-12-25T00:00:00Z] \
       dist/*.dmg dist/*.deb
@@ -140,7 +142,7 @@ def build_manifest(args: argparse.Namespace) -> dict:
         "schema": SCHEMA,
         "version": args.version,
         "tag": args.tag,
-        "page": f"https://github.com/{args.repo}/releases/tag/{args.tag}",
+        "page": args.page,
         "published_at": published_at,
         "notes": notes,
         "assets": assets,
@@ -154,6 +156,7 @@ def main() -> int:
     parser.add_argument("--version", required=True)
     parser.add_argument("--tag", required=True)
     parser.add_argument("--repo", required=True, help="owner/name on GitHub")
+    parser.add_argument("--page", required=True, help="release page URL")
     parser.add_argument("--output", required=True)
     parser.add_argument("--notes-file", default="")
     parser.add_argument("--published-at", default="")
@@ -164,6 +167,8 @@ def main() -> int:
         fail(f"--version must be numeric XYZ: {args.version}")
     if not re.match(r"^v" + re.escape(args.version) + r"$", args.tag):
         fail(f"--tag must be v{args.version}: {args.tag}")
+    if not args.page.startswith("https://"):
+        fail(f"--page must be an https:// URL: {args.page}")
 
     manifest = build_manifest(args)
     output = Path(args.output)

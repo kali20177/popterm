@@ -35,6 +35,10 @@ struct UpdateManifest {
 // empty or absent `notes` is allowed.
 Result<UpdateManifest> parseUpdateManifest(std::string_view json);
 
+// Shared validation for manifest/state asset metadata.
+bool isValidSha256Hex(std::string_view text);
+bool isValidAssetName(std::string_view name);
+
 // Finds the asset with exact platform/arch/distro/release metadata, or
 // nullptr when the manifest does not list one.
 const UpdateAsset* findUpdateAsset(const UpdateManifest& manifest,
