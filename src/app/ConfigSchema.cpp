@@ -11,6 +11,7 @@
 #include <utility>
 #include <vector>
 
+#include "core/HttpUrl.h"
 #include "core/Locale.h"
 #include "core/Log.h"
 #include "core/Toml.h"
@@ -1345,6 +1346,38 @@ constexpr ConfigKey kConfigKeys[] = {
                   "the config.",
      .tooltipZh = "回到配置里的 [font] 字号，不写回配置文件。"},
 
+    // ----- [update] --------------------------------------------------------
+    {.section = "update",
+     .key = "check",
+     .kind = ConfigValueKind::Bool,
+     .boolField = &Config::updateCheck,
+     .valueError = "expected true/false for {name}",
+     .tab = SettingsTab::Update,
+     .group = SettingsGroup::Update,
+     .panelOrder = 0,
+     .widget = SettingsWidget::Checkbox,
+     .labelEn = "Check for updates automatically",
+     .labelZh = "自动检查更新",
+     .tooltipEn = "Check the release manifest once a day in the background; "
+                  "manual checks stay available when this is off.",
+     .tooltipZh = "每天在后台检查一次发布清单；关闭后仍可手动检查。"},
+    {.section = "update",
+     .key = "url",
+     .kind = ConfigValueKind::String,
+     .special = ConfigSpecial::UpdateUrl,
+     .stringField = &Config::updateUrl,
+     .valueError = "expected an https:// URL or empty string for {name}",
+     .tab = SettingsTab::Update,
+     .group = SettingsGroup::Update,
+     .panelOrder = 1,
+     .widget = SettingsWidget::Input,
+     .labelEn = "Update manifest URL",
+     .labelZh = "更新清单地址",
+     .tooltipEn = "Update manifest URL (must use https://; empty uses the "
+                  "built-in GitHub Release manifest).",
+     .tooltipZh = "更新清单地址（必须使用 https://；留空使用内置 GitHub "
+                  "Release 清单）。"},
+
     // ----- [theme] ---------------------------------------------------------
     {.section = "theme",
      .key = "name",
@@ -1645,9 +1678,11 @@ constexpr bool hasThemeColor(Color Theme::*member) {
     return false;
 }
 
-static_assert(std::size(kConfigKeys) == 98,
+static_assert(std::size(kConfigKeys) == 100,
               "update the config schema table-size check when adding a key");
 
+static_assert(hasRootMember(&Config::updateCheck));
+static_assert(hasRootMember(&Config::updateUrl));
 static_assert(hasRootMember(&Config::configVersion));
 static_assert(hasRootMember(&Config::hideDelayMs));
 static_assert(hasRootMember(&Config::scrollbackBytes));
@@ -1940,6 +1975,30 @@ bool applyConfigValue(Config& cfg, const ConfigKey& key,
         }
         case ConfigSpecial::Language:
             return applyLanguage(cfg, key, name, raw, err);
+        case ConfigSpecial::UpdateUrl: {
+            std::string text;
+            if (!toml::parseQuoted(raw, &text)) {
+                *err = formatError(key, "expected a quoted string for {name}",
+                                   name);
+                return false;
+            }
+            if (!text.empty() && !isHttpsUrl(text)) {
+                *err = formatError(
+                    key,
+                    key.valueError
+                        ? key.valueError
+                        : "expected an https:// URL or empty string for {name}",
+                    name);
+                return false;
+            }
+            std::string* target = stringTarget(cfg, key);
+            if (!target) {
+                *err = "internal: no string target for " + name;
+                return false;
+            }
+            *target = std::move(text);
+            return true;
+        }
         case ConfigSpecial::None:
             break;
     }

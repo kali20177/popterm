@@ -71,6 +71,9 @@ target_link_libraries(popterm_mappedfile_tests PRIVATE popterm_core)
 popterm_add_test(popterm_memory_tests test_memory.cpp)
 target_link_libraries(popterm_memory_tests PRIVATE popterm_core)
 
+popterm_add_test(popterm_sha256_tests test_sha256.cpp)
+target_link_libraries(popterm_sha256_tests PRIVATE popterm_core)
+
 # --- configuration layer ---------------------------------------------------
 popterm_add_test(popterm_config_tests test_config.cpp)
 target_link_libraries(popterm_config_tests PRIVATE popterm_config)
@@ -159,6 +162,19 @@ target_link_libraries(popterm_ipc_tests PRIVATE popterm_app)
 
 popterm_add_test(popterm_eventwake_tests test_eventwake.cpp)
 target_link_libraries(popterm_eventwake_tests PRIVATE popterm_app)
+
+popterm_add_test(popterm_update_tests test_update.cpp)
+target_link_libraries(popterm_update_tests PRIVATE popterm_app)
+
+popterm_add_test(popterm_update_service_tests test_update_service.cpp)
+target_link_libraries(popterm_update_service_tests PRIVATE popterm_app)
+
+if(UNIX AND NOT APPLE)
+    # libcurl transport against a loopback HTTP server; no external network.
+    popterm_add_test(popterm_http_tests test_http.cpp)
+    target_link_libraries(popterm_http_tests PRIVATE
+        popterm_platform_os ${POPTERM_SDL3_TARGET})
+endif()
 
 # The seam, not the OS backend: no AppKit/X11 code enters this test.
 popterm_add_test(popterm_platform_tests test_platform.cpp)

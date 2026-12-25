@@ -33,6 +33,10 @@
 #include "app/TerminalSession.h"
 #include "app/TextInput.h"
 #include "app/ThemeSelection.h"
+#include "app/UpdateCheck.h"
+#include "app/UpdateHost.h"
+#include "app/UpdateService.h"
+#include "app/UpdateUi.h"
 #include "app/WindowController.h"
 #include "app/WindowIcon.h"
 #include "core/Attention.h"
@@ -462,6 +466,7 @@ struct App::Impl {
     bool focusHidePending_ = false;
     Config settingsSnapshot_{};
     Config settingsDraft_{};
+    std::unique_ptr<UpdateService> updateService_;
 
     // Hidden/idle memory reclaim. The policy coalesces hidden activity and
     // arms one one-shot SDL timer only while hidden; the show/first-frame path
@@ -760,7 +765,9 @@ struct App::Impl {
     void noteShellPrompt();
     void loadBindings();
     void applyWindowChrome();
-    void openSettings(std::string_view activationToken = {});
+    void openSettings(std::string_view activationToken = {},
+                      SettingsTab initialTab = SettingsTab::Appearance);
+    void updateTrayUpdateLabel();
     // focusTerminal returns the keyboard to the popup after the settings
     // window goes away. Hide paths pass false so the popup is not raised just
     // before it animates out.
@@ -781,6 +788,7 @@ struct App::Impl {
     // error visible.
     bool applySettings();
     void applyConfig(Config next);
+    void applyUpdateConfig();
     std::string configPath() const;
     void handleCommand(std::string_view command,
                        std::string_view activationToken = {});
@@ -1314,6 +1322,22 @@ int App::Impl::run(std::string_view initialCommand,
         return fail();
     }
 
+    if (auto host = createUpdateHost()) {
+        updateService_ = std::make_unique<UpdateService>(
+            std::move(host), POPTERM_VERSION,
+            [this](const UpdateUiState& state) {
+                settings_.setUpdateState(state);
+                updateTrayUpdateLabel();
+            });
+        updateService_->setWake([this]() {
+            SDL_Event wake{};
+            wake.type = wakeEventType_;
+            (void)SDL_PushEvent(&wake);
+        });
+        applyUpdateConfig();
+        settings_.setUpdateState(updateService_->state());
+    }
+
     wc_.onShown = [this]() {
         logDebug("window: shown");
         if (TerminalSession* tab = activeSession()) {
@@ -1497,6 +1521,7 @@ int App::Impl::run(std::string_view initialCommand,
         // tabs; cleanup()/terminate() remain responsible for reaping.
 
         if (platform_) platform_->pollEvents();
+        if (updateService_) updateService_->tick();
 
         tickAttention(nowMs);
         // A drag held above/below the grid scrolls one line every 50 ms and
@@ -1619,6 +1644,7 @@ void App::Impl::cleanup() {
     }
 
     // Tear the ImGui context down before the SDL window/renderer it borrows.
+    updateService_.reset();
     settings_.shutdown();
     if (ioStarted_) {
         io_.stop();
@@ -5287,9 +5313,13 @@ std::string App::Impl::configPath() const {
     return cfg_.path.empty() ? Config::defaultPath() : cfg_.path;
 }
 
-void App::Impl::openSettings(std::string_view activationToken) {
+void App::Impl::openSettings(std::string_view activationToken,
+                             SettingsTab initialTab) {
     if (!window_ || !sdlRenderer_) return;
     if (settingsOpen_) {
+        if (initialTab != SettingsTab::Appearance) {
+            settings_.selectTab(initialTab);
+        }
         if (settings_.window()) {
             const std::string token(activationToken);
             if (attemptActivation(settings_.window(), token)) {
@@ -5332,7 +5362,9 @@ void App::Impl::openSettings(std::string_view activationToken) {
     applyWindowIcon(settings_.window());
     settingsSnapshot_ = cfg_;
     settingsDraft_ = cfg_;
-    settings_.open(cfg_);
+    settings_.open(cfg_, initialTab);
+    settings_.setUpdateState(updateService_ ? updateService_->state()
+                                            : UpdateUiState{});
     settingsOpen_ = true;
     settingsFocused_ = false;
     focusHidePending_ = false;
@@ -5642,7 +5674,19 @@ void App::Impl::applyConfig(Config next) {
     }
     warnIfAudibleUnavailable();
     noteMemoryActivity();
+    applyUpdateConfig();
     dirty_ = true;
+}
+
+void App::Impl::applyUpdateConfig() {
+    if (!updateService_) return;
+    auto url = resolveUpdateManifestUrl(cfg_);
+    if (!url) {
+        logWarn("update: {}", url.error().message.c_str());
+        updateService_->setConfig(cfg_.updateCheck, "");
+        return;
+    }
+    updateService_->setConfig(cfg_.updateCheck, *url);
 }
 
 void App::Impl::recallWindow(std::string_view activationToken) {
@@ -6025,14 +6069,30 @@ void App::Impl::setupTray() {
         showWindow();
         openSettings();
     };
+    actions.checkUpdate = [this]() {
+        noteShowRequest();
+        showWindow();
+        openSettings({}, SettingsTab::Update);
+    };
     actions.quit = [this]() { running_ = false; };
 
     tray->setActions(std::move(actions));
     tray->setTitle("popterm");
     tray->setTooltip(tr(uiLanguage_, "popterm - click to show or hide",
                         "popterm - 点击显示或隐藏"));
+    updateTrayUpdateLabel();
     tray->setVisible(true);
-    logInfo("tray: menu actions installed (Show/Hide, Settings, Quit)");
+    logInfo("tray: menu actions installed (Show/Hide, Settings, Check for "
+            "Updates, Quit)");
+}
+
+void App::Impl::updateTrayUpdateLabel() {
+    if (!platform_) return;
+    ITray* tray = platform_->tray();
+    if (!tray) return;
+    const std::string version =
+        updateService_ ? updateService_->knownLatestVersion() : std::string{};
+    tray->setUpdateAvailable(version);
 }
 
 void App::Impl::noteShowRequest() {
@@ -6150,6 +6210,12 @@ Sint32 App::Impl::loopWaitTimeoutMs(uint64_t nowMs) const {
     if (platform_) {
         if (const std::optional<int64_t> ms =
                 platform_->nextEventTimeoutMs()) {
+            addRelative(*ms);
+        }
+    }
+    if (updateService_) {
+        if (const std::optional<std::int64_t> ms =
+                updateService_->nextTimeoutMs()) {
             addRelative(*ms);
         }
     }
@@ -6654,6 +6720,9 @@ void App::Impl::renderFrame() {
     checkSdl(SDL_RenderPresent(sdlRenderer_), warnedPresent_,
              "SDL_RenderPresent");
     if (paceFrames_) nextPresentMs_ = SDL_GetTicks() + kFrameIntervalMs;
+    if (!renderedFirstFrame_ && updateService_) {
+        updateService_->notifyFirstFrameShown();
+    }
     renderedFirstFrame_ = true;
 
     if (benchEnabled_) {
@@ -6693,6 +6762,22 @@ void App::Impl::renderSettingsFrame() {
     if (!settingsOpen_) return;
     SettingsWindow::FrameResult result =
         settings_.frame(&settingsDraft_, configPath());
+
+    if (result.updateAction != UpdateAction::None && updateService_) {
+        switch (result.updateAction) {
+            case UpdateAction::Check:
+                updateService_->checkNow();
+                break;
+            case UpdateAction::OpenPage:
+                (void)updateService_->openPage();
+                break;
+            case UpdateAction::DownloadInstall:
+                updateService_->downloadAndInstall();
+                break;
+            case UpdateAction::None:
+                break;
+        }
+    }
 
     // Apply after presenting so the frame the user clicked stays intact even
     // when applying changes the font atlas or window geometry. A failed apply

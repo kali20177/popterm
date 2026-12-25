@@ -61,9 +61,10 @@ public:
 // once the window, renderer and window controller exist; a backend invokes
 // them on the main thread (from run-loop callbacks or from pollEvents()).
 struct TrayActions {
-    std::function<void()> toggle;    // Show/hide the popup
-    std::function<void()> settings;  // Show the popup and open settings
-    std::function<void()> quit;      // Stop the resident process
+    std::function<void()> toggle;        // Show/hide the popup
+    std::function<void()> settings;      // Show the popup and open settings
+    std::function<void()> checkUpdate;   // Open the Updates page
+    std::function<void()> quit;          // Stop the resident process
 };
 
 // Tray/status-item seam (M3). The surface is deliberately small: the app sets
@@ -84,6 +85,9 @@ public:
     virtual void setTooltip(std::string_view /*text*/) {}
     // Short text label next to the tray icon (macOS menu bar).
     virtual void setTitle(std::string_view /*text*/) {}
+    // Known newer version for the "Check for Updates" menu entry; empty
+    // clears it back to the default label.
+    virtual void setUpdateAvailable(std::string_view /*version*/) {}
     // Shows or hides the tray icon.
     virtual void setVisible(bool /*visible*/) {}
     // Drains tray events that are queued rather than delivered through the

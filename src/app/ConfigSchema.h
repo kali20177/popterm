@@ -45,6 +45,7 @@ enum class ConfigSpecial {
     ThemeName,  // preset slug/name/alias, resolved to the canonical slug
     ThemeFile,  // loaded by the pre-scan; only the syntax is checked here
     Language,   // canonical "auto"/"zh"/"en" plus locale spellings
+    UpdateUrl,  // empty or an absolute https:// URL
 };
 
 enum class SettingsTab {
@@ -54,11 +55,12 @@ enum class SettingsTab {
     Terminal,
     Behavior,
     Shortcuts,
+    Update,
     Count,
 };
 
 // Count sizes the settingsKeys() table; keep it the last enumerator.
-static_assert(std::to_underlying(SettingsTab::Count) == 6,
+static_assert(std::to_underlying(SettingsTab::Count) == 7,
               "SettingsTab::Count must stay the last enumerator");
 
 enum class SettingsGroup {
@@ -81,6 +83,7 @@ enum class SettingsGroup {
     Tabs,
     Panes,
     Window,
+    Update,
 };
 
 enum class SettingsWidget {

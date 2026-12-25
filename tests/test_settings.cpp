@@ -859,6 +859,15 @@ void testGlyphRangeSource() {
             if (!isWhitespace(cp)) CHECK(settingsUiGlyphInRange(cp));
         }
     }
+    bad = defaultConfig();
+    bad.updateUrl = "http://example.invalid/update.json";
+    for (bool chinese : {false, true}) {
+        const std::string message = validateSettings(bad, chinese);
+        CHECK(!message.empty());
+        for (const std::uint32_t cp : decodeUtf8(message)) {
+            if (!isWhitespace(cp)) CHECK(settingsUiGlyphInRange(cp));
+        }
+    }
 
     // A character outside the panel copy (also outside the common set is not
     // required) is deliberately not preloaded.
@@ -1012,6 +1021,80 @@ void testGlyphSwitchReloadAndReopen() {
     settings.shutdown();
 }
 
+void testUpdatePanelStates() {
+    SettingsWindow settings;
+    const Config cfg = defaultConfig();
+    constexpr Rect kScreen{0, 0, 1536, 960};
+    if (!settings.init(cfg, kScreen, kScreen, false)) {
+        CHECK(false);
+        return;
+    }
+    settings.open(cfg, SettingsTab::Update);
+    Harness h(settings);
+    auto render = [&](const UpdateUiState& state, const char* language) {
+        settings.setUpdateState(state);
+        h.draft().language = language;
+        const SettingsWindow::FrameResult result =
+            settings.frame(&h.draft(), "");
+        CHECK(result.updateAction == UpdateAction::None);
+        h.frame();
+    };
+
+    UpdateUiState state;
+    state.currentVersion = "0.0.2";
+    render(state, "en");
+    render(state, "zh");
+
+    state.checking = true;
+    render(state, "en");
+    state.checking = false;
+
+    state.hasLastChecked = true;
+    state.lastCheckedMs = 1766620800000LL;
+    state.latestVersion = "0.0.2";
+    state.phase = UpdatePhase::UpToDate;
+    render(state, "en");
+    render(state, "zh");
+
+    state.phase = UpdatePhase::Available;
+    state.latestVersion = "0.0.3";
+    state.pageUrl = "https://example.invalid/releases/tag/v0.0.3";
+    state.notes = "## Changes\n- fixed a bug\n- improved speed";
+    state.installUi = UpdateInstallUi::Blocked;
+    state.installBlockedReasonEn = "In-app installation is not available for this installation.";
+    state.installBlockedReasonZh = "当前安装暂不支持应用内安装。";
+    render(state, "en");
+    render(state, "zh");
+
+    state.installUi = UpdateInstallUi::Available;
+    render(state, "en");
+    render(state, "zh");
+
+    state.phase = UpdatePhase::Downloading;
+    state.downloadReceived = 512;
+    state.downloadTotal = 1024;
+    render(state, "en");
+    render(state, "zh");
+
+    state.phase = UpdatePhase::Verifying;
+    render(state, "en");
+    state.phase = UpdatePhase::Installing;
+    render(state, "zh");
+
+    state.phase = UpdatePhase::InstallFailed;
+    state.error = "apt-get exited 100";
+    state.installCommand = "sudo apt install /tmp/popterm.deb";
+    render(state, "en");
+    render(state, "zh");
+
+    state.phase = UpdatePhase::CheckFailed;
+    state.error = "connection refused";
+    render(state, "en");
+    render(state, "zh");
+
+    settings.shutdown();
+}
+
 }  // namespace
 
 int main() {
@@ -1044,6 +1127,7 @@ int main() {
     testGlyphRangeSource();
     testGlyphCoverageAndUserText();
     testGlyphSwitchReloadAndReopen();
+    testUpdatePanelStates();
     SDL_Quit();
 
     if (gFailures) {

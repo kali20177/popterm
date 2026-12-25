@@ -12,10 +12,12 @@
 #include "app/App.h"
 #include "app/Config.h"
 #include "app/SingleInstance.h"
+#include "app/UpdateCheck.h"
 #include "core/Bench.h"
 #include "core/Log.h"
 #include "core/ProcessName.h"
 #include "core/ThemeIO.h"
+#include "platform/HttpClient.h"
 #include "term/ChildReaper.h"
 #include "term/Pty.h"
 
@@ -42,6 +44,7 @@ void printUsage() {
         "  --scheme <name>  pick one scheme from a multi-scheme settings.json\n"
         "  --config <path>  use this config file (same as POPTERM_CONFIG)\n"
         "  --log-level <n>  log level: 0=error 1=warn 2=info 3=debug\n"
+        "  --check-update   check for a newer release and print it\n"
         "  --version        print version\n"
         "  --help, -h       this help\n"
         "\n"
@@ -190,6 +193,43 @@ int importTheme(const std::string& themePath, const std::string& schemeName) {
     return 0;
 }
 
+int checkUpdatesCli() {
+    auto loaded = pt::Config::load(pt::Config::defaultPath());
+    if (!loaded) {
+        std::fprintf(stderr, "popterm: update check failed: %s\n",
+                     loaded.error().message.c_str());
+        return 1;
+    }
+    if (loaded->warnings.find("update.url") != std::string::npos) {
+        std::fprintf(stderr, "popterm: update check failed: %s\n",
+                     loaded->warnings.c_str());
+        return 1;
+    }
+    auto manifestUrl = pt::resolveUpdateManifestUrl(loaded->config);
+    if (!manifestUrl) {
+        std::fprintf(stderr, "popterm: update check failed: %s\n",
+                     manifestUrl.error().message.c_str());
+        return 1;
+    }
+    auto http = pt::createHttpClient();
+    if (!http) {
+        std::fprintf(stderr,
+                     "popterm: update check failed: cannot initialize HTTP "
+                     "client\n");
+        return 1;
+    }
+    auto result =
+        pt::checkForUpdates(POPTERM_VERSION, *manifestUrl, *http);
+    if (!result) {
+        std::fprintf(stderr, "popterm: update check failed: %s\n",
+                     result.error().message.c_str());
+        return 1;
+    }
+    const std::string output = pt::formatUpdateCheckOutput(*result);
+    std::fwrite(output.data(), 1, output.size(), stdout);
+    return 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -221,6 +261,7 @@ int main(int argc, char** argv) {
     std::string importPath;
     std::string schemeName;
     bool importRequested = false;
+    bool checkUpdate = false;
     bool initialShow = false;
     bool restart = false;
 
@@ -249,6 +290,8 @@ int main(int argc, char** argv) {
             initialShow = true;
         } else if (a == "--quit") {
             command = "quit";
+        } else if (a == "--check-update") {
+            checkUpdate = true;
         } else if (a == "--version") {
             std::printf("%s\n", kVersion);
             return 0;
@@ -282,6 +325,10 @@ int main(int argc, char** argv) {
 
     if (const char* level = std::getenv("POPTERM_LOG")) {
         pt::logSetLevel(std::atoi(level));
+    }
+
+    if (checkUpdate) {
+        return checkUpdatesCli();
     }
 
     if (importRequested) {

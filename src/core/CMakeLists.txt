@@ -10,6 +10,7 @@ add_library(popterm_core STATIC
     CommandMark.cpp
     GridGeometry.cpp
     Hotkey.cpp
+    HttpUrl.cpp
     Hyperlink.cpp
     Locale.cpp
     Log.cpp
@@ -20,6 +21,8 @@ add_library(popterm_core STATIC
     Rail.cpp
     Scrollbar.cpp
     Selection.cpp
+    Semver.cpp
+    Sha256.cpp
     TabBarLayout.cpp
     Theme.cpp
     ThemeIO.cpp

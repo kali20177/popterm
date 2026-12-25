@@ -15,6 +15,7 @@
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
 #include <filesystem>
 #include <string>
 #include <string_view>
@@ -152,6 +153,30 @@ bool containsNoCase(const std::string& haystack, const std::string& needle) {
     return lowerAscii(haystack).find(needle) != std::string::npos;
 }
 
+std::string formatUpdateCheckedTime(std::int64_t ms) {
+    if (ms <= 0) return {};
+    const std::time_t seconds = static_cast<std::time_t>(ms / 1000);
+    std::tm local{};
+    if (localtime_r(&seconds, &local) == nullptr) return {};
+    char buffer[40];
+    if (std::strftime(buffer, sizeof(buffer), "%Y-%m-%d %H:%M", &local) == 0) {
+        return {};
+    }
+    return buffer;
+}
+
+std::string truncateUtf8(std::string_view text, std::size_t maxBytes) {
+    if (text.size() <= maxBytes) return std::string(text);
+    std::size_t cut = maxBytes;
+    while (cut > 0 &&
+           (static_cast<unsigned char>(text[cut]) & 0xC0) == 0x80) {
+        --cut;
+    }
+    std::string out(text.substr(0, cut));
+    out += "…";
+    return out;
+}
+
 UiIcon tabIcon(SettingsTab tab) {
     switch (tab) {
         case SettingsTab::Appearance: return UiIcon::Appearance;
@@ -159,6 +184,7 @@ UiIcon tabIcon(SettingsTab tab) {
         case SettingsTab::Terminal: return UiIcon::Terminal;
         case SettingsTab::Behavior: return UiIcon::Behavior;
         case SettingsTab::Shortcuts: return UiIcon::Keyboard;
+        case SettingsTab::Update: return UiIcon::Update;
         case SettingsTab::None:
         case SettingsTab::Count:
             break;
@@ -230,6 +256,8 @@ struct SettingsWindow::Impl {
     int minWindowW = static_cast<int>(kMinWidth);
     int minWindowH = static_cast<int>(kMinHeight);
     std::string status;
+    UpdateUiState updateState;
+    UpdateAction pendingUpdateAction = UpdateAction::None;
     // ImGui lays the panel out in window points, while SDL's renderer
     // addresses physical pixels. On a fractional/HiDPI display the two differ
     // (e.g. 1.25x on a 125% display), so the renderer must scale the draw data
@@ -680,7 +708,8 @@ struct SettingsWindow::Impl {
         return text[configKeyIndex(key)];
     }
 
-    void seed(const Config& cfg) {
+    void seed(const Config& cfg,
+              SettingsTab initialTab = SettingsTab::Appearance) {
         ensureBuffers();
         for (std::size_t i = 0; i < configKeys().size(); ++i) {
             const ConfigKey& key = configKeys()[i];
@@ -707,7 +736,7 @@ struct SettingsWindow::Impl {
         capturedText.clear();
         fontFilter[0] = '\0';
         search[0] = '\0';
-        activeTab = SettingsTab::Appearance;
+        activeTab = initialTab;
         pendingScrollReset = true;
     }
 
@@ -1401,8 +1430,266 @@ struct SettingsWindow::Impl {
         return height;
     }
 
+    void drawUpdatePanel(bool chinese) {
+        const UpdateUiState& state = updateState;
+        const ImVec2 frame = uiCardFrame();
+        const float bodyW = ImGui::GetContentRegionAvail().x;
+        const float scrollbar = ImGui::GetScrollMaxY() > 0.0f
+                                    ? 0.0f
+                                    : ImGui::GetStyle().ScrollbarSize;
+        const float wrapW = std::max(160.0f, bodyW - frame.x - scrollbar);
+        const float bodySize = style.fonts.bodySize;
+        const float smallSize = style.fonts.smallSize;
+        const float monoSize = style.fonts.monoSize;
+        const float rowH = std::max(bodySize, monoSize) + 16.0f;
+        const float buttonH = 32.0f;
+
+        const bool busy = state.checking ||
+                          state.phase == UpdatePhase::Downloading ||
+                          state.phase == UpdatePhase::Verifying ||
+                          state.phase == UpdatePhase::Installing;
+        std::string statusText;
+        ImVec4 statusColor = style.palette.textDim;
+        if (state.checking) {
+            statusText = settingsUiText(SettingsUiText::UpdateChecking, chinese);
+            statusColor = style.palette.accent;
+        } else {
+            switch (state.phase) {
+                case UpdatePhase::Idle:
+                    statusText =
+                        settingsUiText(SettingsUiText::UpdateIdle, chinese);
+                    break;
+                case UpdatePhase::UpToDate:
+                    statusText =
+                        settingsUiText(SettingsUiText::UpdateUpToDate, chinese);
+                    statusColor = style.palette.accent;
+                    break;
+                case UpdatePhase::Available:
+                    statusText =
+                        std::string(settingsUiText(
+                            SettingsUiText::UpdateAvailablePrefix, chinese)) +
+                        state.latestVersion;
+                    statusColor = style.palette.accent;
+                    break;
+                case UpdatePhase::CheckFailed:
+                    statusText =
+                        std::string(settingsUiText(
+                            SettingsUiText::UpdateCheckFailedPrefix, chinese)) +
+                        state.error;
+                    statusColor = style.palette.danger;
+                    break;
+                case UpdatePhase::Downloading:
+                    statusText = settingsUiText(SettingsUiText::UpdateDownloading,
+                                                chinese);
+                    statusColor = style.palette.accent;
+                    if (state.downloadTotal > 0) {
+                        const long long percent = std::clamp<long long>(
+                            state.downloadReceived * 100 /
+                                state.downloadTotal,
+                            0, 100);
+                        statusText += " " + std::to_string(percent) + "%";
+                    }
+                    break;
+                case UpdatePhase::Verifying:
+                    statusText =
+                        settingsUiText(SettingsUiText::UpdateVerifying, chinese);
+                    statusColor = style.palette.accent;
+                    break;
+                case UpdatePhase::Installing:
+                    statusText =
+                        settingsUiText(SettingsUiText::UpdateInstalling, chinese);
+                    statusColor = style.palette.accent;
+                    break;
+                case UpdatePhase::InstallFailed:
+                    statusText =
+                        std::string(settingsUiText(
+                            SettingsUiText::UpdateInstallFailedPrefix, chinese)) +
+                        state.error;
+                    statusColor = style.palette.danger;
+                    break;
+            }
+        }
+
+        const std::string notesText =
+            (state.phase == UpdatePhase::Idle ||
+             state.phase == UpdatePhase::UpToDate || state.notes.empty())
+                ? std::string()
+                : truncateUtf8(state.notes, 1200);
+        const std::string blockedText =
+            (state.phase == UpdatePhase::Available &&
+             state.installUi == UpdateInstallUi::Blocked)
+                ? [&] {
+                      const std::string& localized =
+                          chinese ? state.installBlockedReasonZh
+                                  : state.installBlockedReasonEn;
+                      return localized.empty()
+                                 ? std::string(settingsUiText(
+                                       SettingsUiText::UpdateBlockedFallback,
+                                       chinese))
+                                 : localized;
+                  }()
+                : std::string();
+        const std::string manualText =
+            (state.phase == UpdatePhase::InstallFailed &&
+             !state.installCommand.empty())
+                ? std::string(settingsUiText(
+                      SettingsUiText::UpdateManualCommand, chinese)) +
+                      state.installCommand
+                : std::string();
+        const bool showPage = !state.pageUrl.empty();
+        const bool showInstall = state.phase == UpdatePhase::Available &&
+                                 state.installUi == UpdateInstallUi::Available;
+        const bool showProgress = state.phase == UpdatePhase::Downloading;
+
+        auto textHeight = [](ImFont* font, float size, const std::string& text,
+                             float width) {
+            if (text.empty()) return 0.0f;
+            return font->CalcTextSizeA(size, FLT_MAX, width, text.c_str()).y;
+        };
+        const float statusH =
+            textHeight(style.fonts.body, bodySize, statusText, wrapW);
+        const float notesH =
+            textHeight(style.fonts.body, bodySize, notesText, wrapW);
+        const float blockedH =
+            textHeight(style.fonts.small, smallSize, blockedText, wrapW);
+        const float manualH =
+            textHeight(style.fonts.small, smallSize, manualText, wrapW);
+        float contentH = rowH * 2.0f + statusH + 8.0f;
+        if (showProgress) contentH += 8.0f + 12.0f;
+        if (!notesText.empty()) {
+            contentH += smallSize + 6.0f + notesH + 10.0f;
+        }
+        if (!blockedText.empty()) contentH += blockedH + 8.0f;
+        if (!manualText.empty()) contentH += manualH + 8.0f;
+        contentH += buttonH + 10.0f;
+
+        uiSectionLabel(style, settingsUiText(SettingsUiText::UpdateSection,
+                                             chinese));
+        uiCardBegin(style, "##update.status", frame.y + contentH);
+        ImDrawList* draw = ImGui::GetWindowDrawList();
+        const ImVec2 origin = ImGui::GetCursorScreenPos();
+        float y = origin.y;
+
+        auto drawInfoRow = [&](const char* label, const std::string& value) {
+            draw->AddText(style.fonts.body, bodySize,
+                          ImVec2(origin.x, y + (rowH - bodySize) * 0.5f - 1.0f),
+                          uiU32(style.palette.textDim), label);
+            const float valueW = style.fonts.mono->CalcTextSizeA(
+                monoSize, FLT_MAX, 0.0f, value.c_str()).x;
+            draw->AddText(
+                style.fonts.mono, monoSize,
+                ImVec2(origin.x + wrapW - valueW,
+                       y + (rowH - monoSize) * 0.5f - 1.0f),
+                uiU32(style.palette.text), value.c_str());
+            y += rowH;
+        };
+        drawInfoRow(settingsUiText(SettingsUiText::UpdateCurrentVersion,
+                                   chinese),
+                    state.currentVersion);
+        const std::string lastChecked =
+            state.hasLastChecked && state.lastCheckedMs > 0
+                ? formatUpdateCheckedTime(state.lastCheckedMs)
+                : std::string(settingsUiText(SettingsUiText::UpdateNeverChecked,
+                                             chinese));
+        drawInfoRow(settingsUiText(SettingsUiText::UpdateLastChecked, chinese),
+                    lastChecked);
+
+        if (!statusText.empty()) {
+            draw->AddText(style.fonts.body, bodySize, ImVec2(origin.x, y),
+                          uiU32(statusColor), statusText.c_str(), nullptr,
+                          wrapW);
+        }
+        y += statusH + 8.0f;
+
+        if (showProgress) {
+            const float fraction =
+                state.downloadTotal > 0
+                    ? std::clamp(static_cast<float>(state.downloadReceived) /
+                                     static_cast<float>(state.downloadTotal),
+                                 0.0f, 1.0f)
+                    : 0.0f;
+            draw->AddRectFilled(ImVec2(origin.x, y),
+                                ImVec2(origin.x + wrapW, y + 8.0f),
+                                uiU32(style.palette.fieldBg), 4.0f);
+            if (fraction > 0.0f) {
+                draw->AddRectFilled(
+                    ImVec2(origin.x, y),
+                    ImVec2(origin.x + wrapW * fraction, y + 8.0f),
+                    uiU32(style.palette.accent), 4.0f);
+            }
+            y += 8.0f + 12.0f;
+        }
+
+        if (!notesText.empty()) {
+            draw->AddText(style.fonts.small, smallSize, ImVec2(origin.x, y),
+                          uiU32(style.palette.textFaint),
+                          settingsUiText(SettingsUiText::UpdateNotes, chinese));
+            y += smallSize + 6.0f;
+            draw->AddText(style.fonts.body, bodySize, ImVec2(origin.x, y),
+                          uiU32(style.palette.textDim), notesText.c_str(),
+                          nullptr, wrapW);
+            y += notesH + 10.0f;
+        }
+        if (!blockedText.empty()) {
+            draw->AddText(style.fonts.small, smallSize, ImVec2(origin.x, y),
+                          uiU32(style.palette.textDim), blockedText.c_str(),
+                          nullptr, wrapW);
+            y += blockedH + 8.0f;
+        }
+        if (!manualText.empty()) {
+            draw->AddText(style.fonts.small, smallSize, ImVec2(origin.x, y),
+                          uiU32(style.palette.textDim), manualText.c_str(),
+                          nullptr, wrapW);
+            y += manualH + 8.0f;
+        }
+
+        ImGui::SetCursorScreenPos(ImVec2(origin.x, y + 2.0f));
+        ImGui::PushFont(style.fonts.body, bodySize);
+        auto buttonWidth = [&](const char* label) {
+            return std::max(
+                110.0f,
+                style.fonts.body->CalcTextSizeA(bodySize, FLT_MAX, 0.0f, label)
+                        .x +
+                    32.0f);
+        };
+        bool first = true;
+        auto place = [&] {
+            if (!first) ImGui::SameLine(0.0f, 10.0f);
+            first = false;
+        };
+        {
+            place();
+            const char* label =
+                settingsUiText(SettingsUiText::UpdateCheckNow, chinese);
+            ImGui::BeginDisabled(busy);
+            if (uiPrimaryButton(label, style, buttonWidth(label), buttonH)) {
+                pendingUpdateAction = UpdateAction::Check;
+            }
+            ImGui::EndDisabled();
+        }
+        if (showPage) {
+            place();
+            const char* label =
+                settingsUiText(SettingsUiText::UpdateOpenPage, chinese);
+            if (uiPrimaryButton(label, style, buttonWidth(label), buttonH)) {
+                pendingUpdateAction = UpdateAction::OpenPage;
+            }
+        }
+        if (showInstall) {
+            place();
+            const char* label =
+                settingsUiText(SettingsUiText::UpdateDownloadInstall, chinese);
+            if (uiPrimaryButton(label, style, buttonWidth(label), buttonH)) {
+                pendingUpdateAction = UpdateAction::DownloadInstall;
+            }
+        }
+        ImGui::PopFont();
+        uiCardEnd();
+    }
+
     bool drawTab(Config& cfg, SettingsTab tab, bool chinese) {
         bool changed = false;
+        if (tab == SettingsTab::Update) drawUpdatePanel(chinese);
         std::vector<SettingsGroup> groups;
         for (const ConfigKey* key : settingsKeys(tab)) {
             if (key->widget == SettingsWidget::ThemeFileInfo &&
@@ -1868,6 +2155,7 @@ struct SettingsWindow::Impl {
         ImGui::SetNextWindowSize(vp->WorkSize);
 
         FrameResult result;
+        pendingUpdateAction = UpdateAction::None;
         ImGui::PushFont(style.fonts.body, style.fonts.bodySize);
         ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
         ImGui::PushStyleVar(
@@ -1884,6 +2172,7 @@ struct SettingsWindow::Impl {
 
         drawSidebar(*cfg, chinese, configPath);
         drawContent(*cfg, chinese, configPath, &result);
+        result.updateAction = pendingUpdateAction;
 
         // Latched in processEvent() so an active InputText cannot swallow it.
         // An open combo popup consumes the first Esc itself, so the panel only
@@ -1991,8 +2280,19 @@ void SettingsWindow::setWindowMoveCallback(WindowMoveCallback callback) {
     if (impl_) impl_->startWindowMove = std::move(callback);
 }
 
-void SettingsWindow::open(const Config& cfg) {
-    if (impl_) impl_->seed(cfg);
+void SettingsWindow::open(const Config& cfg, SettingsTab initialTab) {
+    if (impl_) impl_->seed(cfg, initialTab);
+}
+
+void SettingsWindow::selectTab(SettingsTab tab) {
+    if (!impl_ || !impl_->initialized) return;
+    impl_->activeTab = tab;
+    impl_->search[0] = '\0';
+    impl_->pendingScrollReset = true;
+}
+
+void SettingsWindow::setUpdateState(const UpdateUiState& state) {
+    if (impl_) impl_->updateState = state;
 }
 
 void SettingsWindow::reloadFonts(const UiFontSpec& spec) {

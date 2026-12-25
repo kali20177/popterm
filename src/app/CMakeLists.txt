@@ -44,6 +44,11 @@ add_library(popterm_app STATIC
     SingleInstance.cpp
     TerminalSession.cpp
     TextInput.cpp
+    UpdateCheck.cpp
+    UpdateHost.cpp
+    UpdateManifest.cpp
+    UpdateService.cpp
+    UpdateState.cpp
     WindowController.cpp
     WindowIcon.cpp
 )

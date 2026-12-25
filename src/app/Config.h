@@ -112,6 +112,11 @@ struct Config {
     // in-app attention border and a best-effort platform flash.
     bool notifications = true;
 
+    // [update] automatic check switch and optional manifest URL override.
+    // An empty URL uses the built-in GitHub Release update.json address.
+    bool updateCheck = true;
+    std::string updateUrl;
+
     // [input] keyboard semantics. On macOS, true makes Option a Meta key (ESC
     // prefixes) instead of a character-composing key. Parsed, validated and
     // diffed on every platform so one config file stays portable; the

@@ -162,6 +162,7 @@ jobs:
             build-essential ninja-build pkg-config curl ca-certificates \
             ${{ matrix.extra_packages }} \
             libfreetype-dev libfontconfig-dev libharfbuzz-dev libdbus-1-dev \
+            libcurl4-openssl-dev \
             libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev \
             libxfixes-dev libxss-dev libxtst-dev libgl1-mesa-dev \
             libasound2-dev libudev-dev \
@@ -332,6 +333,20 @@ jobs:
           [ -n "$VERSION" ] || { echo "::error::cannot resolve version"; exit 1; }
           echo "VERSION=$VERSION" >> "$GITHUB_ENV"
 
+      - name: Generate update manifest
+        run: |
+          NOTES_ARGS=()
+          if [ -f packaging/UPDATE_NOTES.md ]; then
+            NOTES_ARGS=(--notes-file packaging/UPDATE_NOTES.md)
+          fi
+          python3 packaging/release-manifest.py \
+            --version "$VERSION" \
+            --tag "$GITHUB_REF_NAME" \
+            --repo "$GITHUB_REPOSITORY" \
+            --output artifacts/update.json \
+            "${NOTES_ARGS[@]}" \
+            artifacts/*/*.dmg artifacts/*/*.deb
+
       - name: Create release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -340,4 +355,4 @@ jobs:
           gh release create "$GITHUB_REF_NAME" \
             --title "popterm $VERSION" \
             --notes-file packaging/RELEASE_NOTES.md \
-            artifacts/*/*.dmg artifacts/*/*.deb
+            artifacts/*/*.dmg artifacts/*/*.deb artifacts/update.json

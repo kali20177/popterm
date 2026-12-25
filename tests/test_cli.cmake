@@ -147,6 +147,43 @@ if(NOT config_text MATCHES "name = \"\"")
         "import should clear theme.name:\n${config_text}")
 endif()
 
+# --check-update: invalid update.url is rejected before any network access.
+file(WRITE "${work}/update-bad.toml"
+    "[update]\n"
+    "url = \"http://example.invalid/update.json\"\n")
+execute_process(
+    COMMAND "${CMAKE_COMMAND}" -E env
+            "TMPDIR=${isolated_tmp}" "XDG_RUNTIME_DIR=${isolated_tmp}"
+            "${POPTERM}" --config "${work}/update-bad.toml" --check-update
+    RESULT_VARIABLE result
+    OUTPUT_VARIABLE output
+    ERROR_VARIABLE error)
+check_result("${result}" 1 "check-update invalid url" "${error}")
+if(NOT error MATCHES "update check failed")
+    message(FATAL_ERROR
+        "expected an update check failure for an http URL: ${error}")
+endif()
+if(NOT error MATCHES "update.url")
+    message(FATAL_ERROR "expected the invalid key in the error: ${error}")
+endif()
+
+# --check-update: an unreachable https URL fails with exit 1.
+file(WRITE "${work}/update-refused.toml"
+    "[update]\n"
+    "url = \"https://127.0.0.1:1/update.json\"\n")
+execute_process(
+    COMMAND "${CMAKE_COMMAND}" -E env
+            "TMPDIR=${isolated_tmp}" "XDG_RUNTIME_DIR=${isolated_tmp}"
+            "${POPTERM}" --config "${work}/update-refused.toml" --check-update
+    RESULT_VARIABLE result
+    OUTPUT_VARIABLE output
+    ERROR_VARIABLE error)
+check_result("${result}" 1 "check-update refused connection" "${error}")
+if(NOT error MATCHES "update check failed")
+    message(FATAL_ERROR
+        "expected an update check failure for a refused connection: ${error}")
+endif()
+
 file(REMOVE_RECURSE "${work}")
 
 message(STATUS "CLI usage checks passed")

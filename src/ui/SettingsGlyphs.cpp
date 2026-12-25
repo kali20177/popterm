@@ -42,6 +42,34 @@ constexpr Bilingual kSettingsUiText[] = {
     {"Theme file not found: ", "找不到主题文件："},
     {"Theme file ", "主题文件 "},
     {"Save failed: ", "保存失败："},
+    {"Update status", "更新状态"},
+    {"Current version", "当前版本"},
+    {"Last checked", "上次检查"},
+    {"Never", "从未检查"},
+    {"Check now", "立即检查"},
+    {"Checking…", "检查中…"},
+    {"Not checked yet", "尚未检查"},
+    {"Up to date", "已是最新版本"},
+    {"Update available: ", "有可用更新："},
+    {"Check failed: ", "检查失败："},
+    {"Open release page", "打开发布页"},
+    {"Release notes", "更新说明"},
+    {"Download and install", "下载并安装"},
+    {"Downloading…", "下载中…"},
+    {"Verifying…", "校验中…"},
+    {"Installing…", "安装中…"},
+    {"Install failed: ", "安装失败："},
+    {"Install manually: ", "手动安装："},
+    {"In-app installation is not available for this installation.",
+     "当前安装暂不支持应用内安装。"},
+    {"In-app installation requires a deb-installed popterm.",
+     "应用内安装需要 popterm 是通过 deb 包安装的。"},
+    {"In-app installation supports Ubuntu 22.04, 24.04 and 26.04 only.",
+     "应用内安装仅支持 Ubuntu 22.04、24.04 和 26.04。"},
+    {"In-app installation supports amd64 only.",
+     "应用内安装仅支持 amd64 架构。"},
+    {"The release manifest has no package for this system.",
+     "发布清单中没有适用于当前系统的安装包。"},
 };
 
 static_assert(std::size(kSettingsUiText) ==
@@ -68,6 +96,7 @@ constexpr Bilingual kGroupLabels[] = {
     {"Tabs", "标签页"},
     {"Panes", "窗格"},
     {"Window", "窗口"},
+    {"Updates", "更新"},
 };
 
 constexpr Bilingual kTabTitles[] = {
@@ -77,10 +106,11 @@ constexpr Bilingual kTabTitles[] = {
     {"Terminal", "终端"},
     {"Behavior", "行为"},
     {"Shortcuts", "快捷键"},
+    {"Updates", "更新"},
 };
 
 static_assert(std::size(kGroupLabels) ==
-                  static_cast<std::size_t>(SettingsGroup::Window) + 1,
+                  static_cast<std::size_t>(SettingsGroup::Update) + 1,
               "keep kGroupLabels in SettingsGroup order");
 static_assert(std::size(kTabTitles) ==
                   static_cast<std::size_t>(SettingsTab::Count),

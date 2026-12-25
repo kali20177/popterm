@@ -20,6 +20,7 @@ target_link_libraries(popterm_platform
 
 if(APPLE)
     add_library(popterm_platform_os STATIC
+        macos/MacHttp.mm
         macos/MacPlatform.mm
         macos/MacTray.mm
     )
@@ -31,6 +32,7 @@ if(APPLE)
                 "-framework Cocoa"
                 "-framework Carbon"
                 "-framework CoreFoundation"
+                "-framework Foundation"
                 "-framework UserNotifications")
     set_target_properties(popterm_platform_os PROPERTIES
         OBJCXX_STANDARD 23
@@ -39,6 +41,7 @@ if(APPLE)
 
 elseif(UNIX)
     add_library(popterm_platform_os STATIC
+        linux/LinuxHttp.cpp
         linux/LinuxPlatform.cpp
         linux/LinuxGlobalShortcuts.cpp
         linux/LinuxNotifications.cpp
@@ -52,7 +55,7 @@ elseif(UNIX)
     find_package(X11 REQUIRED)
     target_link_libraries(popterm_platform_os
         PUBLIC popterm_platform
-        PRIVATE ${POPTERM_SDL3_TARGET} X11::X11)
+        PRIVATE ${POPTERM_SDL3_TARGET} X11::X11 ${POPTERM_CURL_TARGET})
 
     # Optional D-Bus dependency: the StatusNotifierItem tray (LinuxTray.cpp),
     # desktop notifications (LinuxNotifications.cpp) and GlobalShortcuts portal

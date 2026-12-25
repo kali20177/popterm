@@ -610,6 +610,18 @@ void uiDrawIcon(ImDrawList* draw, UiIcon icon, ImVec2 center, float size,
             draw->AddCircleFilled(v2(center.x, center.y + size * 0.24f), 1.3f,
                                   color);
             break;
+        case UiIcon::Update: {
+            const float radius = h - 1.0f;
+            draw->PathArcTo(center, radius, -3.5f, 1.2f, 20);
+            draw->PathStroke(color, 0, thickness);
+            const float ax = center.x + std::cos(1.2f) * radius;
+            const float ay = center.y + std::sin(1.2f) * radius;
+            draw->AddLine(v2(ax, ay), v2(ax - size * 0.28f, ay - size * 0.05f),
+                          color, thickness);
+            draw->AddLine(v2(ax, ay), v2(ax - size * 0.05f, ay - size * 0.28f),
+                          color, thickness);
+            break;
+        }
     }
 }
 

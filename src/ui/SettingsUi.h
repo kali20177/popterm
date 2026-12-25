@@ -93,6 +93,7 @@ enum class UiIcon {
     ChevronDown,
     Check,
     Warning,
+    Update,
 };
 
 void uiDrawIcon(ImDrawList* draw, UiIcon icon, ImVec2 center, float size,
