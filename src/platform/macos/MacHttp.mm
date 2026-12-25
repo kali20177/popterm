@@ -53,12 +53,16 @@ NSMutableURLRequest* makeRequest(NSURL* url, int timeoutMs) {
     return request;
 }
 
+constexpr NSUInteger kMaxRedirects = 5;
+
 // Streaming manifest fetch: enforces the byte cap as data arrives and rejects
 // redirects that leave https when the original request was https.
 @interface PoptermDataDelegate : NSObject <NSURLSessionDataDelegate> {
 @public
     BOOL requireHttps;
     NSUInteger maxBytes;
+    NSUInteger redirectCount;
+    BOOL tooManyRedirects;
     BOOL limitExceeded;
     BOOL finished;
     NSMutableData* data;
@@ -135,6 +139,12 @@ NSMutableURLRequest* makeRequest(NSURL* url, int timeoutMs) {
         completionHandler(nil);
         return;
     }
+    if (redirectCount >= kMaxRedirects) {
+        tooManyRedirects = YES;
+        completionHandler(nil);
+        return;
+    }
+    ++redirectCount;
     completionHandler(request);
 }
 @end
@@ -143,6 +153,8 @@ NSMutableURLRequest* makeRequest(NSURL* url, int timeoutMs) {
 @public
     long long maxBytes;
     BOOL requireHttps;
+    NSUInteger redirectCount;
+    BOOL tooManyRedirects;
     BOOL cancelled;
     BOOL limitExceeded;
     BOOL finished;
@@ -243,6 +255,12 @@ NSMutableURLRequest* makeRequest(NSURL* url, int timeoutMs) {
         completionHandler(nil);
         return;
     }
+    if (redirectCount >= kMaxRedirects) {
+        tooManyRedirects = YES;
+        completionHandler(nil);
+        return;
+    }
+    ++redirectCount;
     completionHandler(request);
 }
 @end
@@ -275,7 +293,9 @@ public:
             [session finishTasksAndInvalidate];
 
             Result<std::string> result;
-            if (delegate->limitExceeded) {
+            if (delegate->tooManyRedirects) {
+                result = fail("too many redirects");
+            } else if (delegate->limitExceeded) {
                 result = fail("response exceeds size limit");
             } else if (delegate->failure != nil) {
                 result =
@@ -340,7 +360,9 @@ public:
             [queue release];
 
             Result<void> result;
-            if (delegate->limitExceeded) {
+            if (delegate->tooManyRedirects) {
+                result = fail("too many redirects");
+            } else if (delegate->limitExceeded) {
                 result = fail("response exceeds size limit");
             } else if (delegate->cancelled) {
                 result = fail("download cancelled");

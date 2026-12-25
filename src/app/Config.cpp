@@ -220,13 +220,11 @@ Result<Config> migrateConfig(Config cfg, int from, int to) {
     return cfg;
 }
 
-Result<ConfigLoadResult> Config::load(const std::string& path) {
-    return load(path, std::span<const ConfigDeprecation>{});
-}
+namespace {
 
-Result<ConfigLoadResult> Config::load(
+Result<ConfigLoadResult> loadConfigImpl(
     const std::string& path,
-    std::span<const ConfigDeprecation> extraDeprecated) {
+    std::span<const ConfigDeprecation> extraDeprecated, bool persistMigration) {
     Config cfg;
     cfg.theme = makeDefaultTheme();
     cfg.path = path;
@@ -495,18 +493,23 @@ Result<ConfigLoadResult> Config::load(
     } else if (fileVersion < kConfigVersion) {
         // Back up before migrating. Both the backup and the migration are
         // best-effort: a read-only config directory must not keep the terminal
-        // from starting.
-        const std::string backup = path + ".bak";
-        std::string backupError;
-        if (writeFileBytes(backup, original, &backupError)) {
-            logInfo("config: backup written to {}", backup.c_str());
-        } else {
-            logWarn("config: backup {} failed ({}); continuing",
-                    backup.c_str(), backupError.c_str());
+        // from starting. Read-only callers still migrate in memory but leave
+        // the file and its backup untouched.
+        if (persistMigration) {
+            const std::string backup = path + ".bak";
+            std::string backupError;
+            if (writeFileBytes(backup, original, &backupError)) {
+                logInfo("config: backup written to {}", backup.c_str());
+            } else {
+                logWarn("config: backup {} failed ({}); continuing",
+                        backup.c_str(), backupError.c_str());
+            }
         }
         try {
-            logInfo("config: migrating from version {} to {}", fileVersion,
-                    kConfigVersion);
+            if (persistMigration) {
+                logInfo("config: migrating from version {} to {}", fileVersion,
+                        kConfigVersion);
+            }
             auto migrated = migrateConfig(cfg, fileVersion, kConfigVersion);
             if (migrated) {
                 cfg = std::move(*migrated);
@@ -514,14 +517,16 @@ Result<ConfigLoadResult> Config::load(
                 // file instead of treating it as pre-versioning and
                 // overwriting the backup again. patchFile keeps comments and
                 // unknown keys; a read-only file is only a warning.
-                if (auto patched = patchFile(
-                        path, {{"app.config_version",
-                                std::to_string(kConfigVersion)}});
-                    !patched) {
-                    logWarn("config: cannot write config_version {} to {} "
-                            "({}); continuing",
-                            kConfigVersion, path.c_str(),
-                            patched.error().message.c_str());
+                if (persistMigration) {
+                    if (auto patched = Config::patchFile(
+                            path, {{"app.config_version",
+                                    std::to_string(kConfigVersion)}});
+                        !patched) {
+                        logWarn("config: cannot write config_version {} to {} "
+                                "({}); continuing",
+                                kConfigVersion, path.c_str(),
+                                patched.error().message.c_str());
+                    }
                 }
             } else {
                 logWarn("config: migration from version {} failed ({}); using "
@@ -535,6 +540,22 @@ Result<ConfigLoadResult> Config::load(
     }
 
     return ConfigLoadResult{std::move(cfg), std::move(warnings)};
+}
+
+}  // namespace
+
+Result<ConfigLoadResult> Config::load(const std::string& path) {
+    return load(path, std::span<const ConfigDeprecation>{});
+}
+
+Result<ConfigLoadResult> Config::load(
+    const std::string& path,
+    std::span<const ConfigDeprecation> extraDeprecated) {
+    return loadConfigImpl(path, extraDeprecated, true);
+}
+
+Result<ConfigLoadResult> Config::loadReadOnly(const std::string& path) {
+    return loadConfigImpl(path, {}, false);
 }
 
 namespace {

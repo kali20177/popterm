@@ -33,7 +33,9 @@ public:
     // Applies [update] check/url changes immediately to future checks.
     void setConfig(bool autoCheck, std::string manifestUrl);
 
-    // Starts the 30-second first-check delay once the first frame is painted.
+    // Starts the 30-second first-check delay once the resident is ready to
+    // present: after the first rendered frame, or the first idle turn of a
+    // hidden cold start.
     void notifyFirstFrameShown();
 
     // Main-thread pump: drains a finished check/install, applies results and
@@ -66,6 +68,7 @@ private:
     void emitState();
     void applySystemInfo(const UpdateSystemInfo& info);
     void selectLinuxAsset();
+    void persistKnownState();
     std::int64_t autoDueMs() const;
     void recomputeInstallUi();
     bool hasAsset() const;

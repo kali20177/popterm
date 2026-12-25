@@ -1432,6 +1432,8 @@ struct SettingsWindow::Impl {
 
     void drawUpdatePanel(bool chinese) {
         const UpdateUiState& state = updateState;
+        const std::string& errorText =
+            chinese && !state.error.zh.empty() ? state.error.zh : state.error.en;
         const ImVec2 frame = uiCardFrame();
         const float bodyW = ImGui::GetContentRegionAvail().x;
         const float scrollbar = ImGui::GetScrollMaxY() > 0.0f
@@ -1475,7 +1477,7 @@ struct SettingsWindow::Impl {
                     statusText =
                         std::string(settingsUiText(
                             SettingsUiText::UpdateCheckFailedPrefix, chinese)) +
-                        state.error;
+                        errorText;
                     statusColor = style.palette.danger;
                     break;
                 case UpdatePhase::Downloading:
@@ -1504,7 +1506,7 @@ struct SettingsWindow::Impl {
                     statusText =
                         std::string(settingsUiText(
                             SettingsUiText::UpdateInstallFailedPrefix, chinese)) +
-                        state.error;
+                        errorText;
                     statusColor = style.palette.danger;
                     break;
             }
@@ -1535,6 +1537,18 @@ struct SettingsWindow::Impl {
                       SettingsUiText::UpdateManualCommand, chinese)) +
                       state.installCommand
                 : std::string();
+        const std::string failureText =
+            (!errorText.empty() && state.phase != UpdatePhase::CheckFailed &&
+             state.phase != UpdatePhase::InstallFailed)
+                ? std::string(settingsUiText(
+                      SettingsUiText::UpdateCheckFailedPrefix, chinese)) +
+                      errorText
+                : std::string();
+        const std::string pageErrorText =
+            state.pageOpenFailed
+                ? std::string(chinese ? kUpdateErrorOpenPage.zh
+                                      : kUpdateErrorOpenPage.en)
+                : std::string();
         const bool showPage = !state.pageUrl.empty();
         const bool showInstall = state.phase == UpdatePhase::Available &&
                                  state.installUi == UpdateInstallUi::Available;
@@ -1553,8 +1567,14 @@ struct SettingsWindow::Impl {
             textHeight(style.fonts.small, smallSize, blockedText, wrapW);
         const float manualH =
             textHeight(style.fonts.small, smallSize, manualText, wrapW);
+        const float failureH =
+            textHeight(style.fonts.body, bodySize, failureText, wrapW);
+        const float pageErrorH =
+            textHeight(style.fonts.body, bodySize, pageErrorText, wrapW);
         float contentH = rowH * 2.0f + statusH + 8.0f;
         if (showProgress) contentH += 8.0f + 12.0f;
+        if (!failureText.empty()) contentH += failureH + 8.0f;
+        if (!pageErrorText.empty()) contentH += pageErrorH + 8.0f;
         if (!notesText.empty()) {
             contentH += smallSize + 6.0f + notesH + 10.0f;
         }
@@ -1599,6 +1619,19 @@ struct SettingsWindow::Impl {
                           wrapW);
         }
         y += statusH + 8.0f;
+
+        if (!failureText.empty()) {
+            draw->AddText(style.fonts.body, bodySize, ImVec2(origin.x, y),
+                          uiU32(style.palette.danger), failureText.c_str(),
+                          nullptr, wrapW);
+            y += failureH + 8.0f;
+        }
+        if (!pageErrorText.empty()) {
+            draw->AddText(style.fonts.body, bodySize, ImVec2(origin.x, y),
+                          uiU32(style.palette.danger), pageErrorText.c_str(),
+                          nullptr, wrapW);
+            y += pageErrorH + 8.0f;
+        }
 
         if (showProgress) {
             const float fraction =

@@ -12,12 +12,7 @@
 namespace pt {
 namespace {
 
-struct Bilingual {
-    const char* en;
-    const char* zh;
-};
-
-constexpr Bilingual kSettingsUiText[] = {
+constexpr UpdateBilingualText kSettingsUiText[] = {
     {"Settings", "设置"},
     {"Search", "搜索设置"},
     {"Config file", "配置文件"},
@@ -67,7 +62,7 @@ static_assert(std::size(kSettingsUiText) ==
                   static_cast<std::size_t>(SettingsUiText::Count),
               "keep kSettingsUiText in SettingsUiText order");
 
-constexpr Bilingual kGroupLabels[] = {
+constexpr UpdateBilingualText kGroupLabels[] = {
     {"", ""},
     {"General", "通用"},
     {"Terminal font", "终端字体"},
@@ -90,7 +85,7 @@ constexpr Bilingual kGroupLabels[] = {
     {"Updates", "更新"},
 };
 
-constexpr Bilingual kTabTitles[] = {
+constexpr UpdateBilingualText kTabTitles[] = {
     {"", ""},
     {"Appearance", "外观"},
     {"Window", "窗口"},
@@ -113,7 +108,7 @@ void appendText(std::string* out, const char* text) {
     out->push_back('\n');
 }
 
-Bilingual bilingualFor(SettingsUiText id) {
+UpdateBilingualText bilingualFor(SettingsUiText id) {
     const auto index = static_cast<std::size_t>(id);
     if (index >= std::size(kSettingsUiText)) return {"", ""};
     return kSettingsUiText[index];
@@ -135,14 +130,14 @@ void appendTextFile(std::string* out, std::string_view text) {
 }  // namespace
 
 const char* settingsUiText(SettingsUiText id, bool chinese) {
-    const Bilingual pair = bilingualFor(id);
+    const UpdateBilingualText pair = bilingualFor(id);
     return chinese ? pair.zh : pair.en;
 }
 
 const char* settingsGroupLabel(SettingsGroup group, bool chinese) {
     const auto index = static_cast<std::size_t>(group);
     if (index >= std::size(kGroupLabels)) return nullptr;
-    const Bilingual& pair = kGroupLabels[index];
+    const UpdateBilingualText& pair = kGroupLabels[index];
     if (!pair.en || !*pair.en) return nullptr;
     return chinese ? pair.zh : pair.en;
 }
@@ -150,7 +145,7 @@ const char* settingsGroupLabel(SettingsGroup group, bool chinese) {
 const char* settingsTabTitle(SettingsTab tab, bool chinese) {
     const auto index = static_cast<std::size_t>(tab);
     if (index >= std::size(kTabTitles)) return "";
-    const Bilingual& pair = kTabTitles[index];
+    const UpdateBilingualText& pair = kTabTitles[index];
     return chinese ? pair.zh : pair.en;
 }
 
@@ -161,17 +156,21 @@ const std::string& settingsUiGlyphText() {
             appendText(&out, kSettingsUiText[i].en);
             appendText(&out, kSettingsUiText[i].zh);
         }
-        for (const Bilingual& pair : kGroupLabels) {
+        for (const UpdateBilingualText& pair : kGroupLabels) {
             appendText(&out, pair.en);
             appendText(&out, pair.zh);
         }
-        for (const Bilingual& pair : kTabTitles) {
+        for (const UpdateBilingualText& pair : kTabTitles) {
             appendText(&out, pair.en);
             appendText(&out, pair.zh);
         }
         for (const UpdateBilingualText& reason : kUpdateReasonTexts) {
             appendText(&out, reason.en);
             appendText(&out, reason.zh);
+        }
+        for (const UpdateBilingualText& error : kUpdateErrorTexts) {
+            appendText(&out, error.en);
+            appendText(&out, error.zh);
         }
 
         for (const ConfigKey& key : configKeys()) {

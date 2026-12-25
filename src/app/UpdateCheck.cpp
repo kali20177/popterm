@@ -31,9 +31,6 @@ Result<UpdateCheckResult> checkForUpdates(std::string_view currentVersion,
 
     UpdateCheckResult result;
     result.currentVersion = std::string(currentVersion);
-    result.latestVersion = manifest->version;
-    result.pageUrl = manifest->page;
-    result.notes = manifest->notes;
     result.updateAvailable =
         isNewerVersion(manifest->version, currentVersion);
     result.manifest = std::move(*manifest);
@@ -43,9 +40,9 @@ Result<UpdateCheckResult> checkForUpdates(std::string_view currentVersion,
 std::string formatUpdateCheckOutput(const UpdateCheckResult& result) {
     std::string out;
     out += "popterm " + result.currentVersion + "\n";
-    out += "latest " + result.latestVersion + "\n";
+    out += "latest " + result.manifest.version + "\n";
     if (result.updateAvailable) {
-        out += "update available: " + result.pageUrl + "\n";
+        out += "update available: " + result.manifest.page + "\n";
     } else {
         out += "up to date\n";
     }

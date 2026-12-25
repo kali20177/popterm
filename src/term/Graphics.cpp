@@ -10,22 +10,12 @@
 #include <unordered_set>
 #include <utility>
 
+#include "core/Base64.h"
 #include "core/Log.h"
 #include "core/Memory.h"
 
 namespace pt {
 namespace {
-
-// Base64 used by kitty. Padding is optional (kitty omits it on chunk
-// boundaries); data after padding and a lone trailing 6-bit group are errors.
-int base64Value(unsigned char c) {
-    if (c >= 'A' && c <= 'Z') return c - 'A';
-    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
-    if (c >= '0' && c <= '9') return c - '0' + 52;
-    if (c == '+') return 62;
-    if (c == '/') return 63;
-    return -1;
-}
 
 bool parseUnsigned(std::string_view text, uint64_t* out) {
     if (text.empty()) return false;

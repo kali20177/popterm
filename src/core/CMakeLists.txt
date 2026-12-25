@@ -6,6 +6,7 @@
 # privately so consumers do not inherit SDL's headers through this target.
 
 add_library(popterm_core STATIC
+    Base64.cpp
     Bench.cpp
     CommandMark.cpp
     GridGeometry.cpp

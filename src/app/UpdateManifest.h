@@ -9,11 +9,17 @@
 
 namespace pt {
 
-struct UpdateAsset {
+// Platform/architecture/distribution/release tuple used to match a manifest
+// asset to the current host.
+struct UpdateTarget {
     std::string platform;
     std::string arch;
     std::string distro;
     std::string release;
+};
+
+struct UpdateAsset {
+    UpdateTarget target;
     std::string name;
     std::string url;
     std::string sha256;
@@ -42,9 +48,6 @@ bool isValidAssetName(std::string_view name);
 // Finds the asset with exact platform/arch/distro/release metadata, or
 // nullptr when the manifest does not list one.
 const UpdateAsset* findUpdateAsset(const UpdateManifest& manifest,
-                                   std::string_view platform,
-                                   std::string_view arch,
-                                   std::string_view distro = {},
-                                   std::string_view release = {});
+                                   const UpdateTarget& target);
 
 }  // namespace pt

@@ -222,10 +222,11 @@ reprepro -b /srv/apt/popterm export stable
 
 ## 自动更新
 
-应用默认从 `update.json` 检查更新：常驻实例第一次呈现画面后至少等 30 秒才发起
-自动检查；状态文件里上次成功检查不足 24 小时时等到满 24 小时再查，没有记录或已
-超过 24 小时时在首帧 30 秒后检查。成功检查后每 24 小时一次，失败只写日志并按约
-30 分钟起步、上限 24 小时的退避重试；`[update] check = false` 关闭自动检查，
+应用默认从 `update.json` 检查更新：常驻实例启动并就绪后（首次呈现画面后，或
+隐藏启动的首个空闲轮次后）至少等 30 秒才发起自动检查；状态文件里上次成功检查
+不足 24 小时时等到满 24 小时再查，没有记录或已超过 24 小时时就绪 30 秒后检查。
+成功检查后每 24 小时一次，失败只写日志并按约 30 分钟起步、上限 24 小时的退避
+重试；`[update] check = false` 关闭自动检查，
 手动检查、设置面板和 `popterm --check-update` 仍可用。检查在后台线程执行，不
 阻塞终端输入或启动基准。`[update] url` 可指向 HTTPS 镜像或代理。设置面板的
 「更新」页显示当前版本、上次检查时间、状态、更新说明和发布页入口。
@@ -238,8 +239,9 @@ reprepro -b /srv/apt/popterm export stable
   「下载并安装」。点击后下载到 `$XDG_CACHE_HOME/popterm/update/`（默认
   `~/.cache/popterm/update/`），按清单校验大小和 `sha256`，再执行
   `pkexec apt-get install -y <deb>`；`pkexec` 缺失、授权取消或安装失败时保留 deb
-  并显示手动安装命令，不自动改用 `sudo`。成功后启动 `/usr/bin/popterm --restart`
-  （原实例由 `POPTERM_CONFIG` 指定配置时一并传 `--config`），旧实例退出。
+  并显示手动安装命令，不自动改用 `sudo`。成功后启动
+  `/usr/bin/popterm --restart --hide`（原实例由 `POPTERM_CONFIG` 指定配置时一并传
+  `--config`），旧实例退出，新常驻实例保持隐藏。
   其他发行版、架构和开发构建只显示原因与发布页入口。
 
 首版信任边界只有 HTTPS 加清单 `sha256` 完整性校验，不是发布签名；清单和安装包

@@ -243,6 +243,11 @@ struct Config {
         const std::string& path,
         std::span<const ConfigDeprecation> extraDeprecated);
 
+    // Same parsing and in-memory migration as load(), but never writes a
+    // backup or patches the file. Used by short-lived read-only CLI commands
+    // such as `popterm --check-update`.
+    static Result<ConfigLoadResult> loadReadOnly(const std::string& path);
+
     // Rewrites only the given "section.key" entries in an existing TOML file,
     // preserving comments (including inline comments), ordering, line endings
     // and unknown keys. Missing keys/sections are appended; values must already

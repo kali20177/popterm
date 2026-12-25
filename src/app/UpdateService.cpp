@@ -44,9 +44,23 @@ struct UpdateService::Shared {
     bool installProgressDirty = false;
     bool installDone = false;
     bool installSuccess = false;
-    std::string installError;
+    UpdateLocalizedText installError;
     std::string installDebPath;
     std::string installCommand;
+
+    // Runs `mutate` under the shared lock unless the service is gone, then
+    // wakes the main loop outside the lock.
+    template <typename Fn>
+    void post(Fn&& mutate) {
+        std::function<void()> callback;
+        {
+            std::lock_guard lock(mutex);
+            if (abandoned) return;
+            mutate(*this);
+            callback = wake;
+        }
+        if (callback) callback();
+    }
 };
 
 namespace {
@@ -84,37 +98,35 @@ std::string manualInstallCommand(const std::string& debPath) {
     return "sudo apt install " + shellQuote(debPath);
 }
 
+UpdateLocalizedText localizedError(UpdateBilingualText text,
+                                   std::string_view detail = {}) {
+    UpdateLocalizedText out{text.en, text.zh};
+    out.en += detail;
+    out.zh += detail;
+    return out;
+}
+
 void postInstallProgress(const std::shared_ptr<UpdateService::Shared>& shared,
                          UpdatePhase phase, long long received,
                          long long total) {
-    std::function<void()> wake;
-    {
-        std::lock_guard lock(shared->mutex);
-        if (shared->abandoned) return;
-        shared->installPhase = phase;
-        shared->downloadReceived = received;
-        shared->downloadTotal = total;
-        shared->installProgressDirty = true;
-        wake = shared->wake;
-    }
-    if (wake) wake();
+    shared->post([&](UpdateService::Shared& state) {
+        state.installPhase = phase;
+        state.downloadReceived = received;
+        state.downloadTotal = total;
+        state.installProgressDirty = true;
+    });
 }
 
 void postInstallDone(const std::shared_ptr<UpdateService::Shared>& shared,
-                     bool success, std::string error, std::string debPath,
-                     std::string command) {
-    std::function<void()> wake;
-    {
-        std::lock_guard lock(shared->mutex);
-        if (shared->abandoned) return;
-        shared->installDone = true;
-        shared->installSuccess = success;
-        shared->installError = std::move(error);
-        shared->installDebPath = std::move(debPath);
-        shared->installCommand = std::move(command);
-        wake = shared->wake;
-    }
-    if (wake) wake();
+                     bool success, UpdateLocalizedText error,
+                     std::string debPath, std::string command) {
+    shared->post([&](UpdateService::Shared& state) {
+        state.installDone = true;
+        state.installSuccess = success;
+        state.installError = std::move(error);
+        state.installDebPath = std::move(debPath);
+        state.installCommand = std::move(command);
+    });
 }
 
 }  // namespace
@@ -159,16 +171,11 @@ UpdateService::UpdateService(std::unique_ptr<UpdateHost> host,
         std::thread([shared]() {
             UpdateSystemInfo info;
             if (shared->host) info = shared->host->systemInfo();
-            std::function<void()> wake;
-            {
-                std::lock_guard lock(shared->mutex);
-                if (shared->abandoned) return;
-                shared->systemInfo = info;
-                shared->systemInfoReady = true;
-                shared->systemInfoDirty = true;
-                wake = shared->wake;
-            }
-            if (wake) wake();
+            shared->post([&](UpdateService::Shared& state) {
+                state.systemInfo = info;
+                state.systemInfoReady = true;
+                state.systemInfoDirty = true;
+            });
         }).detach();
     } catch (const std::system_error& error) {
         logWarn("update: cannot start system probe: {}", error.what());
@@ -228,7 +235,7 @@ void UpdateService::downloadAndInstall() {
     state_.phase = UpdatePhase::Downloading;
     state_.downloadReceived = 0;
     state_.downloadTotal = asset_.size;
-    state_.error.clear();
+    state_.error = {};
     state_.installDebPath.clear();
     state_.installCommand.clear();
     emitState();
@@ -244,8 +251,7 @@ void UpdateService::downloadAndInstall() {
     } catch (const std::system_error& error) {
         installing_ = false;
         state_.phase = UpdatePhase::InstallFailed;
-        state_.error =
-            std::string("cannot start update install: ") + error.what();
+        state_.error = localizedError(kUpdateErrorStartInstall, error.what());
         emitState();
     }
 }
@@ -257,9 +263,8 @@ void UpdateService::installWorker(std::shared_ptr<Shared> shared,
     std::filesystem::create_directories(cacheDir, ec);
     if (ec) {
         postInstallDone(shared, false,
-                        "Cannot create update cache directory: " +
-                            ec.message(),
-                        "", "");
+                        localizedError(kUpdateErrorCacheDir, ec.message()), "",
+                        "");
         return;
     }
     const std::string dest = cacheDir + "/" + asset.name;
@@ -275,17 +280,19 @@ void UpdateService::installWorker(std::shared_ptr<Shared> shared,
         });
     if (!downloaded) {
         std::filesystem::remove(part, ec);
-        postInstallDone(shared, false,
-                        "Download failed: " + downloaded.error().message, "",
-                        "");
+        postInstallDone(
+            shared, false,
+            localizedError(kUpdateErrorDownloadFailed,
+                           downloaded.error().message),
+            "", "");
         return;
     }
     std::filesystem::rename(part, dest, ec);
     if (ec) {
         std::filesystem::remove(part, ec);
         postInstallDone(shared, false,
-                        "Cannot store downloaded file: " + ec.message(), "",
-                        "");
+                        localizedError(kUpdateErrorStoreFile, ec.message()),
+                        "", "");
         return;
     }
 
@@ -295,8 +302,7 @@ void UpdateService::installWorker(std::shared_ptr<Shared> shared,
     if (sizeError || static_cast<long long>(fileSize) != asset.size) {
         std::filesystem::remove(dest, ec);
         postInstallDone(shared, false,
-                        "Downloaded file size does not match the manifest", "",
-                        "");
+                        localizedError(kUpdateErrorSizeMismatch), "", "");
         return;
     }
     std::string digest;
@@ -305,8 +311,7 @@ void UpdateService::installWorker(std::shared_ptr<Shared> shared,
         if (!in) {
             std::filesystem::remove(dest, ec);
             postInstallDone(shared, false,
-                            "Cannot read downloaded file for verification", "",
-                            "");
+                            localizedError(kUpdateErrorReadDownloaded), "", "");
             return;
         }
         Sha256 sha;
@@ -322,7 +327,7 @@ void UpdateService::installWorker(std::shared_ptr<Shared> shared,
         if (in.bad()) {
             std::filesystem::remove(dest, ec);
             postInstallDone(shared, false,
-                            "Cannot read downloaded file for verification", "",
+                            localizedError(kUpdateErrorReadDownloaded), "",
                             "");
             return;
         }
@@ -330,26 +335,28 @@ void UpdateService::installWorker(std::shared_ptr<Shared> shared,
     }
     if (digest != asset.sha256) {
         std::filesystem::remove(dest, ec);
-        postInstallDone(shared, false,
-                        "Downloaded file failed sha256 verification", "", "");
+        postInstallDone(shared, false, localizedError(kUpdateErrorSha256), "",
+                        "");
         return;
     }
 
     postInstallProgress(shared, UpdatePhase::Installing, asset.size, asset.size);
     auto install = shared->host->installDeb(dest);
     if (!install || *install != 0) {
-        std::string error;
+        UpdateLocalizedText error;
         if (!install) {
-            error = "pkexec could not be started";
+            error = localizedError(kUpdateErrorPkexecStart);
             if (!install.error().message.empty()) {
-                error += ": " + install.error().message;
+                error.en += ": " + install.error().message;
+                error.zh += "：" + install.error().message;
             }
         } else if (*install == 126) {
-            error = "pkexec authorization was cancelled or unavailable";
+            error = localizedError(kUpdateErrorPkexecCancelled);
         } else if (*install == 127) {
-            error = "pkexec or apt-get was not found";
+            error = localizedError(kUpdateErrorPkexecNotFound);
         } else {
-            error = "apt-get exited with status " + std::to_string(*install);
+            error = localizedError(kUpdateErrorAptExited,
+                                   std::to_string(*install));
         }
         postInstallDone(shared, false, std::move(error), dest,
                         manualInstallCommand(dest));
@@ -360,13 +367,11 @@ void UpdateService::installWorker(std::shared_ptr<Shared> shared,
     auto restarted = shared->host->spawnRestart(
         info.executablePath, info.configPath, info.configFromEnvironment);
     if (!restarted) {
-        postInstallDone(
-            shared, false,
-            "Installed, but could not restart; run popterm --restart", "",
-            "popterm --restart");
+        postInstallDone(shared, false, localizedError(kUpdateErrorRestart), "",
+                        "popterm --restart");
         return;
     }
-    postInstallDone(shared, true, "", "", "");
+    postInstallDone(shared, true, UpdateLocalizedText{}, "", "");
 }
 
 bool UpdateService::openPage() {
@@ -375,7 +380,13 @@ bool UpdateService::openPage() {
     if (!opened) {
         logWarn("update: cannot open release page: {}",
                 opened.error().message.c_str());
+        state_.pageOpenFailed = true;
+        emitState();
         return false;
+    }
+    if (state_.pageOpenFailed) {
+        state_.pageOpenFailed = false;
+        emitState();
     }
     return true;
 }
@@ -401,23 +412,17 @@ void UpdateService::startCheck(bool manual) {
             } else {
                 outcome.error = result.error().message;
             }
-            std::function<void()> wake;
-            {
-                std::lock_guard lock(shared->mutex);
-                if (shared->abandoned) return;
-                shared->outcome = std::move(outcome);
-                shared->resultReady = true;
-                wake = shared->wake;
-            }
-            if (wake) wake();
+            shared->post([&](UpdateService::Shared& state) {
+                state.outcome = std::move(outcome);
+                state.resultReady = true;
+            });
         }).detach();
     } catch (const std::system_error& error) {
         checking_ = false;
         manualCheck_ = false;
         state_.checking = false;
         state_.phase = UpdatePhase::CheckFailed;
-        state_.error =
-            std::string("cannot start update check: ") + error.what();
+        state_.error = localizedError(kUpdateErrorStartCheck, error.what());
     }
 }
 
@@ -456,7 +461,7 @@ void UpdateService::tick() {
     bool hasProgress = false;
     bool installDone = false;
     bool installSuccess = false;
-    std::string installError;
+    UpdateLocalizedText installError;
     std::string installDebPath;
     std::string installCommand;
     bool hasSystemInfo = false;
@@ -507,16 +512,16 @@ void UpdateService::tick() {
         state_.downloadTotal = 0;
         if (installSuccess) {
             state_.phase = UpdatePhase::UpToDate;
-            state_.error.clear();
+            state_.error = {};
             state_.installDebPath.clear();
             state_.installCommand.clear();
             logInfo("update: installed and restarted");
         } else {
             state_.phase = UpdatePhase::InstallFailed;
-            state_.error = installError;
+            state_.error = std::move(installError);
             state_.installDebPath = installDebPath;
             state_.installCommand = installCommand;
-            logWarn("update: install failed: {}", installError.c_str());
+            logWarn("update: install failed: {}", state_.error.en.c_str());
         }
         changed = true;
     }
@@ -532,28 +537,18 @@ void UpdateService::tick() {
             consecutiveFailures_ = 0;
             state_.hasLastChecked = true;
             state_.lastCheckedMs = now;
-            state_.latestVersion = outcome.result.latestVersion;
-            state_.pageUrl = outcome.result.pageUrl;
-            state_.notes = outcome.result.notes;
-            state_.error.clear();
+            state_.latestVersion = outcome.result.manifest.version;
+            state_.pageUrl = outcome.result.manifest.page;
+            state_.notes = outcome.result.manifest.notes;
+            state_.error = {};
+            state_.pageOpenFailed = false;
             state_.phase = outcome.result.updateAvailable
                                ? UpdatePhase::Available
                                : UpdatePhase::UpToDate;
-            lastManifest_ = outcome.result.manifest;
+            lastManifest_ = std::move(outcome.result.manifest);
             asset_ = {};
             selectLinuxAsset();
-            UpdateState persisted;
-            persisted.lastSuccessMs = lastSuccessMs_;
-            persisted.latestVersion = state_.latestVersion;
-            persisted.pageUrl = state_.pageUrl;
-            persisted.notes = state_.notes;
-            persisted.asset = asset_;
-            if (auto saved =
-                    saveUpdateState(shared_->host->statePath(), persisted);
-                !saved) {
-                logWarn("update: cannot save state: {}",
-                        saved.error().message.c_str());
-            }
+            persistKnownState();
             logInfo("update: current {} latest {} ({})", currentVersion_,
                     state_.latestVersion,
                     outcome.result.updateAvailable ? "update available"
@@ -562,8 +557,16 @@ void UpdateService::tick() {
             if (consecutiveFailures_ < 16) ++consecutiveFailures_;
             lastFailureMs_ = now;
             if (manual) {
-                state_.phase = UpdatePhase::CheckFailed;
-                state_.error = outcome.error;
+                // Keep a known successful result usable after a failed manual
+                // check: the error is shown alongside it instead of hiding
+                // the update details and download button.
+                const bool keepKnownResult =
+                    lastSuccessMs_ > 0 &&
+                    state_.phase == UpdatePhase::Available;
+                if (!keepKnownResult) {
+                    state_.phase = UpdatePhase::CheckFailed;
+                }
+                state_.error = {outcome.error, outcome.error};
             } else {
                 logWarn("update: automatic check failed: {}",
                         outcome.error.c_str());
@@ -622,6 +625,10 @@ void UpdateService::applySystemInfo(const UpdateSystemInfo& info) {
     }
     if (!lastManifest_.assets.empty()) {
         selectLinuxAsset();
+        // The background probe can finish after a check result; persist the
+        // newly selected package so a restart before the next check still
+        // knows which asset to download.
+        persistKnownState();
     } else {
         recomputeInstallUi();
     }
@@ -632,13 +639,28 @@ void UpdateService::selectLinuxAsset() {
         state_.phase == UpdatePhase::Available) {
         asset_ = {};
         if (systemInfo_.linuxHost && systemEligible_) {
-            const UpdateAsset* asset = findUpdateAsset(
-                lastManifest_, "linux", "amd64", "ubuntu",
-                systemInfo_.distroVersion);
+            const UpdateTarget target{"linux", "amd64", "ubuntu",
+                                      systemInfo_.distroVersion};
+            const UpdateAsset* asset = findUpdateAsset(lastManifest_, target);
             if (asset) asset_ = *asset;
         }
     }
     recomputeInstallUi();
+}
+
+void UpdateService::persistKnownState() {
+    if (!shared_ || !shared_->host || lastSuccessMs_ <= 0) return;
+    UpdateState persisted;
+    persisted.lastSuccessMs = lastSuccessMs_;
+    persisted.latestVersion = state_.latestVersion;
+    persisted.pageUrl = state_.pageUrl;
+    persisted.notes = state_.notes;
+    persisted.asset = asset_;
+    if (auto saved = saveUpdateState(shared_->host->statePath(), persisted);
+        !saved) {
+        logWarn("update: cannot save state: {}",
+                saved.error().message.c_str());
+    }
 }
 
 bool UpdateService::hasAsset() const {

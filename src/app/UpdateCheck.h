@@ -19,9 +19,6 @@ inline constexpr int kUpdateManifestTimeoutMs = 15000;
 
 struct UpdateCheckResult {
     std::string currentVersion;
-    std::string latestVersion;
-    std::string pageUrl;
-    std::string notes;
     bool updateAvailable = false;
     UpdateManifest manifest;
 };

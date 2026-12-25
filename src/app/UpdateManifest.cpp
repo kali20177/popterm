@@ -419,16 +419,16 @@ Result<UpdateAsset> parseAsset(const JsonValue& value) {
     UpdateAsset asset;
     auto platform = requireString(value, "platform", false);
     if (!platform) return forwardError<UpdateAsset>(platform);
-    asset.platform = std::move(*platform);
+    asset.target.platform = std::move(*platform);
     auto arch = requireString(value, "arch", false);
     if (!arch) return forwardError<UpdateAsset>(arch);
-    asset.arch = std::move(*arch);
+    asset.target.arch = std::move(*arch);
     auto distro = optionalString(value, "distro");
     if (!distro) return forwardError<UpdateAsset>(distro);
-    asset.distro = std::move(*distro);
+    asset.target.distro = std::move(*distro);
     auto release = optionalString(value, "release");
     if (!release) return forwardError<UpdateAsset>(release);
-    asset.release = std::move(*release);
+    asset.target.release = std::move(*release);
     auto name = requireString(value, "name", false);
     if (!name) return forwardError<UpdateAsset>(name);
     asset.name = std::move(*name);
@@ -510,13 +510,12 @@ Result<UpdateManifest> parseUpdateManifest(std::string_view json) {
 }
 
 const UpdateAsset* findUpdateAsset(const UpdateManifest& manifest,
-                                   std::string_view platform,
-                                   std::string_view arch,
-                                   std::string_view distro,
-                                   std::string_view release) {
+                                   const UpdateTarget& target) {
     for (const UpdateAsset& asset : manifest.assets) {
-        if (asset.platform == platform && asset.arch == arch &&
-            asset.distro == distro && asset.release == release) {
+        if (asset.target.platform == target.platform &&
+            asset.target.arch == target.arch &&
+            asset.target.distro == target.distro &&
+            asset.target.release == target.release) {
             return &asset;
         }
     }

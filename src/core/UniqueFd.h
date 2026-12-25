@@ -41,6 +41,14 @@ public:
         fd_ = fd;
     }
 
+    // Closes the descriptor and reports the close result. Prefer reset() or
+    // destruction when close errors need no special handling.
+    int close() {
+        const int fd = release();
+        if (fd < 0) return 0;
+        return ::close(fd);
+    }
+
 private:
     int fd_ = -1;
 };

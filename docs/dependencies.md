@@ -101,7 +101,8 @@ Linux 托盘实现使用会话总线上的
 `org.kde.StatusNotifierWatcher`（`RegisterStatusNotifierItem`）。没有 SNI 宿主
 （例如未安装 AppIndicator 扩展的 GNOME）时注册失败只记一条 warning，托盘图标不显示，
 热键与 `popterm --toggle` 不受影响。当前未实现的部分有 Attention/Overlay 图标
-pixmap、部分 DBusMenu 信号（如 `LayoutUpdated`）和 watcher 重启后的重新注册。
+pixmap、`com.canonical.dbusmenu` 的 `ItemsPropertiesUpdated` 信号和 watcher
+重启后的重新注册。
 
 打包提示：`packaging/linux/build-deb.sh` 的默认 `Depends` 不包含 dbus
 （未启用托盘、通知和 portal 热键的构建不需要它）。若构建机装了

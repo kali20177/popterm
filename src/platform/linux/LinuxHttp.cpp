@@ -1,9 +1,11 @@
 #include "platform/HttpClient.h"
 
 #include <curl/curl.h>
+#include <fcntl.h>
+#include <unistd.h>
 
 #include <algorithm>
-#include <cstdio>
+#include <cerrno>
 #include <cstring>
 #include <filesystem>
 #include <memory>
@@ -13,6 +15,7 @@
 #include <utility>
 
 #include "core/HttpUrl.h"
+#include "core/UniqueFd.h"
 
 namespace pt {
 namespace {
@@ -50,7 +53,7 @@ size_t getWriteCallback(char* data, size_t size, size_t count,
 }
 
 struct DownloadSink {
-    std::FILE* file = nullptr;
+    int fd = -1;
     long long maxBytes = 0;
     long long received = 0;
     bool limitExceeded = false;
@@ -69,9 +72,22 @@ size_t downloadWriteCallback(char* data, size_t size, size_t count,
         sink->limitExceeded = true;
         return 0;
     }
-    if (bytes > 0 && std::fwrite(data, 1, bytes, sink->file) != bytes) {
-        sink->writeFailed = true;
-        return 0;
+    if (bytes > 0) {
+        std::size_t offset = 0;
+        while (offset < bytes) {
+            const ssize_t written =
+                ::write(sink->fd, data + offset, bytes - offset);
+            if (written < 0) {
+                if (errno == EINTR) continue;
+                sink->writeFailed = true;
+                return 0;
+            }
+            if (written == 0) {
+                sink->writeFailed = true;
+                return 0;
+            }
+            offset += static_cast<std::size_t>(written);
+        }
     }
     sink->received += static_cast<long long>(bytes);
     if (sink->progress && *sink->progress) {
@@ -170,10 +186,12 @@ public:
         std::unique_ptr<CURL, CurlDeleter> curl(curl_easy_init());
         if (!curl) return fail("cannot initialize HTTP client");
 
-        std::FILE* file = std::fopen(destPath.c_str(), "wb");
+        UniqueFd file(::open(destPath.c_str(),
+                             O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0666));
         if (!file) return fail("cannot open download file: " + destPath);
 
         auto removePartial = [&]() {
+            file.reset();
             std::error_code ec;
             std::filesystem::remove(destPath, ec);
         };
@@ -184,7 +202,7 @@ public:
         curl_easy_setopt(curl.get(), CURLOPT_URL, urlString.c_str());
 
         DownloadSink sink;
-        sink.file = file;
+        sink.fd = file.get();
         sink.maxBytes = std::max<long long>(maxBytes, 0);
         sink.curl = curl.get();
         sink.progress = &onProgress;
@@ -193,7 +211,7 @@ public:
         curl_easy_setopt(curl.get(), CURLOPT_WRITEDATA, &sink);
 
         const CURLcode result = curl_easy_perform(curl.get());
-        const int closeResult = std::fclose(file);
+        const int closeResult = file.close();
         if (result != CURLE_OK) {
             removePartial();
             return fail(performError(result, errorBuffer, sink.limitExceeded,

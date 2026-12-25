@@ -1069,6 +1069,15 @@ void testUpdatePanelStates() {
     render(state, "en");
     render(state, "zh");
 
+    // A failed manual check keeps the available update visible alongside the
+    // error, plus the release-page failure line.
+    state.error = {"connection refused", "连接被拒绝"};
+    state.pageOpenFailed = true;
+    render(state, "en");
+    render(state, "zh");
+    state.error = {};
+    state.pageOpenFailed = false;
+
     state.phase = UpdatePhase::Downloading;
     state.downloadReceived = 512;
     state.downloadTotal = 1024;
@@ -1081,13 +1090,14 @@ void testUpdatePanelStates() {
     render(state, "zh");
 
     state.phase = UpdatePhase::InstallFailed;
-    state.error = "apt-get exited 100";
+    state.error = {"apt-get exited with status 100",
+                   "apt-get 退出状态为 100"};
     state.installCommand = "sudo apt install /tmp/popterm.deb";
     render(state, "en");
     render(state, "zh");
 
     state.phase = UpdatePhase::CheckFailed;
-    state.error = "connection refused";
+    state.error = {"connection refused", "connection refused"};
     render(state, "en");
     render(state, "zh");
 

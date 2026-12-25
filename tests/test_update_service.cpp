@@ -251,6 +251,21 @@ struct FakeSystem {
     Result<void> restartResult = {};
     std::vector<std::string> installCalls;
     std::vector<RestartCall> restarts;
+    std::mutex probeMutex;
+    std::condition_variable probeCv;
+    bool blockProbe = false;
+    bool probeEntered = false;
+    bool probeReleased = false;
+    bool waitProbeEntered() {
+        std::unique_lock lock(probeMutex);
+        return probeCv.wait_for(lock, std::chrono::seconds(2),
+                                [&] { return probeEntered; });
+    }
+    void releaseProbe() {
+        std::lock_guard lock(probeMutex);
+        probeReleased = true;
+        probeCv.notify_all();
+    }
     std::mutex installMutex;
     std::condition_variable installCv;
     bool blockInstall = false;
@@ -283,7 +298,15 @@ public:
         system_->opened.emplace_back(url);
         return system_->openResult;
     }
-    UpdateSystemInfo systemInfo() const override { return system_->info; }
+    UpdateSystemInfo systemInfo() const override {
+        std::unique_lock lock(system_->probeMutex);
+        system_->probeEntered = true;
+        system_->probeCv.notify_all();
+        if (system_->blockProbe) {
+            system_->probeCv.wait(lock, [&] { return system_->probeReleased; });
+        }
+        return system_->info;
+    }
     Result<int> installDeb(const std::string& debPath) override {
         std::unique_lock lock(system_->installMutex);
         system_->installCalls.push_back(debPath);
@@ -463,12 +486,18 @@ void testFirstFrameDelayAndAutoCheck() {
     if (timeout) CHECK(*timeout == 24LL * 60 * 60 * 1000);
 
     CHECK(h.service->openPage());
+    CHECK(!h.service->state().pageOpenFailed);
     CHECK(h.sys.opened.size() == 1);
     if (!h.sys.opened.empty()) {
         CHECK(h.sys.opened.back() == state.pageUrl);
     }
     h.sys.openResult = fail("no browser");
     CHECK(!h.service->openPage());
+    CHECK(h.service->state().pageOpenFailed);
+    CHECK(!h.states.empty() && h.states.back().pageOpenFailed);
+    h.sys.openResult = {};
+    CHECK(h.service->openPage());
+    CHECK(!h.service->state().pageOpenFailed);
 }
 
 void testManualUpToDateFailureAndRecovery() {
@@ -489,7 +518,7 @@ void testManualUpToDateFailureAndRecovery() {
     h.service->checkNow();
     CHECK(h.waitIdle());
     CHECK(h.service->state().phase == UpdatePhase::CheckFailed);
-    CHECK(contains(h.service->state().error, "connection refused"));
+    CHECK(contains(h.service->state().error.en, "connection refused"));
     auto afterFailure = loadUpdateState(h.sys.statePath);
     CHECK(afterFailure.has_value());
     if (saved && afterFailure) {
@@ -501,7 +530,7 @@ void testManualUpToDateFailureAndRecovery() {
     h.service->checkNow();
     CHECK(h.waitIdle());
     CHECK(h.service->state().phase == UpdatePhase::Available);
-    CHECK(h.service->state().error.empty());
+    CHECK(h.service->state().error.en.empty() && h.service->state().error.zh.empty());
     CHECK(h.service->knownLatestVersion() == "0.0.4");
 }
 
@@ -516,7 +545,7 @@ void testAutoFailureBackoff() {
     CHECK(h.sys.http.calls() == 1);
     // Automatic failures are silent: no error phase, no error text.
     CHECK(h.service->state().phase == UpdatePhase::Idle);
-    CHECK(h.service->state().error.empty());
+    CHECK(h.service->state().error.en.empty() && h.service->state().error.zh.empty());
     auto timeout = h.service->nextTimeoutMs();
     CHECK(timeout.has_value());
     if (timeout) CHECK(*timeout == 30LL * 60 * 1000);
@@ -668,7 +697,7 @@ void testManualPromotesAutomaticCheck() {
     CHECK(h.waitIdle());
     CHECK(h.sys.http.calls() == 1);
     CHECK(h.service->state().phase == UpdatePhase::CheckFailed);
-    CHECK(contains(h.service->state().error, "offline"));
+    CHECK(contains(h.service->state().error.en, "offline"));
 }
 
 void testInstallEligibilityReasons() {
@@ -705,6 +734,15 @@ void testInstallEligibilityReasons() {
         CHECK(h.service->state().installUi == UpdateInstallUi::Blocked);
         CHECK(contains(h.service->state().installBlockedReason.en, "22.04"));
         CHECK(contains(h.service->state().installBlockedReason.zh, "22.04"));
+    }
+    {
+        UpdateSystemInfo info = eligibleInfo();
+        info.distroId = "debian";
+        Harness h("0.0.2", info);
+        checkAvailable(h);
+        CHECK(h.service->state().installUi == UpdateInstallUi::Blocked);
+        CHECK(contains(h.service->state().installBlockedReason.en, "Ubuntu"));
+        CHECK(contains(h.service->state().installBlockedReason.zh, "Ubuntu"));
     }
     {
         UpdateSystemInfo info = eligibleInfo();
@@ -755,7 +793,7 @@ void testInstallSuccessAndRestart() {
         h.service->downloadAndInstall();
         CHECK(h.waitInstallDone());
         CHECK(h.service->state().phase == UpdatePhase::UpToDate);
-        CHECK(h.service->state().error.empty());
+        CHECK(h.service->state().error.en.empty() && h.service->state().error.zh.empty());
         CHECK(h.sys.http.downloadCalls() == 1);
         CHECK(h.sys.http.lastDownloadUrl() ==
               "https://example.invalid/pkg.deb");
@@ -795,9 +833,26 @@ void testInstallFailures() {
         h.service->downloadAndInstall();
         CHECK(h.waitInstallDone());
         CHECK(h.service->state().phase == UpdatePhase::InstallFailed);
-        CHECK(contains(h.service->state().error, "Download failed"));
+        CHECK(contains(h.service->state().error.en, "Download failed"));
+        CHECK(contains(h.service->state().error.zh, "下载失败"));
         CHECK(h.sys.installCalls.empty());
         CHECK(h.sys.http.downloadCalls() == 1);
+    }
+    // Oversized download (more bytes than the manifest declares).
+    {
+        Harness h("0.0.2", eligibleInfo());
+        prepare(h, "good bytes");
+        h.sys.http.setDownload("good bytes plus extra");
+        h.service->downloadAndInstall();
+        CHECK(h.waitInstallDone());
+        CHECK(h.service->state().phase == UpdatePhase::InstallFailed);
+        CHECK(contains(h.service->state().error.en, "size limit"));
+        CHECK(contains(h.service->state().error.zh, "下载失败"));
+        CHECK(h.sys.installCalls.empty());
+        CHECK(!std::filesystem::exists(
+            h.sys.cacheDir + "/popterm_0.0.3_amd64_ubuntu26.04.deb"));
+        CHECK(!std::filesystem::exists(
+            h.sys.cacheDir + "/popterm_0.0.3_amd64_ubuntu26.04.deb.part"));
     }
     // sha256 mismatch deletes the file and never calls pkexec.
     {
@@ -807,7 +862,8 @@ void testInstallFailures() {
         h.service->downloadAndInstall();
         CHECK(h.waitInstallDone());
         CHECK(h.service->state().phase == UpdatePhase::InstallFailed);
-        CHECK(contains(h.service->state().error, "sha256"));
+        CHECK(contains(h.service->state().error.en, "sha256"));
+        CHECK(contains(h.service->state().error.zh, "下载文件未通过 sha256 校验"));
         CHECK(h.sys.installCalls.empty());
         CHECK(h.service->state().installCommand.empty());
         CHECK(!std::filesystem::exists(
@@ -821,7 +877,8 @@ void testInstallFailures() {
         h.service->downloadAndInstall();
         CHECK(h.waitInstallDone());
         CHECK(h.service->state().phase == UpdatePhase::InstallFailed);
-        CHECK(contains(h.service->state().error, "size"));
+        CHECK(contains(h.service->state().error.en, "size"));
+        CHECK(contains(h.service->state().error.zh, "大小与清单不一致"));
         CHECK(h.sys.installCalls.empty());
     }
     // pkexec exit codes keep the deb and expose the manual command.
@@ -841,11 +898,14 @@ void testInstallFailures() {
                        "sudo apt install"));
         CHECK(contains(h.service->state().installCommand, debPath));
         if (code == 126) {
-            CHECK(contains(h.service->state().error, "cancelled"));
+            CHECK(contains(h.service->state().error.en, "cancelled"));
+            CHECK(contains(h.service->state().error.zh, "取消"));
         } else if (code == 127) {
-            CHECK(contains(h.service->state().error, "not found"));
+            CHECK(contains(h.service->state().error.en, "not found"));
+            CHECK(contains(h.service->state().error.zh, "未找到 pkexec"));
         } else {
-            CHECK(contains(h.service->state().error, "status 100"));
+            CHECK(contains(h.service->state().error.en, "status 100"));
+            CHECK(contains(h.service->state().error.zh, "退出状态为 100"));
         }
     }
     // pkexec missing (spawn failure).
@@ -857,7 +917,8 @@ void testInstallFailures() {
         h.service->downloadAndInstall();
         CHECK(h.waitInstallDone());
         CHECK(h.service->state().phase == UpdatePhase::InstallFailed);
-        CHECK(contains(h.service->state().error, "pkexec could not be started"));
+        CHECK(contains(h.service->state().error.en, "pkexec could not be started"));
+        CHECK(contains(h.service->state().error.zh, "无法启动 pkexec"));
         CHECK(!h.service->state().installDebPath.empty());
     }
     // Installed but restart spawn failed.
@@ -870,7 +931,8 @@ void testInstallFailures() {
         h.service->downloadAndInstall();
         CHECK(h.waitInstallDone());
         CHECK(h.service->state().phase == UpdatePhase::InstallFailed);
-        CHECK(contains(h.service->state().error, "restart"));
+        CHECK(contains(h.service->state().error.en, "restart"));
+        CHECK(contains(h.service->state().error.zh, "无法重启"));
         CHECK(h.service->state().installCommand == "popterm --restart");
     }
 }
@@ -964,6 +1026,156 @@ void testPersistedAssetAfterRestart() {
     std::filesystem::remove_all(dir, ec);
 }
 
+void testKnownResultSurvivesManualFailure() {
+    Harness h("0.0.2", eligibleInfo());
+    h.showFirstFrame();
+    const std::string content = "0123456789";
+    h.sys.http.setResult(manifestFor("0.0.3", "important notes"));
+    h.sys.http.setDownload(content);
+    h.service->checkNow();
+    CHECK(h.waitIdle());
+    CHECK(h.service->state().phase == UpdatePhase::Available);
+    CHECK(h.service->state().installUi == UpdateInstallUi::Available);
+    auto savedBefore = loadUpdateState(h.sys.statePath);
+    CHECK(savedBefore.has_value());
+
+    h.sys.now += 5000;
+    h.sys.http.setResult(fail("connection refused"));
+    h.service->checkNow();
+    CHECK(h.waitIdle());
+    const UpdateUiState failed = h.service->state();
+    CHECK(failed.phase == UpdatePhase::Available);
+    CHECK(failed.latestVersion == "0.0.3");
+    CHECK(failed.notes == "important notes");
+    CHECK(!failed.pageUrl.empty());
+    CHECK(failed.installUi == UpdateInstallUi::Available);
+    CHECK(contains(failed.error.en, "connection refused"));
+    CHECK(contains(failed.error.zh, "connection refused"));
+    CHECK(h.service->hasKnownUpdate());
+    CHECK(h.service->knownLatestVersion() == "0.0.3");
+    auto savedAfter = loadUpdateState(h.sys.statePath);
+    CHECK(savedAfter.has_value());
+    if (savedBefore && savedAfter) {
+        CHECK(savedAfter->lastSuccessMs == savedBefore->lastSuccessMs);
+        CHECK(savedAfter->latestVersion == savedBefore->latestVersion);
+        CHECK(savedAfter->pageUrl == savedBefore->pageUrl);
+        CHECK(savedAfter->asset.name == savedBefore->asset.name);
+    }
+    // The known update and download button remain usable after the failure.
+    h.sys.installResult = 0;
+    h.sys.restartResult = {};
+    h.service->downloadAndInstall();
+    CHECK(h.waitInstallDone());
+    CHECK(h.service->state().phase == UpdatePhase::UpToDate);
+    CHECK(h.service->state().error.en.empty());
+}
+
+void testProcessArgvBuilders() {
+    const std::vector<std::string> install =
+        pkexecInstallArgv("/tmp/popterm.deb");
+    CHECK(install.size() == 5);
+    if (install.size() == 5) {
+        CHECK(install[0] == "/usr/bin/pkexec");
+        CHECK(install[1] == "apt-get");
+        CHECK(install[2] == "install");
+        CHECK(install[3] == "-y");
+        CHECK(install[4] == "/tmp/popterm.deb");
+    }
+    const std::vector<std::string> restart =
+        restartArgv("/usr/bin/popterm", "/tmp/custom.toml", true);
+    CHECK(restart.size() == 5);
+    if (restart.size() == 5) {
+        CHECK(restart[0] == "/usr/bin/popterm");
+        CHECK(restart[1] == "--restart");
+        CHECK(restart[2] == "--hide");
+        CHECK(restart[3] == "--config");
+        CHECK(restart[4] == "/tmp/custom.toml");
+    }
+    const std::vector<std::string> noConfig =
+        restartArgv("/usr/bin/popterm", "", true);
+    CHECK(noConfig.size() == 3);
+    const std::vector<std::string> defaultConfig =
+        restartArgv("/usr/bin/popterm", "/tmp/custom.toml", false);
+    CHECK(defaultConfig.size() == 3);
+}
+
+void testProbeAfterCheckPersistsAsset() {
+    auto sysPtr = std::make_shared<FakeSystem>();
+    FakeSystem& sys = *sysPtr;
+    const std::string dir = makeTempDir();
+    sys.statePath = dir + "/update-state";
+    sys.cacheDir = dir + "/cache";
+    sys.info = eligibleInfo();
+    sys.blockProbe = true;
+    auto service = std::make_unique<UpdateService>(
+        std::make_unique<FakeHost>(sysPtr), "0.0.2",
+        [](const UpdateUiState&) {});
+    service->setConfig(true, kManifestUrl);
+    CHECK(sys.waitProbeEntered());
+
+    sys.http.setResult(manifestFor("0.0.3"));
+    service->checkNow();
+    bool checkDone = false;
+    for (int i = 0; i < 2000; ++i) {
+        service->tick();
+        if (!service->state().checking) {
+            checkDone = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    CHECK(checkDone);
+    CHECK(service->state().phase == UpdatePhase::Available);
+    CHECK(service->state().installUi != UpdateInstallUi::Available);
+    auto beforeProbe = loadUpdateState(sys.statePath);
+    CHECK(beforeProbe.has_value());
+    if (beforeProbe) CHECK(beforeProbe->asset.name.empty());
+
+    sys.releaseProbe();
+    bool probeReady = false;
+    for (int i = 0; i < 2000; ++i) {
+        service->tick();
+        if (service->systemInfoReady()) {
+            probeReady = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    CHECK(probeReady);
+    service->tick();
+    CHECK(service->state().installUi == UpdateInstallUi::Available);
+    auto saved = loadUpdateState(sys.statePath);
+    CHECK(saved.has_value());
+    if (saved) {
+        CHECK(saved->asset.name ==
+              "popterm_0.0.3_amd64_ubuntu26.04.deb");
+        CHECK(saved->asset.url == "https://example.invalid/a.deb");
+    }
+
+    // A restarted resident can install from the persisted asset without
+    // waiting for another manifest fetch.
+    service.reset();
+    auto restarted = std::make_unique<UpdateService>(
+        std::make_unique<FakeHost>(sysPtr), "0.0.2",
+        [](const UpdateUiState&) {});
+    restarted->setConfig(true, kManifestUrl);
+    bool restartedReady = false;
+    for (int i = 0; i < 2000; ++i) {
+        restarted->tick();
+        if (restarted->systemInfoReady()) {
+            restartedReady = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    CHECK(restartedReady);
+    restarted->tick();
+    CHECK(restarted->state().phase == UpdatePhase::Available);
+    CHECK(restarted->state().installUi == UpdateInstallUi::Available);
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}
+
 }  // namespace
 
 int main() {
@@ -980,6 +1192,9 @@ int main() {
     testInstallFailures();
     testInstallProgressPhases();
     testPersistedAssetAfterRestart();
+    testKnownResultSurvivesManualFailure();
+    testProcessArgvBuilders();
+    testProbeAfterCheckPersistsAsset();
     if (gFailures != 0) {
         std::fprintf(stderr, "%d failure(s)\n", gFailures);
         return 1;

@@ -234,17 +234,14 @@ public:
                                            "/dev/null", O_WRONLY, 0);
         ::posix_spawn_file_actions_addopen(&actions, STDERR_FILENO,
                                            "/dev/null", O_WRONLY, 0);
-        std::string pkexec = "/usr/bin/pkexec";
-        std::string aptGet = "apt-get";
-        std::string install = "install";
-        std::string yes = "-y";
-        std::string path = debPath;
-        std::vector<char*> argv = {pkexec.data(), aptGet.data(),
-                                   install.data(), yes.data(), path.data(),
-                                   nullptr};
+        std::vector<std::string> args = pkexecInstallArgv(debPath);
+        std::vector<char*> argv;
+        argv.reserve(args.size() + 1);
+        for (std::string& arg : args) argv.push_back(arg.data());
+        argv.push_back(nullptr);
         pid_t pid = 0;
-        rc = ::posix_spawn(&pid, pkexec.c_str(), &actions, nullptr, argv.data(),
-                           environ);
+        rc = ::posix_spawn(&pid, args[0].c_str(), &actions, nullptr,
+                           argv.data(), environ);
         ::posix_spawn_file_actions_destroy(&actions);
         if (rc != 0) return fail(std::strerror(rc), rc);
         int exitCode = -1;
@@ -271,27 +268,21 @@ public:
                               bool passConfig) override {
 #if defined(__linux__)
         if (executablePath.empty()) return fail("no installed executable path");
-        std::string executable = executablePath;
-        std::string restart = "--restart";
-        std::string configFlag = "--config";
-        std::string config = configPath;
+        std::vector<std::string> args =
+            restartArgv(executablePath, configPath, passConfig);
         std::vector<char*> argv;
-        argv.push_back(executable.data());
-        argv.push_back(restart.data());
-        if (passConfig && !configPath.empty()) {
-            argv.push_back(configFlag.data());
-            argv.push_back(config.data());
-        }
+        argv.reserve(args.size() + 1);
+        for (std::string& arg : args) argv.push_back(arg.data());
         argv.push_back(nullptr);
         pid_t pid = 0;
-        const int rc = ::posix_spawn(&pid, executable.c_str(), nullptr, nullptr,
+        const int rc = ::posix_spawn(&pid, args[0].c_str(), nullptr, nullptr,
                                      argv.data(), environ);
         if (rc != 0) {
             logWarn("update: cannot start restarted binary: {}",
                     std::strerror(rc));
             return fail(std::strerror(rc), rc);
         }
-        logInfo("update: started {} --restart{}", executable.c_str(),
+        logInfo("update: started {} --restart --hide{}", args[0].c_str(),
                 passConfig && !configPath.empty() ? " --config ..." : "");
         return {};
 #else
@@ -307,6 +298,21 @@ private:
 };
 
 }  // namespace
+
+std::vector<std::string> pkexecInstallArgv(const std::string& debPath) {
+    return {"/usr/bin/pkexec", "apt-get", "install", "-y", debPath};
+}
+
+std::vector<std::string> restartArgv(const std::string& executablePath,
+                                     const std::string& configPath,
+                                     bool passConfig) {
+    std::vector<std::string> argv = {executablePath, "--restart", "--hide"};
+    if (passConfig && !configPath.empty()) {
+        argv.push_back("--config");
+        argv.push_back(configPath);
+    }
+    return argv;
+}
 
 std::unique_ptr<UpdateHost> createUpdateHost() {
     auto host = std::make_unique<SystemUpdateHost>();

@@ -201,21 +201,22 @@ void testManifestValid() {
     CHECK(parsed->notes == "line one\nline two \xE4\xB8\xAD\xE6\x96\x87");
     CHECK(parsed->assets.size() == 2);
     const UpdateAsset* mac =
-        findUpdateAsset(*parsed, "macos", "arm64");
+        findUpdateAsset(*parsed, UpdateTarget{"macos", "arm64", "", ""});
     CHECK(mac != nullptr);
     if (mac) {
-        CHECK(mac->distro.empty());
-        CHECK(mac->release.empty());
+        CHECK(mac->target.distro.empty());
+        CHECK(mac->target.release.empty());
         CHECK(mac->size == 4192725);
     }
-    const UpdateAsset* deb =
-        findUpdateAsset(*parsed, "linux", "amd64", "ubuntu", "26.04");
+    const UpdateAsset* deb = findUpdateAsset(
+        *parsed, UpdateTarget{"linux", "amd64", "ubuntu", "26.04"});
     CHECK(deb != nullptr);
     if (deb) {
         CHECK(deb->name == "popterm_0.0.3_amd64_ubuntu26.04.deb");
         CHECK(deb->sha256.starts_with("fedcba"));
     }
-    CHECK(findUpdateAsset(*parsed, "linux", "amd64", "ubuntu", "24.04") ==
+    CHECK(findUpdateAsset(*parsed,
+                          UpdateTarget{"linux", "amd64", "ubuntu", "24.04"}) ==
           nullptr);
 
     auto noNotes = parseUpdateManifest(
@@ -278,10 +279,10 @@ void testCheckFlow() {
     if (result) {
         CHECK(result->updateAvailable);
         CHECK(result->currentVersion == "0.0.2");
-        CHECK(result->latestVersion == "0.0.3");
-        CHECK(result->pageUrl ==
+        CHECK(result->manifest.version == "0.0.3");
+        CHECK(result->manifest.page ==
               "https://github.com/kali20177/popterm/releases/tag/v0.0.3");
-        CHECK(!result->notes.empty());
+        CHECK(!result->manifest.notes.empty());
         const std::string out = formatUpdateCheckOutput(*result);
         CHECK(contains(out, "popterm 0.0.2\n"));
         CHECK(contains(out, "latest 0.0.3\n"));

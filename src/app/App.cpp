@@ -500,6 +500,10 @@ struct App::Impl {
     // for it so a show queued behind the shell prompt cannot create the tray
     // before the frame it is supposed to follow.
     bool renderedFirstFrame_ = false;
+    // Automatic update checks start once the resident is ready to present:
+    // after the first rendered frame, or after the first idle turn of a
+    // hidden start (which never paints until summoned).
+    bool updateAutoCheckArmed_ = false;
 
     // Wayland Vulkan runs without renderer vsync; pace presents from the main
     // loop using this deadline so continuous output cannot spin the renderer.
@@ -1584,6 +1588,15 @@ int App::Impl::run(std::string_view initialCommand,
         // The settings window is an independent surface; it keeps presenting
         // even when the popup is mid-hide or already gone.
         if (settingsOpen_) renderSettingsFrame();
+
+        // A hidden cold start has no first frame to wait for; arm the
+        // update-check delay on its first idle turn so background checks still
+        // run before the popup is first summoned.
+        if (!updateAutoCheckArmed_ &&
+            (renderedFirstFrame_ || (!onScreen && !wc_.isPendingShow()))) {
+            updateAutoCheckArmed_ = true;
+            if (updateService_) updateService_->notifyFirstFrameShown();
+        }
 
         // The tray is not needed to paint. Wait for the first presented frame;
         // a hidden start has nothing to paint (no show queued), so the first
@@ -6719,9 +6732,6 @@ void App::Impl::renderFrame() {
     checkSdl(SDL_RenderPresent(sdlRenderer_), warnedPresent_,
              "SDL_RenderPresent");
     if (paceFrames_) nextPresentMs_ = SDL_GetTicks() + kFrameIntervalMs;
-    if (!renderedFirstFrame_ && updateService_) {
-        updateService_->notifyFirstFrameShown();
-    }
     renderedFirstFrame_ = true;
 
     if (benchEnabled_) {

@@ -25,8 +25,16 @@ import re
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import NamedTuple
 
 SCHEMA = 1
+
+
+class AssetTarget(NamedTuple):
+    platform: str
+    arch: str
+    distro: str
+    release: str
 
 DMG_RE = re.compile(r"^popterm-(?P<version>.+)-macos-(?P<arch>[a-z0-9]+)\.dmg$")
 DEB_RE = re.compile(
@@ -35,10 +43,10 @@ DEB_RE = re.compile(
 )
 
 EXPECTED = (
-    ("macos", "arm64", "", ""),
-    ("linux", "amd64", "ubuntu", "22.04"),
-    ("linux", "amd64", "ubuntu", "24.04"),
-    ("linux", "amd64", "ubuntu", "26.04"),
+    AssetTarget("macos", "arm64", "", ""),
+    AssetTarget("linux", "amd64", "ubuntu", "22.04"),
+    AssetTarget("linux", "amd64", "ubuntu", "24.04"),
+    AssetTarget("linux", "amd64", "ubuntu", "26.04"),
 )
 
 
@@ -55,18 +63,18 @@ def sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
-def classify(path: Path, version: str) -> tuple[str, str, str, str]:
+def classify(path: Path, version: str) -> AssetTarget:
     name = path.name
     match = DMG_RE.match(name)
     if match:
         if match.group("version") != version:
             fail(f"{name}: version does not match --version {version}")
-        return ("macos", match.group("arch"), "", "")
+        return AssetTarget("macos", match.group("arch"), "", "")
     match = DEB_RE.match(name)
     if match:
         if match.group("version") != version:
             fail(f"{name}: version does not match --version {version}")
-        return (
+        return AssetTarget(
             "linux",
             match.group("arch"),
             match.group("distro"),
@@ -78,7 +86,7 @@ def classify(path: Path, version: str) -> tuple[str, str, str, str]:
 
 def build_manifest(args: argparse.Namespace) -> dict:
     assets = []
-    seen: dict[tuple[str, str, str, str], str] = {}
+    seen: dict[AssetTarget, str] = {}
     for raw in args.artifacts:
         path = Path(raw)
         if not path.is_file():
@@ -89,10 +97,10 @@ def build_manifest(args: argparse.Namespace) -> dict:
         seen[key] = path.name
         assets.append(
             {
-                "platform": key[0],
-                "arch": key[1],
-                "distro": key[2],
-                "release": key[3],
+                "platform": key.platform,
+                "arch": key.arch,
+                "distro": key.distro,
+                "release": key.release,
                 "name": path.name,
                 "url": (
                     f"https://github.com/{args.repo}/releases/download/"
@@ -116,7 +124,7 @@ def build_manifest(args: argparse.Namespace) -> dict:
     order = {key: index for index, key in enumerate(EXPECTED)}
     assets.sort(
         key=lambda asset: order[
-            (
+            AssetTarget(
                 asset["platform"],
                 asset["arch"],
                 asset["distro"],

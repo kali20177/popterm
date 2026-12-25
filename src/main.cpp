@@ -36,7 +36,7 @@ void printUsage() {
         "  --show           show the running instance\n"
         "  --hide           hide the running instance\n"
         "  --restart        quit the running instance and start this binary\n"
-        "                   (hidden unless combined with --show/--settings)\n"
+        "                   (add --hide to start the new instance hidden)\n"
         "  --settings       open the settings panel\n"
         "  --reload         reload config in the running instance\n"
         "  --quit           quit the running instance\n"
@@ -195,7 +195,11 @@ int importTheme(const std::string& themePath, const std::string& schemeName) {
 }
 
 int checkUpdatesCli() {
-    auto loaded = pt::Config::load(pt::Config::defaultPath());
+    // The CLI contract is one summary per line on stdout, or a single
+    // `update check failed:` line on stderr. Config loading logs INFO/WARN
+    // diagnostics on stderr; keep them out of this short-lived command.
+    pt::logSetLevel(0);
+    auto loaded = pt::Config::loadReadOnly(pt::Config::defaultPath());
     if (!loaded) {
         std::fprintf(stderr, "popterm: update check failed: %s\n",
                      loaded.error().message.c_str());
@@ -264,6 +268,7 @@ int main(int argc, char** argv) {
     bool importRequested = false;
     bool checkUpdate = false;
     bool initialShow = false;
+    bool hideRequested = false;
     bool restart = false;
 
     auto missingValue = [](const char* flag) {
@@ -276,18 +281,24 @@ int main(int argc, char** argv) {
         if (a == "--toggle") {
             command = "toggle";
             initialShow = true;
+            hideRequested = false;
         } else if (a == "--show") {
             command = "show";
             initialShow = true;
+            hideRequested = false;
         } else if (a == "--hide") {
             command = "hide";
+            initialShow = false;
+            hideRequested = true;
         } else if (a == "--settings") {
             command = "settings";
             initialShow = true;
+            hideRequested = false;
         } else if (a == "--reload") {
             command = "reload";
         } else if (a == "--restart") {
             restart = true;
+            initialShow = true;
         } else if (a == "--quit") {
             command = "quit";
         } else if (a == "--check-update") {
@@ -414,6 +425,7 @@ int main(int argc, char** argv) {
     // Wayland_ShowWindow and would apply it to the first window it maps (the
     // popup behind --settings). Consume the variable here for every cold start
     // so SDL never sees it; only a display command may use the token.
+    if (hideRequested) initialShow = false;
     const std::string environmentToken =
         pt::SingleInstance::takeActivationTokenFromEnvironment();
     const std::string initialActivationToken =
