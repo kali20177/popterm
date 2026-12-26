@@ -32,10 +32,12 @@
   @public
     std::function<void()> toggle;
     std::function<void()> settings;
+    std::function<void()> checkUpdate;
     std::function<void()> quit;
 }
 - (void)onToggle:(id)sender;
 - (void)onSettings:(id)sender;
+- (void)onCheckUpdate:(id)sender;
 - (void)onQuit:(id)sender;
 @end
 
@@ -47,6 +49,10 @@
 - (void)onSettings:(id)sender {
     (void)sender;
     if (settings) settings();
+}
+- (void)onCheckUpdate:(id)sender {
+    (void)sender;
+    if (checkUpdate) checkUpdate();
 }
 - (void)onQuit:(id)sender {
     (void)sender;
@@ -84,12 +90,14 @@ public:
         if (target_) {
             target_->toggle = nullptr;
             target_->settings = nullptr;
+            target_->checkUpdate = nullptr;
             target_->quit = nullptr;
         }
         if (item_ != nil && [NSThread isMainThread]) {
             [[NSStatusBar systemStatusBar] removeStatusItem:item_];
             [item_ release];
             item_ = nil;
+            updateItem_ = nil;
         } else if (item_ != nil) {
             logError("tray: MacTray destroyed off the main thread; the status "
                      "item cannot be removed safely");
@@ -103,6 +111,7 @@ public:
         if (!target_) return;
         target_->toggle = actions_.toggle;
         target_->settings = actions_.settings;
+        target_->checkUpdate = actions_.checkUpdate;
         target_->quit = actions_.quit;
     }
 
@@ -125,6 +134,14 @@ public:
         }
     }
 
+    void setUpdateAvailable(std::string_view version) override {
+        updateVersion_.assign(version);
+        if (updateItem_ == nil) return;
+        @autoreleasepool {
+            updateItem_.title = updateTitle();
+        }
+    }
+
     void setVisible(bool visible) override {
         visible_ = visible;
         if (!visible) {
@@ -140,6 +157,13 @@ public:
     void pollEvents() override {}
 
 private:
+    NSString* updateTitle() const {
+        if (updateVersion_.empty()) return @"Check for Updates…";
+        return [NSString
+            stringWithFormat:@"Update Available: %@…",
+                             toNSString(updateVersion_)];
+    }
+
     void ensureStatusItem() {
         if (item_ != nil) return;
         if (![NSThread isMainThread]) {
@@ -167,7 +191,7 @@ private:
             item.button.title = toNSString(title_);
             if (!tooltip_.empty()) item.button.toolTip = toNSString(tooltip_);
 
-            // A fixed English menu is deliberate: three entries are not worth
+            // A fixed English menu is deliberate: the entries are not worth
             // rebuilding on every language switch, and the tooltip carries the
             // localized description.
             NSMenu* menu = [[NSMenu alloc] initWithTitle:@"popterm"];
@@ -176,9 +200,13 @@ private:
                                    target_)];
             [menu addItem:makeItem(@"Settings", @selector(onSettings:),
                                    target_)];
+            NSMenuItem* updateItem =
+                makeItem(updateTitle(), @selector(onCheckUpdate:), target_);
+            [menu addItem:updateItem];
             [menu addItem:[NSMenuItem separatorItem]];
             [menu addItem:makeItem(@"Quit popterm", @selector(onQuit:),
                                    target_)];
+            updateItem_ = updateItem;
             item.menu = menu;
             [menu release];
 
@@ -188,15 +216,17 @@ private:
             // removeStatusItem: in the destructor.
             item_ = [item retain];
         }
-        logInfo("tray: NSStatusItem ready (title '{}', 4 menu entries)",
+        logInfo("tray: NSStatusItem ready (title '{}', 5 menu entries)",
                 title_);
     }
 
     NSStatusItem* item_ = nil;  // retained in ensureStatusItem()
+    NSMenuItem* updateItem_ = nil;  // owned by item_.menu
     PoptermTrayTarget* target_ = nil;  // strong (alloc/init, released above)
     TrayActions actions_{};
     std::string title_ = "popterm";
     std::string tooltip_;
+    std::string updateVersion_;
     bool visible_ = true;
 };
 

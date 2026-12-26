@@ -11,15 +11,15 @@
 | 主题 | 预设 slug 不可变；别名表 + `[theme] name` 加载时归一/弃用警告；16 色 palette；外部主题导入后内联写回 | 生产表暂无真实旧拼写（机制已就绪） |
 | IPC | 单行命令 + `hello` 握手（protocol 3，握手携带实际加载的配置路径；命令可用 tab 后附十六进制 Wayland activation token）；`--restart` 先退出旧进程再启动新二进制 | `hide/quit` 故意不握手（旧 daemon 仍可关闭/隐藏） |
 | 依赖 | libvterm vendored；ImGui 固定到 commit；SDL3/FreeType/HarfBuzz 有配置期版本门槛，见 `dependencies.md` | CI 只覆盖 macOS 与 Ubuntu 22.04/24.04 的构建和 ctest |
-| 分发 | macOS `.app` bundle；`packaging/macos/package.sh` 产出 `.dmg`（ad-hoc 或 Developer ID 签名，可选公证）；`packaging/linux/build-deb.sh` 产出 `.deb`（desktop 文件 + systemd user unit） | 真实签名/公证与 apt 仓库需要发布凭据/基础设施；Sparkle 未集成 |
+| 分发 | macOS `.app` bundle；`packaging/macos/package.sh` 产出 `.dmg`（ad-hoc 或 Developer ID 签名，可选公证）；`packaging/linux/build-deb.sh` 产出 `.deb`（desktop 文件 + systemd user unit）；Release 附带 `update.json`，应用内可检查更新，Linux 可下载校验并安装 | 真实签名/公证与 apt 仓库需要发布凭据/基础设施；更新清单没有签名 |
 
 ## 四层升级
 
 ### 1. 应用分发
 
 - **版本**：语义化版本，`project(VERSION x.y.z)` 是唯一来源；发布时打 tag 并写 changelog。
-- **macOS**：签名 + 公证的 `.dmg`；可选 Sparkle appcast（增量更新）。`LSUIElement` 保持无 Dock 图标。
-- **Linux**：`.deb` + apt 仓库；systemd user unit 或 XDG autostart 负责常驻与热键。
+- **macOS**：签名 + 公证的 `.dmg`；应用内只检查 `update.json` 并打开 GitHub 发布页，不下载或替换 `.app`。Sparkle 或签名 appcast 仍未集成。`LSUIElement` 保持无 Dock 图标。
+- **Linux**：`.deb` + apt 仓库；systemd user unit 或 XDG autostart 负责常驻与热键。应用内更新在 deb 安装的 Ubuntu 22.04/24.04/26.04 amd64 上下载清单里的 deb、校验 `sha256`，通过 `pkexec apt-get` 安装并自动重启。
 - **回退**：保留上一版 `.app`/`.deb`；安装后 `popterm --restart` 让新二进制接管。
 - **不要**在运行中的进程里“热替换”二进制：`--show/--toggle` 只会发给旧进程，这是 `--restart` 存在的原因。
 - **打包**：`packaging/macos/package.sh` 生成
@@ -30,10 +30,10 @@
   `dist/popterm_<version>_<arch>.deb`，包含 `/usr/bin/popterm`、desktop 文件、
   systemd user unit 和文档。完整命令、环境变量与 apt 仓库草图见
   `docs/packaging.md`。
-- **Sparkle（可选，未集成）**：接入需要 HTTPS
-  appcast、Info.plist 的 `SUFeedURL` / `SUPublicEDKey`、Developer ID 签名 +
-  公证的发布包，以及 EdDSA 签名的更新包；未签名或 ad-hoc 开发构建不得指向
-  appcast 或开启自动更新。
+- **应用内更新**：每个正式 Release 发布 `update.json`，应用默认每天检查一次，
+  `popterm --check-update`、设置面板和托盘也可手动触发。首版信任边界只有 HTTPS
+  加清单 `sha256` 完整性校验，不是发布签名；清单和安装包都没有密码学签名。细节见
+  `docs/packaging.md`。
 
 ### 2. 配置与主题
 
@@ -155,6 +155,7 @@ tools/bench-startup.sh --warmup 1 --runs 10 --binary build/popterm.app
 | P1b（已完成） | `[app] config_version` + 迁移链 | 无版本号/旧版本配置先备份 `config.toml.bak` 再迁移到 v1，并把 `config_version` 写回原文件（下一次不再备份）；新版本文件只警告并尽力加载；无法解析的版本值保留 warning、按当前版本处理且不备份；弃用键每次加载警告一次 |
 | P2a（已完成） | 打包脚本：macOS `.dmg`（ad-hoc/Developer ID 签名，可选公证）；Linux `.deb` + desktop 文件 + systemd user unit | `packaging/macos/package.sh`、`packaging/linux/build-deb.sh` 存在且 `bash -n` 通过；本机可用 ad-hoc 签名产出 dmg 并通过 `hdiutil verify`；`docs/packaging.md` 有完整命令 |
 | P2b（需要发布凭据/基础设施） | Developer ID 签名 + 公证；apt 仓库（reprepro/aptly） | 用真实 Developer ID 和 notarytool profile 产出通过 `spctl --assess` 的 dmg；apt 仓库可被 `apt install` |
-| P2c（可选，暂缓） | Sparkle 自动更新 | 有签名 appcast 与 `SUPublicEDKey`，更新包经 EdDSA 签名；未签名开发构建不自动更新 |
+| P2c（可选，暂缓） | Sparkle 自动更新与清单签名 | 有签名 appcast 与 `SUPublicEDKey`，更新包经 EdDSA 签名；未签名开发构建不自动更新 |
+| P2e（已完成） | 应用内更新检查与 Linux deb 更新 | 正式 Release 发布 `update.json`；`popterm --check-update`、设置面板、托盘和自动调度共用同一检查核心；Linux 精确匹配的 Ubuntu deb 安装可下载、校验 `sha256`、`pkexec apt-get` 安装并自动重启；macOS 只打开出版页 |
 | P2d（已配置） | CI 矩阵 | `.github/workflows/ci.yml` 在 macOS、Ubuntu 22.04、Ubuntu 24.04 上构建并跑 ctest；以首次远端运行通过为准 |
 | P3（部分完成） | Wayland 降级链：能力位 + 启动提示 + DE 快捷键 + XWayland 开关 | Wayland 启动日志给出 layer-shell/portal/`popterm --toggle` 指引；`POPTERM_XWAYLAND=1` 在 `SDL_Init` 前强制 x11 并走现有 X11 路径；GlobalShortcuts portal 已实现，`wlr-layer-shell` 仍待实现 |

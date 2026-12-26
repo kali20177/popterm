@@ -6,17 +6,13 @@
 #include <string_view>
 #include <vector>
 
+#include "core/UpdateUi.h"
 #include "ui/SettingsCapabilities.h"
 
 namespace pt {
 namespace {
 
-struct Bilingual {
-    const char* en;
-    const char* zh;
-};
-
-constexpr Bilingual kSettingsUiText[] = {
+constexpr UpdateBilingualText kSettingsUiText[] = {
     {"Settings", "设置"},
     {"Search", "搜索设置"},
     {"Config file", "配置文件"},
@@ -42,13 +38,31 @@ constexpr Bilingual kSettingsUiText[] = {
     {"Theme file not found: ", "找不到主题文件："},
     {"Theme file ", "主题文件 "},
     {"Save failed: ", "保存失败："},
+    {"Update status", "更新状态"},
+    {"Current version", "当前版本"},
+    {"Last checked", "上次检查"},
+    {"Never", "从未检查"},
+    {"Check now", "立即检查"},
+    {"Checking…", "检查中…"},
+    {"Not checked yet", "尚未检查"},
+    {"Up to date", "已是最新版本"},
+    {"Update available: ", "有可用更新："},
+    {"Check failed: ", "检查失败："},
+    {"Open release page", "打开发布页"},
+    {"Release notes", "更新说明"},
+    {"Download and install", "下载并安装"},
+    {"Downloading…", "下载中…"},
+    {"Verifying…", "校验中…"},
+    {"Installing…", "安装中…"},
+    {"Install failed: ", "安装失败："},
+    {"Install manually: ", "手动安装："},
 };
 
 static_assert(std::size(kSettingsUiText) ==
                   static_cast<std::size_t>(SettingsUiText::Count),
               "keep kSettingsUiText in SettingsUiText order");
 
-constexpr Bilingual kGroupLabels[] = {
+constexpr UpdateBilingualText kGroupLabels[] = {
     {"", ""},
     {"General", "通用"},
     {"Terminal font", "终端字体"},
@@ -68,19 +82,21 @@ constexpr Bilingual kGroupLabels[] = {
     {"Tabs", "标签页"},
     {"Panes", "窗格"},
     {"Window", "窗口"},
+    {"Updates", "更新"},
 };
 
-constexpr Bilingual kTabTitles[] = {
+constexpr UpdateBilingualText kTabTitles[] = {
     {"", ""},
     {"Appearance", "外观"},
     {"Window", "窗口"},
     {"Terminal", "终端"},
     {"Behavior", "行为"},
     {"Shortcuts", "快捷键"},
+    {"Updates", "更新"},
 };
 
 static_assert(std::size(kGroupLabels) ==
-                  static_cast<std::size_t>(SettingsGroup::Window) + 1,
+                  static_cast<std::size_t>(SettingsGroup::Update) + 1,
               "keep kGroupLabels in SettingsGroup order");
 static_assert(std::size(kTabTitles) ==
                   static_cast<std::size_t>(SettingsTab::Count),
@@ -92,7 +108,7 @@ void appendText(std::string* out, const char* text) {
     out->push_back('\n');
 }
 
-Bilingual bilingualFor(SettingsUiText id) {
+UpdateBilingualText bilingualFor(SettingsUiText id) {
     const auto index = static_cast<std::size_t>(id);
     if (index >= std::size(kSettingsUiText)) return {"", ""};
     return kSettingsUiText[index];
@@ -114,14 +130,14 @@ void appendTextFile(std::string* out, std::string_view text) {
 }  // namespace
 
 const char* settingsUiText(SettingsUiText id, bool chinese) {
-    const Bilingual pair = bilingualFor(id);
+    const UpdateBilingualText pair = bilingualFor(id);
     return chinese ? pair.zh : pair.en;
 }
 
 const char* settingsGroupLabel(SettingsGroup group, bool chinese) {
     const auto index = static_cast<std::size_t>(group);
     if (index >= std::size(kGroupLabels)) return nullptr;
-    const Bilingual& pair = kGroupLabels[index];
+    const UpdateBilingualText& pair = kGroupLabels[index];
     if (!pair.en || !*pair.en) return nullptr;
     return chinese ? pair.zh : pair.en;
 }
@@ -129,7 +145,7 @@ const char* settingsGroupLabel(SettingsGroup group, bool chinese) {
 const char* settingsTabTitle(SettingsTab tab, bool chinese) {
     const auto index = static_cast<std::size_t>(tab);
     if (index >= std::size(kTabTitles)) return "";
-    const Bilingual& pair = kTabTitles[index];
+    const UpdateBilingualText& pair = kTabTitles[index];
     return chinese ? pair.zh : pair.en;
 }
 
@@ -140,13 +156,21 @@ const std::string& settingsUiGlyphText() {
             appendText(&out, kSettingsUiText[i].en);
             appendText(&out, kSettingsUiText[i].zh);
         }
-        for (const Bilingual& pair : kGroupLabels) {
+        for (const UpdateBilingualText& pair : kGroupLabels) {
             appendText(&out, pair.en);
             appendText(&out, pair.zh);
         }
-        for (const Bilingual& pair : kTabTitles) {
+        for (const UpdateBilingualText& pair : kTabTitles) {
             appendText(&out, pair.en);
             appendText(&out, pair.zh);
+        }
+        for (const UpdateBilingualText& reason : kUpdateReasonTexts) {
+            appendText(&out, reason.en);
+            appendText(&out, reason.zh);
+        }
+        for (const UpdateBilingualText& error : kUpdateErrorTexts) {
+            appendText(&out, error.en);
+            appendText(&out, error.zh);
         }
 
         for (const ConfigKey& key : configKeys()) {

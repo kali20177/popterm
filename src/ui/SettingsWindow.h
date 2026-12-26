@@ -21,9 +21,10 @@
 
 #include <SDL3/SDL_events.h>
 
-#include "app/Config.h"
+#include "app/ConfigSchema.h"
 #include "core/Result.h"
 #include "core/Types.h"
+#include "core/UpdateUi.h"
 #include "ui/SettingsCapabilities.h"
 
 struct SDL_Window;
@@ -39,10 +40,12 @@ public:
     static constexpr int kCornerRadius = 14;
 
     // One frame's user actions. `changed` means the draft was edited and is
-    // ready to validate/save/apply; `close` means the panel should be closed.
+    // ready to validate/save/apply; `close` means the panel should be closed;
+    // `updateAction` is a one-shot request from the Updates page.
     struct FrameResult {
         bool changed = false;
         bool close = false;
+        UpdateAction updateAction = UpdateAction::None;
     };
 
     SettingsWindow();
@@ -65,8 +68,13 @@ public:
     // The host window, for routing SDL events. Null while closed.
     SDL_Window* window() const;
 
-    // Starts an editing session: seeds the text buffers from `cfg`.
-    void open(const Config& cfg);
+    // Starts an editing session: seeds the text buffers from `cfg` and opens
+    // the panel on `initialTab` (Appearance by default).
+    void open(const Config& cfg,
+              SettingsTab initialTab = SettingsTab::Appearance);
+
+    // Switches the visible tab of an already-open panel (tray action).
+    void selectTab(SettingsTab tab);
 
     // Rebuilds the ImGui font atlas when the UI font config changed. Call
     // between frames; a no-op when the font path and size are unchanged.
@@ -83,6 +91,9 @@ public:
     void show();
 
     void setStatus(std::string text);
+    // View state for the Updates page; the panel never performs network or
+    // install work itself, it only reports UpdateAction requests.
+    void setUpdateState(const UpdateUiState& state);
     // Platform/renderer capabilities for the rows and the host window. Rows
     // that cannot take effect are disabled or annotated with a localized
     // reason; alwaysOnTop=false also makes creation and setAlwaysOnTop() skip

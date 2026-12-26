@@ -121,10 +121,12 @@ systemd unit 启动的是静默常驻的实例，希望登录后先安静待命�
 然后给 `/usr/bin/popterm --toggle` 绑一个桌面快捷键（GNOME 在「设置 → 键盘 →
 自定义快捷键」）。装了桌面条目之后，桌面能读到应用列表的地方也会出现 popterm。
 
-动态构建的 `Depends` 是尽力而为的：`libc6 (>= 2.34)`、
-`libstdc++6 (>= 12)`、`libfreetype6 (>= 2.11)`、`libfontconfig1`、
-`libsdl3-0 (>= 3.4)`、`libx11-6`、`libwayland-client0`；`Recommends` 默认是
+动态构建的 `Depends` 是尽力而为的：`libc6 (>= 2.34)`、`libstdc++6 (>= 12)`、
+`libfmt9 (>= 9.1)`、`libfreetype6 (>= 2.11)`、`libfontconfig1`、`libsdl3-0 (>= 3.4)`、
+`libcurl4`、`libx11-6`、`libwayland-client0`；`Recommends` 默认是
 `fonts-dejavu-core, fonts-noto-color-emoji`。
+Ubuntu 26.04 的 libcurl 运行库包名是 `libcurl4t64`，发布工作流从 `ldd` 生成依赖
+会自动带上；本地动态构建时用 `POPTERM_DEB_DEPENDS` 覆盖。
 Debian 12 和 Ubuntu 22.04 都没打包 SDL3，动态构建需要装 backport 或静态链接；
 发布工作流对这两个系统走静态链接，Ubuntu 26.04 直接用发行版 SDL3。包名不一致
 时用 `POPTERM_DEB_DEPENDS`、`POPTERM_DEB_RECOMMENDS`、`POPTERM_DEB_MAINTAINER`
@@ -171,6 +173,28 @@ Debian 12 和 Ubuntu 22.04 都没打包 SDL3，动态构建需要装 backport �
 构建，Wayland 会话走 XWayland；Ubuntu 26.04 包链接发行版 SDL3/fmt，启用
 Wayland 后端并保留 X11。
 
+## 更新清单 `update.json`
+
+正式 Release 除 dmg/deb 外还上传 `update.json`，应用默认从
+`https://github.com/kali20177/popterm/releases/latest/download/update.json`
+读取。`packaging/release-manifest.py` 在发布作业里根据实际构建产物生成它，
+`publish` 作业再把清单与安装包一起交给 `gh release create`；缺少任一预期产物
+会失败，不会发出残缺清单。预发布 tag 不发布也不生成清单。
+
+清单字段：
+
+- `schema`：清单格式版本，当前为 `1`。
+- `version`、`tag`：`0.0.3` 和 `v0.0.3`。
+- `page`、`published_at`：发布页 URL 与生成时间（UTC ISO-8601）。
+- `notes`：可选更新说明；仓库根有 `packaging/UPDATE_NOTES.md` 时写入其中内容，
+  否则为空字符串。
+- `assets`：每项含 `platform`、`arch`、`distro`、`release`、`name`、`url`、
+  `sha256`、`size`。macOS 资产为 `macos` / `arm64`，`distro` 和 `release`
+  为空；Linux 资产为 `linux` / `amd64` / `ubuntu` / `22.04`、`24.04` 或 `26.04`。
+
+清单生成器只接受这四个预期资产，用 `sha256` 和字节大小描述每个文件；资产 URL
+指向对应 tag 的 Release 下载地址。
+
 ## apt 仓库草图
 
 这不是脚本，而是发布主机需要的样子；`reprepro` 和 `aptly` 都行。仓库签名密钥只
@@ -196,16 +220,31 @@ reprepro -b /srv/apt/popterm export stable
 签名的 `Release`/`InRelease` 元数据、托管的 keyring，以及用于签名的凭据，都属于
 发布基础设施，不在本仓库里。
 
-## 自动更新（Sparkle，可选，未集成）
+## 自动更新
 
-popterm 不链接 [Sparkle](https://sparkle-project.org/)，也不提供 appcast。以后要
-接的话需要：
+应用默认从 `update.json` 检查更新：常驻实例启动并就绪后（首次呈现画面后，或
+隐藏启动的首个空闲轮次后）至少等 30 秒才发起自动检查；状态文件里上次成功检查
+不足 24 小时时等到满 24 小时再查，没有记录或已超过 24 小时时就绪 30 秒后检查。
+成功检查后每 24 小时一次，失败只写日志并按约 30 分钟起步、上限 24 小时的退避
+重试；`[update] check = false` 关闭自动检查，
+手动检查、设置面板和 `popterm --check-update` 仍可用。检查在后台线程执行，不
+阻塞终端输入或启动基准。`[update] url` 可指向 HTTPS 镜像或代理。设置面板的
+「更新」页显示当前版本、上次检查时间、状态、更新说明和发布页入口。
 
-- 一个 HTTPS appcast 源，以及 `packaging/macos/Info.plist.in` 里的 `SUFeedURL`
-  和 `SUPublicEDKey`（仅 release 构建）；
-- Developer ID 签名并公证的发布包，每个更新包再用 Sparkle 的 EdDSA 密钥签名
-  （`generate_appcast`）；
-- `Sparkle.framework` 嵌进包里，和应用一起签名、一起公证；
-- 绝不能让未签名或 ad-hoc 的开发构建指向这个源，也不能在它们里面打开自动更新。
+- **macOS**：只检查、显示版本与说明，并通过「打开发布页」在浏览器打开 GitHub
+  Release；不下载、不替换 `.app`，也不链接 [Sparkle](https://sparkle-project.org/)。
+  发布物没有 Developer ID 签名和公证，清单也没有签名。
+- **Linux**：只有当前可执行文件由 dpkg 包 `popterm` 拥有、`/etc/os-release` 精确
+  匹配 Ubuntu 22.04/24.04/26.04、架构为 amd64 且清单里有对应 deb 时，才显示
+  「下载并安装」。点击后下载到 `$XDG_CACHE_HOME/popterm/update/`（默认
+  `~/.cache/popterm/update/`），按清单校验大小和 `sha256`，再执行
+  `pkexec apt-get install -y <deb>`；`pkexec` 缺失、授权取消或安装失败时保留 deb
+  并显示手动安装命令，不自动改用 `sudo`。成功后启动
+  `/usr/bin/popterm --restart --hide`（原实例由 `POPTERM_CONFIG` 指定配置时一并传
+  `--config`），旧实例退出，新常驻实例保持隐藏。
+  其他发行版、架构和开发构建只显示原因与发布页入口。
 
-Linux 侧的更新预期走 apt 仓库或用户自己的包管理器，不打算做自更新程序。
+首版信任边界只有 HTTPS 加清单 `sha256` 完整性校验，不是发布签名；清单和安装包
+目前都没有密码学签名，不能据此声称发布物已签名或已公证。状态文件保存上次成功
+检查时间、已知版本、发布页、说明和选中的 Linux 资产（Linux 在
+`$XDG_STATE_HOME/popterm/`，macOS 在 `~/Library/Application Support/popterm/`）。

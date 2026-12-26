@@ -34,10 +34,13 @@ Linux 需要 SDL3 3.4 以上和 C++23 编译器。要装的包和 preset 见
   即时生效。
 - 文字按显示器像素密度渲染，带 CJK 和 emoji 回退链；终端字体与设置面板字体
   可以分别配置。
+- 更新检查：读取 Release 附带的 `update.json`，支持每日自动检查（可关闭）以及
+  设置面板、托盘和 `--check-update` 手动检查；macOS 打开发布页，Linux 在支持的
+  deb 安装上下载、校验并安装。
 
 没做的部分也照实列出：bidi 与跨字素簇整形、完整的 kitty 图形协议、窗格
-swap/跨 tab 移动/布局持久化、Wayland layer-shell、签名发布产物、apt 仓库、
-Sparkle 自动更新。详见
+swap/跨 tab 移动/布局持久化、Wayland layer-shell、签名发布产物、更新清单签名、
+macOS 自动安装、apt 仓库。详见
 [docs/limitations.md](docs/limitations.md)。
 
 ## 文档

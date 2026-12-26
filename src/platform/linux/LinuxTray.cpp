@@ -18,9 +18,9 @@
 //     AttentionIconPixmap/AttentionMovieName/OverlayIconPixmap (pixmap data,
 //     not only the IconName lookup) and the NewIcon/NewAttentionIcon/
 //     NewOverlayIcon signals when the icon actually changes;
-//   - com.canonical.dbusmenu LayoutUpdated/ItemsPropertiesUpdated signals (a
-//     static three-entry menu is rebuilt on every GetLayout today, so no
-//     signal is needed yet);
+//   - com.canonical.dbusmenu ItemsPropertiesUpdated signal (LayoutUpdated is
+//     emitted when the Check for Updates label changes; the menu is still
+//     rebuilt on every GetLayout);
 //   - org.kde.StatusNotifierWatcher signals (StatusNotifierHostRegistered,
 //     StatusNotifierItemRegistered) to re-register after a host restart;
 //   - an icon-theme path or embedded pixbufs for desktops that do not ship
@@ -68,19 +68,23 @@ constexpr char kIconName[] = "utilities-terminal";
 
 constexpr char kMenuShowHide[] = "Show/Hide popterm";
 constexpr char kMenuSettings[] = "Settings";
+constexpr char kMenuCheckUpdate[] = "Check for Updates…";
 constexpr char kMenuQuit[] = "Quit popterm";
 
 constexpr dbus_int32_t kMenuIdShowHide = 1;
 constexpr dbus_int32_t kMenuIdSettings = 2;
 constexpr dbus_int32_t kMenuIdSeparator = 3;
 constexpr dbus_int32_t kMenuIdQuit = 4;
+constexpr dbus_int32_t kMenuIdCheckUpdate = 5;
 
-const char* menuLabel(dbus_int32_t id) {
+const char* baseMenuLabel(dbus_int32_t id) {
     switch (id) {
         case kMenuIdShowHide:
             return kMenuShowHide;
         case kMenuIdSettings:
             return kMenuSettings;
+        case kMenuIdCheckUpdate:
+            return kMenuCheckUpdate;
         case kMenuIdQuit:
             return kMenuQuit;
         default:
@@ -193,6 +197,21 @@ public:
     void setTitle(std::string_view text) override {
         title_.assign(text);
         emitNewTitle();
+    }
+
+    void setUpdateAvailable(std::string_view version) override {
+        std::string label;
+        if (version.empty()) {
+            label = kMenuCheckUpdate;
+        } else {
+            label = "Update Available: " + std::string(version) + "…";
+        }
+        if (label == updateLabel_) return;
+        updateLabel_ = std::move(label);
+        if (connection_) {
+            ++revision_;
+            emitLayoutUpdated();
+        }
     }
 
     void setVisible(bool visible) override {
@@ -387,6 +406,25 @@ private:
         const char* status = visible_ ? "Active" : "Passive";
         dbus_message_iter_append_basic(&args, DBUS_TYPE_STRING, &status);
         sendSignal(message);
+    }
+
+    void emitLayoutUpdated() {
+        if (!connection_) return;
+        DBusMessage* message =
+            dbus_message_new_signal(kMenuPath, kMenuInterface, "LayoutUpdated");
+        if (!message) return;
+        DBusMessageIter args;
+        dbus_message_iter_init_append(message, &args);
+        dbus_uint32_t revision = revision_;
+        dbus_int32_t parent = 0;
+        dbus_message_iter_append_basic(&args, DBUS_TYPE_UINT32, &revision);
+        dbus_message_iter_append_basic(&args, DBUS_TYPE_INT32, &parent);
+        sendSignal(message);
+    }
+
+    const char* menuLabelFor(dbus_int32_t id) const {
+        if (id == kMenuIdCheckUpdate) return updateLabel_.c_str();
+        return baseMenuLabel(id);
     }
 
     // --- org.kde.StatusNotifierItem ---------------------------------------
@@ -641,7 +679,7 @@ private:
         if (dbus_message_iter_open_container(&item, DBUS_TYPE_ARRAY, "{sv}",
                                              &properties)) {
             if (id != kMenuIdSeparator) {
-                appendVariantString(&properties, "label", menuLabel(id));
+                appendVariantString(&properties, "label", menuLabelFor(id));
             }
             appendVariantBool(&properties, "enabled",
                               id != kMenuIdSeparator);
@@ -666,7 +704,7 @@ private:
             if (dbus_message_iter_open_container(&item, DBUS_TYPE_ARRAY,
                                                  "{sv}", &properties)) {
                 if (id != kMenuIdSeparator) {
-                    appendVariantString(&properties, "label", menuLabel(id));
+                    appendVariantString(&properties, "label", menuLabelFor(id));
                 }
                 appendVariantBool(&properties, "enabled",
                                   id != kMenuIdSeparator);
@@ -703,6 +741,7 @@ private:
                                              &children)) {
             appendMenuEntry(&children, kMenuIdShowHide);
             appendMenuEntry(&children, kMenuIdSettings);
+            appendMenuEntry(&children, kMenuIdCheckUpdate);
             appendMenuEntry(&children, kMenuIdSeparator);
             appendMenuEntry(&children, kMenuIdQuit);
             dbus_message_iter_close_container(&root, &children);
@@ -718,6 +757,9 @@ private:
                 break;
             case kMenuIdSettings:
                 if (actions_.settings) actions_.settings();
+                break;
+            case kMenuIdCheckUpdate:
+                if (actions_.checkUpdate) actions_.checkUpdate();
                 break;
             case kMenuIdQuit:
                 if (actions_.quit) actions_.quit();
@@ -879,8 +921,8 @@ private:
                 ids = readIds(&args);
             }
             if (ids.empty()) {
-                ids = {kMenuIdShowHide, kMenuIdSettings, kMenuIdSeparator,
-                       kMenuIdQuit};
+                ids = {kMenuIdShowHide, kMenuIdSettings, kMenuIdCheckUpdate,
+                       kMenuIdSeparator, kMenuIdQuit};
             }
 
             DBusMessage* reply = dbus_message_new_method_return(message);
@@ -1017,7 +1059,7 @@ private:
                                                   "s", &variant)) {
                 return false;
             }
-            const char* value = menuLabel(id);
+            const char* value = menuLabelFor(id);
             dbus_message_iter_append_basic(&variant, DBUS_TYPE_STRING, &value);
             return dbus_message_iter_close_container(parent, &variant);
         }
@@ -1070,6 +1112,7 @@ private:
     std::string serviceName_;
     std::string title_ = "popterm";
     std::string tooltip_;
+    std::string updateLabel_ = kMenuCheckUpdate;
     dbus_uint32_t revision_ = 1;
     bool visible_ = true;
     bool disconnectLogged_ = false;

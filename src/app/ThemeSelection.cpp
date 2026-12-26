@@ -7,6 +7,7 @@
 
 #include "app/ConfigSchema.h"
 #include "core/Hotkey.h"
+#include "core/HttpUrl.h"
 #include "core/ThemeIO.h"
 #include "core/Types.h"
 
@@ -112,6 +113,10 @@ std::string validateSettings(const Config& cfg, bool chinese,
                    resolved + (chinese ? "：" : ": ") +
                    scheme.error().message;
         }
+    }
+    if (!cfg.updateUrl.empty() && !isHttpsUrl(cfg.updateUrl)) {
+        return chinese ? "更新地址必须使用 https://"
+                       : "Update URL must use https://";
     }
     return {};
 }

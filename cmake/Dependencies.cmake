@@ -179,6 +179,36 @@ if(UNIX AND NOT APPLE)
     endif()
 endif()
 
+# --- libcurl (Linux) -------------------------------------------------------
+# Update checks and downloads use libcurl on Linux; macOS uses NSURLSession.
+# 7.68 is the floor for the timeout and content-length APIs used by the
+# transport. find_package(CURL) is tried first so a CMake toolchain with its
+# own curl prefix works; pkg-config is the fallback.
+if(UNIX AND NOT APPLE)
+    set(POPTERM_CURL_TARGET "")
+    find_package(CURL QUIET)
+    if(CURL_FOUND AND TARGET CURL::libcurl AND
+       CURL_VERSION_STRING VERSION_GREATER_EQUAL 7.68)
+        set(POPTERM_CURL_TARGET CURL::libcurl)
+        set(_popterm_curl_version "${CURL_VERSION_STRING}")
+    elseif(PKG_CONFIG_FOUND)
+        pkg_check_modules(CURL QUIET IMPORTED_TARGET "libcurl>=7.68")
+        if(TARGET PkgConfig::CURL)
+            set(POPTERM_CURL_TARGET PkgConfig::CURL)
+            set(_popterm_curl_version "${CURL_VERSION}")
+        endif()
+    endif()
+    if(NOT POPTERM_CURL_TARGET)
+        message(FATAL_ERROR
+            "popterm requires libcurl 7.68 or newer for update checks.\n"
+            "Install libcurl development files:\n"
+            "  Debian/Ubuntu: sudo apt install libcurl4-openssl-dev")
+    endif()
+    message(STATUS
+        "popterm: libcurl ${_popterm_curl_version} -> "
+        "${POPTERM_CURL_TARGET}")
+endif()
+
 # --- HarfBuzz (optional) ---------------------------------------------------
 # When present, one grapheme cluster (a base codepoint plus its combining
 # marks / ZWJ parts) is shaped as a unit; without it the renderer layers the

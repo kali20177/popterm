@@ -382,11 +382,20 @@
   这类带修饰键的组合没法用合成按键事件验证（macOS 给注入事件报的修饰位是 0）；
   菜单项和 `popterm --settings` 做过端到端验证，设置窗口打开时的实时字号生效、
   终端打字、两个窗口互相切换焦点和都失焦后一起隐藏也验证过。
-- macOS 签名与公证、Linux `.deb`/apt 仓库和自动更新不在当前验证范围：没有
-  签名、公证和仓库凭据的机器只能验证构建和脚本语法，不能说明安装链路可用。
-  CI（`.github/workflows/ci.yml`）只覆盖 macOS 与 Ubuntu 22.04/24.04 的构建和
-  ctest，产物未签名，也不代表 `.dmg`/`.deb` 可以安装；结果以远端运行记录为准。
-  见 [packaging.md](packaging.md)。
+- 更新功能首版只做 HTTPS 加清单 `sha256` 完整性校验，不签名更新清单，也不声称
+  发布包已经签名或公证；清单被篡改时无法发现。清单只发布正式版，没有预发布/测试
+  通道，不做降级。macOS 上只检查更新并打开 GitHub 发布页，不下载、不安装、不
+  集成 Sparkle；Linux 的下载安装仅在精确匹配的 Ubuntu 22.04/24.04/26.04 amd64
+  deb 安装上可用，其他发行版、架构和开发构建只显示原因与发布页入口。`pkexec`
+  授权弹窗和真实 apt 安装没有在无头 CI 里验证，需要图形会话手动确认。清单解析和
+  调度由 `popterm_update_tests`、`popterm_update_service_tests` 覆盖，libcurl
+  传输由本地回环 `popterm_http_tests` 覆盖；`--check-update` 只测了失败路径，
+  真实联网成功路径依赖人工验证。
+- macOS 签名与公证、Linux 真实 `pkexec`/apt 安装链路和 apt 仓库不在当前验证
+  范围：没有签名、公证和仓库凭据的机器只能验证构建和脚本语法，不能说明安装
+  链路可用。CI（`.github/workflows/ci.yml`）只覆盖 macOS 与 Ubuntu
+  22.04/24.04 的构建和 ctest，产物未签名，也不代表 `.dmg`/`.deb` 可以安装；
+  结果以远端运行记录为准。见 [packaging.md](packaging.md)。
 - ImGui 只用于独立的设置窗口；终端网格从不经过它（见设计红线）。
 - PTY 自己拥有 `TERM`（`xterm-256color`）、`COLORTERM` 和 `TERM_PROGRAM`
   （`popterm`），启动者的取值被忽略，所以从 `TERM=dumb` 或 tmux/screen 里启动

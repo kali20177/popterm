@@ -1222,6 +1222,32 @@ void testPaletteOver16() {
     std::remove((path + ".bak").c_str());
 }
 
+// Read-only loading migrates in memory but leaves an old file and its backup
+// path untouched.
+void testLoadReadOnlyDoesNotWrite() {
+    const std::string dir = makeTempDir("popterm-config-readonly");
+    const std::string path = dir + "/config.toml";
+    const std::string original =
+        "[app]\n"
+        "prewarm = false\n"
+        "[font]\n"
+        "size = 19\n";
+    writeAll(path, original);
+
+    auto loaded = Config::loadReadOnly(path);
+    CHECK(loaded.has_value());
+    if (loaded) {
+        CHECK(loaded->config.configVersion == kConfigVersion);
+        CHECK(!loaded->config.prewarm);
+        CHECK(loaded->config.font.px == 19);
+    }
+    CHECK(readAll(path) == original);
+    CHECK(!exists(path + ".bak"));
+
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}
+
 // A file written before versioning has no config_version: it is treated as
 // v0, backed up byte-for-byte (BOM and CRLF included), migrated to the current
 // version and patched in place. A second load must not migrate or back up
@@ -1613,6 +1639,7 @@ int main() {
     testThemeFileFailureState();
     testHomeExpansion();
     testPaletteOver16();
+    testLoadReadOnlyDoesNotWrite();
     testLegacyFileBacksUpAndMigrates();
     testExplicitVersionZeroMigrates();
     testMalformedVersionDoesNotBackUp();

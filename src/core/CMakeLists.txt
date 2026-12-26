@@ -6,10 +6,12 @@
 # privately so consumers do not inherit SDL's headers through this target.
 
 add_library(popterm_core STATIC
+    Base64.cpp
     Bench.cpp
     CommandMark.cpp
     GridGeometry.cpp
     Hotkey.cpp
+    HttpUrl.cpp
     Hyperlink.cpp
     Locale.cpp
     Log.cpp
@@ -20,6 +22,8 @@ add_library(popterm_core STATIC
     Rail.cpp
     Scrollbar.cpp
     Selection.cpp
+    Semver.cpp
+    Sha256.cpp
     TabBarLayout.cpp
     Theme.cpp
     ThemeIO.cpp

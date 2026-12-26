@@ -147,6 +147,93 @@ if(NOT config_text MATCHES "name = \"\"")
         "import should clear theme.name:\n${config_text}")
 endif()
 
+# --check-update: invalid update.url is rejected before any network access.
+file(WRITE "${work}/update-bad.toml"
+    "[update]\n"
+    "url = \"http://example.invalid/update.json\"\n")
+execute_process(
+    COMMAND "${CMAKE_COMMAND}" -E env
+            "TMPDIR=${isolated_tmp}" "XDG_RUNTIME_DIR=${isolated_tmp}"
+            "${POPTERM}" --config "${work}/update-bad.toml" --check-update
+    RESULT_VARIABLE result
+    OUTPUT_VARIABLE output
+    ERROR_VARIABLE error)
+check_result("${result}" 1 "check-update invalid url" "${error}")
+if(NOT error MATCHES "update check failed")
+    message(FATAL_ERROR
+        "expected an update check failure for an http URL: ${error}")
+endif()
+if(NOT error MATCHES "update.url")
+    message(FATAL_ERROR "expected the invalid key in the error: ${error}")
+endif()
+
+# --check-update: an unreachable https URL fails with exit 1.
+file(WRITE "${work}/update-refused.toml"
+    "[update]\n"
+    "url = \"https://127.0.0.1:1/update.json\"\n")
+execute_process(
+    COMMAND "${CMAKE_COMMAND}" -E env
+            "TMPDIR=${isolated_tmp}" "XDG_RUNTIME_DIR=${isolated_tmp}"
+            "${POPTERM}" --config "${work}/update-refused.toml" --check-update
+    RESULT_VARIABLE result
+    OUTPUT_VARIABLE output
+    ERROR_VARIABLE error)
+check_result("${result}" 1 "check-update refused connection" "${error}")
+if(NOT error MATCHES "update check failed")
+    message(FATAL_ERROR
+        "expected an update check failure for a refused connection: ${error}")
+endif()
+
+# --check-update is read-only: a legacy config without config_version must not
+# gain a .bak or a rewritten config_version line, and config diagnostics must
+# stay out of stderr.
+file(WRITE "${work}/update-legacy.toml"
+    "[update]\n"
+    "url = \"http://example.invalid/update.json\"\n")
+file(SHA256 "${work}/update-legacy.toml" legacy_before)
+execute_process(
+    COMMAND "${CMAKE_COMMAND}" -E env
+            "TMPDIR=${isolated_tmp}" "XDG_RUNTIME_DIR=${isolated_tmp}"
+            "POPTERM_CONFIG=${work}/update-legacy.toml"
+            "${POPTERM}" --check-update
+    RESULT_VARIABLE result
+    OUTPUT_VARIABLE output
+    ERROR_VARIABLE error)
+check_result("${result}" 1 "check-update read-only legacy config" "${error}")
+file(SHA256 "${work}/update-legacy.toml" legacy_after)
+if(NOT legacy_before STREQUAL legacy_after)
+    message(FATAL_ERROR
+        "--check-update rewrote the existing config:\n${error}")
+endif()
+if(EXISTS "${work}/update-legacy.toml.bak")
+    message(FATAL_ERROR "--check-update created a config backup")
+endif()
+if(NOT error MATCHES "^popterm: update check failed: ")
+    message(FATAL_ERROR
+        "expected only the failure line on stderr:\n${error}")
+endif()
+if(error MATCHES "\\[INFO\\]" OR error MATCHES "\\[WARN\\]")
+    message(FATAL_ERROR "config logs leaked to --check-update stderr:\n${error}")
+endif()
+if(NOT error MATCHES "update.url")
+    message(FATAL_ERROR "expected the invalid key in the error: ${error}")
+endif()
+
+# POPTERM_CONFIG selects the config path without --config.
+execute_process(
+    COMMAND "${CMAKE_COMMAND}" -E env
+            "TMPDIR=${isolated_tmp}" "XDG_RUNTIME_DIR=${isolated_tmp}"
+            "POPTERM_CONFIG=${work}/update-bad.toml"
+            "${POPTERM}" --check-update
+    RESULT_VARIABLE result
+    OUTPUT_VARIABLE output
+    ERROR_VARIABLE error)
+check_result("${result}" 1 "check-update POPTERM_CONFIG" "${error}")
+if(NOT error MATCHES "update.url")
+    message(FATAL_ERROR
+        "expected POPTERM_CONFIG to select the config: ${error}")
+endif()
+
 file(REMOVE_RECURSE "${work}")
 
 message(STATUS "CLI usage checks passed")

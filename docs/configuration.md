@@ -86,6 +86,8 @@ IPC 的 reload 命令会让常驻实例重新读取文件；没有文件监听�
 | `[term] copy_on_select` | `true` / `false` | 鼠标松开即把选区写入剪贴板（默认 `false`）；Linux 同时写主选区，主选区协议不可用时只写普通剪贴板 |
 | `[term] notifications` | `true` / `false` | 应用未聚焦（终端和设置窗口都没有焦点）时显示 OSC 9 / OSC 777 桌面通知（默认 `true`）；没有通知能力、没有权限、守护进程不可达或发送失败时退回应用内提醒边框并尝试平台闪窗；关闭后完全静默 |
 | `[input] mac_option_as_meta` | `true` / `false` | 仅 macOS：`true` 时 Option 是 Meta 键，`Option+字母` 发 ESC 前缀；默认 `false`，保留键盘布局合成的字符（见下文「macOS 的 Option 键」） |
+| `[update] check` | `true` / `false` | 每天在后台自动检查一次发布清单（默认 `true`）；`false` 只关闭自动检查，手动检查仍可用 |
+| `[update] url` | HTTPS URL 或 `""` | 更新清单地址；空则使用内置 GitHub Release 清单地址，非空时必须是 `https://` URL，用于镜像或代理 |
 | `[misc] padding` | 0..10000 | 终端网格四周的内边距，单位 pt（默认 8） |
 | `[keys] hotkey` | 组合键 | 全局显隐热键（macOS 默认 `super+grave`，Linux 默认 `ctrl+alt+grave`，避开 GNOME 50 的 `Super+grave`）；纯 Wayland 下作为 GlobalShortcuts portal 的首选触发键，首次绑定时由桌面确认；portal 失败或取消后自动按有界退避重试，见 [usage.md](usage.md#wayland-linux) |
 | `[keys] clear_screen` | 组合键或 `""` | 清空本地回滚历史和选区，再向 shell 发送 `Ctrl+L` 重画屏幕（macOS 默认 `super+k`，Linux 默认 `ctrl+shift+k`；空即关闭） |
@@ -115,6 +117,11 @@ IPC 的 reload 命令会让常驻实例重新读取文件；没有文件监听�
 配置变更处理。按序号切 tab 是固定绑定（macOS `Cmd+1`..`Cmd+9`，Linux
 `Ctrl+Shift+1`..`Ctrl+Shift+9`），不新增配置键，超出范围时按键被吞掉。本批
 只新增配置键，没有改名或改语义，所以 `config_version` 仍是 1。
+
+`[update] check` 控制后台自动检查，`[update] url` 覆盖清单地址：空表示内置地址，
+非空必须是 `https://` URL，否则加载时记警告并拒绝该值，设置面板提交时显示校验
+错误。自动检查间隔、状态文件和 Linux 安装流程见
+[packaging.md](packaging.md#自动更新)。
 
 分屏和调整大小的默认绑定跟 Windows Terminal 一致：`alt+shift+equal`
 （Alt+Shift+=，即 WT 的 Alt+Shift++）、`alt+shift+minus`、`alt+shift+方向键`。

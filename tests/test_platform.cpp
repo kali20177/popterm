@@ -63,18 +63,22 @@ public:
     bool beep() override { return true; }
 };
 
-// Overriding the five methods is enough to plug a backend into the tray seam.
+// Overriding the methods here is enough to plug a backend into the tray seam.
 class RecordingTray final : public ITray {
 public:
     void setActions(TrayActions value) override { actions = std::move(value); }
     void setTooltip(std::string_view text) override { tooltip = text; }
     void setTitle(std::string_view text) override { title = text; }
+    void setUpdateAvailable(std::string_view value) override {
+        updateVersion = value;
+    }
     void pollEvents() override { ++polls; }
     void setVisible(bool value) override { visible = value; }
 
     TrayActions actions;
     std::string tooltip;
     std::string title;
+    std::string updateVersion;
     int polls = 0;
     bool visible = false;
 };
@@ -216,12 +220,15 @@ void testTrayDefaultsAreNoOps() {
     base->pollEvents();
     base->setVisible(true);
     base->setTooltip("popterm");
+    base->setUpdateAvailable("0.0.3");
     CHECK(tray.title == "popterm");
     CHECK(tray.polls == 1);
     CHECK(tray.visible);
     CHECK(tray.tooltip == "popterm");
+    CHECK(tray.updateVersion == "0.0.3");
     CHECK(!tray.actions.toggle);
     CHECK(!tray.actions.settings);
+    CHECK(!tray.actions.checkUpdate);
     CHECK(!tray.actions.quit);
 
     // A bare ITray keeps every default no-op usable for a backend that only
@@ -230,6 +237,7 @@ void testTrayDefaultsAreNoOps() {
     defaults.setActions(TrayActions{});
     defaults.setTitle("ignored");
     defaults.setTooltip("ignored");
+    defaults.setUpdateAvailable("ignored");
     defaults.pollEvents();
     defaults.setVisible(true);
 }
@@ -237,19 +245,23 @@ void testTrayDefaultsAreNoOps() {
 void testTrayActionsDispatch() {
     int toggles = 0;
     int settings = 0;
+    int checks = 0;
     int quits = 0;
 
     TrayActions actions;
     actions.toggle = [&toggles]() { ++toggles; };
     actions.settings = [&settings]() { ++settings; };
+    actions.checkUpdate = [&checks]() { ++checks; };
     actions.quit = [&quits]() { ++quits; };
 
     actions.toggle();
     actions.toggle();
     actions.settings();
+    actions.checkUpdate();
     actions.quit();
     CHECK(toggles == 2);
     CHECK(settings == 1);
+    CHECK(checks == 1);
     CHECK(quits == 1);
 
     // An empty TrayActions is the documented way to clear callbacks; every
@@ -257,6 +269,7 @@ void testTrayActionsDispatch() {
     TrayActions empty;
     CHECK(!empty.toggle);
     CHECK(!empty.settings);
+    CHECK(!empty.checkUpdate);
     CHECK(!empty.quit);
 }
 
@@ -269,25 +282,34 @@ void testTrayBackendReceivesCalls() {
     CHECK(tray == platform.tray());
 
     int clicks = 0;
+    int checks = 0;
     TrayActions actions;
     actions.toggle = [&clicks]() { ++clicks; };
+    actions.checkUpdate = [&checks]() { ++checks; };
     tray->setActions(std::move(actions));
     CHECK(platform.recorded().actions.toggle);
+    CHECK(platform.recorded().actions.checkUpdate);
     platform.recorded().actions.toggle();
+    platform.recorded().actions.checkUpdate();
     CHECK(clicks == 1);
+    CHECK(checks == 1);
 
     tray->setTitle("popterm");
     tray->setTooltip("show/hide");
+    tray->setUpdateAvailable("0.0.3");
+    tray->setUpdateAvailable("");
     tray->setVisible(true);
     tray->pollEvents();
     CHECK(platform.recorded().title == "popterm");
     CHECK(platform.recorded().tooltip == "show/hide");
+    CHECK(platform.recorded().updateVersion.empty());
     CHECK(platform.recorded().visible);
     CHECK(platform.recorded().polls == 1);
 
     // Clearing the actions makes the menu a no-op before teardown.
     tray->setActions({});
     CHECK(!platform.recorded().actions.toggle);
+    CHECK(!platform.recorded().actions.checkUpdate);
     CHECK(clicks == 1);
 }
 

@@ -80,6 +80,9 @@ std::string validRaw(const ConfigKey& key) {
         case ConfigValueKind::String:
             if (key.special == ConfigSpecial::ThemeName) return "\"nord\"";
             if (key.special == ConfigSpecial::Language) return "\"zh\"";
+            if (key.special == ConfigSpecial::UpdateUrl) {
+                return "\"https://example.invalid/update.json\"";
+            }
             return "\"schema-test\"";
         case ConfigValueKind::Int: {
             const long long value = static_cast<long long>(
@@ -159,7 +162,7 @@ Config changedFor(const Config& base, const ConfigKey& key,
 
 void testTableShape() {
     const auto keys = configKeys();
-    CHECK(std::size(keys) == 98);
+    CHECK(std::size(keys) == 100);
     for (std::size_t i = 0; i < keys.size(); ++i) {
         CHECK(keys[i].section != nullptr && *keys[i].section != '\0');
         CHECK(keys[i].key != nullptr && *keys[i].key != '\0');
@@ -407,6 +410,7 @@ void testCompleteness() {
 #endif
     CHECK(settingsKeys(SettingsTab::Behavior).size() == 3);
     CHECK(settingsKeys(SettingsTab::Shortcuts).size() == 34);
+    CHECK(settingsKeys(SettingsTab::Update).size() == 2);
 }
 
 // The marker-rail switch rides the standard table: one Bool row, Terminal-tab
@@ -961,6 +965,9 @@ void testPanelMetadata() {
         "keys.quit_app", "keys.clear_screen", "keys.font_zoom_in",
         "keys.font_zoom_out", "keys.font_zoom_reset"};
     CHECK(names(SettingsTab::Shortcuts) == shortcuts);
+
+    const std::vector<std::string> update{"update.check", "update.url"};
+    CHECK(names(SettingsTab::Update) == update);
 
     struct Range {
         const char* key;

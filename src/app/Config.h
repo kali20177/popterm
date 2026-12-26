@@ -112,6 +112,11 @@ struct Config {
     // in-app attention border and a best-effort platform flash.
     bool notifications = true;
 
+    // [update] automatic check switch and optional manifest URL override.
+    // An empty URL uses the built-in GitHub Release update.json address.
+    bool updateCheck = true;
+    std::string updateUrl;
+
     // [input] keyboard semantics. On macOS, true makes Option a Meta key (ESC
     // prefixes) instead of a character-composing key. Parsed, validated and
     // diffed on every platform so one config file stays portable; the
@@ -237,6 +242,11 @@ struct Config {
     static Result<ConfigLoadResult> load(
         const std::string& path,
         std::span<const ConfigDeprecation> extraDeprecated);
+
+    // Same parsing and in-memory migration as load(), but never writes a
+    // backup or patches the file. Used by short-lived read-only CLI commands
+    // such as `popterm --check-update`.
+    static Result<ConfigLoadResult> loadReadOnly(const std::string& path);
 
     // Rewrites only the given "section.key" entries in an existing TOML file,
     // preserving comments (including inline comments), ordering, line endings

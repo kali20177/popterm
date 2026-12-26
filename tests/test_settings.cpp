@@ -859,6 +859,15 @@ void testGlyphRangeSource() {
             if (!isWhitespace(cp)) CHECK(settingsUiGlyphInRange(cp));
         }
     }
+    bad = defaultConfig();
+    bad.updateUrl = "http://example.invalid/update.json";
+    for (bool chinese : {false, true}) {
+        const std::string message = validateSettings(bad, chinese);
+        CHECK(!message.empty());
+        for (const std::uint32_t cp : decodeUtf8(message)) {
+            if (!isWhitespace(cp)) CHECK(settingsUiGlyphInRange(cp));
+        }
+    }
 
     // A character outside the panel copy (also outside the common set is not
     // required) is deliberately not preloaded.
@@ -1012,6 +1021,174 @@ void testGlyphSwitchReloadAndReopen() {
     settings.shutdown();
 }
 
+void testUpdatePanelStates() {
+    SettingsWindow settings;
+    const Config cfg = defaultConfig();
+    constexpr Rect kScreen{0, 0, 1536, 960};
+    if (!settings.init(cfg, kScreen, kScreen, false)) {
+        CHECK(false);
+        return;
+    }
+    settings.open(cfg, SettingsTab::Update);
+    Harness h(settings);
+    auto render = [&](const UpdateUiState& state, const char* language) {
+        settings.setUpdateState(state);
+        h.draft().language = language;
+        const SettingsWindow::FrameResult result =
+            settings.frame(&h.draft(), "");
+        CHECK(result.updateAction == UpdateAction::None);
+        h.frame();
+    };
+
+    UpdateUiState state;
+    state.currentVersion = "0.0.2";
+    render(state, "en");
+    render(state, "zh");
+
+    state.checking = true;
+    render(state, "en");
+    state.checking = false;
+
+    state.hasLastChecked = true;
+    state.lastCheckedMs = 1766620800000LL;
+    state.latestVersion = "0.0.2";
+    state.phase = UpdatePhase::UpToDate;
+    render(state, "en");
+    render(state, "zh");
+
+    state.phase = UpdatePhase::Available;
+    state.latestVersion = "0.0.3";
+    state.pageUrl = "https://example.invalid/releases/tag/v0.0.3";
+    state.notes = "## Changes\n- fixed a bug\n- improved speed";
+    state.installUi = UpdateInstallUi::Blocked;
+    state.installBlockedReason = kUpdateReasonNeedDeb;
+    render(state, "en");
+    render(state, "zh");
+
+    state.installUi = UpdateInstallUi::Available;
+    render(state, "en");
+    render(state, "zh");
+
+    // A failed manual check keeps the available update visible alongside the
+    // error, plus the release-page failure line.
+    state.error = {"connection refused", "连接被拒绝"};
+    state.pageOpenFailed = true;
+    render(state, "en");
+    render(state, "zh");
+    state.error = {};
+    state.pageOpenFailed = false;
+
+    state.phase = UpdatePhase::Downloading;
+    state.downloadReceived = 512;
+    state.downloadTotal = 1024;
+    render(state, "en");
+    render(state, "zh");
+
+    state.phase = UpdatePhase::Verifying;
+    render(state, "en");
+    state.phase = UpdatePhase::Installing;
+    render(state, "zh");
+
+    state.phase = UpdatePhase::InstallFailed;
+    state.error = {"apt-get exited with status 100",
+                   "apt-get 退出状态为 100"};
+    state.installCommand = "sudo apt install /tmp/popterm.deb";
+    render(state, "en");
+    render(state, "zh");
+
+    state.phase = UpdatePhase::CheckFailed;
+    state.error = {"connection refused", "connection refused"};
+    render(state, "en");
+    render(state, "zh");
+
+    settings.shutdown();
+}
+
+void testUpdatePanelActions() {
+    SettingsWindow settings;
+    const Config cfg = defaultConfig();
+    constexpr Rect kScreen{0, 0, 1536, 960};
+    if (!settings.init(cfg, kScreen, kScreen, false)) {
+        CHECK(false);
+        return;
+    }
+    settings.open(cfg, SettingsTab::Update);
+    Harness h(settings);
+    h.draft().language = "en";
+    SDL_Window* window = settings.window();
+    CHECK(window != nullptr);
+    if (!window) {
+        settings.shutdown();
+        return;
+    }
+    const Uint32 windowId = SDL_GetWindowID(window);
+    auto frame = [&]() {
+        return settings.frame(&h.draft(), "");
+    };
+    auto clickAt = [&](float x, float y) -> UpdateAction {
+        UpdateAction found = UpdateAction::None;
+        auto runFrame = [&]() {
+            const SettingsWindow::FrameResult result = frame();
+            if (result.updateAction != UpdateAction::None) {
+                found = result.updateAction;
+            }
+        };
+        SDL_Event motion{};
+        motion.type = SDL_EVENT_MOUSE_MOTION;
+        motion.motion.windowID = windowId;
+        motion.motion.x = x;
+        motion.motion.y = y;
+        settings.processEvent(motion);
+        runFrame();
+        runFrame();
+
+        SDL_Event down{};
+        down.type = SDL_EVENT_MOUSE_BUTTON_DOWN;
+        down.button.windowID = windowId;
+        down.button.button = SDL_BUTTON_LEFT;
+        down.button.down = true;
+        down.button.clicks = 1;
+        down.button.x = x;
+        down.button.y = y;
+        settings.processEvent(down);
+        runFrame();
+        runFrame();
+
+        SDL_Event up{};
+        up.type = SDL_EVENT_MOUSE_BUTTON_UP;
+        up.button.windowID = windowId;
+        up.button.button = SDL_BUTTON_LEFT;
+        up.button.down = false;
+        up.button.clicks = 1;
+        up.button.x = x;
+        up.button.y = y;
+        settings.processEvent(up);
+        runFrame();
+        runFrame();
+        return found;
+    };
+
+    UpdateUiState state;
+    state.currentVersion = "0.0.2";
+    state.phase = UpdatePhase::Available;
+    state.latestVersion = "0.0.3";
+    state.pageUrl = "https://example.invalid/releases/tag/v0.0.3";
+    state.installUi = UpdateInstallUi::Hidden;
+    settings.setUpdateState(state);
+    frame();
+    frame();
+    CHECK(clickAt(300.0f, 227.0f) == UpdateAction::Check);
+    CHECK(clickAt(450.0f, 227.0f) == UpdateAction::OpenPage);
+
+    state.installUi = UpdateInstallUi::Available;
+    settings.setUpdateState(state);
+    frame();
+    frame();
+    CHECK(clickAt(650.0f, 227.0f) == UpdateAction::DownloadInstall);
+
+    settings.shutdown();
+}
+
 }  // namespace
 
 int main() {
@@ -1044,6 +1221,8 @@ int main() {
     testGlyphRangeSource();
     testGlyphCoverageAndUserText();
     testGlyphSwitchReloadAndReopen();
+    testUpdatePanelStates();
+    testUpdatePanelActions();
     SDL_Quit();
 
     if (gFailures) {
