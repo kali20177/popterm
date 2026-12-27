@@ -922,6 +922,25 @@ void testShellDoesNotInheritHelperGuard() {
     pty.terminate();
 }
 
+// A popterm launched from a shell that already has OSC 133 integration must
+// not suppress integration in its own shells: each PTY is a fresh top-level
+// terminal shell, so the launcher's sentinel is stripped.
+void testShellDoesNotInheritIntegrationSentinel() {
+    setenv("POPTERM_SHELL_INTEGRATED", "1", 1);
+    Pty pty;
+    std::string err;
+    PtyOptions options;
+    options.shell = "/bin/sh";
+    options.args = {"-c",
+                    "if [ -n \"$POPTERM_SHELL_INTEGRATED\" ]; "
+                    "then echo BAD; else echo GOOD; fi"};
+    const bool ok = spawnOk(pty, options, &err);
+    unsetenv("POPTERM_SHELL_INTEGRATED");
+    CHECK(ok);
+    CHECK(readUntil(pty, "GOOD", 2000));
+    pty.terminate();
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -962,6 +981,7 @@ int main(int argc, char** argv) {
     testMissingShellIsRejected();
     testHelperRecursionGuard();
     testShellDoesNotInheritHelperGuard();
+    testShellDoesNotInheritIntegrationSentinel();
 
     if (gFailures != 0) {
         std::fprintf(stderr, "%d pty check(s) failed\n", gFailures);

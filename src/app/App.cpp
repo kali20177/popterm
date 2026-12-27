@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <limits>
 #include <map>
@@ -29,6 +30,7 @@
 #include "app/EventWake.h"
 #include "app/InputRouter.h"
 #include "app/MenuSpec.h"
+#include "app/ShellIntegration.h"
 #include "app/SingleInstance.h"
 #include "app/TerminalSession.h"
 #include "app/TextInput.h"
@@ -793,6 +795,8 @@ struct App::Impl {
     void applyConfig(Config next);
     void applyUpdateConfig();
     std::string configPath() const;
+    ShellIntegrationEnv shellIntegrationEnv() const;
+    void runShellIntegrationInstall();
     void handleCommand(std::string_view command,
                        std::string_view activationToken = {});
     void reloadConfig();
@@ -5325,6 +5329,36 @@ std::string App::Impl::configPath() const {
     return cfg_.path.empty() ? Config::defaultPath() : cfg_.path;
 }
 
+ShellIntegrationEnv App::Impl::shellIntegrationEnv() const {
+    ShellIntegrationEnv env;
+    const char* shellEnv = std::getenv("SHELL");
+    env.shell = resolveShellProgram(cfg_.shell, shellEnv ? shellEnv : "");
+    env.configPath = configPath();
+    if (const char* home = std::getenv("HOME")) env.home = home;
+    if (const char* zdotdir = std::getenv("ZDOTDIR")) env.zdotdir = zdotdir;
+    if (const char* xdg = std::getenv("XDG_CONFIG_HOME")) {
+        env.xdgConfigHome = xdg;
+    }
+    return env;
+}
+
+void App::Impl::runShellIntegrationInstall() {
+    const ShellIntegrationEnv env = shellIntegrationEnv();
+    auto installed = installShellIntegration(env);
+    ShellIntegrationState state = probeShellIntegration(env);
+    if (!installed) {
+        const std::string error = installed.error().message;
+        logWarn("shell integration: install failed: {}", error.c_str());
+        state.error = error;
+    } else {
+        logInfo("shell integration: installed for {} (rc {}, script {})",
+                state.shellName.c_str(), installed->rcPath.c_str(),
+                installed->scriptPath.c_str());
+    }
+    settings_.setShellIntegrationState(state);
+    dirty_ = true;
+}
+
 void App::Impl::openSettings(std::string_view activationToken,
                              SettingsTab initialTab) {
     if (!window_ || !sdlRenderer_) return;
@@ -5377,6 +5411,8 @@ void App::Impl::openSettings(std::string_view activationToken,
     settings_.open(cfg_, initialTab);
     settings_.setUpdateState(updateService_ ? updateService_->state()
                                             : UpdateUiState{});
+    settings_.setShellIntegrationState(
+        probeShellIntegration(shellIntegrationEnv()));
     settingsOpen_ = true;
     settingsFocused_ = false;
     focusHidePending_ = false;
@@ -5578,9 +5614,14 @@ void App::Impl::applyConfig(Config next) {
     // A changed [font] size is an explicit choice: drop the session-local zoom
     // so the new configured size takes effect. Any other key keeps the zoom.
     const bool fontPxChanged = next.font.px != cfg_.font.px;
+    const bool shellChanged = next.shell != cfg_.shell;
     cfg_ = std::move(next);
     if (fontPxChanged) fontZoomPx_ = 0;
     if (settingsOpen_) settings_.reloadFonts(cfg_.uiFont);
+    if (settingsOpen_ && shellChanged) {
+        settings_.setShellIntegrationState(
+            probeShellIntegration(shellIntegrationEnv()));
+    }
     const UiLanguage newLanguage = resolveUiLanguage(cfg_.language);
     uiLanguage_ = newLanguage;
 
@@ -6786,6 +6827,9 @@ void App::Impl::renderSettingsFrame() {
             case UpdateAction::None:
                 break;
         }
+    }
+    if (result.shellIntegrationAction == ShellIntegrationAction::Install) {
+        runShellIntegrationInstall();
     }
 
     // Apply after presenting so the frame the user clicked stays intact even

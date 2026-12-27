@@ -1104,6 +1104,180 @@ void testUpdatePanelStates() {
     settings.shutdown();
 }
 
+void testShellIntegrationPanelStates() {
+    SettingsWindow settings;
+    const Config cfg = defaultConfig();
+    constexpr Rect kScreen{0, 0, 1536, 960};
+    if (!settings.init(cfg, kScreen, kScreen, false)) {
+        CHECK(false);
+        return;
+    }
+    settings.open(cfg, SettingsTab::Terminal);
+    Harness h(settings);
+    auto render = [&](const ShellIntegrationState& state,
+                      const char* language) {
+        settings.setShellIntegrationState(state);
+        h.draft().language = language;
+        const SettingsWindow::FrameResult result =
+            settings.frame(&h.draft(), "");
+        CHECK(result.shellIntegrationAction == ShellIntegrationAction::None);
+        h.frame();
+    };
+
+    ShellIntegrationState state;
+    state.shell = "/usr/bin/zsh";
+    state.shellName = "zsh";
+    state.supported = true;
+    state.rcPath = "/home/user/.zshrc";
+    state.scriptPath = "/home/user/.config/popterm/shell-integration/"
+                       "popterm-integration.zsh";
+    render(state, "en");
+    render(state, "zh");
+
+    state.installed = true;
+    render(state, "en");
+    render(state, "zh");
+
+    state.error = "cannot write /home/user/.zshrc: Permission denied";
+    render(state, "en");
+    render(state, "zh");
+    state.error.clear();
+
+    // Environment blockers render their own explanation instead of the
+    // unsupported-shell or install-failed copy.
+    for (const ShellIntegrationBlocker blocker :
+         {ShellIntegrationBlocker::MissingHome,
+          ShellIntegrationBlocker::RelativeZdotdir,
+          ShellIntegrationBlocker::MissingConfigDir}) {
+        state.blocker = blocker;
+        state.rcPath.clear();
+        state.error.clear();
+        render(state, "en");
+        render(state, "zh");
+    }
+
+    // Unsupported shells still render the detected name and the explanation.
+    state = ShellIntegrationState{};
+    state.shell = "/bin/sh";
+    state.shellName = "sh";
+    state.blocker = ShellIntegrationBlocker::UnsupportedShell;
+    render(state, "en");
+    render(state, "zh");
+
+    // Long paths are ellipsized instead of overflowing the card.
+    state.shell = "/very/long/path/to/some/where/fish";
+    state.shellName = "fish";
+    state.supported = true;
+    state.installed = true;
+    state.rcPath = "/home/user/" + std::string(240, 'x') +
+                   "/.config/fish/config.fish";
+    state.scriptPath = "/home/user/.config/popterm/shell-integration/"
+                       "popterm-integration.fish";
+    render(state, "en");
+
+    settings.shutdown();
+}
+
+void testShellIntegrationPanelAction() {
+    SettingsWindow settings;
+    const Config cfg = defaultConfig();
+    constexpr Rect kScreen{0, 0, 1536, 960};
+    if (!settings.init(cfg, kScreen, kScreen, false)) {
+        CHECK(false);
+        return;
+    }
+    settings.open(cfg, SettingsTab::Terminal);
+    Harness h(settings);
+    h.draft().language = "en";
+    SDL_Window* window = settings.window();
+    CHECK(window != nullptr);
+    if (!window) {
+        settings.shutdown();
+        return;
+    }
+    const Uint32 windowId = SDL_GetWindowID(window);
+    auto frame = [&]() { return settings.frame(&h.draft(), ""); };
+    auto clickAt = [&](float x, float y) -> ShellIntegrationAction {
+        ShellIntegrationAction found = ShellIntegrationAction::None;
+        auto runFrame = [&]() {
+            const SettingsWindow::FrameResult result = frame();
+            if (result.shellIntegrationAction != ShellIntegrationAction::None) {
+                found = result.shellIntegrationAction;
+            }
+        };
+        SDL_Event motion{};
+        motion.type = SDL_EVENT_MOUSE_MOTION;
+        motion.motion.windowID = windowId;
+        motion.motion.x = x;
+        motion.motion.y = y;
+        settings.processEvent(motion);
+        runFrame();
+        runFrame();
+
+        SDL_Event down{};
+        down.type = SDL_EVENT_MOUSE_BUTTON_DOWN;
+        down.button.windowID = windowId;
+        down.button.button = SDL_BUTTON_LEFT;
+        down.button.down = true;
+        down.button.clicks = 1;
+        down.button.x = x;
+        down.button.y = y;
+        settings.processEvent(down);
+        runFrame();
+        runFrame();
+
+        SDL_Event up{};
+        up.type = SDL_EVENT_MOUSE_BUTTON_UP;
+        up.button.windowID = windowId;
+        up.button.button = SDL_BUTTON_LEFT;
+        up.button.down = false;
+        up.button.clicks = 1;
+        up.button.x = x;
+        up.button.y = y;
+        settings.processEvent(up);
+        runFrame();
+        runFrame();
+        return found;
+    };
+
+    ShellIntegrationState state;
+    state.shell = "/usr/bin/zsh";
+    state.shellName = "zsh";
+    state.supported = true;
+    state.rcPath = "/home/user/.zshrc";
+    state.scriptPath = "/home/user/.config/popterm/shell-integration/"
+                       "popterm-integration.zsh";
+    settings.setShellIntegrationState(state);
+    frame();
+    frame();
+
+    // The card sits at the top of the Terminal page; scan a small vertical
+    // range so font-metric differences across platforms cannot move the click
+    // off the 32 px button (the rest of the card is non-interactive).
+    ShellIntegrationAction action = ShellIntegrationAction::None;
+    for (float y = 210.0f; y <= 290.0f && action == ShellIntegrationAction::None;
+         y += 8.0f) {
+        action = clickAt(320.0f, y);
+    }
+    CHECK(action == ShellIntegrationAction::Install);
+
+    // An environment blocker removes the button entirely.
+    state.blocker = ShellIntegrationBlocker::MissingHome;
+    state.rcPath.clear();
+    state.error.clear();
+    settings.setShellIntegrationState(state);
+    frame();
+    frame();
+    action = ShellIntegrationAction::None;
+    for (float y = 210.0f; y <= 290.0f && action == ShellIntegrationAction::None;
+         y += 8.0f) {
+        action = clickAt(320.0f, y);
+    }
+    CHECK(action == ShellIntegrationAction::None);
+
+    settings.shutdown();
+}
+
 void testUpdatePanelActions() {
     SettingsWindow settings;
     const Config cfg = defaultConfig();
@@ -1222,6 +1396,8 @@ int main() {
     testGlyphCoverageAndUserText();
     testGlyphSwitchReloadAndReopen();
     testUpdatePanelStates();
+    testShellIntegrationPanelStates();
+    testShellIntegrationPanelAction();
     testUpdatePanelActions();
     SDL_Quit();
 

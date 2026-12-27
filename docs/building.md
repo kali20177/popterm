@@ -113,7 +113,7 @@ C++ 标准。
 | `src/core` | `popterm_core` | 类型、日志、主题、本地化、热键解析、几何、共享 TOML |
 | `src/term` | `popterm_term` | libvterm 引擎、PTY、写队列、子进程回收、I/O 线程、图形解码 |
 | `src/render` | `popterm_render` | FreeType 字体、字形图集、各层绘制、SDL 渲染器适配 |
-| `src/app` | `popterm_config`、`popterm_app` | 配置 schema 与主题选择；App 外壳、输入路由、会话、窗口控制、IPC |
+| `src/app` | `popterm_config`、`popterm_app` | 配置 schema、主题选择与 shell 集成安装；App 外壳、输入路由、会话、窗口控制、IPC |
 | `src/ui` | `popterm_ui` | Dear ImGui 设置面板 |
 | `src/platform` | `popterm_platform`、`popterm_platform_os` | `IPlatform` 接口、显示器几何、Wayland 启动判断；macOS 与 Linux 后端 |
 | `cmake/` | - | 编译器检查、依赖发现、公共编译选项、头文件版本解析 |

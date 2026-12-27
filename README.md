@@ -29,7 +29,8 @@ Linux 需要 SDL3 3.4 以上和 C++23 编译器。要装的包和 preset 见
   分隔线和放大单个窗格。
 - OSC 52 剪贴板、kitty 键盘协议子集（flag 1）与 modifyOtherKeys 第 2 级，
   新 tab/分屏继承当前目录，OSC 9/777 桌面通知，以及九项右键菜单。
-- Kitty 与 sixel 图片（有明确的协议子集），以及 OSC 133 命令标记条。
+- Kitty 与 sixel 图片（有明确的协议子集），以及 OSC 133 命令标记条；设置面板
+  可以一键安装 bash、zsh、fish 的 shell 集成。
 - 直接读取 Alacritty、Windows Terminal、iTerm2 的主题文件；设置面板里的改动
   即时生效。
 - 文字按显示器像素密度渲染，带 CJK 和 emoji 回退链；终端字体与设置面板字体
