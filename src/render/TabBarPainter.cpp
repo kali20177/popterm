@@ -73,7 +73,7 @@ void TabBarPainter::paint(QuadBatch& batch, const TabBarOverlay& bar,
             std::min(item.textRect.x + item.textRect.w, viewRight));
         if (textX1 > textX0) {
             text_.drawText(batch, item.title, textX0, baseline, textX1,
-                           textColor, clipLeft);
+                           textColor, TextSize::Normal, clipLeft);
         }
 
         if (item.showClose) {

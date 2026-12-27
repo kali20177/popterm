@@ -361,16 +361,18 @@ void testMultiPaneFrame(SDL_Renderer* renderer) {
 // Hover tooltip: panel chrome and paint order.
 // ---------------------------------------------------------------------------
 
-// A tooltip with two command lines and the status line, matching what App
-// assembles for a finished failed command.
+// A tooltip with a prefixed command line, two output lines and the status
+// line, matching what App assembles for a finished failed command.
 RailTooltip tooltipWithContent() {
     RailTooltip tooltip;
-    tooltip.lines = {"cargo", "test --all"};
-    tooltip.statusIndex = 2;
+    tooltip.lines = {"~ cargo test --all", "running 3 tests", "test failed"};
+    tooltip.outputBegin = 1;
+    tooltip.outputEnd = 3;
+    tooltip.statusIndex = 3;
     tooltip.lines.push_back(railStatusText(101, UiLanguage::English));
     tooltip.statusDone = true;
     tooltip.statusExit = 101;
-    tooltip.rect = Rect{20, 30, 120, 3 * 20 + 2 * kRailTooltipPaddingPx};
+    tooltip.rect = Rect{20, 30, 160, 4 * 18 + 2 * kRailTooltipPaddingPx};
     return tooltip;
 }
 
@@ -440,6 +442,10 @@ void testTooltipPaintsTopmost(SDL_Renderer* renderer) {
     tooltipPainter.paint(batch, tooltip);
     batch.flush();
     CHECK(std::string_view(SDL_GetError()).empty());
+    // Painting the output snippet opened the derived small variant, whose
+    // metrics are strictly shorter than the normal command line's.
+    CHECK(text.cellHeight(TextSize::Small) > 0);
+    CHECK(text.cellHeight(TextSize::Small) < text.cellHeight());
 
     // A status-only tooltip (an empty input) for both finished states, and a
     // no-status tooltip (a still-running command: command text only, no
@@ -465,6 +471,20 @@ void testTooltipPaintsTopmost(SDL_Renderer* renderer) {
     CHECK(running.visible());
     batch.begin(renderer, atlas, 128, text.white());
     tooltipPainter.paint(batch, running);
+    batch.flush();
+    CHECK(std::string_view(SDL_GetError()).empty());
+
+    // A running command with output mixes the two sizes without a status row.
+    RailTooltip runningOutput;
+    runningOutput.lines = {"~ cargo test", "running 3 tests"};
+    runningOutput.outputBegin = 1;
+    runningOutput.outputEnd = 2;
+    runningOutput.statusIndex = -1;
+    runningOutput.statusDone = false;
+    runningOutput.rect = Rect{10, 10, 140, 60};
+    CHECK(runningOutput.visible());
+    batch.begin(renderer, atlas, 128, text.white());
+    tooltipPainter.paint(batch, runningOutput);
     batch.flush();
     CHECK(std::string_view(SDL_GetError()).empty());
 

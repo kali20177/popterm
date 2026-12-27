@@ -46,9 +46,11 @@ GlyphClip clipGlyphLeft(float left, float advance, float clipLeft) {
     return clip;
 }
 
-uint64_t clusterKey(std::span<const uint32_t> cps, uint32_t style, int spanPx) {    // FNV-1a over the codepoints, then the style and span. 64 bits is far more
-    // than a per-frame cache needs; a collision could only ever draw a
-    // different cluster, never corrupt state.
+uint64_t clusterKey(std::span<const uint32_t> cps, uint32_t style, int spanPx,
+                    uint32_t variant) {
+    // FNV-1a over the codepoints, then the style, span and size variant. 64
+    // bits is far more than a per-frame cache needs; a collision could only
+    // ever draw a different cluster, never corrupt state.
     uint64_t hash = 14695981039346656037ull;
     const auto mix = [&hash](uint64_t value) {
         hash ^= value;
@@ -58,6 +60,7 @@ uint64_t clusterKey(std::span<const uint32_t> cps, uint32_t style, int spanPx) {
     for (uint32_t cp : cps) mix(cp);
     mix(style & 3u);
     mix(static_cast<uint32_t>(spanPx));
+    mix(variant);
     return hash;
 }
 

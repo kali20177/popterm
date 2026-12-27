@@ -11,6 +11,7 @@
 #include <utility>
 #include <vector>
 
+#include "core/Log.h"
 #include "core/Memory.h"
 #include "core/PixelDensity.h"
 #include "core/Types.h"
@@ -61,6 +62,12 @@ struct TextPainter::Impl {
     };
 
     FontProvider font;
+    FontSpec spec;  // base spec for the derived small size variant
+    // The small variant opens its own faces lazily from `spec` at
+    // smallTextPx(); a failed open falls back to the normal faces so drawing
+    // never breaks.
+    std::unique_ptr<FontProvider> smallFont;
+    bool smallFontTried = false;
     GlyphAtlas atlas;
     int atlasSize = 0;
     float rasterScale = 1.0f;
@@ -94,12 +101,44 @@ struct TextPainter::Impl {
     void shutdown() {
         atlas.shutdown();
         font.shutdown();
+        smallFont.reset();
+        smallFontTried = false;
+        spec = FontSpec{};
         atlasSize = 0;
         clearGlyphCache();
         clusterCache.clear();
         white = AtlasRect{};
         overflowed = false;
         ++atlasRevision;
+    }
+
+    FontProvider* ensureSmallFont() {
+        if (smallFont) return smallFont.get();
+        if (smallFontTried) return nullptr;
+        smallFontTried = true;
+        const int smallPx = smallTextPx(spec.px);
+        if (smallPx <= 0 || smallPx >= spec.px) return nullptr;
+        FontSpec small = spec;
+        small.px = smallPx;
+        auto provider = std::make_unique<FontProvider>();
+        if (auto init = provider->init(small); !init) {
+            logWarn("font: small text faces unavailable: {}",
+                    init.error().message.c_str());
+            return nullptr;
+        }
+        smallFont = std::move(provider);
+        return smallFont.get();
+    }
+
+    FontProvider& fontFor(TextSize size) {
+        if (size == TextSize::Small) {
+            if (FontProvider* small = ensureSmallFont()) return *small;
+        }
+        return font;
+    }
+
+    static uint32_t variantOf(TextSize size) {
+        return size == TextSize::Small ? 1u : 0u;
     }
 
     void detachAtlas() {
@@ -183,18 +222,23 @@ struct TextPainter::Impl {
     }
 
     // Returns whether the glyph can be drawn.
-    bool getGlyph(uint32_t cp, uint32_t style, int spanPx, CachedGlyph* out) {
+    bool getGlyph(TextSize size, uint32_t cp, uint32_t style, int spanPx,
+                  CachedGlyph* out) {
         // The sprite depends on the cell span: a fallback glyph that is too
         // wide for its cell is scaled to fit, so width-1 and width-2 uses of
-        // the same codepoint need separate entries.
-        const uint64_t key = (static_cast<uint64_t>(cp) << 10) |
+        // the same codepoint need separate entries. The size variant sits in
+        // bit 10, above the style bits and below the shifted codepoint, so
+        // the two sizes never share a sprite.
+        const uint64_t key = (static_cast<uint64_t>(cp) << 11) |
+                             (static_cast<uint64_t>(variantOf(size)) << 10) |
                              (static_cast<uint64_t>(style & 3u) << 8) |
                              static_cast<uint64_t>(spanPx & 0xFF);
+        FontProvider& provider = fontFor(size);
         return cacheGlyph(
             key,
             [&](GlyphBitmap* bitmap) {
-                return font.rasterize(cp, style, spanPx, font.cellHeight(),
-                                      bitmap);
+                return provider.rasterize(cp, style, spanPx,
+                                          provider.cellHeight(), bitmap);
             },
             out);
     }
@@ -202,19 +246,22 @@ struct TextPainter::Impl {
     // Glyph-id variant used by the shaped path. The face is selected from
     // `baseCp` + `style` exactly like getGlyph(), so the id resolved during
     // shaping is rasterised from the face that produced it.
-    bool getGlyphIndex(uint32_t baseCp, uint32_t glyph, uint32_t style,
-                       int spanPx, CachedGlyph* out) {
+    bool getGlyphIndex(TextSize size, uint32_t baseCp, uint32_t glyph,
+                       uint32_t style, int spanPx, CachedGlyph* out) {
         const uint64_t key =
             kGlyphIndexKeyFlag |
             (static_cast<uint64_t>(baseCp & 0x1FFFFFu) << 40) |
             (static_cast<uint64_t>(glyph & 0xFFFFFu) << 20) |
+            (static_cast<uint64_t>(variantOf(size)) << 10) |
             (static_cast<uint64_t>(style & 3u) << 8) |
             static_cast<uint64_t>(spanPx & 0xFF);
+        FontProvider& provider = fontFor(size);
         return cacheGlyph(
             key,
             [&](GlyphBitmap* bitmap) {
-                return font.rasterizeGlyphIndex(baseCp, glyph, style, spanPx,
-                                                font.cellHeight(), bitmap);
+                return provider.rasterizeGlyphIndex(
+                    baseCp, glyph, style, spanPx, provider.cellHeight(),
+                    bitmap);
             },
             out);
     }
@@ -269,9 +316,10 @@ struct TextPainter::Impl {
     // Shapes the cluster with HarfBuzz and resolves the glyph ids. Returns
     // false when shaping is unavailable, the face has none of the codepoints,
     // or the result is empty -- the caller then layers with FreeType.
-    bool buildShapedCluster(std::span<const uint32_t> cps, uint32_t style,
-                            int spanPx, CachedCluster* out) {
-        if (!font.shapeCluster(cps, style, &shapeScratch)) return false;
+    bool buildShapedCluster(TextSize size, std::span<const uint32_t> cps,
+                            uint32_t style, int spanPx, CachedCluster* out) {
+        FontProvider& provider = fontFor(size);
+        if (!provider.shapeCluster(cps, style, &shapeScratch)) return false;
 
         const float span = static_cast<float>(spanPx);
         float pen = 0.0f;
@@ -296,7 +344,8 @@ struct TextPainter::Impl {
             }
 
             CachedGlyph glyph;
-            if (getGlyphIndex(cps[0], shaped.glyph, style, spanPx, &glyph)) {
+            if (getGlyphIndex(size, cps[0], shaped.glyph, style, spanPx,
+                              &glyph)) {
                 out->pieces.push_back(
                     CachedCluster::Piece{glyph, pen + shaped.xOffset,
                                          shaped.yOffset});
@@ -311,10 +360,11 @@ struct TextPainter::Impl {
     // mark layered on that same origin, and any spacing codepoint after the
     // base (the parts of a ZWJ sequence the font did not ligate) placed one
     // cell to the right -- but only while it still fits inside the cell.
-    bool buildLayeredCluster(std::span<const uint32_t> cps, uint32_t style,
-                             int spanPx, CachedCluster* out) {
+    bool buildLayeredCluster(TextSize size, std::span<const uint32_t> cps,
+                             uint32_t style, int spanPx, CachedCluster* out) {
+        FontProvider& provider = fontFor(size);
         const float span = static_cast<float>(spanPx);
-        const float cell = static_cast<float>(font.cellWidth());
+        const float cell = static_cast<float>(provider.cellWidth());
         float baseAdvance = 0.0f;
         for (size_t i = 0; i < cps.size(); ++i) {
             if (overflowed) return false;
@@ -326,7 +376,7 @@ struct TextPainter::Impl {
             if (i > 0 && !mark && x + cell > span) break;
 
             CachedGlyph glyph;
-            const bool valid = getGlyph(cp, style, spanPx, &glyph);
+            const bool valid = getGlyph(size, cp, style, spanPx, &glyph);
             if (overflowed) return false;
             if (!valid) continue;  // a mark without a glyph: keep the base
 
@@ -340,17 +390,17 @@ struct TextPainter::Impl {
 
     // Builds one cluster entry into the atlas. There is no mid-build re-pack:
     // an overflow aborts the frame and the caller redraws it after rebinding.
-    void buildCluster(std::span<const uint32_t> cps, uint32_t style,
-                      int spanPx, CachedCluster* out) {
+    void buildCluster(TextSize size, std::span<const uint32_t> cps,
+                      uint32_t style, int spanPx, CachedCluster* out) {
         out->pieces.clear();
         bool built = false;
 #if defined(POPTERM_HAVE_HARFBUZZ)
-        built = buildShapedCluster(cps, style, spanPx, out);
+        built = buildShapedCluster(size, cps, style, spanPx, out);
         if (overflowed) return;
         if (!built) out->pieces.clear();
 #endif
         if (!built) {
-            built = buildLayeredCluster(cps, style, spanPx, out);
+            built = buildLayeredCluster(size, cps, style, spanPx, out);
         }
         (void)built;
     }
@@ -378,6 +428,7 @@ Result<void> TextPainter::init(SDL_Texture* atlasTexture, int atlasSize,
     }
 
     d.atlasSize = atlasSize;
+    d.spec = font;
     d.rasterScale = font.rasterScale > 0.0f ? font.rasterScale : 1.0f;
     d.clearGlyphCache();
     d.clusterCache.clear();
@@ -405,6 +456,9 @@ Result<void> TextPainter::setFont(SDL_Texture* atlasTexture, int atlasSize,
     }
     d.atlasSize = atlasSize;
 
+    d.smallFont.reset();
+    d.smallFontTried = false;
+    d.spec = FontSpec{};
     d.font.shutdown();
     d.rasterScale = font.rasterScale > 0.0f ? font.rasterScale : 1.0f;
     if (auto fontResult = d.font.init(font); !fontResult) {
@@ -415,6 +469,7 @@ Result<void> TextPainter::setFont(SDL_Texture* atlasTexture, int atlasSize,
         ++d.atlasRevision;
         return fail(fontResult.error().message, fontResult.error().code);
     }
+    d.spec = font;
 
     d.clearGlyphCache();
     d.clusterCache.clear();
@@ -490,16 +545,16 @@ void TextPainter::releaseIdleMemory() {
     }
 }
 
-int TextPainter::cellWidth() const {
-    return impl_ ? impl_->font.cellWidth() : 0;
+int TextPainter::cellWidth(TextSize size) const {
+    return impl_ ? impl_->fontFor(size).cellWidth() : 0;
 }
 
-int TextPainter::cellHeight() const {
-    return impl_ ? impl_->font.cellHeight() : 0;
+int TextPainter::cellHeight(TextSize size) const {
+    return impl_ ? impl_->fontFor(size).cellHeight() : 0;
 }
 
-float TextPainter::ascent() const {
-    return impl_ ? impl_->font.ascent() : 0.0f;
+float TextPainter::ascent(TextSize size) const {
+    return impl_ ? impl_->fontFor(size).ascent() : 0.0f;
 }
 
 void TextPainter::setPixelScale(float scaleX, float scaleY) {
@@ -519,34 +574,36 @@ uint64_t TextPainter::atlasGeneration() const {
 
 void TextPainter::addGlyph(QuadBatch& batch, float left, float baseline,
                            uint32_t cp, uint32_t style, int spanPx,
-                           const SDL_FColor& color, float clipLeft) {
+                           const SDL_FColor& color, TextSize size,
+                           float clipLeft) {
     if (!impl_) return;
     Impl& d = *impl_;
     if (d.overflowed) return;
 
     Impl::CachedGlyph glyph;
-    if (!d.getGlyph(cp, style, spanPx, &glyph)) return;
+    if (!d.getGlyph(size, cp, style, spanPx, &glyph)) return;
     d.place(batch, left, baseline, glyph, color, clipLeft);
 }
 
 void TextPainter::addCluster(QuadBatch& batch, float left, float baseline,
                              std::span<const uint32_t> cps, uint32_t style,
-                             int spanPx, const SDL_FColor& color,
+                             int spanPx, const SDL_FColor& color, TextSize size,
                              float clipLeft) {
     if (!impl_ || cps.empty()) return;
     if (cps.size() == 1) {
-        addGlyph(batch, left, baseline, cps[0], style, spanPx, color,
+        addGlyph(batch, left, baseline, cps[0], style, spanPx, color, size,
                  clipLeft);
         return;
     }
     Impl& d = *impl_;
     if (d.overflowed) return;
 
-    const uint64_t key = clusterKey(cps, style, spanPx);
+    const uint64_t key =
+        clusterKey(cps, style, spanPx, Impl::variantOf(size));
     auto it = d.clusterCache.find(key);
     if (it == d.clusterCache.end()) {
         Impl::CachedCluster entry;
-        d.buildCluster(cps, style, spanPx, &entry);
+        d.buildCluster(size, cps, style, spanPx, &entry);
         if (d.overflowed) return;  // frame will be redrawn against new atlas
         if (d.clusterCache.size() >= kMaxClusterCacheEntries) {
             d.clusterCache.clear();
@@ -561,9 +618,10 @@ void TextPainter::addCluster(QuadBatch& batch, float left, float baseline,
 
 void TextPainter::drawText(QuadBatch& batch, const std::string& utf8,
                            float left, float baseline, float rightLimit,
-                           const SDL_FColor& color, float clipLeft) {
+                           const SDL_FColor& color, TextSize size,
+                           float clipLeft) {
     if (!impl_ || impl_->overflowed) return;
-    const int cellW = impl_->font.cellWidth();
+    const int cellW = impl_->fontFor(size).cellWidth();
     const int maxW = static_cast<int>(rightLimit - left);
     const LabelFit fit = fitLabel(utf8, cellW, maxW);
     if (!fit.draw) return;
@@ -601,14 +659,15 @@ void TextPainter::drawText(QuadBatch& batch, const std::string& utf8,
         if (px + advance > clipLeft) {
             addCluster(batch, px, baseline,
                        std::span<const uint32_t>(cluster.data(), count), 0,
-                       w * cellW, color, clipLeft);
+                       w * cellW, color, size, clipLeft);
         }
         px += advance;
     }
     if (impl_->overflowed) return;
     if (fit.truncated && px + static_cast<float>(cellW) <= rightLimit &&
         px + static_cast<float>(cellW) > clipLeft) {
-        addGlyph(batch, px, baseline, 0x2026u, 0, cellW, color, clipLeft);
+        addGlyph(batch, px, baseline, 0x2026u, 0, cellW, color, size,
+                 clipLeft);
     }
 }
 

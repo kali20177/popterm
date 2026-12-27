@@ -72,6 +72,9 @@ void testClusterKeyDistinct() {
     CHECK(clusterKey(acute, 1, span) != clusterKey(acute, 0, span));
     CHECK(clusterKey(acute, 2, span) != clusterKey(acute, 1, span));
     CHECK(clusterKey(acute, 0, span * 2) != clusterKey(acute, 0, span));
+    // The small text variant gets its own entry.
+    CHECK(clusterKey(acute, 0, span, 1) != clusterKey(acute, 0, span, 0));
+    CHECK(clusterKey(acute, 0, span, 1) == clusterKey(acute, 0, span, 1));
 }
 
 void testGlyphIndexRasterisation(FontProvider& font) {

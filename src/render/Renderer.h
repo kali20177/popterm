@@ -37,8 +37,8 @@ public:
     // hidden/idle. The glyph atlas and font stay loaded for the next show.
     void releaseIdleMemory();
 
-    int cellWidth() const;
-    int cellHeight() const;
+    int cellWidth(TextSize size = TextSize::Normal) const;
+    int cellHeight(TextSize size = TextSize::Normal) const;
     // Edge length of the live glyph atlas texture (grows on demand).
     int atlasSize() const;
 

@@ -691,6 +691,55 @@ void testFoldEllipsizesTail() {
     CHECK(narrow[1] == "\xE2\x80\xA6");
 }
 
+void testRailTooltipCommandLine() {
+    // Blank input folds to nothing: a status-only card gets no bare marker.
+    CHECK(railTooltipCommandLine("").empty());
+    CHECK(railTooltipCommandLine("   ").empty());
+    // The command line wears the prompt marker; ordinary commands fit whole.
+    CHECK(railTooltipCommandLine("ll") == "~ ll");
+    CHECK(railTooltipCommandLine("cargo test --all") ==
+          "~ cargo test --all");
+    // The marker counts against the 60-cell budget: 58 cells of command fit
+    // after it without an ellipsis.
+    const std::string exact(58, 'a');
+    CHECK(railTooltipCommandLine(exact) == "~ " + exact);
+    // One more cell overflows and ellipsizes the command, never the marker.
+    const std::string longCommand(59, 'a');
+    CHECK(railTooltipCommandLine(longCommand) ==
+          "~ " + std::string(57, 'a') + "\xE2\x80\xA6");
+    // Multi-line input folds to the single command line budget.
+    CHECK(railTooltipCommandLine("echo a\necho b") ==
+          "~ echo a\xE2\x80\xA6");
+}
+
+void testRailTooltipLineClassification() {
+    RailTooltip tooltip;
+    tooltip.lines = {"~ ll", "out 1", "out 2", "\xE2\x9C\x93 ok"};
+    tooltip.outputBegin = 1;
+    tooltip.outputEnd = 3;
+    tooltip.statusIndex = 3;
+    CHECK(!railTooltipLineIsOutput(tooltip, -1));
+    CHECK(!railTooltipLineIsOutput(tooltip, 0));
+    CHECK(railTooltipLineIsOutput(tooltip, 1));
+    CHECK(railTooltipLineIsOutput(tooltip, 2));
+    CHECK(!railTooltipLineIsOutput(tooltip, 3));
+    CHECK(!railTooltipLineIsOutput(tooltip, 4));
+
+    // No command text: output starts at line 0; no output: nothing is output.
+    RailTooltip outputOnly;
+    outputOnly.lines = {"out 1", "out 2"};
+    outputOnly.outputBegin = 0;
+    outputOnly.outputEnd = 2;
+    CHECK(railTooltipLineIsOutput(outputOnly, 0));
+    CHECK(railTooltipLineIsOutput(outputOnly, 1));
+    RailTooltip statusOnly = outputOnly;
+    statusOnly.lines = {"\xE2\x9C\x93 ok"};
+    statusOnly.outputBegin = 0;
+    statusOnly.outputEnd = 0;
+    statusOnly.statusIndex = 0;
+    CHECK(!railTooltipLineIsOutput(statusOnly, 0));
+}
+
 void testTailCommandLines() {
     CHECK(tailCommandLines("", 3).empty());
     CHECK(tailCommandLines("one\ntwo\nthree\nfour", 3) ==
@@ -802,6 +851,8 @@ int main() {
     testFoldKeepsCombiningClustersTogether();
     testFoldNewlines();
     testFoldEllipsizesTail();
+    testRailTooltipCommandLine();
+    testRailTooltipLineClassification();
     testTailCommandLines();
     testRailTooltipRectPlacement();
     testReuseStorage();

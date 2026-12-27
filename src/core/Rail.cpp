@@ -487,6 +487,19 @@ std::vector<std::string> foldCommandText(std::string_view text, int maxCols,
     return lines;
 }
 
+std::string railTooltipCommandLine(std::string_view commandText) {
+    const int cols =
+        std::max(1, kRailTooltipMaxCols - kRailTooltipCommandPrefixCells);
+    const std::vector<std::string> lines =
+        foldCommandText(commandText, cols, kRailTooltipMaxCommandLines);
+    if (lines.empty()) return {};
+    return std::string(kRailTooltipCommandPrefix) + lines.front();
+}
+
+bool railTooltipLineIsOutput(const RailTooltip& tooltip, int index) {
+    return index >= tooltip.outputBegin && index < tooltip.outputEnd;
+}
+
 std::string tailCommandLines(std::string_view text, int maxLines) {
     if (maxLines <= 0) return {};
     std::vector<std::string_view> lines;

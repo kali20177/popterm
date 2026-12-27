@@ -40,10 +40,13 @@ struct LabelFit {
 LabelFit fitLabel(const std::string& utf8, int cellWidth, int maxWidth);
 
 // Cache key for a shaped grapheme cluster: the whole codepoint sequence plus
-// the style bits and the cell span. Keying on the base codepoint alone would
-// make "e" + U+0301 share an entry with "e" + U+0308 (and with plain "e"), so
-// clusters with the same base but different marks never collide.
-uint64_t clusterKey(std::span<const uint32_t> cps, uint32_t style, int spanPx);
+// the style bits, the cell span and the text size variant. Keying on the base
+// codepoint alone would make "e" + U+0301 share an entry with "e" + U+0308
+// (and with plain "e"), so clusters with the same base but different marks
+// never collide; the variant keeps a small-variant cluster from reusing a
+// normal-size sprite.
+uint64_t clusterKey(std::span<const uint32_t> cps, uint32_t style, int spanPx,
+                    uint32_t variant = 0);
 
 // Horizontal placement of one glyph under a left clip edge.
 struct GlyphClip {

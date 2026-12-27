@@ -729,6 +729,62 @@ void testCachesBoundedAndRebind(SDL_Renderer* renderer) {
     SDL_DestroyTexture(tiny);
 }
 
+// The small text variant shares the atlas with the normal size but opens its
+// own hinted faces at smallTextPx(): metrics shrink, cache keys stay distinct,
+// and both variants can be drawn in one batch.
+void testSmallTextVariant(SDL_Renderer* renderer) {
+    SDL_Texture* texture = SDL_CreateTexture(
+        renderer, SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_STATIC, 256, 256);
+    CHECK(texture != nullptr);
+    if (!texture) return;
+
+    const FontSpec spec;
+    TextPainter text;
+    CHECK(text.init(texture, 256, spec));
+    const int cw = text.cellWidth();
+    const int ch = text.cellHeight();
+    const int smallCw = text.cellWidth(TextSize::Small);
+    const int smallCh = text.cellHeight(TextSize::Small);
+    CHECK(smallTextPx(spec.px) < spec.px);
+    CHECK(smallCw > 0 && smallCw <= cw);
+    CHECK(smallCh > 0 && smallCh < ch);
+    CHECK(text.ascent(TextSize::Small) > 0.0f);
+
+    QuadBatch batch;
+    batch.begin(renderer, texture, 256, text.white());
+    const SDL_FColor color{1.0f, 1.0f, 1.0f, 1.0f};
+    text.addGlyph(batch, 0.0f, 0.0f, 'A', 0, cw, color);
+    const size_t normalEntries = text.glyphCacheSize();
+    CHECK(normalEntries > 0);
+    // The same codepoint at the small size is its own cache entry: the variant
+    // bit keeps it from reusing the normal-size sprite.
+    text.addGlyph(batch, 0.0f, 0.0f, 'A', 0, smallCw, color, TextSize::Small);
+    CHECK(text.glyphCacheSize() == normalEntries + 1);
+    CHECK(!text.atlasOverflowed());
+
+    // The drawText/cluster paths reach the same variant, including the
+    // ellipsis fallback and layered clusters.
+    text.drawText(batch, "small output text", 0.0f, 0.0f,
+                  static_cast<float>(smallCw * 10), color, TextSize::Small);
+    const std::array<uint32_t, 2> cluster{'e', 0x0301u};
+    text.addCluster(batch, 0.0f, 0.0f, cluster, 0, smallCw * 2, color,
+                    TextSize::Small);
+    CHECK(!text.atlasOverflowed());
+    batch.flush();
+    CHECK(std::string_view(SDL_GetError()).empty());
+
+    // Changing the base font drops the cached small faces; the next query
+    // derives the variant from the new size again.
+    FontSpec bigger = spec;
+    bigger.px = 24;
+    CHECK(text.setFont(texture, 256, bigger));
+    CHECK(text.cellWidth(TextSize::Small) < text.cellWidth());
+    CHECK(text.cellHeight(TextSize::Small) < text.cellHeight());
+
+    text.shutdown();
+    SDL_DestroyTexture(texture);
+}
+
 }  // namespace
 
 int main() {
@@ -770,6 +826,7 @@ int main() {
     testRendererStartsSmallAtAllDensities(renderer);
     testFractionalSnappingWithGrowth(renderer);
     testCachesBoundedAndRebind(renderer);
+    testSmallTextVariant(renderer);
 
     SDL_DestroyRenderer(renderer);
     SDL_DestroyWindow(window);

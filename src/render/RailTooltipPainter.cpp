@@ -13,9 +13,13 @@ void RailTooltipPainter::paint(QuadBatch& batch,
                                const RailTooltip& tooltip) const {
     if (!tooltip.visible()) return;
 
-    const int cellH = std::max(1, text_.cellHeight());
-    const float ascent = text_.ascent();
-    const float lineH = static_cast<float>(cellH + kRailTooltipLineGapPx);
+    const bool hasOutput = tooltip.outputEnd > tooltip.outputBegin;
+    const int normalH = std::max(1, text_.cellHeight());
+    const int smallH =
+        hasOutput ? std::max(1, text_.cellHeight(TextSize::Small)) : normalH;
+    const float normalAscent = text_.ascent();
+    const float smallAscent =
+        hasOutput ? text_.ascent(TextSize::Small) : normalAscent;
 
     const SDL_FColor bg = toFColor(theme_.resolve(theme_.defaultBg));
     const SDL_FColor fg = toFColor(theme_.resolve(theme_.defaultFg));
@@ -44,12 +48,14 @@ void RailTooltipPainter::paint(QuadBatch& batch,
     batch.addPanel(x0, y0, x1, y1, panel, border);
 
     const int lines = static_cast<int>(tooltip.lines.size());
+    float top = y0 + static_cast<float>(kRailTooltipPaddingPx);
     for (int i = 0; i < lines; ++i) {
-        const float top = y0 + static_cast<float>(kRailTooltipPaddingPx) +
-                          static_cast<float>(i) * lineH;
         const bool isStatus = i == tooltip.statusIndex;
-        const bool isOutput =
-            i >= tooltip.outputBegin && i < tooltip.outputEnd;
+        const bool isOutput = railTooltipLineIsOutput(tooltip, i);
+        const int cellH = isOutput ? smallH : normalH;
+        const float cellAscent = isOutput ? smallAscent : normalAscent;
+        const float lineH =
+            static_cast<float>(cellH + kRailTooltipLineGapPx);
         if (isStatus && i > 0) {
             // The divider rides the gap above the status line, keeping the
             // command text and its state visually apart. No statusIndex, no
@@ -59,10 +65,12 @@ void RailTooltipPainter::paint(QuadBatch& batch,
                                dim);
         }
         const float baseline =
-            top + (lineH - static_cast<float>(cellH)) * 0.5f + ascent;
+            top + (lineH - static_cast<float>(cellH)) * 0.5f + cellAscent;
         text_.drawText(batch, tooltip.lines[static_cast<size_t>(i)], left,
                        baseline, right,
-                       isStatus ? status : (isOutput ? dim : fg));
+                       isStatus ? status : (isOutput ? dim : fg),
+                       isOutput ? TextSize::Small : TextSize::Normal);
+        top += lineH;
     }
 }
 

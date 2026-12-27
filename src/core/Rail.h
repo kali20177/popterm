@@ -245,15 +245,24 @@ private:
 // How much of a command the tooltip shows: one command line, then at most
 // three output lines, all folded to at most 60 cells. The budgets mirror the
 // reference card (one prompt line, up to three response lines) and are hard
-// chrome values like the rail width, not config keys.
+// chrome values like the rail width, not config keys. The command line's
+// prompt prefix counts against the 60-cell budget.
 inline constexpr int kRailTooltipMaxCommandLines = 1;
 inline constexpr int kRailTooltipMaxOutputLines = 3;
 inline constexpr int kRailTooltipMaxCols = 60;
 
+// Prompt-like prefix on the preview's command line: a shell-style "~ " marker
+// that separates shell input from the dimmer, smaller output block below it.
+// The marker is ASCII, so its byte length is its cell width.
+inline constexpr std::string_view kRailTooltipCommandPrefix = "~ ";
+inline constexpr int kRailTooltipCommandPrefixCells = 2;
+
 // Panel paddings shared by App's sizing and the painter's layout, so the
 // text block and its panel can never drift apart: two kRailTooltipPaddingPx
-// borders around a text block of one line height (cellH +
-// kRailTooltipLineGapPx) per line, minus the trailing gap.
+// borders around a text block of one line height (that line's cell height +
+// kRailTooltipLineGapPx) per line, minus the trailing gap. Output lines use
+// the smaller derived text size, so their cell height is shorter than the
+// command and status lines'.
 inline constexpr int kRailTooltipPaddingPx = 8;
 inline constexpr int kRailTooltipLineGapPx = 4;
 // Gap between the anchor point and the panel, also used when the panel
@@ -280,6 +289,12 @@ std::string railStatusText(int exitCode, UiLanguage language);
 std::vector<std::string> foldCommandText(std::string_view text, int maxCols,
                                          int maxLines);
 
+// Folds the typed command to the preview's single command line and prepends
+// the prompt marker. The marker always fits: the command text gets the
+// remaining cells and ellipsizes on overflow. Empty or blank input yields an
+// empty string (a status-only card has no command line and no bare marker).
+std::string railTooltipCommandLine(std::string_view commandText);
+
 // Returns the last `maxLines` non-empty lines of `text`, joined by '\n' --
 // the output tail the hover preview shows. Empty logical lines are dropped
 // (they are separation, not information, and would eat the preview budget);
@@ -300,13 +315,13 @@ Rect railTooltipRect(Rect anchor, int panelW, int panelH, int windowW,
 // Frame-layer description of the hover preview. App builds it from the
 // hovered dash and the extracted command/output text each frame (marks,
 // text and layout can all change under the pointer); the painter only draws
-// it. `lines` holds the folded command text, then the output snippet, then
-// the status line at `statusIndex` when the command has finished.
-// `[outputBegin, outputEnd)` is the output range the painter dims (empty
-// when the command produced no output); a still-running command has no
-// status line, so `statusIndex` is -1; `statusDone`/`statusExit` let the
-// painter colour the status the way the dash is coloured. An empty line
-// list or an empty rect means "hidden".
+// it. `lines` holds the folded command text with its prompt prefix, then the
+// output snippet, then the status line at `statusIndex` when the command has
+// finished. `[outputBegin, outputEnd)` is the output range the painter draws
+// in the smaller output text size and dims (empty when the command produced
+// no output); a still-running command has no status line, so `statusIndex` is
+// -1; `statusDone`/`statusExit` let the painter colour the status the way the
+// dash is coloured. An empty line list or an empty rect means "hidden".
 struct RailTooltip {
     Rect rect;                       // panel rect, window points
     std::vector<std::string> lines;  // command, output, status
@@ -321,5 +336,11 @@ struct RailTooltip {
                statusIndex < static_cast<int>(lines.size());
     }
 };
+
+// True when line `index` of the preview is part of the output snippet. Those
+// lines wear the smaller output text size and the dim palette; the command
+// line(s) before outputBegin and the status line at/after outputEnd keep the
+// normal size.
+bool railTooltipLineIsOutput(const RailTooltip& tooltip, int index);
 
 }  // namespace pt

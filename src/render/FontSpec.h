@@ -5,10 +5,27 @@
 #pragma once
 
 #include <algorithm>
+#include <cstdint>
 #include <string>
 #include <vector>
 
 namespace pt {
+
+// Text size variants served by one TextPainter and glyph atlas. The small
+// variant is rasterised from the same faces at a reduced pixel size, so it
+// stays hinted and crisp instead of being a scaled bitmap of the normal size.
+enum class TextSize : uint8_t { Normal, Small };
+
+// The small variant's pixel size for a configured base size. A plain ratio
+// keeps it proportional across font zoom and config sizes; tiny sizes clamp
+// to the base so the variant never becomes unreadable or larger than normal.
+inline constexpr double kSmallTextScale = 0.85;
+constexpr int smallTextPx(int basePx) {
+    if (basePx <= 0) return 0;
+    const int px = static_cast<int>(
+        static_cast<double>(basePx) * kSmallTextScale + 0.5);
+    return px < 1 ? 1 : (px > basePx ? basePx : px);
+}
 
 struct FontSpec {
     std::string path;      // empty -> platform default monospace

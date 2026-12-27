@@ -4477,45 +4477,53 @@ void App::Impl::buildRailTooltip(const MarkerRailOverlay& rail, int windowW,
     const VTermEngine& term = tab->engine();
     const RailDash& dash = rail.dashes[static_cast<size_t>(hovered)];
 
-    // The typed command between B and C, folded to one line; an empty
-    // extraction (content gone, integration gaps, an empty input) leaves
-    // that line out. The output tail follows as up to three dimmer lines,
-    // then the finished command's status.
-    std::vector<std::string> commandLines = foldCommandText(
-        term.commandInputText(dash.anchorRow), kRailTooltipMaxCols,
-        kRailTooltipMaxCommandLines);
-    tooltip.outputBegin = static_cast<int>(commandLines.size());
-    for (std::string& line : commandLines) {
-        tooltip.lines.push_back(std::move(line));
-    }
+    // The typed command between B and C, folded to one prefixed line; an
+    // empty extraction (content gone, integration gaps, an empty input)
+    // leaves that line out. The output tail follows as up to three smaller,
+    // dimmer lines, then the finished command's status.
+    const std::string commandLine =
+        railTooltipCommandLine(term.commandInputText(dash.anchorRow));
+    if (!commandLine.empty()) tooltip.lines.push_back(commandLine);
+    tooltip.outputBegin = static_cast<int>(tooltip.lines.size());
     const std::string outputTail = tailCommandLines(
         term.commandOutputText(dash.anchorRow), kRailTooltipMaxOutputLines);
     std::vector<std::string> outputLines =
         foldCommandText(outputTail, kRailTooltipMaxCols,
                         kRailTooltipMaxOutputLines);
-    tooltip.outputEnd = static_cast<int>(tooltip.lines.size()) +
-                        static_cast<int>(outputLines.size());
     for (std::string& line : outputLines) {
         tooltip.lines.push_back(std::move(line));
     }
+    tooltip.outputEnd = static_cast<int>(tooltip.lines.size());
     if (dash.done) {
         tooltip.lines.push_back(railStatusText(dash.exitCode, uiLanguage_));
     }
 
     // Panel size from the same cell metrics the painter lays the text out
-    // with; the widest line caps at the fold budget (a wide grapheme can
-    // overflow its folded line by one cell).
+    // with. Output lines wear the smaller derived text size, so each line's
+    // height and width follow its own variant; the widest line caps at the
+    // normal-size fold budget (a wide grapheme can overflow its folded line
+    // by one cell).
     const int cellW = std::max(1, renderer_.cellWidth());
     const int cellH = std::max(1, renderer_.cellHeight());
+    const bool hasOutput = tooltip.outputEnd > tooltip.outputBegin;
+    const int outputCellW =
+        hasOutput ? std::max(1, renderer_.cellWidth(TextSize::Small)) : cellW;
+    const int outputCellH =
+        hasOutput ? std::max(1, renderer_.cellHeight(TextSize::Small)) : cellH;
     int widest = 0;
-    for (const std::string& line : tooltip.lines) {
-        widest = std::max(widest, tabTextWidth(line, cellW));
+    int contentH = 0;
+    for (int i = 0; i < static_cast<int>(tooltip.lines.size()); ++i) {
+        const bool isOutput = railTooltipLineIsOutput(tooltip, i);
+        const int lineCellW = isOutput ? outputCellW : cellW;
+        const int lineCellH = isOutput ? outputCellH : cellH;
+        widest = std::max(
+            widest, tabTextWidth(tooltip.lines[static_cast<size_t>(i)],
+                                 lineCellW));
+        contentH += lineCellH + kRailTooltipLineGapPx;
     }
     widest = std::min(widest, kRailTooltipMaxCols * cellW);
-    const int lineH = cellH + kRailTooltipLineGapPx;
-    const int panelH = 2 * kRailTooltipPaddingPx +
-                       static_cast<int>(tooltip.lines.size()) * lineH -
-                       kRailTooltipLineGapPx;
+    const int panelH =
+        2 * kRailTooltipPaddingPx + contentH - kRailTooltipLineGapPx;
 
     if (dash.done) {
         tooltip.statusIndex = static_cast<int>(tooltip.lines.size()) - 1;

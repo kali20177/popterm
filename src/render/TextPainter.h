@@ -63,10 +63,10 @@ public:
     // so the next show does not have to re-rasterise visible text.
     void releaseIdleMemory();
 
-    int cellWidth() const;
-    int cellHeight() const;
+    int cellWidth(TextSize size = TextSize::Normal) const;
+    int cellHeight(TextSize size = TextSize::Normal) const;
     // Logical pixels from the top of a cell to the glyph baseline.
-    float ascent() const;
+    float ascent(TextSize size = TextSize::Normal) const;
 
     // Backing pixels per logical pixel for glyph quad snapping. A non-positive
     // scale disables snapping (logical coordinates pass through unchanged).
@@ -80,11 +80,13 @@ public:
     uint64_t atlasGeneration() const;
 
     // Places a rasterised glyph so its baseline sits at `baseline` (logical
-    // pixels). style bits: 1 = bold, 2 = italic. When `clipLeft` is set, the
-    // part of the glyph left of it is trimmed from the quad (texture
-    // coordinates included), not shifted right.
+    // pixels). style bits: 1 = bold, 2 = italic. `size` selects the normal
+    // face or the smaller derived variant sharing the same atlas. When
+    // `clipLeft` is set, the part of the glyph left of it is trimmed from the
+    // quad (texture coordinates included), not shifted right.
     void addGlyph(QuadBatch& batch, float left, float baseline, uint32_t cp,
                   uint32_t style, int spanPx, const SDL_FColor& color,
+                  TextSize size = TextSize::Normal,
                   float clipLeft = -1.0e9f);
 
     // Paints one grapheme cluster: `cps` holds the base codepoint followed by
@@ -96,19 +98,23 @@ public:
     // zero-width mark is layered on the cell origin, which is what FreeType's
     // negative-bearing zero-advance marks are designed for.
     //
-    // Results are cached per codepoint sequence + style + span, so "e" plus
-    // U+0301 never shares an entry with "e" plus U+0308 or with plain "e".
+    // Results are cached per codepoint sequence + style + span + size, so "e"
+    // plus U+0301 never shares an entry with "e" plus U+0308 or with plain "e",
+    // and the small variant never reuses a normal-size sprite.
     void addCluster(QuadBatch& batch, float left, float baseline,
                     std::span<const uint32_t> cps, uint32_t style, int spanPx,
-                    const SDL_FColor& color, float clipLeft = -1.0e9f);
+                    const SDL_FColor& color, TextSize size = TextSize::Normal,
+                    float clipLeft = -1.0e9f);
 
     // Paints `utf8` left-aligned at `baseline`, clipped to `rightLimit` with
     // an ellipsis. Shared by tab labels and menu rows. Cells that end at or
     // before `clipLeft` are skipped, and a glyph that straddles the edge is
     // trimmed at the boundary, so a horizontally scrolled tab label cannot
-    // paint over the strip edge.
+    // paint over the strip edge. `size` selects the small derived variant
+    // (with its own cell width, metrics and glyph cache keys).
     void drawText(QuadBatch& batch, const std::string& utf8, float left,
                   float baseline, float rightLimit, const SDL_FColor& color,
+                  TextSize size = TextSize::Normal,
                   float clipLeft = -1.0e9f);
 
 private:

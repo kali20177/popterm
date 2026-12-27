@@ -38,6 +38,13 @@ bool hasVisiblePixel(const GlyphBitmap& glyph) {
 }  // namespace
 
 int main() {
+    // Derived small text size: proportional at normal sizes, never larger
+    // than the base at tiny sizes.
+    CHECK(smallTextPx(14) == 12);
+    CHECK(smallTextPx(20) == 17);
+    CHECK(smallTextPx(1) == 1);
+    CHECK(smallTextPx(0) == 0);
+
     FontSpec spec;
     spec.px = 14;
 

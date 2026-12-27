@@ -498,10 +498,12 @@ void Renderer::releaseIdleMemory() {
     impl_->text.releaseIdleMemory();
 }
 
-int Renderer::cellWidth() const { return impl_ ? impl_->text.cellWidth() : 0; }
+int Renderer::cellWidth(TextSize size) const {
+    return impl_ ? impl_->text.cellWidth(size) : 0;
+}
 
-int Renderer::cellHeight() const {
-    return impl_ ? impl_->text.cellHeight() : 0;
+int Renderer::cellHeight(TextSize size) const {
+    return impl_ ? impl_->text.cellHeight(size) : 0;
 }
 
 int Renderer::atlasSize() const { return impl_ ? impl_->atlasSize : 0; }
