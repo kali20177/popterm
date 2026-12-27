@@ -573,7 +573,34 @@ GlobalShortcuts portal 热键，或从桌面快捷键启动并带上合成器注
 标记条只在检测到标记、至少有两条命令、且可滚动历史超过一屏时出现；在备用屏幕
 （vim、htop 之类）下始终隐藏。`[rail] show = false` 可以永久关掉它。
 
-按你的 shell 加载对应片段：
+### 在设置面板里安装
+
+打开设置面板的「终端」页，在「Shell 集成」卡片里能看到当前检测到的 shell
+（`[term] shell`，留空时取 `$SHELL`）和对应的启动文件，点「安装」即可。安装
+后按钮变成「重新安装」，再点只会刷新集成脚本，不会向启动文件重复追加加载行。
+
+- bash：popterm 以登录 shell（`-bash`）启动 bash，启动文件按 bash 的顺序取
+  第一个存在的 `~/.bash_profile`、`~/.bash_login`、`~/.profile`；三个都不
+  存在时创建 `~/.bash_profile`。
+- zsh：`$ZDOTDIR/.zshrc`；没有设置 `ZDOTDIR` 时是 `~/.zshrc`。`ZDOTDIR`
+  必须是绝对路径；相对路径取决于 shell 自己的当前目录，卡片会提示无法确定
+  启动文件。
+- fish：`$XDG_CONFIG_HOME/fish/config.fish`；没有设置 `XDG_CONFIG_HOME`
+  时是 `~/.config/fish/config.fish`。
+
+脚本写到 popterm 配置目录下的 `shell-integration/`：Linux 是
+`$XDG_CONFIG_HOME/popterm`（未设置时为 `~/.config/popterm`），macOS 是
+`~/Library/Application Support/popterm`；`--config` 和 `POPTERM_CONFIG`
+只改变配置文件位置，不改变脚本目录。环境里连 `HOME`/`XDG_CONFIG_HOME`
+都拿不到时，脚本退回配置文件所在目录（仍写绝对路径）。启动文件只追加一段
+带注释的 `source` 行。新开的标签页或重新打开的 shell 会加载它，已经打开的
+shell 需要重启。`sh`/`dash` 等没有可移植的命令钩子，暂不支持，卡片只显示
+提示，不提供安装按钮。
+
+### 手动加载片段
+
+不想让 popterm 修改启动文件时，也可以直接粘贴这些片段。fish 要放在配置
+文件末尾，这样它会包住已经定义的 `fish_prompt`：
 
 ```bash
 # ~/.zshrc
@@ -581,18 +608,24 @@ source /path/to/popterm/examples/shell-integration/popterm-integration.zsh
 ```
 
 ```bash
-# ~/.bashrc
+# popterm 实际读取的 bash 登录启动文件（见上文）
 source /path/to/popterm/examples/shell-integration/popterm-integration.bash
+```
+
+```fish
+# ~/.config/fish/config.fish
+source /path/to/popterm/examples/shell-integration/popterm-integration.fish
 ```
 
 片段围绕每条交互命令发出四个 OSC 133 事件（提示符开始/结束、命令开始、命令
 结束并带上退出码），用 `POPTERM_SHELL_INTEGRATED` 防止在嵌套 shell 里重复注册，
-并在不覆盖原有内容的前提下扩展 `PROMPT_COMMAND`。序列细节见
+并在不覆盖原有内容的前提下扩展 `PROMPT_COMMAND`（bash）。序列细节见
 [`examples/shell-integration/README.md`](../examples/shell-integration/README.md)。
 
-验证方法：加载片段后跑几条能让屏幕滚动的命令（一次构建、一个大目录列表），再
-跑一条失败的，比如 `sh -c 'exit 3'`。标记条会显示成一条居中的紧凑阶梯，每条
-命令一行，失败那条是红色。悬停能看到命令文本、输出末尾和状态，点击会跳过去。
+验证方法：安装或加载片段后跑几条能让屏幕滚动的命令（一次构建、一个大目录
+列表），再跑一条失败的，比如 `sh -c 'exit 3'`。标记条会显示成一条居中的紧凑
+阶梯，每条命令一行，失败那条是红色。悬停能看到命令文本、输出末尾和状态，点击
+会跳过去。
 
 如果 shell 本身已经在发 OSC 133，比如 VS Code 的 shell integration 或 WezTerm、
 iTerm2 的脚本，不需要任何片段就能用。

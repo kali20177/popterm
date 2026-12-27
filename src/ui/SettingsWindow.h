@@ -22,6 +22,7 @@
 #include <SDL3/SDL_events.h>
 
 #include "app/ConfigSchema.h"
+#include "app/ShellIntegration.h"
 #include "core/Result.h"
 #include "core/Types.h"
 #include "core/UpdateUi.h"
@@ -46,6 +47,8 @@ public:
         bool changed = false;
         bool close = false;
         UpdateAction updateAction = UpdateAction::None;
+        ShellIntegrationAction shellIntegrationAction =
+            ShellIntegrationAction::None;
     };
 
     SettingsWindow();
@@ -94,6 +97,9 @@ public:
     // View state for the Updates page; the panel never performs network or
     // install work itself, it only reports UpdateAction requests.
     void setUpdateState(const UpdateUiState& state);
+    // View state for the Terminal page's shell integration card; the panel
+    // only reports ShellIntegrationAction requests.
+    void setShellIntegrationState(const ShellIntegrationState& state);
     // Platform/renderer capabilities for the rows and the host window. Rows
     // that cannot take effect are disabled or annotated with a localized
     // reason; alwaysOnTop=false also makes creation and setAlwaysOnTop() skip

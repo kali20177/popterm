@@ -12,7 +12,9 @@
 # the iTerm2 / WezTerm integration scripts emit. popterm also accepts ST, but
 # BEL is what the proven snippets use.
 #
-# Usage: source this file from ~/.bashrc.
+# Usage: source this file from the login startup file popterm's bash reads
+# (~/.bash_profile, ~/.bash_login or ~/.profile), or from ~/.bashrc when your
+# bash profile sources it.
 #
 # The POPTERM_SHELL_INTEGRATED sentinel keeps nested shells (and re-sourcing)
 # from registering the hooks twice: it is exported, so the outermost

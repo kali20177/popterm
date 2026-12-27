@@ -1,7 +1,7 @@
 # The application directory produces two libraries.
 #
-#   popterm_config  - Config, ConfigSchema, FontCatalog, SystemFonts and
-#                     ThemeSelection.
+#   popterm_config  - Config, ConfigSchema, FontCatalog, ShellIntegration,
+#                     SystemFonts and ThemeSelection.
 #                     No SDL and no ImGui: settings logic and its tests live
 #                     here.
 #   popterm_app     - App, input routing, presentation and window controllers,
@@ -11,13 +11,37 @@
 # consumes ConfigSchema/FontCatalog/ThemeSelection, while App consumes
 # SettingsWindow. A single app library would make ui -> app -> ui a cycle.
 
+set(POPTERM_SHELL_INTEGRATION_DIR
+    ${PROJECT_SOURCE_DIR}/examples/shell-integration)
+set(POPTERM_SHELL_INTEGRATION_SCRIPTS
+    ${POPTERM_SHELL_INTEGRATION_DIR}/popterm-integration.bash
+    ${POPTERM_SHELL_INTEGRATION_DIR}/popterm-integration.zsh
+    ${POPTERM_SHELL_INTEGRATION_DIR}/popterm-integration.fish)
+set(POPTERM_SHELL_INTEGRATION_HEADER
+    ${CMAKE_CURRENT_BINARY_DIR}/ShellIntegrationScripts.h)
+add_custom_command(
+    OUTPUT ${POPTERM_SHELL_INTEGRATION_HEADER}
+    COMMAND ${CMAKE_COMMAND}
+        -DSCRIPT_DIR=${POPTERM_SHELL_INTEGRATION_DIR}
+        -DOUTPUT=${POPTERM_SHELL_INTEGRATION_HEADER}
+        -P ${PROJECT_SOURCE_DIR}/cmake/EmbedShellScripts.cmake
+    DEPENDS ${POPTERM_SHELL_INTEGRATION_SCRIPTS}
+            ${PROJECT_SOURCE_DIR}/cmake/EmbedShellScripts.cmake
+    VERBATIM)
+
 add_library(popterm_config STATIC
     Config.cpp
     ConfigSchema.cpp
     FontCatalog.cpp
+    ShellIntegration.cpp
     SystemFonts.cpp
     ThemeSelection.cpp
+    ${POPTERM_SHELL_INTEGRATION_HEADER}
 )
+set_source_files_properties(${POPTERM_SHELL_INTEGRATION_HEADER}
+    PROPERTIES GENERATED TRUE)
+target_include_directories(popterm_config PRIVATE
+    ${CMAKE_CURRENT_BINARY_DIR})
 add_library(popterm::config ALIAS popterm_config)
 
 # Config.h includes render/FontSpec.h, a header-only value type. The include

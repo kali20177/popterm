@@ -56,6 +56,25 @@ constexpr UpdateBilingualText kSettingsUiText[] = {
     {"Installing…", "安装中…"},
     {"Install failed: ", "安装失败："},
     {"Install manually: ", "手动安装："},
+    {"Shell integration", "Shell 集成"},
+    {"Shell", "Shell"},
+    {"Startup file", "启动文件"},
+    {"Installed", "已安装"},
+    {"Not installed", "尚未安装"},
+    {"Install", "安装"},
+    {"Reinstall", "重新安装"},
+    {"This shell is not supported. Supported shells: bash, zsh, fish.",
+     "暂不支持当前 shell，支持：bash、zsh、fish。"},
+    {"New tabs pick it up; restart already-open shells.",
+     "新标签页生效；已打开的 shell 需要重启。"},
+    {"Cannot determine the shell startup file: HOME is not set.",
+     "无法确定 shell 启动文件：未设置 HOME。"},
+    {"Cannot determine the shell startup file: ZDOTDIR must be an "
+     "absolute path.",
+     "无法确定 shell 启动文件：ZDOTDIR 必须是绝对路径。"},
+    {"Cannot determine the popterm config directory: HOME and "
+     "XDG_CONFIG_HOME are not set.",
+     "无法确定 popterm 配置目录：未设置 HOME 和 XDG_CONFIG_HOME。"},
 };
 
 static_assert(std::size(kSettingsUiText) ==

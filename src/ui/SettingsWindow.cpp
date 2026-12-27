@@ -258,6 +258,9 @@ struct SettingsWindow::Impl {
     std::string status;
     UpdateUiState updateState;
     UpdateAction pendingUpdateAction = UpdateAction::None;
+    ShellIntegrationState shellIntegrationState;
+    ShellIntegrationAction pendingShellIntegrationAction =
+        ShellIntegrationAction::None;
     // ImGui lays the panel out in window points, while SDL's renderer
     // addresses physical pixels. On a fractional/HiDPI display the two differ
     // (e.g. 1.25x on a 125% display), so the renderer must scale the draw data
@@ -537,6 +540,8 @@ struct SettingsWindow::Impl {
         renderScaleY = 1.0f;
         fontDensityX = {};
         fontDensityY = {};
+        shellIntegrationState = {};
+        pendingShellIntegrationAction = ShellIntegrationAction::None;
     }
 
     // ImGui_ImplSDL3_NewFrame() fills io.DisplayFramebufferScale with the raw
@@ -1505,7 +1510,7 @@ struct SettingsWindow::Impl {
                 case UpdatePhase::InstallFailed:
                     statusText =
                         std::string(settingsUiText(
-                            SettingsUiText::UpdateInstallFailedPrefix, chinese)) +
+                            SettingsUiText::InstallFailedPrefix, chinese)) +
                         errorText;
                     statusColor = style.palette.danger;
                     break;
@@ -1719,9 +1724,172 @@ struct SettingsWindow::Impl {
         uiCardEnd();
     }
 
+    void drawShellIntegrationPanel(bool chinese) {
+        const ShellIntegrationState& state = shellIntegrationState;
+        const ImVec2 frame = uiCardFrame();
+        const float bodyW = ImGui::GetContentRegionAvail().x;
+        const float scrollbar = ImGui::GetScrollMaxY() > 0.0f
+                                    ? 0.0f
+                                    : ImGui::GetStyle().ScrollbarSize;
+        const float wrapW = std::max(160.0f, bodyW - frame.x - scrollbar);
+        const float bodySize = style.fonts.bodySize;
+        const float smallSize = style.fonts.smallSize;
+        const float monoSize = style.fonts.monoSize;
+        const float rowH = std::max(bodySize, monoSize) + 16.0f;
+        const float buttonH = 32.0f;
+
+        const std::string shellText =
+            state.shell.empty() ? std::string("/bin/sh") : state.shell;
+        const std::string startupText =
+            state.rcPath.empty() ? std::string("-") : state.rcPath;
+        const bool ready =
+            state.supported && state.blocker == ShellIntegrationBlocker::None;
+        std::string statusText;
+        ImVec4 statusColor = style.palette.textDim;
+        if (!state.supported) {
+            statusText =
+                settingsUiText(SettingsUiText::ShellIntegrationUnsupported,
+                               chinese);
+            statusColor = style.palette.warning;
+        } else if (state.blocker != ShellIntegrationBlocker::None) {
+            statusColor = style.palette.warning;
+            switch (state.blocker) {
+                case ShellIntegrationBlocker::MissingHome:
+                    statusText = settingsUiText(
+                        SettingsUiText::ShellIntegrationMissingHome, chinese);
+                    break;
+                case ShellIntegrationBlocker::RelativeZdotdir:
+                    statusText = settingsUiText(
+                        SettingsUiText::ShellIntegrationRelativeZdotdir,
+                        chinese);
+                    break;
+                case ShellIntegrationBlocker::MissingConfigDir:
+                    statusText = settingsUiText(
+                        SettingsUiText::ShellIntegrationMissingConfigDir,
+                        chinese);
+                    break;
+                case ShellIntegrationBlocker::UnsupportedShell:
+                case ShellIntegrationBlocker::None:
+                    break;
+            }
+        } else if (state.installed) {
+            statusText = settingsUiText(
+                SettingsUiText::ShellIntegrationInstalled, chinese);
+            statusColor = style.palette.accent;
+        } else {
+            statusText = settingsUiText(
+                SettingsUiText::ShellIntegrationNotInstalled, chinese);
+        }
+        const std::string errorText =
+            state.error.empty()
+                ? std::string()
+                : std::string(settingsUiText(
+                      SettingsUiText::InstallFailedPrefix, chinese)) +
+                      state.error;
+        const char* hintText =
+            ready ? settingsUiText(SettingsUiText::ShellIntegrationHint, chinese)
+                  : nullptr;
+
+        auto textHeight = [](ImFont* font, float size, const std::string& text,
+                             float width) {
+            if (text.empty()) return 0.0f;
+            return font->CalcTextSizeA(size, FLT_MAX, width, text.c_str()).y;
+        };
+        const float statusH =
+            textHeight(style.fonts.body, bodySize, statusText, wrapW);
+        const float errorH =
+            textHeight(style.fonts.body, bodySize, errorText, wrapW);
+        const float hintH = hintText
+                                ? textHeight(style.fonts.small, smallSize,
+                                             hintText, wrapW)
+                                : 0.0f;
+        float contentH = rowH * 2.0f + statusH + 8.0f;
+        if (!errorText.empty()) contentH += errorH + 8.0f;
+        if (hintText) contentH += hintH + 8.0f;
+        if (ready) contentH += buttonH + 10.0f;
+
+        uiSectionLabel(
+            style,
+            settingsUiText(SettingsUiText::ShellIntegrationSection, chinese));
+        uiCardBegin(style, "##shell.integration", frame.y + contentH);
+        ImDrawList* draw = ImGui::GetWindowDrawList();
+        const ImVec2 origin = ImGui::GetCursorScreenPos();
+        float y = origin.y;
+
+        auto drawInfoRow = [&](const char* label, const std::string& value,
+                               bool monospace) {
+            draw->AddText(style.fonts.body, bodySize,
+                          ImVec2(origin.x, y + (rowH - bodySize) * 0.5f - 1.0f),
+                          uiU32(style.palette.textDim), label);
+            const float labelW = style.fonts.body->CalcTextSizeA(
+                bodySize, FLT_MAX, 0.0f, label).x;
+            const float valueMax = std::max(40.0f, wrapW - labelW - 16.0f);
+            ImFont* valueFont = monospace ? style.fonts.mono : style.fonts.body;
+            const float valueSize = monospace ? monoSize : bodySize;
+            ImGui::PushFont(valueFont, valueSize);
+            const std::string shown = uiEllipsize(value.c_str(), valueMax);
+            ImGui::PopFont();
+            const float valueW = valueFont->CalcTextSizeA(
+                valueSize, FLT_MAX, 0.0f, shown.c_str()).x;
+            draw->AddText(valueFont, valueSize,
+                          ImVec2(origin.x + wrapW - valueW,
+                                 y + (rowH - valueSize) * 0.5f - 1.0f),
+                          uiU32(style.palette.text), shown.c_str());
+            if (ImGui::IsWindowHovered() &&
+                ImGui::IsMouseHoveringRect(
+                    ImVec2(origin.x, y), ImVec2(origin.x + wrapW, y + rowH))) {
+                uiTooltip(value.c_str());
+            }
+            y += rowH;
+        };
+        drawInfoRow(settingsUiText(SettingsUiText::ShellIntegrationShell, chinese),
+                    shellText, true);
+        drawInfoRow(
+            settingsUiText(SettingsUiText::ShellIntegrationStartupFile, chinese),
+            startupText, true);
+
+        if (!statusText.empty()) {
+            draw->AddText(style.fonts.body, bodySize, ImVec2(origin.x, y),
+                          uiU32(statusColor), statusText.c_str(), nullptr,
+                          wrapW);
+        }
+        y += statusH + 8.0f;
+
+        if (!errorText.empty()) {
+            draw->AddText(style.fonts.body, bodySize, ImVec2(origin.x, y),
+                          uiU32(style.palette.danger), errorText.c_str(),
+                          nullptr, wrapW);
+            y += errorH + 8.0f;
+        }
+        if (hintText && *hintText) {
+            draw->AddText(style.fonts.small, smallSize, ImVec2(origin.x, y),
+                          uiU32(style.palette.textFaint), hintText, nullptr,
+                          wrapW);
+            y += hintH + 8.0f;
+        }
+
+        if (ready) {
+            ImGui::SetCursorScreenPos(ImVec2(origin.x, y + 2.0f));
+            ImGui::PushFont(style.fonts.body, bodySize);
+            const char* label = settingsUiText(
+                state.installed ? SettingsUiText::ShellIntegrationReinstall
+                                : SettingsUiText::ShellIntegrationInstall,
+                chinese);
+            const float labelW = style.fonts.body->CalcTextSizeA(
+                bodySize, FLT_MAX, 0.0f, label).x;
+            const float buttonW = std::max(110.0f, labelW + 32.0f);
+            if (uiPrimaryButton(label, style, buttonW, buttonH)) {
+                pendingShellIntegrationAction = ShellIntegrationAction::Install;
+            }
+            ImGui::PopFont();
+        }
+        uiCardEnd();
+    }
+
     bool drawTab(Config& cfg, SettingsTab tab, bool chinese) {
         bool changed = false;
         if (tab == SettingsTab::Update) drawUpdatePanel(chinese);
+        if (tab == SettingsTab::Terminal) drawShellIntegrationPanel(chinese);
         std::vector<SettingsGroup> groups;
         for (const ConfigKey* key : settingsKeys(tab)) {
             if (key->widget == SettingsWidget::ThemeFileInfo &&
@@ -2188,6 +2356,7 @@ struct SettingsWindow::Impl {
 
         FrameResult result;
         pendingUpdateAction = UpdateAction::None;
+        pendingShellIntegrationAction = ShellIntegrationAction::None;
         ImGui::PushFont(style.fonts.body, style.fonts.bodySize);
         ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
         ImGui::PushStyleVar(
@@ -2205,6 +2374,7 @@ struct SettingsWindow::Impl {
         drawSidebar(*cfg, chinese, configPath);
         drawContent(*cfg, chinese, configPath, &result);
         result.updateAction = pendingUpdateAction;
+        result.shellIntegrationAction = pendingShellIntegrationAction;
 
         // Latched in processEvent() so an active InputText cannot swallow it.
         // An open combo popup consumes the first Esc itself, so the panel only
@@ -2325,6 +2495,11 @@ void SettingsWindow::selectTab(SettingsTab tab) {
 
 void SettingsWindow::setUpdateState(const UpdateUiState& state) {
     if (impl_) impl_->updateState = state;
+}
+
+void SettingsWindow::setShellIntegrationState(
+    const ShellIntegrationState& state) {
+    if (impl_) impl_->shellIntegrationState = state;
 }
 
 void SettingsWindow::reloadFonts(const UiFontSpec& spec) {

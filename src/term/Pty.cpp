@@ -70,9 +70,13 @@ std::string baseName(std::string_view path) {
 }
 
 // Environment: inherited entries, overridden by options.env. The terminal
-// emulator owns TERM/COLORTERM/TERM_PROGRAM: a launcher's TERM (dumb, tmux,
-// screen, ...) describes the *launcher's* terminal, not this pty, and leaks
-// shell-side quirks such as zsh's "?prompt" under TERM=dumb.
+// emulator owns TERM/COLORTERM/TERM_PROGRAM and the popterm shell-integration
+// sentinel: a launcher's TERM (dumb, tmux, screen, ...) describes the
+// *launcher's* terminal, not this pty, and leaks shell-side quirks such as
+// zsh's "?prompt" under TERM=dumb; likewise the launcher shell's
+// POPTERM_SHELL_INTEGRATED would make the shell started here skip its hooks,
+// leaving the marker rail empty whenever popterm is launched from an
+// integrated shell.
 std::vector<std::string> buildEnvironment(
     const std::vector<std::string>& overrides) {
     std::vector<std::pair<std::string, std::string>> extra;
@@ -101,7 +105,8 @@ std::vector<std::string> buildEnvironment(
 
     auto isTerminalEnv = [](std::string_view key) {
         return key == "TERM" || key == "COLORTERM" ||
-               key == "TERM_PROGRAM" || key == "TERM_PROGRAM_VERSION";
+               key == "TERM_PROGRAM" || key == "TERM_PROGRAM_VERSION" ||
+               key == "POPTERM_SHELL_INTEGRATED";
     };
 
     std::vector<std::string> env;
